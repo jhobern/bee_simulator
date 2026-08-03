@@ -1,0 +1,410 @@
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Paragraph, Wrap};
+use ratatui::Frame;
+
+use crate::app::{App, SettingField, ViewMode};
+use crate::sim::interior::{
+    frame_box, is_brood_frame, is_honey_frame, is_pollen_frame, Cell, MAX_BOXES,
+};
+use crate::sim::{season_flower_desc, Season, DAYS_PER_SEASON};
+
+use super::theme::terrain_color;
+
+fn label(s: &str) -> Span<'_> {
+    Span::styled(s, Style::default().fg(Color::Rgb(150, 150, 160)))
+}
+
+fn value(s: String) -> Span<'static> {
+    Span::styled(s, Style::default().fg(Color::White).add_modifier(Modifier::BOLD))
+}
+
+fn heading(s: &str) -> Line<'_> {
+    Line::from(Span::styled(s, Style::default().fg(Color::Rgb(120, 120, 130))))
+}
+
+pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
+    let block = Block::bordered().title(" Colony ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let clock = &app.clock;
+    let (hh, mm) = clock.hhmm();
+    let season = clock.season();
+    let daynight = if clock.is_day() { "\u{2600} day" } else { "\u{263e} night" };
+    let temp = app.weather.temperature(clock);
+
+    let mut lines: Vec<Line> = Vec::new();
+
+    lines.push(Line::from(vec![
+        label("Season "),
+        value(season.name().to_string()),
+        Span::raw("  "),
+        label("Day "),
+        value(format!("{}/{}", clock.day_of_season() + 1, DAYS_PER_SEASON)),
+    ]));
+    lines.push(Line::from(vec![
+        label("Time "),
+        value(format!("{:02}:{:02}", hh, mm)),
+        Span::raw("  "),
+        Span::styled(daynight, Style::default().fg(Color::Rgb(220, 200, 120))),
+    ]));
+    lines.push(Line::from(vec![
+        label("Weather "),
+        value(app.weather.sky.name().to_string()),
+        Span::raw("  "),
+        label("Temp "),
+        value(format!("{:.0}\u{00b0}C", temp)),
+    ]));
+    lines.push(Line::from(label(season_flower_desc(season))));
+    lines.push(Line::from(""));
+
+    match app.view {
+        ViewMode::Hive => selected_frame_section(&mut lines, app),
+        _ => selected_tile_section(&mut lines, app),
+    }
+    lines.push(Line::from(""));
+
+    stores_section(&mut lines, app);
+    lines.push(Line::from(""));
+    settings_section(&mut lines, app);
+
+    if let Some(w) = &app.hive.warning {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("\u{26a0} {w}"),
+            Style::default().fg(Color::Rgb(240, 90, 70)).add_modifier(Modifier::BOLD),
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+}
+
+fn selected_tile_section(lines: &mut Vec<Line>, app: &App) {
+    lines.push(heading("\u{2500}\u{2500} Selected tile \u{2500}\u{2500}"));
+    lines.push(Line::from(vec![
+        label("Pos "),
+        value(format!("({}, {})", app.cursor.0, app.cursor.1)),
+    ]));
+    match app.world.get(app.cursor.0, app.cursor.1) {
+        Some(t) if t.explored => {
+            lines.push(Line::from(vec![
+                label("Terrain "),
+                Span::styled(
+                    t.terrain.name().to_string(),
+                    Style::default().fg(terrain_color(t.terrain)).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            if let Some(f) = &t.flowers {
+                lines.push(Line::from(vec![
+                    label("Flowers "),
+                    value(format!("{:.0}% cover", f.density * 100.0)),
+                ]));
+                lines.push(Line::from(vec![
+                    label("Mix "),
+                    value(format!(
+                        "{:.0}% pollen / {:.0}% nectar",
+                        f.pollen_ratio * 100.0,
+                        (1.0 - f.pollen_ratio) * 100.0
+                    )),
+                ]));
+                lines.push(Line::from(vec![
+                    label("Available "),
+                    value(format!("N {:.0}  P {:.0}", f.nectar, f.pollen)),
+                ]));
+            } else {
+                lines.push(Line::from(label("no flowers here")));
+            }
+        }
+        _ => {
+            lines.push(Line::from(Span::styled(
+                "Unexplored \u{2014} send bees to scout",
+                Style::default().fg(Color::Rgb(120, 120, 130)),
+            )));
+        }
+    }
+    if app.cursor == app.hive.pos {
+        lines.push(Line::from(Span::styled(
+            "\u{2302} Your hive \u{2014} press Enter to look inside",
+            Style::default().fg(Color::Rgb(233, 150, 34)),
+        )));
+    }
+}
+
+fn selected_frame_section(lines: &mut Vec<Line>, app: &App) {
+    let fi = app.hive.selected_frame;
+    let role = if is_brood_frame(fi) {
+        "brood frame"
+    } else if is_pollen_frame(fi) {
+        "pollen frame"
+    } else if is_honey_frame(fi) {
+        "honey frame"
+    } else {
+        "frame"
+    };
+    lines.push(heading("\u{2500}\u{2500} Selected frame \u{2500}\u{2500}"));
+    lines.push(Line::from(vec![
+        label("Frame "),
+        value(format!("#{} \u{2014} {}", fi + 1, role)),
+        Span::raw("  "),
+        label("Box "),
+        value(format!("{}/{}", frame_box(fi) + 1, app.hive.boxes())),
+    ]));
+
+    let frame = &app.hive.frames[fi];
+    let c = |p: fn(Cell) -> bool| frame.count(p);
+    lines.push(Line::from(vec![
+        label("Comb "),
+        value(format!("{}", c(|x| x.is_comb()))),
+        Span::raw("  "),
+        label("Bare "),
+        value(format!("{}", c(|x| x.is_bare()))),
+    ]));
+    lines.push(Line::from(vec![
+        label("Honey "),
+        value(format!("{}", c(|x| x == Cell::Honey))),
+        Span::raw("  "),
+        label("Nectar "),
+        value(format!("{}", c(|x| x == Cell::Nectar))),
+        Span::raw("  "),
+        label("Pollen "),
+        value(format!("{}", c(|x| x == Cell::Pollen))),
+    ]));
+    lines.push(Line::from(vec![
+        label("Brood "),
+        value(format!(
+            "{}e {}l {}c",
+            c(|x| matches!(x, Cell::Egg { .. })),
+            c(|x| matches!(x, Cell::Larva { .. })),
+            c(|x| matches!(x, Cell::Capped { .. }))
+        )),
+    ]));
+    if app.hive.queen_frame == fi {
+        lines.push(Line::from(Span::styled(
+            "\u{265b} the queen is on this frame",
+            Style::default().fg(Color::Rgb(240, 140, 200)),
+        )));
+    }
+}
+
+fn stores_section(lines: &mut Vec<Line>, app: &App) {
+    let hive = &app.hive;
+    let c = &hive.counts;
+    lines.push(heading("\u{2500}\u{2500} Hive stores \u{2500}\u{2500}"));
+    lines.push(Line::from(vec![
+        label("Nectar "),
+        value(format!("{}", c.nectar)),
+        Span::raw("  "),
+        label("Honey "),
+        value(format!("{}", c.honey)),
+        Span::raw("  "),
+        label("Pollen "),
+        value(format!("{}", c.pollen)),
+    ]));
+    lines.push(Line::from(vec![
+        label("Comb "),
+        value(format!("{}/{} used", c.used(), c.drawn())),
+        Span::raw("  "),
+        label("Boxes "),
+        value(format!("{}/{}", hive.boxes(), MAX_BOXES)),
+    ]));
+    lines.push(Line::from(vec![
+        label("Brood "),
+        value(format!("{} eggs  {} larvae  {} capped", c.eggs, c.larvae, c.capped)),
+    ]));
+    lines.push(Line::from(vec![
+        label("Bees "),
+        value(format!("{}", hive.population())),
+        Span::raw("  "),
+        label("Foraging "),
+        value(format!("{}", hive.bees_foraging())),
+        Span::raw("  "),
+        label("Water held "),
+        value(format!("{}", hive.water)),
+    ]));
+    // Effective forage split: the season's aim slider is the resting bias, but
+    // a store running short of need pulls the actual split toward it. Showing
+    // both makes the colony's self-steering visible.
+    let season = app.clock.season();
+    let aim = hive.settings.get(season).pollen_ratio;
+    let eff = hive.effective_pollen_ratio(season);
+    let reason = if eff > aim + 0.02 {
+        " (pollen low)"
+    } else if eff < aim - 0.02 {
+        " (food low)"
+    } else {
+        ""
+    };
+    lines.push(Line::from(vec![
+        label("Forage "),
+        value(format!(
+            "aim {:.0}% \u{2192} {:.0}% pollen{}",
+            aim * 100.0,
+            eff * 100.0,
+            reason
+        )),
+    ]));
+    let nest = hive.hive_temp;
+    let brood = hive.brood_temp;
+    // The player's real concern is the brood core, which the cluster can hold
+    // warm even when the box air around it is cold — so the health note tracks
+    // the brood temperature, and both figures are shown.
+    let (note_col, nest_note) = if nest > 38.0 {
+        (Color::Rgb(240, 120, 90), " too hot")
+    } else if brood < 32.0 {
+        (Color::Rgb(120, 170, 240), " brood chilling")
+    } else if nest < 32.0 {
+        (Color::Rgb(150, 200, 150), " cluster holding")
+    } else {
+        (Color::Rgb(150, 220, 150), " ok")
+    };
+    let nest_col = if nest > 38.0 {
+        Color::Rgb(240, 120, 90)
+    } else if nest < 32.0 {
+        Color::Rgb(120, 170, 240)
+    } else {
+        Color::Rgb(150, 220, 150)
+    };
+    let brood_col = if brood < 32.0 {
+        Color::Rgb(120, 170, 240)
+    } else if brood > 38.0 {
+        Color::Rgb(240, 120, 90)
+    } else {
+        Color::Rgb(150, 220, 150)
+    };
+    lines.push(Line::from(vec![
+        label("Nest "),
+        Span::styled(
+            format!("{:.1}\u{00b0}C", nest),
+            Style::default().fg(nest_col).add_modifier(Modifier::BOLD),
+        ),
+        label("  brood "),
+        Span::styled(
+            format!("{:.1}\u{00b0}C", brood),
+            Style::default().fg(brood_col).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(nest_note, Style::default().fg(note_col)),
+    ]));
+    lines.push(Line::from(vec![
+        label("Known flowers "),
+        value(format!("{}", hive.known_flowers.len())),
+    ]));
+    if hive.swarms_issued > 0 {
+        lines.push(Line::from(vec![
+            label("Swarms cast "),
+            value(format!("{}", hive.swarms_issued)),
+        ]));
+    }
+}
+
+fn slider_bar(frac: f32, width: usize) -> String {
+    let filled = (frac.clamp(0.0, 1.0) * width as f32).round() as usize;
+    let mut s = String::with_capacity(width);
+    for i in 0..width {
+        s.push(if i < filled { '\u{2588}' } else { '\u{2591}' });
+    }
+    s
+}
+
+/// The season-plan selector row: shows all four seasons, highlighting the one
+/// being edited (orange) and marking the season the colony is actually living
+/// through right now (green).
+fn settings_season_row(lines: &mut Vec<Line>, selected: bool, edit: Season, live: Season) {
+    let marker = if selected { "\u{25b8} " } else { "  " };
+    let name_style = if selected {
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Rgb(230, 200, 120))
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Rgb(150, 150, 160))
+    };
+    let mut spans = vec![
+        Span::styled(marker, Style::default().fg(Color::Rgb(233, 150, 34))),
+        Span::styled(format!("{:<9}", "Plan for"), name_style),
+        Span::raw(" "),
+    ];
+    for season in [Season::Spring, Season::Summer, Season::Autumn, Season::Winter] {
+        let tag = &season.name()[..3];
+        let style = if season == edit {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Rgb(233, 150, 34))
+                .add_modifier(Modifier::BOLD)
+        } else if season == live {
+            Style::default().fg(Color::Rgb(120, 220, 140))
+        } else {
+            Style::default().fg(Color::Rgb(110, 110, 120))
+        };
+        spans.push(Span::styled(format!(" {tag}"), style));
+    }
+    lines.push(Line::from(spans));
+}
+
+fn settings_section(lines: &mut Vec<Line>, app: &App) {
+    let live_season = app.clock.season();
+    let edit_season = app.edit_season;
+    let s = app.hive.settings.get(edit_season);
+    let editing = app.settings_mode;
+    lines.push(heading("\u{2500}\u{2500} Settings \u{2500}\u{2500}"));
+
+    for (i, field) in SettingField::ALL.iter().enumerate() {
+        let selected = editing && i == app.selected_setting;
+
+        // The season row is special: it picks which season's plan you're
+        // editing, rather than being a slider.
+        if *field == SettingField::Season {
+            settings_season_row(lines, selected, edit_season, live_season);
+            continue;
+        }
+
+        let marker = if selected { "\u{25b8} " } else { "  " };
+        let name_style = if selected {
+            Style::default().fg(Color::Black).bg(Color::Rgb(230, 200, 120)).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Rgb(150, 150, 160))
+        };
+        let bar_color = if selected {
+            Color::Rgb(233, 150, 34)
+        } else {
+            Color::Rgb(120, 140, 90)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(marker, Style::default().fg(Color::Rgb(233, 150, 34))),
+            Span::styled(format!("{:<11}", field.label()), name_style),
+            Span::raw(" "),
+            Span::styled(slider_bar(field.frac(s), 8), Style::default().fg(bar_color)),
+            Span::raw(" "),
+            value(field.display(s)),
+        ]));
+    }
+
+    // House bees are the derived remainder of the four forager roles: whatever
+    // fraction of the colony isn't assigned outside stays in to receive forage.
+    let house = s.house_frac();
+    lines.push(Line::from(vec![
+        Span::raw("  "),
+        Span::styled(
+            format!("{:<11}", "House bees"),
+            Style::default().fg(Color::Rgb(150, 150, 160)),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            slider_bar(house, 8),
+            Style::default().fg(Color::Rgb(90, 120, 140)),
+        ),
+        Span::raw(" "),
+        value(format!("{:.0}%", house * 100.0)),
+    ]));
+
+    let hint = if editing {
+        "\u{2191}\u{2193} pick  \u{2190}\u{2192} adjust  s/Esc done"
+    } else {
+        "press s to adjust settings"
+    };
+    lines.push(Line::from(Span::styled(
+        hint,
+        Style::default().fg(Color::Rgb(120, 120, 130)),
+    )));
+}

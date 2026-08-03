@@ -1,0 +1,1184 @@
+mod app;
+mod geometry;
+mod sim;
+mod ui;
+
+use std::io;
+use std::time::{Duration, Instant};
+
+use ratatui::crossterm::event::{self, Event};
+use ratatui::DefaultTerminal;
+
+use app::App;
+
+fn main() -> io::Result<()> {
+    let mut terminal = ratatui::init();
+    let mut app = App::new();
+    let result = run(&mut terminal, &mut app);
+    ratatui::restore();
+    result
+}
+
+fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
+    let mut last = Instant::now();
+    let mut acc = Duration::ZERO;
+
+    while app.running {
+        terminal.draw(|frame| ui::render(frame, app))?;
+
+        // Input (non-blocking-ish poll keeps the frame rate responsive).
+        if event::poll(Duration::from_millis(16))? {
+            match event::read()? {
+                Event::Key(key) => app.on_key(key),
+                _ => {}
+            }
+        }
+
+        // Advance the simulation based on wall-clock time and current speed.
+        let now = Instant::now();
+        acc += now.saturating_duration_since(last);
+        last = now;
+
+        if let Some(per_tick) = app.speed.tick_interval() {
+            let mut steps = 0;
+            while acc >= per_tick && steps < 8 {
+                app.tick();
+                acc -= per_tick;
+                steps += 1;
+            }
+            // Autosave once when a new season rolls over (kept out of tick()).
+            if app.should_autosave() {
+                app.autosave();
+            }
+            // If we've fallen far behind (e.g. after a pause), don't spiral.
+            if steps == 8 {
+                acc = Duration::ZERO;
+            }
+        } else {
+            acc = Duration::ZERO;
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simulation_runs_reveals_and_renders() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = App::new();
+        let explored_before = app.world.tiles.iter().filter(|t| t.explored).count();
+
+        // Run a few in-game days.
+        for _ in 0..4000 {
+            app.tick();
+        }
+
+        let explored_after = app.world.tiles.iter().filter(|t| t.explored).count();
+        assert!(
+            explored_after > explored_before,
+            "scouting bees should reveal new tiles ({explored_before} -> {explored_after})"
+        );
+
+        // The colony should still be alive (bees emerging & dying over time).
+        assert!(app.hive.population() > 0, "colony died out");
+        assert!(app.hive.population() <= 400, "population unbounded");
+
+        // Rendering the overworld must not panic at any zoom level.
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        for zoom in 1..=4u16 {
+            app.zoom = zoom;
+            terminal.draw(|f| ui::render(f, &app)).unwrap();
+        }
+
+        // Rendering the hive interior must not panic on any frame.
+        app.view = crate::app::ViewMode::Hive;
+        for _ in 0..400 {
+            app.tick();
+        }
+        for fi in 0..8 {
+            app.hive.selected_frame = fi;
+            terminal.draw(|f| ui::render(f, &app)).unwrap();
+        }
+    }
+
+    #[test]
+    fn overworld_keeps_foraging_while_in_hive_view() {
+        // Regression: entering the hive view must NOT freeze the overworld
+        // simulation. Previously all bees piled up InHive and then launched in
+        // a single tick on return (a giant simultaneous scout burst).
+        let mut app = App::new();
+        for _ in 0..2000 {
+            app.tick();
+        }
+
+        // Go inside the hive and let several in-game days pass. The overworld
+        // must keep living: scouts should keep flying out and revealing new
+        // tiles. (Checking exploration is robust to time-of-day, unlike a
+        // single foraging-count snapshot, now that activity follows daylight.)
+        app.view = crate::app::ViewMode::Hive;
+        let explored_before = app.world.tiles.iter().filter(|t| t.explored).count();
+        for _ in 0..4000 {
+            app.tick();
+        }
+        let explored_after = app.world.tiles.iter().filter(|t| t.explored).count();
+        let pop = app.hive.population();
+        assert!(pop > 0, "colony died out");
+        assert!(
+            explored_after > explored_before,
+            "overworld froze in hive view: no new tiles explored ({explored_before} -> {explored_after})"
+        );
+
+        // Returning to the overworld and stepping once must not release a huge
+        // simultaneous burst of departures.
+        app.view = crate::app::ViewMode::Overworld;
+        let waiting_before = pop - app.hive.bees_foraging();
+        app.tick();
+        let waiting_after = app.hive.population() - app.hive.bees_foraging();
+        let departed = waiting_before.saturating_sub(waiting_after);
+        assert!(
+            departed < pop / 2,
+            "burst on return: {departed} bees departed in one tick (pop {pop})"
+        );
+    }
+
+    #[test]
+    fn role_fractions_never_exceed_one_and_remainder_is_house() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+
+        let mut app = App::new();
+        app.settings_mode = true;
+        let season = app.edit_season;
+
+        // Push each forager role (Gatherer, Builder, Water, Scout) to its max in
+        // turn. The four must never sum past 1, and the leftover is house bees.
+        // (Setting indices: 0 = Season, 1 = Forage aim, 2..=5 = the four roles.)
+        for field_idx in 2..=5 {
+            app.selected_setting = field_idx;
+            for _ in 0..40 {
+                app.on_key(key(KeyCode::Right));
+            }
+            let s = app.hive.settings.get(season);
+            let sum = s.gatherer_frac + s.builder_frac + s.water_frac + s.scout_frac;
+            assert!(sum <= 1.0 + 1e-4, "role fractions exceeded 1: {sum}");
+            assert!(s.house_frac() >= -1e-4, "house fraction went negative");
+        }
+
+        // Reducing a role must grow the house-bee remainder.
+        app.selected_setting = 2; // Gatherer
+        let before = app.hive.settings.get(season).house_frac();
+        app.on_key(key(KeyCode::Left));
+        let after = app.hive.settings.get(season).house_frac();
+        assert!(
+            after > before,
+            "reducing a role should grow house bees ({before} -> {after})"
+        );
+    }
+
+    #[test]
+    fn house_bees_speed_up_forager_unloading() {
+        use crate::geometry::Vec2;
+        use crate::sim::{Bee, BeeState, Purpose, Resource};
+        use rand::rngs::StdRng;
+        use rand::SeedableRng;
+
+        let mut app = App::new();
+        let tick = app.clock.tick;
+        let center: Vec2 = app.hive.pos.into();
+
+        let make_returning = |n: usize| -> Vec<Bee> {
+            (0..n)
+                .map(|_| Bee {
+                    pos: center,
+                    state: BeeState::Traveling {
+                        from: center,
+                        to: center,
+                        depart: tick,
+                        arrive: tick,
+                        purpose: Purpose::ToHive,
+                    },
+                    carry: 5.0,
+                    carry_kind: Resource::Nectar,
+                    born: 0,
+                    dies: tick + 100_000,
+                })
+                .collect()
+        };
+        let count_fast = |app: &App| -> usize {
+            app.hive
+                .bees
+                .iter()
+                .filter(|b| matches!(b.state, BeeState::Unloading { until } if until == tick + 6))
+                .count()
+        };
+
+        let mut rng = StdRng::seed_from_u64(1);
+
+        // Config A: everyone is a house bee -> plenty of unload capacity, all
+        // returning foragers get the fast hand-off.
+        let season = app.clock.season();
+        {
+            let s = app.hive.settings.get_mut(season);
+            s.gatherer_frac = 0.0;
+            s.builder_frac = 0.0;
+            s.water_frac = 0.0;
+            s.scout_frac = 0.0;
+        }
+        app.hive.bees = make_returning(40);
+        app.hive
+            .forage_step(&app.clock, &mut app.world, 0.9, 1.0, 1.0, crate::sim::RainKind::None, &mut rng);
+        let fast_many_house = count_fast(&app);
+
+        // Config B: no house bees -> no one to receive loads, every forager has
+        // to stash its own and unloads slowly.
+        app.hive.settings.get_mut(season).gatherer_frac = 1.0;
+        app.hive.bees = make_returning(40);
+        app.hive
+            .forage_step(&app.clock, &mut app.world, 0.9, 1.0, 1.0, crate::sim::RainKind::None, &mut rng);
+        let fast_no_house = count_fast(&app);
+
+        assert_eq!(
+            fast_no_house, 0,
+            "with no house bees every unload should be slow"
+        );
+        assert!(
+            fast_many_house > fast_no_house,
+            "more house bees should give more fast unloads ({fast_many_house} vs {fast_no_house})"
+        );
+    }
+
+    #[test]
+    fn bees_stay_home_at_night() {
+        let mut app = App::new();
+        // Let the colony get going during the daytime first.
+        for _ in 0..1500 {
+            app.tick();
+        }
+
+        // Advance the clock naturally to the next midnight. Light has been zero
+        // since dusk, so any foragers have had ample time to fly home and no new
+        // ones set out. (We advance normally rather than pinning the clock so
+        // in-flight bees actually progress and land.)
+        loop {
+            app.tick();
+            if app.clock.tick % 1000 == 0 {
+                break;
+            }
+        }
+
+        let foraging = app.hive.bees_foraging();
+        let pop = app.hive.population();
+        assert!(pop > 0, "colony died out");
+        assert!(
+            foraging <= pop / 20,
+            "bees should not forage at night: {foraging}/{pop} out"
+        );
+    }
+
+    #[test]
+    fn cold_weather_burns_more_food() {
+        use crate::sim::{Clock, Hive, Season};
+        use rand::rngs::StdRng;
+        use rand::SeedableRng;
+
+        // Two identical colonies stepped through identical time and RNG; the
+        // only difference is the air temperature they experience.
+        let mut seed_rng = StdRng::seed_from_u64(42);
+        let base = Hive::new((50, 50), 0, &mut seed_rng);
+        let food = |h: &Hive| h.counts.nectar + h.counts.honey;
+
+        // Remove building/laying so feeding is the only thing changing stores.
+        let run = |temp: f32| -> u32 {
+            let mut hive = base.clone();
+            for season in [Season::Spring, Season::Summer, Season::Autumn, Season::Winter] {
+                let s = hive.settings.get_mut(season);
+                s.builder_frac = 0.0;
+                s.egg_rate = 0.0;
+            }
+            let start = food(&hive);
+            let mut clock = Clock::new();
+            let mut rng = StdRng::seed_from_u64(7);
+            for _ in 0..4000 {
+                clock.tick += 1;
+                hive.economy_step(&clock, temp, &mut rng);
+            }
+            start.saturating_sub(food(&hive))
+        };
+
+        let warm_burned = run(24.0);
+        let cold_burned = run(-6.0);
+        assert!(
+            cold_burned > warm_burned,
+            "cold weather should burn more food (cold {cold_burned} vs warm {warm_burned})"
+        );
+    }
+
+    #[test]
+    fn adding_boxes_raises_capacity_and_cold_heating_cost() {
+        use crate::sim::interior::{FRAMES_PER_BOX, MAX_BOXES};
+        use crate::sim::{Clock, Hive, Season};
+        use rand::rngs::StdRng;
+        use rand::SeedableRng;
+
+        let mut seed_rng = StdRng::seed_from_u64(11);
+        let base = Hive::new((50, 50), 0, &mut seed_rng);
+        assert_eq!(base.boxes(), 1);
+        let frames_one_box = base.frames.len();
+
+        // Stacking a box adds a whole box of frames (extra comb capacity) until
+        // the limit, after which it refuses.
+        let mut stacked = base.clone();
+        assert!(stacked.add_box());
+        assert_eq!(stacked.boxes(), 2);
+        assert_eq!(stacked.frames.len(), frames_one_box + FRAMES_PER_BOX);
+        while stacked.boxes() < MAX_BOXES {
+            assert!(stacked.add_box());
+        }
+        assert!(!stacked.add_box(), "must not exceed the box limit");
+        assert_eq!(stacked.boxes(), MAX_BOXES);
+
+        // In the cold, a taller hive burns more food to stay warm than a single
+        // box would over the same span.
+        let food = |h: &Hive| h.counts.nectar + h.counts.honey;
+        let burn = |mut hive: Hive| -> u32 {
+            for season in [Season::Spring, Season::Summer, Season::Autumn, Season::Winter] {
+                let s = hive.settings.get_mut(season);
+                s.builder_frac = 0.0;
+                s.egg_rate = 0.0;
+            }
+            let start = food(&hive);
+            let mut clock = Clock::new();
+            let mut rng = StdRng::seed_from_u64(3);
+            for _ in 0..4000 {
+                clock.tick += 1;
+                hive.economy_step(&clock, -6.0, &mut rng);
+            }
+            start.saturating_sub(food(&hive))
+        };
+        let one_box_burn = burn(base.clone());
+        let tall_burn = burn(stacked.clone());
+        assert!(
+            tall_burn > one_box_burn,
+            "a taller hive should burn more food when cold (tall {tall_burn} vs one {one_box_burn})"
+        );
+
+        // The brood box can never be removed.
+        let mut single = base.clone();
+        assert!(!single.remove_box());
+        assert_eq!(single.boxes(), 1);
+    }
+
+    #[test]
+    fn excluder_confines_queen_and_nav_crosses_boxes() {
+        use crate::sim::interior::FRAMES_PER_BOX;
+        use crate::sim::{Clock, Hive};
+        use rand::rngs::StdRng;
+        use rand::SeedableRng;
+
+        let mut seed_rng = StdRng::seed_from_u64(7);
+        let mut hive = Hive::new((50, 50), 0, &mut seed_rng);
+        hive.add_box();
+        hive.add_box();
+        assert_eq!(hive.boxes(), 3);
+
+        // Directional nav: dy moves up the stack keeping the frame position;
+        // dx moves within a box and is clamped to that box.
+        hive.selected_frame = 2;
+        hive.select_frame_dir(0, 1); // up one box
+        assert_eq!(hive.selected_frame, 2 + FRAMES_PER_BOX);
+        hive.select_frame_dir(0, 1); // up again
+        assert_eq!(hive.selected_frame, 2 + 2 * FRAMES_PER_BOX);
+        // dx clamps within the current (top) box: can't spill into another box.
+        hive.select_frame_dir(-100, 0);
+        assert_eq!(hive.selected_frame, 2 * FRAMES_PER_BOX);
+        hive.select_frame_dir(100, 0);
+        assert_eq!(hive.selected_frame, 3 * FRAMES_PER_BOX - 1);
+        hive.select_frame_dir(0, -100); // back to the brood box
+        assert_eq!(hive.selected_frame / FRAMES_PER_BOX, 0);
+
+        // Place an excluder above the brood box (box 0) and let the queen roam:
+        // she must never rise past the excluder into a honey super.
+        hive.selected_frame = 0;
+        hive.toggle_excluder();
+        assert_eq!(hive.queen_excluder, Some(0));
+        let mut clock = Clock::new();
+        let mut rng = StdRng::seed_from_u64(1);
+        for _ in 0..3000 {
+            clock.tick += 1;
+            hive.interior_step(&clock, 1.0, &mut rng);
+            assert!(
+                hive.queen_frame < FRAMES_PER_BOX,
+                "queen escaped the excluder into a super (frame {})",
+                hive.queen_frame
+            );
+        }
+
+        // Removing the excluder frees her to roam the whole stack again.
+        hive.toggle_excluder();
+        assert_eq!(hive.queen_excluder, None);
+    }
+
+    #[test]
+    fn cluster_body_heat_keeps_the_nest_warmer_than_the_cold_outside() {
+        use crate::sim::{Clock, Hive, Season};
+        use rand::rngs::StdRng;
+        use rand::SeedableRng;
+
+        let mut seed = StdRng::seed_from_u64(31);
+        let mut template = Hive::new((50, 50), 0, &mut seed);
+        for s in [Season::Spring, Season::Summer, Season::Autumn, Season::Winter] {
+            template.settings.get_mut(s).egg_rate = 0.0;
+        }
+
+        // Two identical cold spells: one with the colony at home, one with an
+        // empty hive. Body heat should lift the populated nest well above the
+        // outside temperature, while the empty hive just tracks the cold.
+        let run = |clear_bees: bool| -> f32 {
+            let mut hive = template.clone();
+            if clear_bees {
+                hive.bees.clear();
+                // A truly empty hive: strip the seeded brood too, otherwise the
+                // capped brood would emerge into fresh adults whose body heat
+                // (and, once clustered, self-protection) would warm the nest.
+                for f in &mut hive.frames {
+                    for c in &mut f.cells {
+                        if c.is_brood() {
+                            *c = crate::sim::interior::Cell::Comb;
+                        }
+                    }
+                }
+                hive.recount();
+            }
+            let mut clock = Clock::new();
+            let mut rng = StdRng::seed_from_u64(4);
+            for _ in 0..3000 {
+                clock.tick += 1;
+                hive.economy_step(&clock, 4.0, &mut rng);
+            }
+            hive.hive_temp
+        };
+
+        let occupied = run(false);
+        let empty = run(true);
+        assert!(
+            occupied > 4.0 + 8.0,
+            "the cluster should warm the nest well above the 4C outside (got {occupied:.1})"
+        );
+        assert!(
+            occupied > empty + 8.0,
+            "a populated hive should be far warmer than an empty one ({occupied:.1} vs {empty:.1})"
+        );
+        assert!(
+            empty < 20.0,
+            "an empty hive should cool from 35C toward the cold outside (got {empty:.1})"
+        );
+    }
+
+    #[test]
+    fn nest_overheats_and_kills_more_brood_without_water() {
+        use crate::sim::interior::Cell;
+        use crate::sim::{Clock, Hive, Season};
+        use rand::rngs::StdRng;
+        use rand::SeedableRng;
+
+        let mut seed = StdRng::seed_from_u64(21);
+        let mut template = Hive::new((50, 50), 0, &mut seed);
+        // Freeze laying and building so brood only changes through emergence or
+        // heat damage.
+        for s in [Season::Spring, Season::Summer, Season::Autumn, Season::Winter] {
+            let cfg = template.settings.get_mut(s);
+            cfg.egg_rate = 0.0;
+            cfg.builder_frac = 0.0;
+        }
+        // A block of fresh eggs on a brood frame (well short of emerging within
+        // the run, so emergence can't confound the comparison).
+        for y in 2..9 {
+            for x in 4..22 {
+                template.frames[3].set(x, y, Cell::Egg { age: 0 });
+            }
+        }
+        template.recount();
+        let brood = |h: &Hive| h.counts.eggs + h.counts.larvae + h.counts.capped;
+        assert!(brood(&template) > 0);
+
+        let run = |temp: f32| -> (u32, f32) {
+            let mut hive = template.clone();
+            let start = brood(&hive);
+            let mut clock = Clock::new();
+            let mut rng = StdRng::seed_from_u64(9);
+            for _ in 0..1500 {
+                clock.tick += 1;
+                hive.economy_step(&clock, temp, &mut rng);
+            }
+            (start.saturating_sub(brood(&hive)), hive.hive_temp)
+        };
+
+        let (hot_lost, hot_temp) = run(46.0);
+        let (mild_lost, mild_temp) = run(24.0);
+        assert!(
+            hot_temp > 38.0,
+            "a long hot spell with no water should overheat the nest (got {hot_temp:.1})"
+        );
+        assert!(
+            (32.0..=38.0).contains(&mild_temp),
+            "a mild day should hold the nest in the safe band (got {mild_temp:.1})"
+        );
+        assert!(
+            hot_lost > mild_lost,
+            "overheating should kill more brood than a mild day ({hot_lost} vs {mild_lost})"
+        );
+        assert!(hot_lost > 0, "overheating should actually lose brood");
+    }
+
+    #[test]
+    fn quit_key_opens_confirmation_and_can_be_cancelled_or_discarded() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+
+        // Pressing q in the overworld must not quit outright — it opens the
+        // confirmation and keeps the game running.
+        let mut app = App::new();
+        app.on_key(key(KeyCode::Char('q')));
+        assert!(app.quit_prompt, "q should open the quit confirmation");
+        assert!(app.running, "the game must not quit before confirming");
+
+        // The prompt should actually render as a modal over the screen.
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut terminal = Terminal::new(TestBackend::new(110, 34)).unwrap();
+        terminal.draw(|f| ui::render(f, &app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            text.contains("are you sure"),
+            "the quit confirmation popup should be drawn"
+        );
+
+        // While the prompt is open it is modal: unrelated keys do nothing but
+        // Cancel dismisses it.
+        app.on_key(key(KeyCode::Char('2')));
+        assert!(app.quit_prompt && app.running, "stray keys must not slip through");
+        app.on_key(key(KeyCode::Char('c')));
+        assert!(!app.quit_prompt, "c should cancel the prompt");
+        assert!(app.running, "cancelling keeps playing");
+
+        // Reopening and choosing Discard quits without saving.
+        app.on_key(key(KeyCode::Char('q')));
+        assert!(app.quit_prompt);
+        app.on_key(key(KeyCode::Char('d')));
+        assert!(!app.running, "discard should quit the game");
+    }
+
+    #[test]
+    fn help_overlay_toggles_and_renders() {
+        use ratatui::backend::TestBackend;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::Terminal;
+        let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+
+        let mut app = App::new();
+        assert!(!app.show_help);
+        app.on_key(key(KeyCode::Char('?')));
+        assert!(app.show_help, "? should open the help overlay");
+
+        let mut terminal = Terminal::new(TestBackend::new(110, 40)).unwrap();
+        terminal.draw(|f| ui::render(f, &app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("Comb legend"), "help should list the comb legend");
+
+        // Any key dismisses it and is otherwise swallowed.
+        app.on_key(key(KeyCode::Char(' ')));
+        assert!(!app.show_help, "any key should close the help overlay");
+    }
+
+    #[test]
+    fn autosave_fires_once_per_season_change() {
+        let mut app = App::new();
+        // Same season: no autosave.
+        assert!(!app.should_autosave(), "no autosave without a season change");
+
+        // Roll the clock into the next season.
+        app.clock.tick = 10 * crate::sim::TICKS_PER_DAY;
+        assert!(app.should_autosave(), "crossing into a new season should autosave");
+        // Only once until the next change.
+        assert!(!app.should_autosave(), "autosave must not repeat within a season");
+    }
+
+    #[test]
+    fn overheating_nest_shows_a_warning_banner_in_the_frame_view() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = App::new();
+        app.view = crate::app::ViewMode::Hive;
+        app.hive.hive_temp = 44.0; // above the brood's safe band
+        assert!(app.hive.nest_overheating());
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 44)).unwrap();
+        terminal.draw(|f| ui::render(f, &app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            text.contains("Nest overheating"),
+            "an overheating nest should show a banner in the frame view"
+        );
+    }
+
+    #[test]
+    fn hive_legend_gets_its_own_column_on_a_wide_terminal() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = App::new();
+        app.view = crate::app::ViewMode::Hive;
+
+        // Wide enough to keep the comb grid full-size and give the key its own
+        // column: the "Cell key" heading only appears in that dedicated column.
+        let mut wide = Terminal::new(TestBackend::new(160, 44)).unwrap();
+        wide.draw(|f| ui::render(f, &app)).unwrap();
+        let text: String = wide
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            text.contains("Cell key"),
+            "a wide hive view should show the cell key in its own right-hand column"
+        );
+
+        // A narrow terminal falls back to the inline legend and must still
+        // render without panicking.
+        let mut narrow = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        narrow.draw(|f| ui::render(f, &app)).unwrap();
+    }
+
+    #[test]
+    fn interior_bees_fill_the_hive_at_night_and_foragers_enter_from_below() {
+        use crate::sim::interior::ENTRANCE_DEPTH;
+        use crate::sim::{Clock, HallJob, Hive};
+        use rand::rngs::StdRng;
+        use rand::SeedableRng;
+        use std::collections::HashSet;
+
+        let mut rng = StdRng::seed_from_u64(5);
+        let mut hive = Hive::new((50, 50), 0, &mut rng);
+
+        // At midnight the whole colony is home, so the frames should fill with
+        // resting residents spread across more than one frame, and — with no
+        // daylight — no foragers should be streaming through the entrance.
+        let night = Clock { tick: 0 };
+        for _ in 0..80 {
+            hive.interior_step(&night, 1.0, &mut rng);
+        }
+        let residents: Vec<_> = hive
+            .hall_bees
+            .iter()
+            .filter(|b| b.job == HallJob::Resident)
+            .collect();
+        assert!(
+            residents.len() > 20,
+            "a night hive should be busy with residents, got {}",
+            residents.len()
+        );
+        let frames_used: HashSet<usize> = residents.iter().map(|b| b.frame).collect();
+        assert!(
+            frames_used.len() >= 2,
+            "residents should spread across several frames, got {}",
+            frames_used.len()
+        );
+        assert!(
+            hive.hall_bees
+                .iter()
+                .all(|b| b.job == HallJob::Resident),
+            "no entrance traffic should appear at night"
+        );
+
+        // By day, foragers appear and every delivering bee begins its climb at
+        // or below the comb (it walked up from the entrance beneath the frame),
+        // rather than teleporting to a fake doorway drawn under the frame.
+        let day = Clock::new();
+        let mut saw_forager = false;
+        for _ in 0..200 {
+            hive.interior_step(&day, 1.0, &mut rng);
+            for b in &hive.hall_bees {
+                if let HallJob::Deliver(_) = b.job {
+                    saw_forager = true;
+                    let rows = hive.frames[b.frame].rows as f32;
+                    assert!(
+                        b.from.1 >= rows,
+                        "a delivering forager should enter from below the comb (from y {} < rows {})",
+                        b.from.1,
+                        rows
+                    );
+                    assert!(
+                        b.from.1 <= rows + ENTRANCE_DEPTH + 0.001,
+                        "entry should sit within the entrance approach"
+                    );
+                }
+            }
+        }
+        assert!(saw_forager, "daytime should show foragers delivering loads");
+    }
+
+    #[test]
+    fn foragers_fan_out_across_patches_weighted_by_distance() {
+        use crate::geometry::Vec2;
+        use crate::sim::world::{FlowerPatch, World};
+        use crate::sim::Hive;
+        use rand::rngs::StdRng;
+        use rand::SeedableRng;
+        use std::collections::HashMap;
+
+        let mut rng = StdRng::seed_from_u64(1);
+        let mut world = World::generate(80, 60, 1, &mut rng);
+        // Strip every naturally-generated patch so only our fixture remains.
+        for t in world.tiles.iter_mut() {
+            t.flowers = None;
+            t.explored = true;
+        }
+        let (hx, hy) = world.hive_pos;
+        let patch = || FlowerPatch {
+            density: 0.8,
+            pollen_ratio: 0.0,
+            nectar: 9_999.0,
+            max_nectar: 9_999.0,
+            pollen: 0.0,
+            max_pollen: 0.0,
+            color: (200, 60, 60),
+        };
+        // Five patches at increasing distance from the hive, all richly stocked.
+        let offsets = [3, 6, 10, 16, 24];
+        let mut tiles = Vec::new();
+        for &dx in &offsets {
+            let (tx, ty) = (hx + dx, hy);
+            world.get_mut(tx, ty).unwrap().flowers = Some(patch());
+            tiles.push((tx, ty));
+        }
+        let mut hive = Hive::new(world.hive_pos, 0, &mut rng);
+        hive.known_flowers = tiles.clone();
+
+        let from = Vec2::from(world.hive_pos);
+        let mut counts: HashMap<(i32, i32), u32> = HashMap::new();
+        for _ in 0..4000 {
+            if let Some((tile, _)) = hive.choose_flower(from, false, 1000.0, &world, &mut rng) {
+                *counts.entry(tile).or_default() += 1;
+            }
+        }
+
+        // Every reachable patch attracts some foragers — bees fan out.
+        assert_eq!(
+            counts.len(),
+            offsets.len(),
+            "all reachable patches should draw foragers, got {counts:?}"
+        );
+        let c = |i: usize| *counts.get(&tiles[i]).unwrap_or(&0);
+        // Nearer patches are clearly favoured over farther ones.
+        assert!(
+            c(0) > c(2) && c(2) > c(4),
+            "closer patches should attract more traffic ({} {} {})",
+            c(0),
+            c(2),
+            c(4)
+        );
+        // ...but the nearest must not hog nearly all of it (no laser-beam blob).
+        let total: u32 = counts.values().sum();
+        assert!(
+            (c(0) as f32) < 0.7 * total as f32,
+            "nearest patch should not dominate all foraging ({} of {total})",
+            c(0)
+        );
+    }
+
+    #[test]
+    fn target_empty_comb_gates_building_and_seasons_are_independent() {
+        use crate::sim::{Clock, Hive, Season};
+        use rand::rngs::StdRng;
+        use rand::SeedableRng;
+
+        let mut seed_rng = StdRng::seed_from_u64(9);
+        let base = Hive::new((50, 50), 0, &mut seed_rng);
+
+        // Building draws foundation (Bare) into empty comb; nothing else
+        // consumes Bare, so the fall in `bare` is a clean measure of how much
+        // comb the builders actually drew.
+        let bare_drop = |target: f32| -> u32 {
+            let mut hive = base.clone();
+            {
+                let s = hive.settings.get_mut(Season::Spring);
+                s.egg_rate = 0.0; // no laying, so comb isn't turned into brood
+                s.builder_frac = 1.0; // a strong builder force
+                s.target_empty = target;
+            }
+            let bare0 = hive.counts.bare;
+            let mut clock = Clock::new(); // starts in Spring
+            let mut rng = StdRng::seed_from_u64(2);
+            for _ in 0..4000 {
+                clock.tick += 1;
+                hive.economy_step(&clock, 22.0, &mut rng);
+            }
+            bare0.saturating_sub(hive.counts.bare)
+        };
+
+        // A 0% target means the colony already has enough (in fact too much)
+        // empty comb, so builders draw nothing. A target above the current
+        // empty-comb share makes them draw fresh comb toward it.
+        assert_eq!(bare_drop(0.0), 0, "no comb should be drawn at a 0% target");
+        let total: usize = base.frames.iter().map(|f| f.capacity()).sum();
+        let init_frac = base.counts.comb as f32 / total as f32;
+        let high = (init_frac + 0.2).min(0.95);
+        assert!(
+            bare_drop(high) > 0,
+            "builders should draw comb toward a high empty-comb target"
+        );
+
+        // Per-season plans are independent: the winter default shuts brood off
+        // while spring rears hard, and editing one season leaves others alone.
+        let mut hive = base.clone();
+        assert_eq!(hive.settings.get(Season::Winter).egg_rate, 0.0);
+        assert!(hive.settings.get(Season::Spring).egg_rate > 0.0);
+        let spring_builder = hive.settings.get(Season::Spring).builder_frac;
+        hive.settings.get_mut(Season::Summer).builder_frac = 0.42;
+        assert_eq!(
+            hive.settings.get(Season::Spring).builder_frac,
+            spring_builder,
+            "editing summer must not disturb spring"
+        );
+    }
+
+    #[test]
+    fn resource_view_shows_bees_on_flowers() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        use crate::sim::{BeeState, Resource};
+
+        let mut app = App::with_seed(0xB0B);
+        for _ in 0..1500 {
+            app.tick();
+        }
+        // These assertions count bee glyphs; keep the sky clear so a random
+        // rain shower's streaks can't overdraw the bees on the blossoms.
+        app.weather.sky = crate::sim::Sky::Clear;
+        let w = app.world.w;
+
+        // Render a resource view for both a forest tile and a non-forest
+        // flowering tile, each with several bees parked on it, and confirm the
+        // scene draws bee glyphs without panicking.
+        let mut terminal = Terminal::new(TestBackend::new(110, 34)).unwrap();
+        let check = |app: &mut App, forest: bool, terminal: &mut Terminal<TestBackend>| {
+            let tile = app.world.tiles.iter().enumerate().find_map(|(i, t)| {
+                let is_forest = t.terrain == crate::sim::Terrain::Forest;
+                if t.explored && t.flowers.is_some() && is_forest == forest {
+                    Some(((i as i32) % w, (i as i32) / w))
+                } else {
+                    None
+                }
+            });
+            let Some(pos) = tile else { return };
+
+            // Park a handful of bees on that tile.
+            for bee in app.hive.bees.iter_mut().take(6) {
+                bee.state = BeeState::Gathering {
+                    tile: pos,
+                    kind: Resource::Nectar,
+                    ticks_since: 0,
+                };
+            }
+            app.cursor = pos;
+            app.resource_tile = Some(pos);
+            app.view = crate::app::ViewMode::Resource;
+            assert!(
+                app.hive.bees_on_tile(pos) >= 6,
+                "the six parked bees should be on the tile (plus any already foraging there)"
+            );
+
+            terminal.draw(|f| ui::render(f, app)).unwrap();
+            let buf = terminal.backend().buffer();
+            // Bees working the flowers are drawn as solid dots when settled and
+            // smaller dots while buzzing between blossoms, so count either.
+            let bees = buf
+                .content()
+                .iter()
+                .filter(|c| c.symbol() == "\u{25cf}" || c.symbol() == "\u{2022}")
+                .count();
+            assert!(bees > 0, "resource view should show bees on the flowers");
+        };
+
+        check(&mut app, true, &mut terminal);
+        check(&mut app, false, &mut terminal);
+    }
+
+    #[test]
+    fn seasonal_foliage_renders_leaves_and_bare_branches() {
+        use ratatui::backend::TestBackend;
+        use ratatui::style::Color;
+        use ratatui::Terminal;
+
+        let mut app = App::with_seed(0xF0117A6E);
+        for _ in 0..1500 {
+            app.tick();
+        }
+        // This test counts branch glyphs (\u{2571}/\u{2572}); a rain shower draws
+        // its streaks with the very same \u{2572}, so force a clear sky to
+        // isolate the foliage from the weather overlay.
+        app.weather.sky = crate::sim::Sky::Clear;
+        let w = app.world.w;
+        let pos = app
+            .world
+            .tiles
+            .iter()
+            .enumerate()
+            .find_map(|(i, t)| {
+                if t.explored && t.terrain == crate::sim::Terrain::Forest {
+                    Some(((i as i32) % w, (i as i32) / w))
+                } else {
+                    None
+                }
+            })
+            .expect("a forest tile should be explored after 1500 ticks");
+        let idx = (pos.1 * w + pos.0) as usize;
+        app.world.tiles[idx].flowers = None;
+        app.cursor = pos;
+        app.resource_tile = Some(pos);
+        app.view = crate::app::ViewMode::Resource;
+
+        let mut terminal = Terminal::new(TestBackend::new(110, 34)).unwrap();
+
+        let render = |app: &App, terminal: &mut Terminal<TestBackend>| {
+            terminal.draw(|f| ui::render(f, app)).unwrap();
+            let buf = terminal.backend().buffer();
+            // The leaf canopy paints green-dominant background cells above the
+            // ground; the sky is blue-dominant, so this isolates foliage.
+            let foliage = buf
+                .content()
+                .iter()
+                .filter(|c| {
+                    c.symbol() == " "
+                        && matches!(c.bg, Color::Rgb(r, g, b) if g as u16 > r as u16 + 12 && g as u16 > b as u16 + 12)
+                })
+                .count();
+            let branches = buf
+                .content()
+                .iter()
+                .filter(|c| c.symbol() == "\u{2571}" || c.symbol() == "\u{2572}")
+                .count();
+            (foliage, branches)
+        };
+
+        // Spring (tick 300): a leafy canopy of green cells, no bare branches.
+        app.clock.tick = 300;
+        let (spring_foliage, spring_branches) = render(&app, &mut terminal);
+        assert!(spring_foliage > 10, "spring forest should draw a leafy canopy");
+        assert_eq!(spring_branches, 0, "spring forest should not draw bare branches");
+
+        // Winter (season index 3): bare forking branches, canopy gone.
+        app.clock.tick = 30 * 1000 + 300;
+        let (winter_foliage, winter_branches) = render(&app, &mut terminal);
+        assert!(winter_branches > 0, "winter forest should draw bare branches");
+        assert!(
+            winter_foliage < spring_foliage,
+            "winter forest should shed its leaf canopy"
+        );
+    }
+
+    #[test]
+    fn weather_overlay_draws_precipitation() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        use crate::sim::Sky;
+
+        let mut app = App::new();
+        for _ in 0..600 {
+            app.tick();
+        }
+        app.view = crate::app::ViewMode::Overworld;
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+
+        // Rain draws slanting streaks ('╲') that don't otherwise appear on the
+        // overworld map.
+        app.weather.sky = Sky::Rain;
+        terminal.draw(|f| ui::render(f, &app)).unwrap();
+        let streaks = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .filter(|c| c.symbol() == "\u{2572}")
+            .count();
+        assert!(streaks > 0, "rain should draw slanting streaks over the world");
+
+        // Clear skies add no precipitation glyphs.
+        app.weather.sky = Sky::Clear;
+        terminal.draw(|f| ui::render(f, &app)).unwrap();
+        let clear_streaks = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .filter(|c| c.symbol() == "\u{2572}")
+            .count();
+        assert_eq!(clear_streaks, 0, "clear skies should have no rain");
+    }
+
+    #[test]
+    fn save_and_load_round_trips_game_state() {
+        let mut app = App::new();
+        // Evolve the world a bit so state is non-trivial.
+        for _ in 0..1500 {
+            app.tick();
+        }
+        app.view = crate::app::ViewMode::Hive;
+        app.hive.add_box();
+        app.zoom = 3;
+        app.cursor = (17, 23);
+        app.selected_setting = 2;
+
+        // Snapshot some observable state.
+        let tick = app.clock.tick;
+        let pop = app.hive.population();
+        let boxes = app.hive.boxes();
+        let explored = app.world.tiles.iter().filter(|t| t.explored).count();
+        let honey = app.hive.counts.honey;
+
+        // Save to a temp path, mutate the live app, then load it back.
+        let path = std::env::temp_dir().join(format!("bee_save_test_{}.json", std::process::id()));
+        let json = serde_json::to_string(&app.save_snapshot()).unwrap();
+        std::fs::write(&path, json).unwrap();
+
+        // Trash the running app, then restore from the file.
+        for _ in 0..500 {
+            app.tick();
+        }
+        let restored: crate::app::SaveGame =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        app.apply_snapshot(restored);
+        std::fs::remove_file(&path).ok();
+
+        assert_eq!(app.clock.tick, tick, "clock not restored");
+        assert_eq!(app.hive.population(), pop, "population not restored");
+        assert_eq!(app.hive.boxes(), boxes, "box count not restored");
+        assert_eq!(app.hive.counts.honey, honey, "stores not restored");
+        assert_eq!(app.zoom, 3);
+        assert_eq!(app.cursor, (17, 23));
+        assert_eq!(app.view, crate::app::ViewMode::Hive);
+        assert_eq!(app.selected_setting, 2);
+        let explored_after = app.world.tiles.iter().filter(|t| t.explored).count();
+        assert_eq!(explored_after, explored, "world exploration not restored");
+    }
+
+    #[test]
+    #[ignore = "visual dump; run with --ignored --nocapture"]
+    fn render_dump() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = App::new();
+        for _ in 0..2500 {
+            app.tick();
+        }
+        let mut terminal = Terminal::new(TestBackend::new(110, 34)).unwrap();
+
+        app.zoom = 2;
+        terminal.draw(|f| ui::render(f, &app)).unwrap();
+        println!("=== OVERWORLD ===\n{}", terminal.backend());
+
+        app.view = crate::app::ViewMode::Hive;
+        app.hive.selected_frame = 3;
+        for _ in 0..300 {
+            app.tick();
+        }
+        terminal.draw(|f| ui::render(f, &app)).unwrap();
+        println!("=== HIVE (brood frame) ===\n{}", terminal.backend());
+
+        // Stack a couple of supers and show the multi-box overview.
+        app.hive.add_box();
+        app.hive.add_box();
+        app.hive.selected_frame = app.hive.frames.len() - 1;
+        terminal.draw(|f| ui::render(f, &app)).unwrap();
+        println!("=== HIVE (3 boxes, top super) ===\n{}", terminal.backend());
+
+        // Add a shallow half-box on top and select one of its frames.
+        app.hive.add_half_box();
+        app.hive.selected_frame = app.hive.frames.len() - 4;
+        terminal.draw(|f| ui::render(f, &app)).unwrap();
+        println!("=== HIVE (deep+deep+deep+shallow, half-box frame) ===\n{}", terminal.backend());
+        // And a brood-box frame with the shallow box present (base pinned).
+        app.hive.selected_frame = 3;
+        terminal.draw(|f| ui::render(f, &app)).unwrap();
+        println!("=== HIVE (4 boxes, brood frame selected) ===\n{}", terminal.backend());
+
+        // Settings edit mode overlay (slider list highlighted).
+        app.view = crate::app::ViewMode::Overworld;
+        app.settings_mode = true;
+        app.selected_setting = 1;
+        terminal.draw(|f| ui::render(f, &app)).unwrap();
+        println!("=== OVERWORLD + SETTINGS ===\n{}", terminal.backend());
+
+        // Resource side-view of a flowering tile (prefer a forest/tree tile).
+        app.settings_mode = false;
+        let w = app.world.w;
+        let find = |forest: bool| -> Option<(i32, i32)> {
+            app.world.tiles.iter().enumerate().find_map(|(i, t)| {
+                let is_forest = t.terrain == crate::sim::Terrain::Forest;
+                if t.explored && t.flowers.is_some() && is_forest == forest {
+                    Some(((i as i32) % w, (i as i32) / w))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(pos) = find(true).or_else(|| find(false)) {
+            app.cursor = pos;
+            app.resource_tile = Some(pos);
+            app.view = crate::app::ViewMode::Resource;
+            terminal.draw(|f| ui::render(f, &app)).unwrap();
+            println!("=== RESOURCE (side view) ===\n{}", terminal.backend());
+        }
+
+        // Meadow variant in daylight with bees parked on the blossoms.
+        if let Some(pos) = find(false) {
+            app.clock = crate::sim::Clock::new(); // ~mid-morning, daylight
+            for bee in app.hive.bees.iter_mut().take(7) {
+                bee.state = crate::sim::BeeState::Gathering {
+                    tile: pos,
+                    kind: crate::sim::Resource::Nectar,
+                    ticks_since: 0,
+                };
+            }
+            app.cursor = pos;
+            app.resource_tile = Some(pos);
+            app.view = crate::app::ViewMode::Resource;
+            terminal.draw(|f| ui::render(f, &app)).unwrap();
+            println!("=== RESOURCE (meadow, daytime, bees) ===\n{}", terminal.backend());
+        }
+    }
+}
+
+
+

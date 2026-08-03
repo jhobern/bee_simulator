@@ -1,0 +1,774 @@
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::widgets::Block;
+use ratatui::Frame;
+
+use crate::app::App;
+use crate::sim::interior::{
+    frame_box, BoxKind, Cell, Frame as CombFrame, ENTRANCE_DEPTH, FRAMES_PER_BOX, FRAME_COLS,
+    MAX_BOXES,
+};
+use crate::sim::{HallJob, Resource};
+use crate::sim::{Season, DAYS_PER_SEASON};
+
+use super::theme::{
+    cell_style, pollen_color, BARE, BEE, BROOD, COMB, DRONE, HONEY, NECTAR, POLLEN, QUEEN,
+};
+
+pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
+    let sel = app.hive.selected_frame;
+    let n = app.hive.frames.len();
+    let boxes = app.hive.boxes();
+    let excl = match app.hive.queen_excluder {
+        Some(p) => format!("excluder \u{2500} above box {}", p + 1),
+        None => "no excluder".to_string(),
+    };
+    let title = format!(
+        " Hive \u{2500} frame {}/{} \u{2500} boxes {}/{} \u{2500} {}  [m] move  [b] box  [H] half-box  [B] remove  [e] excluder ",
+        sel + 1,
+        n,
+        boxes,
+        MAX_BOXES,
+        excl,
+    );
+    let block = Block::bordered().title(title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width < 8 || inner.height < 6 {
+        return;
+    }
+
+    // Landing board along the bottom; above it the hive splits into a narrow
+    // stacked side-view (left) and a large detail view of the selected frame
+    // (right) so the player can inspect its comb closely.
+    let rows = Layout::vertical([Constraint::Min(6), Constraint::Length(6)]).split(inner);
+    let main = rows[0];
+    let landing = rows[1];
+
+    // Frames are drawn thin (a couple of columns each) so the stack keeps its
+    // proportions as boxes are added; the detail panel takes the rest.
+    let stack_w = STACK_LABEL_W + FRAMES_PER_BOX as u16 * STACK_STRIP_W;
+    let stack_w = stack_w.min(main.width.saturating_sub(20));
+
+    // When the terminal is wide enough to keep the comb grid at full size, give
+    // the cell-contents key its own column on the right so it never crowds the
+    // frame rendering. Otherwise fall back to tucking it under the grid.
+    let want_detail = FRAME_COLS as u16 * 2 + 2;
+    let legend_w: u16 = 16;
+    let buf = frame.buffer_mut();
+    if main.width >= stack_w + want_detail + legend_w + 1 {
+        let cols = Layout::horizontal([
+            Constraint::Length(stack_w),
+            Constraint::Min(want_detail),
+            Constraint::Length(legend_w),
+        ])
+        .split(main);
+        draw_stack(buf, cols[0], app);
+        draw_frame_detail(buf, cols[1], app, false);
+        draw_legend_panel(buf, cols[2]);
+    } else {
+        let cols =
+            Layout::horizontal([Constraint::Length(stack_w), Constraint::Min(20)]).split(main);
+        draw_stack(buf, cols[0], app);
+        draw_frame_detail(buf, cols[1], app, true);
+    }
+    draw_landing(buf, landing, app);
+}
+
+/// Width (in cells) of one frame strip in the stacked side-view: a thin bar of
+/// contents plus a wooden separator column.
+const STACK_STRIP_W: u16 = 2;
+/// Left margin reserved for box labels in the stacked side-view.
+const STACK_LABEL_W: u16 = 4;
+
+const WOOD: Color = Color::Rgb(120, 85, 50);
+const WOOD_DK: Color = Color::Rgb(74, 52, 30);
+const ROOF: Color = Color::Rgb(98, 68, 42);
+
+/// Most drones ever loafing on a single frame (at high-summer peak).
+const DRONE_MAX: u32 = 5;
+
+/// Most bees ever hanging in a beard beneath the entrance (at peak heat).
+const BEARD_MAX: u32 = 26;
+/// Air temperature (°C) at which bearding just begins / reaches full spill-out.
+const BEARD_TEMP_LO: f32 = 28.0;
+const BEARD_TEMP_HI: f32 = 36.0;
+/// The resting beard cluster is drawn a touch duller than a bright forager so
+/// it reads as a settled mass rather than active traffic.
+const BEARD_BEE: Color = Color::Rgb(208, 178, 64);
+
+/// Most young bees ever performing orientation loops in front of the door.
+const ORIENT_MAX: u32 = 4;
+
+/// Seasonal share of the drone population that is on the comb, 0..=1: they
+/// build up through spring, peak in summer, are steadily thrown out across
+/// autumn, and are gone through winter. Purely a cosmetic weighting.
+fn drone_factor(season: Season, day_of_season: u64, days_per_season: u64) -> f32 {
+    let p = (day_of_season as f32 + 0.5) / days_per_season as f32; // 0..1 through the season
+    match season {
+        Season::Spring => 0.25 + 0.65 * p, // building up
+        Season::Summer => 1.0,             // full drone congregation
+        Season::Autumn => (1.0 - p).max(0.0), // the drone eviction
+        Season::Winter => 0.0,             // no drones overwinter
+    }
+}
+
+/// Write a cell only if its row falls inside the clip rectangle (protects the
+/// surrounding block border when the hive is taller than the view).
+fn vset(buf: &mut Buffer, area: Rect, x: u16, y: i32, ch: char, fg: Color, bg: Color) {
+    if y < area.y as i32 || y >= (area.y + area.height) as i32 {
+        return;
+    }
+    set(buf, x, y as u16, ch, fg, bg);
+}
+
+fn vprint(buf: &mut Buffer, area: Rect, x: u16, y: i32, s: &str, style: Style) {
+    if y < area.y as i32 || y >= (area.y + area.height) as i32 {
+        return;
+    }
+    print(buf, x, y as u16, s, style);
+}
+
+fn hfill(buf: &mut Buffer, area: Rect, x0: u16, x1: u16, y: i32, ch: char, fg: Color, bg: Color) {
+    for x in x0..x1 {
+        vset(buf, area, x, y, ch, fg, bg);
+    }
+}
+
+fn set(buf: &mut Buffer, x: u16, y: u16, ch: char, fg: Color, bg: Color) {
+    if let Some(cell) = buf.cell_mut((x, y)) {
+        cell.set_char(ch);
+        cell.set_fg(fg);
+        cell.set_bg(bg);
+    }
+}
+
+/// Draw a simple wooden frame border (used around the comb grid).
+fn draw_box(buf: &mut Buffer, x: u16, y: u16, w: u16, h: u16, color: Color) {
+    if w < 2 || h < 2 {
+        return;
+    }
+    let style = Style::default().fg(color);
+    let x1 = x + w - 1;
+    let y1 = y + h - 1;
+    for cx in x..=x1 {
+        if let Some(c) = buf.cell_mut((cx, y)) {
+            c.set_char('\u{2500}');
+            c.set_style(style);
+        }
+        if let Some(c) = buf.cell_mut((cx, y1)) {
+            c.set_char('\u{2500}');
+            c.set_style(style);
+        }
+    }
+    for cy in y..=y1 {
+        if let Some(c) = buf.cell_mut((x, cy)) {
+            c.set_char('\u{2502}');
+            c.set_style(style);
+        }
+        if let Some(c) = buf.cell_mut((x1, cy)) {
+            c.set_char('\u{2502}');
+            c.set_style(style);
+        }
+    }
+    for (cx, cy, ch) in [
+        (x, y, '\u{250c}'),
+        (x1, y, '\u{2510}'),
+        (x, y1, '\u{2514}'),
+        (x1, y1, '\u{2518}'),
+    ] {
+        if let Some(c) = buf.cell_mut((cx, cy)) {
+            c.set_char(ch);
+            c.set_style(style);
+        }
+    }
+}
+
+fn print(buf: &mut Buffer, x: u16, y: u16, s: &str, style: Style) {
+    let mut cx = x;
+    for ch in s.chars() {
+        if let Some(cell) = buf.cell_mut((cx, y)) {
+            cell.set_char(ch);
+            cell.set_style(style);
+        }
+        cx += 1;
+    }
+}
+
+/// The hive drawn as a vertical Langstroth stack: a lid on top, boxes in the
+/// middle (the highest box index at the top of the screen, the brood box at the
+/// bottom) and a stand/base underneath. Every box is a fixed height so the hive
+/// looks the same however many boxes it has; if the whole stack is taller than
+/// the view it scrolls to keep the selected frame visible while the base stays
+/// pinned to the bottom. Each box is a row of thin colour-coded frame strips; a
+/// queen-excluder grate is drawn between boxes when present.
+fn draw_stack(buf: &mut Buffer, area: Rect, app: &App) {
+    let boxes = app.hive.boxes();
+    if boxes == 0 || app.hive.frames.is_empty() {
+        return;
+    }
+
+    let label_w: u16 = STACK_LABEL_W;
+    if area.width <= label_w + FRAMES_PER_BOX as u16 {
+        return;
+    }
+    let bars_x = area.x + label_w;
+    let bars_w = area.width - label_w;
+    let strip_w = (bars_w / FRAMES_PER_BOX as u16).clamp(1, STACK_STRIP_W);
+    let box_w = FRAMES_PER_BOX as u16 * strip_w;
+    let wall_l = bars_x - 1;
+    let wall_r = bars_x + box_w; // one past the last strip's separator
+
+    let base_h = 2i32;
+    let lid_h = 2i32;
+    let div_h = 1i32;
+
+    // Each box keeps a fixed on-screen height for its depth (a full box is
+    // taller than a shallow half-box) so the hive looks like a real Langstroth
+    // stack. Measure a virtual layout upward from the bottom of the area.
+    let heights: Vec<i32> = (0..boxes)
+        .map(|bi| app.hive.box_kind(bi).render_h() as i32)
+        .collect();
+    let mut box_vb = vec![0i32; boxes];
+    let mut v = base_h;
+    for bi in 0..boxes {
+        box_vb[bi] = v;
+        v += heights[bi] + div_h;
+    }
+    let sum_h: i32 = heights.iter().sum();
+    let total_h = base_h + sum_h + (boxes as i32 - 1) * div_h + lid_h;
+    let view_h = area.height as i32;
+    let sb = area.y as i32 + view_h; // exclusive bottom screen row
+
+    // Keep the base pinned to the bottom until the selected box climbs high
+    // enough that it must scroll up to stay visible.
+    let sel_box = (app.hive.selected_frame / FRAMES_PER_BOX).min(boxes - 1);
+    let sel_top_v = box_vb[sel_box] + heights[sel_box];
+    let max_off = (total_h - view_h).max(0);
+    let off = if total_h <= view_h {
+        0
+    } else {
+        (sel_top_v - view_h).clamp(0, max_off)
+    };
+    // Top screen row of a virtual segment whose bottom row is `vb`, height `h`.
+    let top_row = |vb: i32, h: i32| sb - (vb + h) + off;
+
+    // Base / stand at the very bottom.
+    let base_top = top_row(0, base_h);
+    hfill(buf, area, wall_l, wall_r + 1, base_top, ' ', WOOD_DK, WOOD);
+    vset(buf, area, wall_l + 1, base_top + 1, '\u{2588}', WOOD_DK, Color::Reset);
+    vset(buf, area, wall_r - 1, base_top + 1, '\u{2588}', WOOD_DK, Color::Reset);
+
+    for box_i in 0..boxes {
+        let bh = heights[box_i];
+        let band_top = top_row(box_vb[box_i], bh);
+
+        // Side walls of the box.
+        for r in 0..bh {
+            vset(buf, area, wall_l, band_top + r, '\u{2502}', WOOD, Color::Reset);
+        }
+
+        // Box label to the left.
+        let kind = app.hive.box_kind(box_i);
+        let role = if box_i == 0 {
+            "Brd"
+        } else if kind == BoxKind::Shallow {
+            "Hlf"
+        } else {
+            "Sup"
+        };
+        let lstyle = Style::default().fg(Color::Rgb(185, 155, 115));
+        vprint(buf, area, area.x, band_top + bh / 2, role, lstyle);
+        vprint(
+            buf,
+            area,
+            area.x,
+            band_top + bh / 2 + 1,
+            &format!("{}", box_i + 1),
+            lstyle,
+        );
+
+        // Frame strips.
+        let base = box_i * FRAMES_PER_BOX;
+        for fpos in 0..FRAMES_PER_BOX {
+            let fi = base + fpos;
+            if fi >= app.hive.frames.len() {
+                break;
+            }
+            let sx = bars_x + fpos as u16 * strip_w;
+            draw_frame_strip(buf, area, sx, band_top, strip_w, bh as u16, fi, fpos, app);
+        }
+
+        // Divider / excluder between this box and the one above it.
+        if box_i + 1 < boxes {
+            let div_y = band_top - div_h;
+            let is_excluder = app.hive.queen_excluder == Some(box_i);
+            let (ch, fg) = if is_excluder {
+                ('\u{2550}', Color::Rgb(160, 170, 185)) // steel grate
+            } else {
+                ('\u{2500}', WOOD) // wooden rim
+            };
+            hfill(buf, area, wall_l, wall_r + 1, div_y, ch, fg, Color::Reset);
+        }
+    }
+
+    // Lid / roof on top of the highest box.
+    let lid_vb = box_vb[boxes - 1] + heights[boxes - 1];
+    let lid_top = top_row(lid_vb, lid_h);
+    hfill(buf, area, wall_l - 1, wall_r + 2, lid_top, ' ', Color::Reset, ROOF);
+    hfill(buf, area, wall_l, wall_r + 1, lid_top + 1, ' ', Color::Reset, WOOD);
+}
+
+/// One hanging frame drawn as a thin vertical composition bar, clipped to the
+/// stack area. `band_top` is the (possibly off-screen) top screen row of the
+/// box the frame belongs to.
+#[allow(clippy::too_many_arguments)]
+fn draw_frame_strip(
+    buf: &mut Buffer,
+    area: Rect,
+    sx: u16,
+    band_top: i32,
+    strip_w: u16,
+    box_h: u16,
+    fi: usize,
+    fpos: usize,
+    app: &App,
+) {
+    let f = &app.hive.frames[fi];
+    let honey = f.count(|c| c == Cell::Honey);
+    let nectar = f.count(|c| c == Cell::Nectar);
+    let pollen = f.count(|c| c == Cell::Pollen);
+    let brood = f.count(|c| c.is_brood());
+    let comb = f.count(|c| c.is_comb());
+
+    // Leave the rightmost column as a wooden frame separator when possible.
+    let bar_w = if strip_w > 1 { strip_w - 1 } else { 1 };
+
+    let seg = |count: usize| -> i32 {
+        ((count as f32 / f.capacity() as f32) * box_h as f32).round() as i32
+    };
+    let segments = [
+        (seg(honey), HONEY),
+        (seg(nectar), NECTAR),
+        (seg(pollen), POLLEN),
+        (seg(brood), BROOD),
+        (seg(comb), COMB),
+    ];
+
+    let bottom = band_top + box_h as i32; // exclusive
+    let mut row = bottom;
+    for (h, color) in segments {
+        for _ in 0..h {
+            if row <= band_top {
+                break;
+            }
+            row -= 1;
+            for dx in 0..bar_w {
+                vset(buf, area, sx + dx, row, ' ', Color::Reset, color);
+            }
+        }
+    }
+    while row > band_top {
+        row -= 1;
+        for dx in 0..bar_w {
+            vset(buf, area, sx + dx, row, ' ', Color::Reset, BARE);
+        }
+    }
+
+    // Wooden separator column on the right edge of the strip.
+    if strip_w > 1 {
+        for ry in band_top..bottom {
+            vset(buf, area, sx + bar_w, ry, '\u{2502}', Color::Rgb(90, 65, 40), Color::Reset);
+        }
+    }
+
+    // Queen marker on her current frame.
+    if app.hive.queen_frame == fi {
+        let qx = sx + bar_w / 2;
+        let qy = band_top + box_h as i32 / 2;
+        vset(buf, area, qx, qy, '\u{265B}', QUEEN, Color::Reset);
+    }
+
+    // Selection highlight: bright cap + position label. A frame that has been
+    // picked up for relocation gets a distinct cyan cap so the player can see
+    // what they're carrying.
+    let selected = fi == app.hive.selected_frame;
+    let held = app.frame_swap == Some(fi);
+    if held {
+        for dx in 0..bar_w {
+            vset(buf, area, sx + dx, band_top, '\u{2580}', Color::Rgb(120, 220, 235), Color::Reset);
+        }
+    } else if selected {
+        for dx in 0..bar_w {
+            vset(buf, area, sx + dx, band_top, '\u{2580}', Color::Rgb(240, 220, 130), Color::Reset);
+        }
+    }
+    let lstyle = if held {
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Rgb(120, 220, 235))
+            .add_modifier(Modifier::BOLD)
+    } else if selected {
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Rgb(240, 220, 130))
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Rgb(160, 160, 170))
+    };
+    vprint(buf, area, sx, bottom - 1, &format!("{}", fpos + 1), lstyle);
+}
+
+/// The selected frame's comb grid, with hall bees and the queen overlaid. When
+/// `inline_legend` is set the cell-contents key is drawn under the grid;
+/// otherwise it lives in its own column (see `draw_legend_panel`).
+fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_legend: bool) {
+    let sel = app.hive.selected_frame;
+    let f: &CombFrame = &app.hive.frames[sel];
+    let frame_rows = f.rows;
+
+    let cell_w: u16 = if area.width >= (FRAME_COLS as u16) * 2 + 2 { 2 } else { 1 };
+    let grid_w = FRAME_COLS as u16 * cell_w;
+    let grid_h = frame_rows as u16;
+    if area.width < grid_w || area.height < grid_h {
+        return;
+    }
+    let gx0 = area.x + (area.width - grid_w) / 2;
+    let gy0 = area.y + (area.height - grid_h) / 2;
+
+    draw_box(
+        buf,
+        gx0.saturating_sub(1),
+        gy0.saturating_sub(1),
+        grid_w + 2,
+        grid_h + 2,
+        Color::Rgb(120, 90, 50),
+    );
+
+    for y in 0..frame_rows {
+        for x in 0..FRAME_COLS {
+            let idx = y * FRAME_COLS + x;
+            // A cell being built/filled keeps its old look until the worker on
+            // it has finished loitering (see WorkSpot).
+            let shown = app
+                .hive
+                .work_spots
+                .iter()
+                .find(|w| w.frame == sel && w.idx == idx)
+                .map(|w| w.display)
+                .unwrap_or_else(|| f.get(x, y));
+            let (ch, fg, bg) = cell_style(shown);
+            // Stored pollen ("bee bread") is drawn in a patchwork of natural
+            // hues keyed to cell position, so a pollen frame reads as the most
+            // colourful comb in the hive.
+            let bg = if matches!(shown, Cell::Pollen) {
+                pollen_color(sel, x, y)
+            } else {
+                bg
+            };
+            for w in 0..cell_w {
+                set(buf, gx0 + x as u16 * cell_w + w, gy0 + y as u16, ch, fg, bg);
+            }
+        }
+    }
+
+    // Drones: the fat, dark males loaf on the comb through the warm months,
+    // most numerous in high summer and steadily evicted as autumn closes in
+    // (none survive into winter). Purely cosmetic — each is hashed to a slow,
+    // drifting position and only ever shown sitting on drawn comb.
+    let tick = app.clock.tick;
+    let df = drone_factor(app.clock.season(), app.clock.day_of_season(), DAYS_PER_SEASON);
+    let n_drones = (DRONE_MAX as f32 * df).round() as usize;
+    for i in 0..n_drones {
+        let seed = (sel as u64)
+            .wrapping_mul(0x9E37_79B1)
+            .wrapping_add(i as u64 * 0x85EB_CA77);
+        let bcx = (seed % FRAME_COLS as u64) as f32;
+        let bcy = ((seed / FRAME_COLS as u64) % frame_rows as u64) as f32;
+        let t = tick as f32;
+        let ph = i as f32 * 1.7;
+        let dx = (t * 0.004 + ph).sin() * 2.2;
+        let dy = (t * 0.0031 + ph * 1.3).cos() * 1.3;
+        let cx = (bcx + dx).clamp(0.0, FRAME_COLS as f32 - 1.0) as usize;
+        let cy = (bcy + dy).clamp(0.0, frame_rows as f32 - 1.0) as usize;
+        if matches!(f.get(cx, cy), Cell::Bare) {
+            continue; // never float over bare, undrawn foundation
+        }
+        let sx = gx0 + cx as u16 * cell_w;
+        let sy = gy0 + cy as u16;
+        if let Some(cell) = buf.cell_mut((sx, sy)) {
+            cell.set_char('\u{25cf}'); // ●, a chunkier body than the workers' •
+            cell.set_fg(DRONE);
+        }
+    }
+
+    // Bees currently crawling over this frame (residents milling about plus any
+    // forager climbing in from the entrance to stash a load on it).
+    for b in &app.hive.hall_bees {
+        if b.frame != sel {
+            continue;
+        }
+        let (bx, by) = b.pos(tick);
+        if bx < 0.0 || by < 0.0 || bx >= FRAME_COLS as f32 || by >= frame_rows as f32 {
+            continue;
+        }
+        let sx = gx0 + (bx * cell_w as f32) as u16;
+        let sy = gy0 + by as u16;
+        let fg = match b.job {
+            HallJob::Deliver(Resource::Pollen) => POLLEN,
+            HallJob::Deliver(_) => NECTAR,
+            _ => BEE,
+        };
+        if let Some(cell) = buf.cell_mut((sx, sy)) {
+            cell.set_char('\u{2022}');
+            cell.set_fg(fg);
+        }
+    }
+
+    // The queen.
+    if app.hive.queen_frame == sel {
+        let (qx, qy) = app.hive.queen_cell;
+        let sx = gx0 + qx as u16 * cell_w;
+        let sy = gy0 + qy as u16;
+        if let Some(cell) = buf.cell_mut((sx, sy)) {
+            cell.set_char('\u{265b}');
+            cell.set_fg(QUEEN);
+        }
+    }
+
+    // Nest-temperature banner: warn the player when the internal temperature
+    // has drifted out of the brood's safe band, drawn in the spare row above
+    // the comb box so it never overwrites the grid.
+    let box_top = gy0.saturating_sub(1);
+    if box_top > area.y {
+        let (msg, style) = if app.hive.nest_overheating() {
+            (
+                format!("\u{25b2} Nest overheating {:.0}\u{b0}C \u{2014} fetch water", app.hive.hive_temp),
+                Style::default()
+                    .fg(Color::Rgb(255, 120, 90))
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else if app.hive.nest_chilled() {
+            (
+                format!(
+                    "\u{25bc} Brood core chilled {:.0}\u{b0}C \u{2014} cluster losing hold",
+                    app.hive.brood_temp
+                ),
+                Style::default()
+                    .fg(Color::Rgb(120, 180, 255))
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            (String::new(), Style::default())
+        };
+        if !msg.is_empty() {
+            let w = msg.chars().count() as u16;
+            let bx = area.x + area.width.saturating_sub(w) / 2;
+            print(buf, bx, area.y, &msg, style);
+        }
+    }
+
+    // Key to the comb colours, in the spare space below the frame grid — only
+    // when there isn't a dedicated legend column to the right.
+    if inline_legend {
+        let legend_y = gy0 + grid_h + 2;
+        if legend_y + 1 < area.y + area.height {
+            draw_legend(buf, area, legend_y);
+        }
+    }
+}
+
+/// The cell-contents key in its own right-hand column, with a heading, kept
+/// clear of the comb rendering.
+fn draw_legend_panel(buf: &mut Buffer, area: Rect) {
+    if area.width < 6 || area.height < 3 {
+        return;
+    }
+    let heading = Style::default()
+        .fg(Color::Rgb(210, 210, 220))
+        .add_modifier(Modifier::BOLD);
+    let y0 = area.y + 1;
+    print(buf, area.x, y0, "Cell key", heading);
+    draw_legend(buf, area, y0 + 2);
+}
+
+/// A compact key mapping each comb glyph/colour to its meaning, laid out top to
+/// bottom in a single column (wrapping into further columns only if there isn't
+/// the vertical room below the frame grid).
+fn draw_legend(buf: &mut Buffer, area: Rect, start_y: u16) {
+    let items = [
+        Cell::Bare,
+        Cell::Comb,
+        Cell::Honey,
+        Cell::Nectar,
+        Cell::Pollen,
+        Cell::Egg { age: 0 },
+        Cell::Larva { age: 0 },
+        Cell::Capped { age: 0 },
+    ];
+    let label_style = Style::default().fg(Color::Rgb(180, 180, 190));
+    let max_x = area.x + area.width;
+    let max_y = area.y + area.height;
+    let rows_avail = max_y.saturating_sub(start_y).max(1);
+    // Column width: the widest label plus swatch (2) + gap (1) + trailing pad.
+    let max_label = items.iter().map(|it| it.label().len()).max().unwrap_or(0) as u16;
+    let col_w = 3 + max_label + 2;
+    for (i, item) in items.iter().enumerate() {
+        let col = i as u16 / rows_avail;
+        let row = i as u16 % rows_avail;
+        let x = area.x + col * col_w;
+        let y = start_y + row;
+        if x + 3 >= max_x || y >= max_y {
+            continue;
+        }
+        let (ch, fg, bg) = cell_style(*item);
+        set(buf, x, y, ch, fg, bg);
+        set(buf, x + 1, y, ' ', fg, bg);
+        print(buf, x + 3, y, item.label(), label_style);
+    }
+}
+
+/// The landing board / entrance strip with any bees passing through it. The
+/// approach zone below the plank is several rows tall so arriving and departing
+/// bees are visible flying the whole way in and out of the entrance.
+fn draw_landing(buf: &mut Buffer, area: Rect, app: &App) {
+    if area.height == 0 {
+        return;
+    }
+    let plank_y = area.y;
+    let board_fg = Color::Rgb(120, 90, 50);
+    let board_bg = Color::Rgb(40, 30, 18);
+
+    // Wooden plank across the top.
+    for dx in 0..area.width {
+        set(buf, area.x + dx, plank_y, '\u{2594}', board_fg, board_bg);
+    }
+    // Entrance gap in the middle of the plank.
+    let ex = area.x + area.width / 2;
+    let board = Style::default().fg(board_fg).bg(board_bg);
+    print(buf, ex.saturating_sub(2), plank_y, "     ", board);
+
+    // Rows available for the approach (between plank and the caption).
+    let label_y = area.y + area.height - 1;
+    let top_row = plank_y + 1;
+    let bottom_row = label_y.saturating_sub(1).max(top_row);
+    let row_span = bottom_row.saturating_sub(top_row);
+
+    // Bees passing through the approach below this frame. A frame-space y beyond
+    // the comb maps onto the depth of the approach zone; only foragers coming or
+    // going travel here (residents stay up on the comb). The comb depth depends
+    // on the selected frame (a shallow box's frames are shorter).
+    let sel = app.hive.selected_frame;
+    let frame_rows = app.hive.frames[sel].rows as f32;
+    let tick = app.clock.tick;
+
+    // Bearding: on hot afternoons workers spill out of the crowded entrance and
+    // hang in a loose cluster beneath the landing board, fanning to cool the
+    // hive. Only the base box has a real front door, so only it beards, and it
+    // thickens with the day's heat. Purely cosmetic.
+    if frame_box(sel) == 0 {
+        let temp = app.weather.temperature(&app.clock);
+        let day = app.clock.sun_elevation().max(0.0); // 0 at night .. 1 at noon
+        let mut heat = ((temp - BEARD_TEMP_LO) / (BEARD_TEMP_HI - BEARD_TEMP_LO)).clamp(0.0, 1.0);
+        if app.hive.nest_overheating() {
+            heat = heat.max(0.6); // an overheating nest always sends some out
+        }
+        let n = (BEARD_MAX as f32 * heat * day).round() as u32;
+        let cluster_rows = row_span.min(4).max(1);
+        for i in 0..n {
+            let h = (i as u64).wrapping_mul(0x9E37_79B1).wrapping_add(0xABCD);
+            let r = (h % cluster_rows as u64) as u16; // which hanging row
+            let ry = (top_row + r).min(bottom_row);
+            let spread = 2 + r as i64; // the beard fans wider toward the bottom
+            let base_col = ((h >> 8) % (2 * spread as u64 + 1)) as i64 - spread;
+            let shimmer = ((tick as f32 * 0.02 + i as f32 * 1.3).sin() * 0.6).round() as i64;
+            let sx = ex as i64 + base_col + shimmer;
+            if sx < area.x as i64 || sx >= (area.x + area.width) as i64 {
+                continue;
+            }
+            if let Some(cell) = buf.cell_mut((sx as u16, ry)) {
+                cell.set_char('\u{2022}');
+                cell.set_fg(BEARD_BEE);
+            }
+        }
+    }
+
+    for b in &app.hive.hall_bees {
+        if b.frame != sel || matches!(b.job, HallJob::Resident | HallJob::Working { .. }) {
+            continue;
+        }
+        let (bx, by) = b.pos(tick);
+        if by < frame_rows {
+            continue;
+        }
+        let depth = ((by - frame_rows) / ENTRANCE_DEPTH).clamp(0.0, 1.0);
+        let ry = (top_row + (depth * row_span as f32).round() as u16).min(bottom_row);
+        let frac = (bx / FRAME_COLS as f32).clamp(0.0, 1.0);
+        let sx = area.x + (frac * area.width.saturating_sub(1) as f32) as u16;
+        let fg = match b.job {
+            HallJob::Deliver(Resource::Pollen) => POLLEN,
+            HallJob::Deliver(_) => NECTAR,
+            _ => BEE,
+        };
+        if let Some(cell) = buf.cell_mut((sx, ry)) {
+            cell.set_char('\u{2022}');
+            cell.set_fg(fg);
+        }
+    }
+
+    // Orientation flights: on warm days newly-emerged bees take their first
+    // trips out, hovering in slow figure-eight loops facing the entrance to
+    // memorise its location before they ever forage. A few loop in front of the
+    // base-box door during daylight in the brood-rearing seasons. Cosmetic.
+    if frame_box(sel) == 0 && row_span >= 2 {
+        let day = app.clock.sun_elevation(); // >0 in daylight, peaks at noon
+        let season_w = match app.clock.season() {
+            Season::Spring | Season::Summer => 1.0,
+            Season::Autumn => 0.4,
+            Season::Winter => 0.0,
+        };
+        let activity = (day.max(0.0)) * season_w;
+        let n = (ORIENT_MAX as f32 * activity).round() as u32;
+        if n > 0 {
+            let cxf = ex as f32;
+            let cy_mid = (top_row + bottom_row) as f32 * 0.5;
+            let ax = (area.width as f32 * 0.16).clamp(2.0, 6.0);
+            let ay = (row_span as f32 * 0.45).max(1.0);
+            let tau = std::f32::consts::TAU;
+            for i in 0..n {
+                // Each bee runs the same slow figure-eight, phase-shifted so
+                // they weave around one another rather than overlapping.
+                let t = tick as f32 * 0.05 + i as f32 * (tau / n as f32);
+                let x = cxf + ax * t.sin();
+                let y = cy_mid + ay * (t.sin() * t.cos()); // horizontal figure-8
+                if x < area.x as f32 || x >= (area.x + area.width) as f32 {
+                    continue;
+                }
+                let ry = (y.round() as i64).clamp(top_row as i64, bottom_row as i64) as u16;
+                if let Some(cell) = buf.cell_mut((x as u16, ry)) {
+                    cell.set_char('\u{2022}');
+                    cell.set_fg(BEE);
+                }
+            }
+        }
+    }
+
+    if area.height >= 2 {
+        // The real entrance is at the bottom of the hive: for an upper box this
+        // strip is the passage down to the box below rather than the front door.
+        let caption = if frame_box(sel) == 0 {
+            "landing board \u{2014} bees come & go"
+        } else {
+            "passage below \u{2014} entrance is at the base"
+        };
+        print(
+            buf,
+            area.x + 1,
+            label_y,
+            caption,
+            Style::default().fg(Color::Rgb(120, 120, 130)),
+        );
+    }
+}

@@ -1,0 +1,668 @@
+use std::time::{Duration, Instant};
+
+use rand::rngs::StdRng;
+use rand::SeedableRng;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use serde::{Deserialize, Serialize};
+
+use crate::sim::{Clock, Hive, HiveSettings, Season, Terrain, Weather, World};
+
+/// Where a saved game is written to / read from.
+pub const SAVE_PATH: &str = "bee_save.json";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(dead_code)] // Hive / Resource views land in later iterations
+pub enum ViewMode {
+    Overworld,
+    Hive,
+    Resource,
+}
+
+const SCOUT_RANGE_MIN: f32 = 6.0;
+const SCOUT_RANGE_MAX: f32 = 70.0;
+
+/// Below this air temperature bees will not leave the hive at all.
+const FORAGE_COLD_CUTOFF: f32 = 9.0;
+/// At or above this temperature warmth no longer limits foraging.
+const FORAGE_WARM_ENOUGH: f32 = 16.0;
+
+/// A single player-adjustable colony setting, in display order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingField {
+    Season,
+    PollenRatio,
+    Gatherer,
+    Builder,
+    Water,
+    Scout,
+    EggRate,
+    TargetEmpty,
+    ScoutRange,
+}
+
+impl SettingField {
+    pub const ALL: [SettingField; 9] = [
+        SettingField::Season,
+        SettingField::PollenRatio,
+        SettingField::Gatherer,
+        SettingField::Builder,
+        SettingField::Water,
+        SettingField::Scout,
+        SettingField::EggRate,
+        SettingField::TargetEmpty,
+        SettingField::ScoutRange,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingField::Season => "Season",
+            SettingField::PollenRatio => "Forage aim",
+            SettingField::Gatherer => "Gatherers",
+            SettingField::Builder => "Builders",
+            SettingField::Water => "Water crew",
+            SettingField::Scout => "Scouts",
+            SettingField::EggRate => "Egg rate",
+            SettingField::TargetEmpty => "Empty comb",
+            SettingField::ScoutRange => "Scout range",
+        }
+    }
+
+    /// Normalised 0..=1 value, used to draw the slider bar.
+    pub fn frac(self, s: &HiveSettings) -> f32 {
+        match self {
+            SettingField::Season => 0.0,
+            SettingField::PollenRatio => s.pollen_ratio,
+            SettingField::Gatherer => s.gatherer_frac,
+            SettingField::Builder => s.builder_frac,
+            SettingField::Water => s.water_frac,
+            SettingField::Scout => s.scout_frac,
+            SettingField::EggRate => s.egg_rate,
+            SettingField::TargetEmpty => s.target_empty,
+            SettingField::ScoutRange => {
+                ((s.scout_range - SCOUT_RANGE_MIN) / (SCOUT_RANGE_MAX - SCOUT_RANGE_MIN))
+                    .clamp(0.0, 1.0)
+            }
+        }
+    }
+
+    pub fn display(self, s: &HiveSettings) -> String {
+        match self {
+            SettingField::Season => String::new(),
+            SettingField::ScoutRange => format!("{:.0}", s.scout_range),
+            SettingField::PollenRatio => format!(
+                "{:.0}%pln {:.0}%nec",
+                s.pollen_ratio * 100.0,
+                (1.0 - s.pollen_ratio) * 100.0
+            ),
+            other => format!("{:.0}%", other.frac(s) * 100.0),
+        }
+    }
+}
+
+fn step(v: &mut f32, delta: f32, lo: f32, hi: f32) {
+    *v = (*v + delta).clamp(lo, hi);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Speed {
+    Paused,
+    X1,
+    X2,
+    X4,
+    X8,
+    X16,
+}
+
+impl Speed {
+    pub fn tick_interval(self) -> Option<Duration> {
+        // 1x is deliberately gentle so the interior view is easy to follow;
+        // each higher tier doubles the tick rate.
+        match self {
+            Speed::Paused => None,
+            Speed::X1 => Some(Duration::from_micros(200_000)),
+            Speed::X2 => Some(Duration::from_micros(100_000)),
+            Speed::X4 => Some(Duration::from_micros(50_000)),
+            Speed::X8 => Some(Duration::from_micros(25_000)),
+            Speed::X16 => Some(Duration::from_micros(12_500)),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Speed::Paused => "Paused",
+            Speed::X1 => "1x",
+            Speed::X2 => "2x",
+            Speed::X4 => "4x",
+            Speed::X8 => "8x",
+            Speed::X16 => "16x",
+        }
+    }
+}
+
+pub struct App {
+    pub world: World,
+    pub hive: Hive,
+    pub clock: Clock,
+    pub weather: Weather,
+    pub cursor: (i32, i32),
+    pub zoom: u16,
+    pub view: ViewMode,
+    pub speed: Speed,
+    pub running: bool,
+    pub last_speed: Speed,
+    pub settings_mode: bool,
+    pub selected_setting: usize,
+    /// Which season's settings the player is currently editing.
+    pub edit_season: Season,
+    /// The tile currently shown in the resource side-view, if any.
+    pub resource_tile: Option<(i32, i32)>,
+    /// When true, a "save before quitting?" confirmation is open and captures
+    /// all input until the player chooses. Runtime-only, never persisted.
+    pub quit_prompt: bool,
+    /// When true, the help overlay is shown; the next key dismisses it.
+    /// Runtime-only, never persisted.
+    pub show_help: bool,
+    /// While the player is relocating a frame, the index of the frame they
+    /// picked up. The next frame they confirm on is swapped with it.
+    /// Runtime-only, never persisted.
+    pub frame_swap: Option<usize>,
+    /// The season at the last autosave check, used to fire an autosave when the
+    /// season rolls over. Runtime-only.
+    last_autosave_season: Season,
+    /// A transient status message (e.g. "Game saved") with an expiry time.
+    toast: Option<(String, Instant)>,
+    rng: StdRng,
+}
+
+/// The persistable slice of the game — everything needed to restore play,
+/// leaving out purely-runtime bits like the RNG and the quit flag.
+#[derive(Serialize, Deserialize)]
+pub struct SaveGame {
+    world: World,
+    hive: Hive,
+    clock: Clock,
+    weather: Weather,
+    cursor: (i32, i32),
+    zoom: u16,
+    view: ViewMode,
+    speed: Speed,
+    settings_mode: bool,
+    selected_setting: usize,
+    #[serde(default = "default_edit_season")]
+    edit_season: Season,
+}
+
+fn default_edit_season() -> Season {
+    Season::Spring
+}
+
+impl App {
+    pub fn new() -> Self {
+        Self::with_seed(rand::random())
+    }
+
+    /// Build a fresh game from an explicit world seed. `new` uses a random one;
+    /// tests use a fixed seed so their assertions are deterministic.
+    pub fn with_seed(seed: u32) -> Self {
+        let mut rng = StdRng::seed_from_u64(seed as u64);
+        let world = World::generate(260, 170, seed, &mut rng);
+        let clock = Clock::new();
+        let mut hive = Hive::new(world.hive_pos, clock.tick, &mut rng);
+        hive.water_source = world.nearest_water(world.hive_pos);
+        let cursor = world.hive_pos;
+        App {
+            world,
+            hive,
+            clock,
+            weather: Weather::new(),
+            cursor,
+            zoom: 2,
+            view: ViewMode::Overworld,
+            speed: Speed::X1,
+            running: true,
+            last_speed: Speed::X1,
+            settings_mode: false,
+            selected_setting: 0,
+            edit_season: clock.season(),
+            resource_tile: None,
+            quit_prompt: false,
+            show_help: false,
+            frame_swap: None,
+            last_autosave_season: clock.season(),
+            toast: None,
+            rng,
+        }
+    }
+
+    // --- save / load ------------------------------------------------------
+
+    /// Show a short-lived status message in the UI.
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now() + Duration::from_secs(4)));
+    }
+
+    /// The current status message, if one is set and hasn't expired yet.
+    pub fn toast(&self) -> Option<&str> {
+        match &self.toast {
+            Some((m, exp)) if Instant::now() < *exp => Some(m.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Capture the current game state into a serialisable snapshot.
+    pub fn save_snapshot(&self) -> SaveGame {
+        SaveGame {
+            world: self.world.clone(),
+            hive: self.hive.clone(),
+            clock: self.clock,
+            weather: self.weather,
+            cursor: self.cursor,
+            zoom: self.zoom,
+            view: self.view,
+            speed: self.speed,
+            settings_mode: self.settings_mode,
+            selected_setting: self.selected_setting,
+            edit_season: self.edit_season,
+        }
+    }
+
+    /// Overwrite the live game state from a snapshot (keeps the RNG and quit
+    /// flag as they are).
+    pub fn apply_snapshot(&mut self, save: SaveGame) {
+        self.world = save.world;
+        self.hive = save.hive;
+        self.hive.normalize_frames();
+        self.clock = save.clock;
+        self.weather = save.weather;
+        self.cursor = save.cursor;
+        self.zoom = save.zoom;
+        self.view = save.view;
+        self.speed = save.speed;
+        self.settings_mode = save.settings_mode;
+        self.selected_setting = save.selected_setting;
+        self.edit_season = save.edit_season;
+        self.resource_tile = None;
+        self.last_autosave_season = self.clock.season();
+        if self.speed != Speed::Paused {
+            self.last_speed = self.speed;
+        }
+    }
+
+    /// Serialise the game to `SAVE_PATH` as JSON, using `ok_msg` as the toast
+    /// text on success.
+    fn write_save(&mut self, ok_msg: String) {
+        let result = serde_json::to_string(&self.save_snapshot())
+            .map_err(|e| e.to_string())
+            .and_then(|json| std::fs::write(SAVE_PATH, json).map_err(|e| e.to_string()));
+        match result {
+            Ok(()) => self.set_toast(ok_msg),
+            Err(e) => self.set_toast(format!("Save failed: {e}")),
+        }
+    }
+
+    /// Serialise the game to `SAVE_PATH` as JSON (player-initiated save).
+    fn save_game(&mut self) {
+        self.write_save(format!("Game saved to {SAVE_PATH}"));
+    }
+
+    /// Autosave triggered when the season rolls over.
+    pub fn autosave(&mut self) {
+        self.write_save("Autosaved \u{2014} new season".to_string());
+    }
+
+    /// Returns true exactly once per season change, updating the stored season.
+    /// Kept out of `tick()` so parallel tests never race on the save file.
+    pub fn should_autosave(&mut self) -> bool {
+        let season = self.clock.season();
+        if season != self.last_autosave_season {
+            self.last_autosave_season = season;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Restore the game from `SAVE_PATH`, if it exists and parses.
+    fn load_game(&mut self) {
+        let parsed = std::fs::read_to_string(SAVE_PATH)
+            .map_err(|e| e.to_string())
+            .and_then(|json| {
+                serde_json::from_str::<SaveGame>(&json).map_err(|e| e.to_string())
+            });
+        match parsed {
+            Ok(save) => {
+                self.apply_snapshot(save);
+                self.set_toast(format!("Game loaded from {SAVE_PATH}"));
+            }
+            Err(e) => self.set_toast(format!("Load failed: {e}")),
+        }
+    }
+    /// when it is warm enough, further scaled by the weather. At night (no
+    /// light) or in the cold the colony stays home.
+    fn forage_factor(&self) -> f32 {
+        let light = self.clock.light();
+        let temp = self.weather.temperature(&self.clock);
+        let warmth = ((temp - FORAGE_COLD_CUTOFF) / (FORAGE_WARM_ENOUGH - FORAGE_COLD_CUTOFF))
+            .clamp(0.0, 1.0);
+        self.weather.sky.forage_factor() * light * warmth
+    }
+
+    pub fn tick(&mut self) {
+        self.clock.advance();
+        self.weather.update(&self.clock, &mut self.rng);
+        self.world.regenerate(&self.clock);
+        let ff = self.forage_factor();
+        let temp = self.weather.temperature(&self.clock);
+        // The colony economy and the overworld foraging simulation both run
+        // every tick, regardless of which view the player is watching, so the
+        // world stays alive in the background. Only the extra hive-interior
+        // animation is view-gated.
+        self.hive.economy_step(&self.clock, temp, &mut self.rng);
+        self.hive.forage_step(
+            &self.clock,
+            &mut self.world,
+            ff,
+            self.weather.sky.flight_speed_factor(),
+            self.weather.sky.scout_range_factor(),
+            self.weather.sky.rain_kind(),
+            &mut self.rng,
+        );
+        if self.view == ViewMode::Hive {
+            self.hive.interior_step(&self.clock, ff, &mut self.rng);
+        }
+    }
+
+    fn move_cursor(&mut self, dx: i32, dy: i32) {
+        self.cursor.0 = (self.cursor.0 + dx).clamp(0, self.world.w - 1);
+        self.cursor.1 = (self.cursor.1 + dy).clamp(0, self.world.h - 1);
+    }
+
+    fn toggle_pause(&mut self) {
+        if self.speed == Speed::Paused {
+            self.speed = self.last_speed;
+        } else {
+            self.last_speed = self.speed;
+            self.speed = Speed::Paused;
+        }
+    }
+
+    fn on_key_overworld(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => self.quit_prompt = true,
+            KeyCode::Left | KeyCode::Char('h') => self.move_cursor(-1, 0),
+            KeyCode::Right | KeyCode::Char('l') => self.move_cursor(1, 0),
+            KeyCode::Up | KeyCode::Char('k') => self.move_cursor(0, -1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_cursor(0, 1),
+            KeyCode::Char('+') | KeyCode::Char('=') => self.zoom = (self.zoom + 1).min(4),
+            KeyCode::Char('-') | KeyCode::Char('_') => {
+                self.zoom = self.zoom.saturating_sub(1).max(1)
+            }
+            KeyCode::Enter => {
+                if self.cursor == self.hive.pos {
+                    self.view = ViewMode::Hive;
+                    self.hive.reset_interior_anim();
+                } else if self
+                    .world
+                    .get(self.cursor.0, self.cursor.1)
+                    .map(|t| {
+                        t.explored
+                            && (t.flowers.is_some()
+                                || matches!(
+                                    t.terrain,
+                                    Terrain::Forest | Terrain::Meadow | Terrain::Grass
+                                ))
+                    })
+                    .unwrap_or(false)
+                {
+                    self.resource_tile = Some(self.cursor);
+                    self.view = ViewMode::Resource;
+                }
+            }
+            KeyCode::Char('s') => self.settings_mode = true,
+            _ => {}
+        }
+    }
+
+    fn on_key_hive(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc | KeyCode::Enter => {
+                if self.frame_swap.take().is_some() {
+                    self.hive.warning = Some("Frame move cancelled".to_string());
+                } else {
+                    self.view = ViewMode::Overworld;
+                }
+            }
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('[') => {
+                self.hive.select_frame_dir(-1, 0)
+            }
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(']') => {
+                self.hive.select_frame_dir(1, 0)
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.hive.select_frame_dir(0, 1),
+            KeyCode::Down | KeyCode::Char('j') => self.hive.select_frame_dir(0, -1),
+            KeyCode::Char('m') => self.toggle_frame_swap(),
+            KeyCode::Char('b') => {
+                self.hive.add_box();
+            }
+            KeyCode::Char('H') => {
+                self.hive.add_half_box();
+            }
+            KeyCode::Char('B') => {
+                self.hive.remove_box();
+            }
+            KeyCode::Char('e') => self.hive.toggle_excluder(),
+            KeyCode::Char('s') => self.settings_mode = true,
+            _ => {}
+        }
+    }
+
+    /// Pick up the selected frame for relocation, or — if a frame is already
+    /// held — drop it onto the current selection, swapping the two frames'
+    /// contents. Picking up and dropping the same frame just cancels.
+    fn toggle_frame_swap(&mut self) {
+        let sel = self.hive.selected_frame;
+        match self.frame_swap.take() {
+            None => {
+                self.frame_swap = Some(sel);
+                self.hive.warning =
+                    Some("Frame picked up — move to a slot and press m".to_string());
+            }
+            Some(src) if src == sel => {
+                self.hive.warning = Some("Frame move cancelled".to_string());
+            }
+            Some(src) => {
+                if self.hive.swap_frames(src, sel) {
+                    self.hive.warning = Some(format!(
+                        "Swapped frame {} with {}",
+                        src + 1,
+                        sel + 1
+                    ));
+                } else {
+                    // The swap was refused (e.g. different depth); keep the
+                    // frame held so the player can pick a valid slot. The hive
+                    // has already set an explanatory warning.
+                    self.frame_swap = Some(src);
+                }
+            }
+        }
+    }
+
+    fn on_key_settings(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('s') | KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
+                self.settings_mode = false;
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.select_setting(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.select_setting(1),
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('-') | KeyCode::Char('_') => {
+                self.adjust_setting(-1)
+            }
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('+') | KeyCode::Char('=') => {
+                self.adjust_setting(1)
+            }
+            _ => {}
+        }
+    }
+
+    fn select_setting(&mut self, dir: i32) {
+        let n = SettingField::ALL.len() as i32;
+        self.selected_setting = ((self.selected_setting as i32 + dir).rem_euclid(n)) as usize;
+    }
+
+    fn adjust_setting(&mut self, dir: i32) {
+        let field = SettingField::ALL[self.selected_setting];
+        let d = dir as f32;
+        let season = self.edit_season;
+        match field {
+            SettingField::Season => self.cycle_edit_season(dir),
+            SettingField::Gatherer
+            | SettingField::Builder
+            | SettingField::Water
+            | SettingField::Scout => self.set_role_frac(field, d * 0.05),
+            SettingField::PollenRatio => {
+                step(&mut self.hive.settings.get_mut(season).pollen_ratio, d * 0.05, 0.0, 1.0)
+            }
+            SettingField::EggRate => {
+                step(&mut self.hive.settings.get_mut(season).egg_rate, d * 0.05, 0.0, 1.0)
+            }
+            SettingField::TargetEmpty => {
+                step(&mut self.hive.settings.get_mut(season).target_empty, d * 0.05, 0.0, 1.0)
+            }
+            SettingField::ScoutRange => step(
+                &mut self.hive.settings.get_mut(season).scout_range,
+                d,
+                SCOUT_RANGE_MIN,
+                SCOUT_RANGE_MAX,
+            ),
+        }
+    }
+
+    /// Move the edited season forward/back through Spring→Summer→Autumn→Winter.
+    fn cycle_edit_season(&mut self, dir: i32) {
+        const ORDER: [Season; 4] =
+            [Season::Spring, Season::Summer, Season::Autumn, Season::Winter];
+        let i = ORDER.iter().position(|&s| s == self.edit_season).unwrap_or(0) as i32;
+        let n = ORDER.len() as i32;
+        self.edit_season = ORDER[((i + dir).rem_euclid(n)) as usize];
+    }
+
+    /// Adjust one role fraction. The four forager roles may sum to at most 1;
+    /// whatever is left over becomes house bees, so nudging one role down grows
+    /// the in-hive worker pool rather than reshuffling the other roles.
+    fn set_role_frac(&mut self, field: SettingField, delta: f32) {
+        let s = self.hive.settings.get_mut(self.edit_season);
+        let (cur, others) = match field {
+            SettingField::Gatherer => (
+                s.gatherer_frac,
+                s.builder_frac + s.water_frac + s.scout_frac,
+            ),
+            SettingField::Builder => (
+                s.builder_frac,
+                s.gatherer_frac + s.water_frac + s.scout_frac,
+            ),
+            SettingField::Water => (
+                s.water_frac,
+                s.gatherer_frac + s.builder_frac + s.scout_frac,
+            ),
+            SettingField::Scout => (
+                s.scout_frac,
+                s.gatherer_frac + s.builder_frac + s.water_frac,
+            ),
+            _ => return,
+        };
+        let ceiling = (1.0 - others).max(0.0);
+        let new_val = (cur + delta).clamp(0.0, ceiling);
+        match field {
+            SettingField::Gatherer => s.gatherer_frac = new_val,
+            SettingField::Builder => s.builder_frac = new_val,
+            SettingField::Water => s.water_frac = new_val,
+            SettingField::Scout => s.scout_frac = new_val,
+            _ => {}
+        }
+    }
+
+    pub fn on_key(&mut self, key: KeyEvent) {
+        if key.kind != KeyEventKind::Press && key.kind != KeyEventKind::Repeat {
+            return;
+        }
+        // A pending quit confirmation is modal: it swallows every key until the
+        // player decides, so nothing is lost by a stray press.
+        if self.quit_prompt {
+            match key.code {
+                KeyCode::Char('s') | KeyCode::Char('S') => {
+                    self.save_game();
+                    self.running = false;
+                }
+                KeyCode::Char('d') | KeyCode::Char('D')
+                | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.running = false;
+                }
+                KeyCode::Char('c') | KeyCode::Char('C')
+                | KeyCode::Esc | KeyCode::Char('q') => {
+                    self.quit_prompt = false;
+                }
+                _ => {}
+            }
+            return;
+        }
+        // The help overlay is modal: the next key simply dismisses it.
+        if self.show_help {
+            self.show_help = false;
+            return;
+        }
+        // Global controls available in every view.
+        match key.code {
+            KeyCode::Char('?') => {
+                self.show_help = true;
+                return;
+            }
+            KeyCode::Char(' ') => {
+                self.toggle_pause();
+                return;
+            }
+            KeyCode::Char('1') => {
+                self.speed = Speed::X1;
+                return;
+            }
+            KeyCode::Char('2') => {
+                self.speed = Speed::X2;
+                return;
+            }
+            KeyCode::Char('3') => {
+                self.speed = Speed::X4;
+                return;
+            }
+            KeyCode::Char('4') => {
+                self.speed = Speed::X8;
+                return;
+            }
+            KeyCode::Char('5') => {
+                self.speed = Speed::X16;
+                return;
+            }
+            KeyCode::F(5) => {
+                self.save_game();
+                return;
+            }
+            KeyCode::F(9) => {
+                self.load_game();
+                return;
+            }
+            _ => {}
+        }
+        // While editing settings, keys drive the slider list (in any view).
+        if self.settings_mode {
+            self.on_key_settings(key);
+            return;
+        }
+        match self.view {
+            ViewMode::Overworld => self.on_key_overworld(key),
+            ViewMode::Hive => self.on_key_hive(key),
+            ViewMode::Resource => {
+                if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc | KeyCode::Enter) {
+                    self.view = ViewMode::Overworld;
+                }
+            }
+        }
+    }
+}
