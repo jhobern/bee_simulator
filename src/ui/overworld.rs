@@ -100,7 +100,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
     }
 
     // --- bees -------------------------------------------------------------
-    for bee in &app.hive.bees {
+    for bee in &app.current_hive().bees {
         if let Some((cx, cy, bit)) =
             world_to_cell(bee.pos.x, bee.pos.y, tile_x0, tile_y0, z, cols, rows)
         {
@@ -109,7 +109,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
     }
 
     // Hive location marker.
-    let hive_center = (app.hive.pos.0 as f32 + 0.5, app.hive.pos.1 as f32 + 0.5);
+    let hive_center = (app.current_hive().pos.0 as f32 + 0.5, app.current_hive().pos.1 as f32 + 0.5);
     let hive_cell = world_to_cell(hive_center.0, hive_center.1, tile_x0, tile_y0, z, cols, rows)
         .map(|(cx, cy, _)| cy * cols + cx);
 

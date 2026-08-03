@@ -39,11 +39,11 @@ fn dot(buf: &mut Buffer, x: u16, y: u16, ch: char, fg: Color) {
 pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     let (tx, ty) = app.resource_tile.unwrap_or(app.cursor);
     let tile = app.world.get(tx, ty).cloned();
-    let here = app.hive.bees_on_tile((tx, ty));
-    let resting = app.hive.bees_resting((tx, ty));
-    let incoming = app.hive.bees_incoming((tx, ty));
-    let arriving = app.hive.bees_arriving((tx, ty), app.clock.tick);
-    let departing = app.hive.bees_departing((tx, ty), app.clock.tick);
+    let here = app.current_hive().bees_on_tile((tx, ty));
+    let resting = app.current_hive().bees_resting((tx, ty));
+    let incoming = app.current_hive().bees_incoming((tx, ty));
+    let arriving = app.current_hive().bees_arriving((tx, ty), app.clock.tick);
+    let departing = app.current_hive().bees_departing((tx, ty), app.clock.tick);
     let terrain_name = tile.as_ref().map(|t| t.terrain.name()).unwrap_or("?");
     let title = format!(
         " Resource \u{2500} {} ({},{})  \u{00b7}  {} bees here  \u{00b7}  {} incoming ",

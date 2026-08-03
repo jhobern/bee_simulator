@@ -74,7 +74,7 @@ fn draw_log(frame: &mut Frame, app: &App) {
 
     let dim = Style::default().fg(Color::Rgb(150, 150, 160));
     let mut lines: Vec<Line> = Vec::new();
-    if app.hive.log.is_empty() {
+    if app.current_hive().log.is_empty() {
         lines.push(Line::from(Span::styled(
             "  No events yet \u{2014} the colony's history will appear here.",
             dim,
@@ -82,7 +82,7 @@ fn draw_log(frame: &mut Frame, app: &App) {
     } else {
         // Newest first, capped to what fits in the overlay.
         let rows = (h.saturating_sub(2)) as usize;
-        for entry in app.hive.log.iter().rev().take(rows) {
+        for entry in app.current_hive().log.iter().rev().take(rows) {
             let c = Clock { tick: entry.tick };
             let (hh, mm) = c.hhmm();
             let stamp = format!(

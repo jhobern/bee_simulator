@@ -86,8 +86,8 @@ mod tests {
         );
 
         // The colony should still be alive (bees emerging & dying over time).
-        assert!(app.hive.population() > 0, "colony died out");
-        assert!(app.hive.population() <= 400, "population unbounded");
+        assert!(app.current_hive().population() > 0, "colony died out");
+        assert!(app.current_hive().population() <= 400, "population unbounded");
 
         // Rendering the overworld must not panic at any zoom level.
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
@@ -102,7 +102,7 @@ mod tests {
             app.tick();
         }
         for fi in 0..8 {
-            app.hive.selected_frame = fi;
+            app.current_hive_mut().selected_frame = fi;
             terminal.draw(|f| ui::render(f, &app)).unwrap();
         }
     }
@@ -127,7 +127,7 @@ mod tests {
             app.tick();
         }
         let explored_after = app.world.tiles.iter().filter(|t| t.explored).count();
-        let pop = app.hive.population();
+        let pop = app.current_hive().population();
         assert!(pop > 0, "colony died out");
         assert!(
             explored_after > explored_before,
@@ -137,9 +137,9 @@ mod tests {
         // Returning to the overworld and stepping once must not release a huge
         // simultaneous burst of departures.
         app.view = crate::app::ViewMode::Overworld;
-        let waiting_before = pop - app.hive.bees_foraging();
+        let waiting_before = pop - app.current_hive().bees_foraging();
         app.tick();
-        let waiting_after = app.hive.population() - app.hive.bees_foraging();
+        let waiting_after = app.current_hive().population() - app.current_hive().bees_foraging();
         let departed = waiting_before.saturating_sub(waiting_after);
         assert!(
             departed < pop / 2,
@@ -164,7 +164,7 @@ mod tests {
             for _ in 0..40 {
                 app.on_key(key(KeyCode::Right));
             }
-            let s = app.hive.settings.get(season);
+            let s = app.current_hive().settings.get(season);
             let sum = s.gatherer_frac + s.builder_frac + s.water_frac + s.scout_frac;
             assert!(sum <= 1.0 + 1e-4, "role fractions exceeded 1: {sum}");
             assert!(s.house_frac() >= -1e-4, "house fraction went negative");
@@ -172,9 +172,9 @@ mod tests {
 
         // Reducing a role must grow the house-bee remainder.
         app.selected_setting = 2; // Gatherer
-        let before = app.hive.settings.get(season).house_frac();
+        let before = app.current_hive().settings.get(season).house_frac();
         app.on_key(key(KeyCode::Left));
-        let after = app.hive.settings.get(season).house_frac();
+        let after = app.current_hive().settings.get(season).house_frac();
         assert!(
             after > before,
             "reducing a role should grow house bees ({before} -> {after})"
@@ -190,7 +190,7 @@ mod tests {
 
         let mut app = App::new();
         let tick = app.clock.tick;
-        let center: Vec2 = app.hive.pos.into();
+        let center: Vec2 = app.current_hive().pos.into();
 
         let make_returning = |n: usize| -> Vec<Bee> {
             (0..n)
@@ -211,7 +211,7 @@ mod tests {
                 .collect()
         };
         let count_fast = |app: &App| -> usize {
-            app.hive
+            app.current_hive()
                 .bees
                 .iter()
                 .filter(|b| matches!(b.state, BeeState::Unloading { until } if until == tick + 6))
@@ -224,23 +224,21 @@ mod tests {
         // returning foragers get the fast hand-off.
         let season = app.clock.season();
         {
-            let s = app.hive.settings.get_mut(season);
+            let s = app.current_hive_mut().settings.get_mut(season);
             s.gatherer_frac = 0.0;
             s.builder_frac = 0.0;
             s.water_frac = 0.0;
             s.scout_frac = 0.0;
         }
-        app.hive.bees = make_returning(40);
-        app.hive
-            .forage_step(&app.clock, &mut app.world, 0.9, 1.0, 1.0, crate::sim::RainKind::None, &mut rng);
+        app.current_hive_mut().bees = make_returning(40);
+        app.apiaries[0].hives[0].forage_step(&app.clock, &mut app.world, 0.9, 1.0, 1.0, crate::sim::RainKind::None, &mut rng);
         let fast_many_house = count_fast(&app);
 
         // Config B: no house bees -> no one to receive loads, every forager has
         // to stash its own and unloads slowly.
-        app.hive.settings.get_mut(season).gatherer_frac = 1.0;
-        app.hive.bees = make_returning(40);
-        app.hive
-            .forage_step(&app.clock, &mut app.world, 0.9, 1.0, 1.0, crate::sim::RainKind::None, &mut rng);
+        app.current_hive_mut().settings.get_mut(season).gatherer_frac = 1.0;
+        app.current_hive_mut().bees = make_returning(40);
+        app.apiaries[0].hives[0].forage_step(&app.clock, &mut app.world, 0.9, 1.0, 1.0, crate::sim::RainKind::None, &mut rng);
         let fast_no_house = count_fast(&app);
 
         assert_eq!(
@@ -272,8 +270,8 @@ mod tests {
             }
         }
 
-        let foraging = app.hive.bees_foraging();
-        let pop = app.hive.population();
+        let foraging = app.current_hive().bees_foraging();
+        let pop = app.current_hive().population();
         assert!(pop > 0, "colony died out");
         assert!(
             foraging <= pop / 20,
@@ -619,7 +617,7 @@ mod tests {
         app.view = crate::app::ViewMode::Hive;
         // Adding a box raises a logged Notice event.
         app.on_key(key(KeyCode::Char('b')));
-        assert!(!app.hive.log.is_empty(), "adding a box should log an event");
+        assert!(!app.current_hive().log.is_empty(), "adding a box should log an event");
 
         assert!(!app.show_log);
         app.on_key(key(KeyCode::Char('L')));
@@ -662,8 +660,8 @@ mod tests {
 
         let mut app = App::new();
         app.view = crate::app::ViewMode::Hive;
-        app.hive.hive_temp = 44.0; // above the brood's safe band
-        assert!(app.hive.nest_overheating());
+        app.current_hive_mut().hive_temp = 44.0; // above the brood's safe band
+        assert!(app.current_hive().nest_overheating());
 
         let mut terminal = Terminal::new(TestBackend::new(120, 44)).unwrap();
         terminal.draw(|f| ui::render(f, &app)).unwrap();
@@ -935,7 +933,7 @@ mod tests {
             let Some(pos) = tile else { return };
 
             // Park a handful of bees on that tile.
-            for bee in app.hive.bees.iter_mut().take(6) {
+            for bee in app.current_hive_mut().bees.iter_mut().take(6) {
                 bee.state = BeeState::Gathering {
                     tile: pos,
                     kind: Resource::Nectar,
@@ -946,7 +944,7 @@ mod tests {
             app.resource_tile = Some(pos);
             app.view = crate::app::ViewMode::Resource;
             assert!(
-                app.hive.bees_on_tile(pos) >= 6,
+                app.current_hive().bees_on_tile(pos) >= 6,
                 "the six parked bees should be on the tile (plus any already foraging there)"
             );
 
@@ -1088,17 +1086,17 @@ mod tests {
             app.tick();
         }
         app.view = crate::app::ViewMode::Hive;
-        app.hive.add_box();
+        app.current_hive_mut().add_box();
         app.zoom = 3;
         app.cursor = (17, 23);
         app.selected_setting = 2;
 
         // Snapshot some observable state.
         let tick = app.clock.tick;
-        let pop = app.hive.population();
-        let boxes = app.hive.boxes();
+        let pop = app.current_hive().population();
+        let boxes = app.current_hive().boxes();
         let explored = app.world.tiles.iter().filter(|t| t.explored).count();
-        let honey = app.hive.counts.honey;
+        let honey = app.current_hive().counts.honey;
 
         // Save to a temp path, mutate the live app, then load it back.
         let path = std::env::temp_dir().join(format!("bee_save_test_{}.dat", std::process::id()));
@@ -1124,9 +1122,9 @@ mod tests {
         std::fs::remove_file(&path).ok();
 
         assert_eq!(app.clock.tick, tick, "clock not restored");
-        assert_eq!(app.hive.population(), pop, "population not restored");
-        assert_eq!(app.hive.boxes(), boxes, "box count not restored");
-        assert_eq!(app.hive.counts.honey, honey, "stores not restored");
+        assert_eq!(app.current_hive().population(), pop, "population not restored");
+        assert_eq!(app.current_hive().boxes(), boxes, "box count not restored");
+        assert_eq!(app.current_hive().counts.honey, honey, "stores not restored");
         assert_eq!(app.zoom, 3);
         assert_eq!(app.cursor, (17, 23));
         assert_eq!(app.view, crate::app::ViewMode::Hive);
@@ -1152,7 +1150,7 @@ mod tests {
         println!("=== OVERWORLD ===\n{}", terminal.backend());
 
         app.view = crate::app::ViewMode::Hive;
-        app.hive.selected_frame = 3;
+        app.current_hive_mut().selected_frame = 3;
         for _ in 0..300 {
             app.tick();
         }
@@ -1160,19 +1158,19 @@ mod tests {
         println!("=== HIVE (brood frame) ===\n{}", terminal.backend());
 
         // Stack a couple of supers and show the multi-box overview.
-        app.hive.add_box();
-        app.hive.add_box();
-        app.hive.selected_frame = app.hive.frames.len() - 1;
+        app.current_hive_mut().add_box();
+        app.current_hive_mut().add_box();
+        app.current_hive_mut().selected_frame = app.current_hive().frames.len() - 1;
         terminal.draw(|f| ui::render(f, &app)).unwrap();
         println!("=== HIVE (3 boxes, top super) ===\n{}", terminal.backend());
 
         // Add a shallow half-box on top and select one of its frames.
-        app.hive.add_half_box();
-        app.hive.selected_frame = app.hive.frames.len() - 4;
+        app.current_hive_mut().add_half_box();
+        app.current_hive_mut().selected_frame = app.current_hive().frames.len() - 4;
         terminal.draw(|f| ui::render(f, &app)).unwrap();
         println!("=== HIVE (deep+deep+deep+shallow, half-box frame) ===\n{}", terminal.backend());
         // And a brood-box frame with the shallow box present (base pinned).
-        app.hive.selected_frame = 3;
+        app.current_hive_mut().selected_frame = 3;
         terminal.draw(|f| ui::render(f, &app)).unwrap();
         println!("=== HIVE (4 boxes, brood frame selected) ===\n{}", terminal.backend());
 
@@ -1207,7 +1205,7 @@ mod tests {
         // Meadow variant in daylight with bees parked on the blossoms.
         if let Some(pos) = find(false) {
             app.clock = crate::sim::Clock::new(); // ~mid-morning, daylight
-            for bee in app.hive.bees.iter_mut().take(7) {
+            for bee in app.current_hive_mut().bees.iter_mut().take(7) {
                 bee.state = crate::sim::BeeState::Gathering {
                     tile: pos,
                     kind: crate::sim::Resource::Nectar,

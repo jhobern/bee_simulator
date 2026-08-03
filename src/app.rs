@@ -5,7 +5,7 @@ use rand::SeedableRng;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use serde::{Deserialize, Serialize};
 
-use crate::sim::{Clock, Hive, HiveSettings, MsgLevel, Season, Terrain, Weather, World};
+use crate::sim::{Apiary, Clock, Hive, HiveSettings, MsgLevel, Season, Terrain, Weather, World};
 
 /// Where a saved game is written to / read from. Binary format (see
 /// [`App::encode_save`]), no longer the old human-readable JSON.
@@ -14,7 +14,7 @@ pub const SAVE_PATH: &str = "bee_save.dat";
 /// Magic bytes + format version prefixing every save file, so a future format
 /// change can be detected (and old/foreign files rejected) cleanly.
 const SAVE_MAGIC: &[u8; 4] = b"BEEB";
-const SAVE_VERSION: u8 = 1;
+const SAVE_VERSION: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(dead_code)] // Hive / Resource views land in later iterations
@@ -147,7 +147,12 @@ impl Speed {
 
 pub struct App {
     pub world: World,
-    pub hive: Hive,
+    pub apiaries: Vec<Apiary>,
+    /// Index of the apiary the player is currently viewing.
+    pub sel_apiary: usize,
+    /// Index (within the selected apiary) of the hive the player is currently
+    /// viewing / interacting with.
+    pub sel_hive: usize,
     pub clock: Clock,
     pub weather: Weather,
     pub cursor: (i32, i32),
@@ -191,7 +196,11 @@ pub struct App {
 #[derive(Serialize, Deserialize)]
 pub struct SaveGame {
     world: World,
-    hive: Hive,
+    apiaries: Vec<Apiary>,
+    #[serde(default)]
+    sel_apiary: usize,
+    #[serde(default)]
+    sel_hive: usize,
     clock: Clock,
     weather: Weather,
     cursor: (i32, i32),
@@ -224,7 +233,9 @@ impl App {
         let cursor = world.hive_pos;
         App {
             world,
-            hive,
+            apiaries: vec![Apiary::with_hive(hive)],
+            sel_apiary: 0,
+            sel_hive: 0,
             clock,
             weather: Weather::new(),
             cursor,
@@ -249,6 +260,21 @@ impl App {
     }
 
     // --- save / load ------------------------------------------------------
+
+    /// The hive the player is currently looking at / interacting with, resolving
+    /// the selected apiary + hive indices. Central accessor introduced so the
+    /// rest of the game can stop reaching for a single `App::hive` field.
+    pub fn current_hive(&self) -> &Hive {
+        &self.apiaries[self.sel_apiary].hives[self.sel_hive]
+    }
+
+    /// Mutable counterpart to [`current_hive`]. Note this borrows all of `self`,
+    /// so code that must touch the hive *and* another field at once (e.g. the
+    /// tick loop foraging against `self.world`) should index the fields directly
+    /// instead of going through this accessor.
+    pub fn current_hive_mut(&mut self) -> &mut Hive {
+        &mut self.apiaries[self.sel_apiary].hives[self.sel_hive]
+    }
 
     /// Show a short-lived status message in the UI.
     fn set_toast(&mut self, msg: impl Into<String>) {
@@ -286,7 +312,9 @@ impl App {
     pub fn save_snapshot(&self) -> SaveGame {
         SaveGame {
             world: self.world.clone(),
-            hive: self.hive.clone(),
+            apiaries: self.apiaries.clone(),
+            sel_apiary: self.sel_apiary,
+            sel_hive: self.sel_hive,
             clock: self.clock,
             weather: self.weather,
             cursor: self.cursor,
@@ -303,8 +331,18 @@ impl App {
     /// flag as they are).
     pub fn apply_snapshot(&mut self, save: SaveGame) {
         self.world = save.world;
-        self.hive = save.hive;
-        self.hive.normalize_frames();
+        self.apiaries = save.apiaries;
+        self.sel_apiary = save.sel_apiary.min(self.apiaries.len().saturating_sub(1));
+        let hive_count = self
+            .apiaries
+            .get(self.sel_apiary)
+            .map_or(0, |a| a.hives.len());
+        self.sel_hive = save.sel_hive.min(hive_count.saturating_sub(1));
+        for ap in &mut self.apiaries {
+            for hive in &mut ap.hives {
+                hive.normalize_frames();
+            }
+        }
         self.clock = save.clock;
         self.weather = save.weather;
         self.cursor = save.cursor;
@@ -428,8 +466,14 @@ impl App {
         // every tick, regardless of which view the player is watching, so the
         // world stays alive in the background. Only the extra hive-interior
         // animation is view-gated.
-        self.hive.economy_step(&self.clock, temp, &mut self.rng);
-        self.hive.forage_step(
+        //
+        // Indexed directly (rather than via `current_hive_mut`) so the hive and
+        // `self.world` / `self.clock` / `self.rng` are borrowed as disjoint
+        // fields.
+        let (a, h) = (self.sel_apiary, self.sel_hive);
+        let hive = &mut self.apiaries[a].hives[h];
+        hive.economy_step(&self.clock, temp, &mut self.rng);
+        hive.forage_step(
             &self.clock,
             &mut self.world,
             ff,
@@ -439,11 +483,11 @@ impl App {
             &mut self.rng,
         );
         if self.view == ViewMode::Hive {
-            self.hive.interior_step(&self.clock, ff, &mut self.rng);
+            hive.interior_step(&self.clock, ff, &mut self.rng);
         }
         // Surface any colony message the sim raised this tick as a wall-clock
         // banner, so it lingers on screen regardless of sim speed.
-        if let Some((level, msg)) = self.hive.take_banner() {
+        if let Some((level, msg)) = self.apiaries[a].hives[h].take_banner() {
             self.set_banner(level, msg);
         }
     }
@@ -474,9 +518,9 @@ impl App {
                 self.zoom = self.zoom.saturating_sub(1).max(1)
             }
             KeyCode::Enter => {
-                if self.cursor == self.hive.pos {
+                if self.cursor == self.current_hive().pos {
                     self.view = ViewMode::Hive;
-                    self.hive.reset_interior_anim();
+                    self.current_hive_mut().reset_interior_anim();
                 } else if self
                     .world
                     .get(self.cursor.0, self.cursor.1)
@@ -503,30 +547,30 @@ impl App {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc | KeyCode::Enter => {
                 if self.frame_swap.take().is_some() {
-                    self.hive.note(MsgLevel::Info, "Frame move cancelled");
+                    self.current_hive_mut().note(MsgLevel::Info, "Frame move cancelled");
                 } else {
                     self.view = ViewMode::Overworld;
                 }
             }
             KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('[') => {
-                self.hive.select_frame_dir(-1, 0)
+                self.current_hive_mut().select_frame_dir(-1, 0)
             }
             KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(']') => {
-                self.hive.select_frame_dir(1, 0)
+                self.current_hive_mut().select_frame_dir(1, 0)
             }
-            KeyCode::Up | KeyCode::Char('k') => self.hive.select_frame_dir(0, 1),
-            KeyCode::Down | KeyCode::Char('j') => self.hive.select_frame_dir(0, -1),
+            KeyCode::Up | KeyCode::Char('k') => self.current_hive_mut().select_frame_dir(0, 1),
+            KeyCode::Down | KeyCode::Char('j') => self.current_hive_mut().select_frame_dir(0, -1),
             KeyCode::Char('m') => self.toggle_frame_swap(),
             KeyCode::Char('b') => {
-                self.hive.add_box();
+                self.current_hive_mut().add_box();
             }
             KeyCode::Char('H') => {
-                self.hive.add_half_box();
+                self.current_hive_mut().add_half_box();
             }
             KeyCode::Char('B') => {
-                self.hive.remove_box();
+                self.current_hive_mut().remove_box();
             }
-            KeyCode::Char('e') => self.hive.toggle_excluder(),
+            KeyCode::Char('e') => self.current_hive_mut().toggle_excluder(),
             KeyCode::Char('s') => self.settings_mode = true,
             _ => {}
         }
@@ -536,21 +580,21 @@ impl App {
     /// held — drop it onto the current selection, swapping the two frames'
     /// contents. Picking up and dropping the same frame just cancels.
     fn toggle_frame_swap(&mut self) {
-        let sel = self.hive.selected_frame;
+        let sel = self.current_hive_mut().selected_frame;
         match self.frame_swap.take() {
             None => {
                 self.frame_swap = Some(sel);
-                self.hive.note(
+                self.current_hive_mut().note(
                     MsgLevel::Info,
                     "Frame picked up \u{2014} move to a slot and press m",
                 );
             }
             Some(src) if src == sel => {
-                self.hive.note(MsgLevel::Info, "Frame move cancelled");
+                self.current_hive_mut().note(MsgLevel::Info, "Frame move cancelled");
             }
             Some(src) => {
-                if self.hive.swap_frames(src, sel) {
-                    self.hive
+                if self.current_hive_mut().swap_frames(src, sel) {
+                    self.current_hive_mut()
                         .note(MsgLevel::Notice, format!("Swapped frame {} with {}", src + 1, sel + 1));
                 } else {
                     // The swap was refused (e.g. different depth); keep the
@@ -595,16 +639,16 @@ impl App {
             | SettingField::Water
             | SettingField::Scout => self.set_role_frac(field, d * 0.05),
             SettingField::PollenRatio => {
-                step(&mut self.hive.settings.get_mut(season).pollen_ratio, d * 0.05, 0.0, 1.0)
+                step(&mut self.current_hive_mut().settings.get_mut(season).pollen_ratio, d * 0.05, 0.0, 1.0)
             }
             SettingField::EggRate => {
-                step(&mut self.hive.settings.get_mut(season).egg_rate, d * 0.05, 0.0, 1.0)
+                step(&mut self.current_hive_mut().settings.get_mut(season).egg_rate, d * 0.05, 0.0, 1.0)
             }
             SettingField::TargetEmpty => {
-                step(&mut self.hive.settings.get_mut(season).target_empty, d * 0.05, 0.0, 1.0)
+                step(&mut self.current_hive_mut().settings.get_mut(season).target_empty, d * 0.05, 0.0, 1.0)
             }
             SettingField::ScoutRange => step(
-                &mut self.hive.settings.get_mut(season).scout_range,
+                &mut self.current_hive_mut().settings.get_mut(season).scout_range,
                 d,
                 SCOUT_RANGE_MIN,
                 SCOUT_RANGE_MAX,
@@ -625,7 +669,8 @@ impl App {
     /// whatever is left over becomes house bees, so nudging one role down grows
     /// the in-hive worker pool rather than reshuffling the other roles.
     fn set_role_frac(&mut self, field: SettingField, delta: f32) {
-        let s = self.hive.settings.get_mut(self.edit_season);
+        let season = self.edit_season;
+        let s = self.current_hive_mut().settings.get_mut(season);
         let (cur, others) = match field {
             SettingField::Gatherer => (
                 s.gatherer_frac,
@@ -750,7 +795,7 @@ impl App {
         }
         // A key press may have raised a colony message (adding a box, moving a
         // frame); surface it even while paused, when tick() isn't running.
-        if let Some((level, msg)) = self.hive.take_banner() {
+        if let Some((level, msg)) = self.current_hive_mut().take_banner() {
             self.set_banner(level, msg);
         }
     }
