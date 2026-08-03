@@ -149,9 +149,9 @@ pub fn frame_box(fi: usize) -> usize {
 }
 
 // Brood development durations, in ticks (1000 ticks = 1 day).
-pub const EGG_TICKS: u32 = 900;
-pub const LARVA_TICKS: u32 = 1600;
-pub const CAPPED_TICKS: u32 = 2500;
+pub const EGG_TICKS: u32 = 1800;
+pub const LARVA_TICKS: u32 = 3200;
+pub const CAPPED_TICKS: u32 = 5000;
 
 /// The contents of a single comb cell. `Copy` so frames are cheap to mutate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -6,8 +6,8 @@ use ratatui::Frame;
 
 use crate::app::App;
 use crate::sim::interior::{
-    frame_box, BoxKind, Cell, Frame as CombFrame, ENTRANCE_DEPTH, FRAMES_PER_BOX, FRAME_COLS,
-    MAX_BOXES,
+    frame_box, BoxKind, Cell, Frame as CombFrame, Material, ENTRANCE_DEPTH, FRAMES_PER_BOX,
+    FRAME_COLS, MAX_BOXES,
 };
 use crate::sim::{HallJob, Resource};
 use crate::sim::{Hive, Season, DAYS_PER_SEASON};
@@ -78,6 +78,139 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     draw_landing(buf, landing, app);
 }
 
+/// The split-a-hive overlay, laid out like the hive-inspection view: the parent
+/// colony's stacked side-view on the left, a large detail of the frame under the
+/// cursor in the middle, and the new nucleus box filling up on the right as
+/// frames are chosen. A footer summarises the bees and frames leaving and the
+/// buy-a-queen option. Reuses the same renderers as the interactive hive view,
+/// so frames can be examined at full size while picking what to move across.
+pub(super) fn draw_split(frame: &mut Frame, area: Rect, app: &App) {
+    use crate::sim::QUEEN_COST;
+
+    let hive = app.current_hive();
+    let take = &app.split_take;
+    let eligible = hive.splittable_frames();
+    let bees = hive.bees.len();
+    let moving = bees.div_ceil(2);
+
+    // Preview stacks: `parent_prev` has the chosen frames emptied and `nuc`
+    // holds their comb, so the two side-views show the frames moving across.
+    // (Coordinates/time are irrelevant here — nothing but the comb is drawn.)
+    let mut parent_prev = hive.clone();
+    let nuc = parent_prev.split_into((0, 0), 0, take);
+
+    let title = " Split hive \u{2500} \u{2191}\u{2193} pick  Space take/return  Q queen  Enter split  Esc cancel ";
+    let block = Block::bordered()
+        .title(title)
+        .border_style(Style::default().fg(Color::Rgb(235, 190, 90)))
+        .style(Style::default().bg(Color::Rgb(18, 18, 24)));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width < 30 || inner.height < 10 {
+        return;
+    }
+
+    let rows = Layout::vertical([
+        Constraint::Length(1), // column headers
+        Constraint::Min(6),    // parent | frame detail | nucleus
+        Constraint::Length(3), // summary footer
+    ])
+    .split(inner);
+    let head = rows[0];
+    let main = rows[1];
+    let foot = rows[2];
+
+    let stack_w = STACK_LABEL_W + FRAMES_PER_BOX as u16 * STACK_STRIP_W;
+    let cols = Layout::horizontal([
+        Constraint::Length(stack_w),
+        Constraint::Min(20),
+        Constraint::Length(stack_w),
+    ])
+    .split(main);
+    let parent_area = cols[0];
+    let detail_area = cols[1];
+    let nuc_area = cols[2];
+
+    let buf = frame.buffer_mut();
+
+    // Column headers, centred over each region.
+    let hstyle = Style::default()
+        .fg(Color::Rgb(215, 215, 225))
+        .add_modifier(Modifier::BOLD);
+    let centered = |buf: &mut Buffer, col: Rect, s: &str| {
+        let len = s.chars().count() as u16;
+        let x = col.x + col.width.saturating_sub(len) / 2;
+        print(buf, x, head.y, s, hstyle);
+    };
+    centered(buf, parent_area, "Parent hive");
+    centered(buf, detail_area, "Selected frame");
+    centered(buf, nuc_area, "New nucleus");
+
+    // Parent stack: the interactive look, chosen frames now bare, the cursor
+    // frame highlighted (its `selected_frame` is kept in step with the cursor).
+    let popts = StackOpts::full(app);
+    draw_hive_stack(buf, parent_area, &parent_prev, &popts);
+
+    // Big detail of the frame under the cursor (the real, not-yet-moved comb).
+    draw_frame_detail(buf, detail_area, app, true);
+
+    // The nucleus, filling up with the chosen frames.
+    let mut nopts = StackOpts::full(app);
+    nopts.show_selection = false;
+    nopts.show_queen = false;
+    nopts.scroll_to_sel = false;
+    draw_hive_stack(buf, nuc_area, &nuc, &nopts);
+
+    // --- footer summary ---
+    let dim = Style::default().fg(Color::Rgb(160, 160, 170));
+    let val = Style::default()
+        .fg(Color::Rgb(240, 210, 120))
+        .add_modifier(Modifier::BOLD);
+    let fx = foot.x + 1;
+    print(buf, fx, foot.y, "Bees leaving ", dim);
+    print(buf, fx + 13, foot.y, &format!("{moving}/{bees} (half)"), val);
+    print(buf, fx, foot.y + 1, "Frames to nuc ", dim);
+    print(
+        buf,
+        fx + 14,
+        foot.y + 1,
+        &format!("{}/{}", take.len(), FRAMES_PER_BOX),
+        val,
+    );
+
+    if eligible.is_empty() {
+        print(
+            buf,
+            fx,
+            foot.y + 2,
+            "No spare honey/pollen frames \u{2014} the nuc leaves bare.",
+            Style::default().fg(Color::Rgb(210, 150, 90)),
+        );
+    }
+
+    // Buy-queen toggle on the right of the footer.
+    let queen_ok = app.wallet >= QUEEN_COST;
+    let check = if app.split_buy_queen { "[x]" } else { "[ ]" };
+    let qtext = format!(
+        "{check} Buy laying queen (${QUEEN_COST}) \u{2014} {}",
+        if app.split_buy_queen {
+            "lays at once"
+        } else {
+            "else queenless ~half a season"
+        }
+    );
+    let qstyle = if queen_ok {
+        Style::default().fg(Color::Rgb(210, 210, 215))
+    } else {
+        Style::default().fg(Color::Rgb(200, 90, 80))
+    };
+    let qx = foot
+        .x
+        .saturating_add(foot.width)
+        .saturating_sub(qtext.chars().count() as u16 + 1);
+    print(buf, qx.max(fx), foot.y + 2, &qtext, qstyle);
+}
+
 /// Width (in cells) of one frame strip in the stacked side-view: a thin bar of
 /// contents plus a wooden separator column.
 const STACK_STRIP_W: u16 = 2;
@@ -87,6 +220,26 @@ const STACK_LABEL_W: u16 = 4;
 const WOOD: Color = Color::Rgb(120, 85, 50);
 const WOOD_DK: Color = Color::Rgb(74, 52, 30);
 const ROOF: Color = Color::Rgb(98, 68, 42);
+
+/// Box-fill colour for a woodenware material, so the apiary yard shows at a
+/// glance what a hive is made of: plain pine brown, a redder oiled cedar, or a
+/// pale cream poly (HiveIQ-style) box.
+fn mat_fill(m: Material) -> Color {
+    match m {
+        Material::Pine => WOOD,
+        Material::Cedar => Color::Rgb(150, 74, 44),
+        Material::Poly => Color::Rgb(214, 216, 208),
+    }
+}
+
+/// A darker shade of a material, for stands, edges and roofs.
+fn mat_dark(m: Material) -> Color {
+    match m {
+        Material::Pine => WOOD_DK,
+        Material::Cedar => Color::Rgb(96, 46, 28),
+        Material::Poly => Color::Rgb(176, 178, 170),
+    }
+}
 /// The dark opening of a hive's entrance, and the seam between stacked boxes in
 /// the compact apiary rendering.
 const WOOD_SEAM: Color = Color::Rgb(50, 35, 20);
@@ -403,7 +556,12 @@ pub(super) fn draw_hive_stack(buf: &mut Buffer, area: Rect, hive: &Hive, o: &Sta
 
     // Base / stand at the very bottom.
     let base_top = top_row(0, base_h);
-    hfill(buf, area, wall_l, wall_r + 1, base_top, ' ', WOOD_DK, WOOD);
+    let (base_fill, base_edge) = if o.solid {
+        (mat_fill(hive.floor), mat_dark(hive.floor))
+    } else {
+        (WOOD, WOOD_DK)
+    };
+    hfill(buf, area, wall_l, wall_r + 1, base_top, ' ', base_edge, base_fill);
     if base_h >= 2 {
         vset(buf, area, wall_l + 1, base_top + 1, '\u{2588}', WOOD_DK, Color::Reset);
         vset(buf, area, wall_r - 1, base_top + 1, '\u{2588}', WOOD_DK, Color::Reset);
@@ -414,19 +572,21 @@ pub(super) fn draw_hive_stack(buf: &mut Buffer, area: Rect, hive: &Hive, o: &Sta
         let band_top = top_row(box_vb[box_i], bh);
 
         if o.solid {
-            // A plain wooden block: fill the whole box, edges included.
+            // A plain block of the box's own woodenware colour, edges included.
+            let fill = mat_fill(hive.box_material(box_i));
             for r in 0..bh {
-                hfill(buf, area, wall_l, wall_r + 1, band_top + r, ' ', Color::Reset, WOOD);
+                hfill(buf, area, wall_l, wall_r + 1, band_top + r, ' ', Color::Reset, fill);
             }
-            // Entrance: a small dark slot along the bottom lip of the brood
-            // box. A lower-half block keeps it short (about half a cell tall)
-            // so it reads as a little opening rather than a big hole.
+            // Entrance: a small dark slot centred along the very bottom lip of
+            // the brood box, at ground level. An odd width keeps it centred on
+            // the box's middle column, and a lower-half block makes it read as a
+            // short doorway rather than a big hole.
             if box_i == 0 {
                 let box_w = wall_r - wall_l + 1;
-                let ew = (box_w / 3).clamp(1, 2);
+                let ew = (box_w / 3).clamp(1, 3) | 1; // odd, so it centres
                 let ex0 = wall_l + (box_w - ew) / 2;
-                let ey = band_top + bh - 1;
-                hfill(buf, area, ex0, ex0 + ew, ey, '\u{2584}', ENTRANCE, WOOD);
+                let ey = band_top + bh; // the stand row directly under the box
+                hfill(buf, area, ex0, ex0 + ew, ey, '\u{2584}', ENTRANCE, fill);
             }
         } else {
             // Side wall of the box (the right edge is the last frame's separator).
@@ -480,7 +640,7 @@ pub(super) fn draw_hive_stack(buf: &mut Buffer, area: Rect, hive: &Hive, o: &Sta
                 } else {
                     ('\u{2500}', WOOD_SEAM)
                 };
-                hfill(buf, area, wall_l, wall_r + 1, div_y, ch, fg, WOOD);
+                hfill(buf, area, wall_l, wall_r + 1, div_y, ch, fg, mat_fill(hive.box_material(box_i)));
             } else {
                 let (ch, fg) = if is_excluder {
                     ('\u{2550}', Color::Rgb(160, 170, 185)) // steel grate
@@ -495,9 +655,14 @@ pub(super) fn draw_hive_stack(buf: &mut Buffer, area: Rect, hive: &Hive, o: &Sta
     // Lid / roof on top of the highest box.
     let lid_vb = box_vb[boxes - 1] + heights[boxes - 1];
     let lid_top = top_row(lid_vb, lid_h);
-    hfill(buf, area, wall_l - 1, wall_r + 2, lid_top, ' ', Color::Reset, ROOF);
+    let (roof_c, lid_fill) = if o.solid {
+        (mat_dark(hive.lid), mat_fill(hive.lid))
+    } else {
+        (ROOF, WOOD)
+    };
+    hfill(buf, area, wall_l - 1, wall_r + 2, lid_top, ' ', Color::Reset, roof_c);
     if lid_h >= 2 {
-        hfill(buf, area, wall_l, wall_r + 1, lid_top + 1, ' ', Color::Reset, WOOD);
+        hfill(buf, area, wall_l, wall_r + 1, lid_top + 1, ' ', Color::Reset, lid_fill);
     }
 }
 
@@ -607,7 +772,7 @@ fn draw_frame_strip(
 /// The selected frame's comb grid, with hall bees and the queen overlaid. When
 /// `inline_legend` is set the cell-contents key is drawn under the grid;
 /// otherwise it lives in its own column (see `draw_legend_panel`).
-fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_legend: bool) {
+pub(super) fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_legend: bool) {
     let sel = app.current_hive().selected_frame;
     let f: &CombFrame = &app.current_hive().frames[sel];
     let frame_rows = f.rows;
