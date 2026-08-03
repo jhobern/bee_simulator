@@ -29,11 +29,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
     }
     let z = app.zoom as i32;
     let world = &app.world;
-
-    let tiles_w = tiles_span(area.width, z);
-    let tiles_h = tiles_span(area.height, z);
-    let tile_x0 = clamp_start(app.cursor.0 - tiles_w / 2, tiles_w, world.w);
-    let tile_y0 = clamp_start(app.cursor.1 - tiles_h / 2, tiles_h, world.h);
+    let (tile_x0, tile_y0) = viewport_origin(area, app);
 
     let n = cols * rows;
     let mut bg = vec![FOG; n];
@@ -114,16 +110,9 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
         }
     }
 
-    // Hive location markers — one ⬢ apiary icon at the yard's tile. The
-    // individual hives live inside the apiary view now, so the overworld just
-    // shows where the apiary sits on the shared landscape.
-    let mut apiary_cell: Option<usize> = None;
-    let ap = world.hive_pos;
-    if let Some((cx, cy, _)) =
-        world_to_cell(ap.0 as f32 + 0.5, ap.1 as f32 + 0.5, tile_x0, tile_y0, z, cols, rows)
-    {
-        apiary_cell = Some(cy * cols + cx);
-    }
+    // The apiary yard icon is no longer drawn here: it is stamped on top in a
+    // separate pass (see `draw_apiary_marker`) after the weather overlay, so a
+    // passing raindrop can never flash over it.
 
     // --- composite into the buffer ---------------------------------------
     let light = app.clock.light();
@@ -131,10 +120,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
         for cx in 0..cols {
             let idx = cy * cols + cx;
             let (mut glyph, mut fg) = (' ', Color::Reset);
-            if Some(idx) == apiary_cell {
-                glyph = '\u{2b22}'; // ⬢ — the apiary yard
-                fg = APIARY;
-            } else if bee_bits[idx] != 0 {
+            if bee_bits[idx] != 0 {
                 glyph = braille_char(bee_bits[idx]);
                 fg = BEE;
             } else if flower_bits[idx] != 0 {
@@ -162,6 +148,42 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
                 cell.set_bg(cell_bg);
             }
         }
+    }
+}
+
+/// The top-left tile of the viewport for `area`, matching what `draw` renders.
+/// Shared so overlays (the apiary marker) line up exactly with the terrain.
+fn viewport_origin(area: Rect, app: &App) -> (i32, i32) {
+    let z = app.zoom as i32;
+    let tiles_w = tiles_span(area.width, z);
+    let tiles_h = tiles_span(area.height, z);
+    let tile_x0 = clamp_start(app.cursor.0 - tiles_w / 2, tiles_w, app.world.w);
+    let tile_y0 = clamp_start(app.cursor.1 - tiles_h / 2, tiles_h, app.world.h);
+    (tile_x0, tile_y0)
+}
+
+/// Stamp the apiary yard icon (⬢) centred in its map tile, on top of everything
+/// including the weather overlay so it never flickers under rain. Called after
+/// `draw` and `weather::draw` for the overworld view.
+pub fn draw_apiary_marker(buf: &mut Buffer, area: Rect, app: &App) {
+    let cols = area.width as i32;
+    let rows = area.height as i32;
+    if cols == 0 || rows == 0 {
+        return;
+    }
+    let z = app.zoom as i32;
+    let (tile_x0, tile_y0) = viewport_origin(area, app);
+    let ap = app.world.hive_pos;
+    // Centre the glyph within the tile's z×z block of cells.
+    let cx = (ap.0 - tile_x0) * z + z / 2;
+    let cy = (ap.1 - tile_y0) * z + z / 2;
+    if cx < 0 || cy < 0 || cx >= cols || cy >= rows {
+        return;
+    }
+    let fg = night_shade(APIARY, app.clock.light());
+    if let Some(cell) = buf.cell_mut((area.x + cx as u16, area.y + cy as u16)) {
+        cell.set_char('\u{2b22}'); // ⬢ — the apiary yard
+        cell.set_fg(fg);
     }
 }
 
