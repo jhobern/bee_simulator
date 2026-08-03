@@ -391,12 +391,15 @@ pub(super) fn draw_hive_stack(buf: &mut Buffer, area: Rect, hive: &Hive, o: &Sta
             for r in 0..bh {
                 hfill(buf, area, wall_l, wall_r + 1, band_top + r, ' ', Color::Reset, WOOD);
             }
-            // Entrance: a dark opening across the front of the bottom box.
+            // Entrance: a small dark slot along the bottom lip of the brood
+            // box. A lower-half block keeps it short (about half a cell tall)
+            // so it reads as a little opening rather than a big hole.
             if box_i == 0 {
-                let ew = (wall_r - wall_l).saturating_sub(1).clamp(1, 3);
-                let ex0 = wall_l + 1 + (wall_r - wall_l - 1 - ew) / 2;
+                let box_w = wall_r - wall_l + 1;
+                let ew = (box_w / 3).clamp(1, 2);
+                let ex0 = wall_l + (box_w - ew) / 2;
                 let ey = band_top + bh - 1;
-                hfill(buf, area, ex0, ex0 + ew, ey, ' ', Color::Reset, ENTRANCE);
+                hfill(buf, area, ex0, ex0 + ew, ey, '\u{2584}', ENTRANCE, WOOD);
             }
         } else {
             // Side wall of the box (the right edge is the last frame's separator).
