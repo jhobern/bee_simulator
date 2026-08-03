@@ -8,7 +8,7 @@ use crate::app::{App, SettingField, ViewMode};
 use crate::sim::interior::{
     frame_box, is_brood_frame, is_honey_frame, is_pollen_frame, Cell, MAX_BOXES,
 };
-use crate::sim::{season_flower_desc, Season, DAYS_PER_SEASON};
+use crate::sim::{season_flower_desc, Season, DAYS_PER_SEASON, MAX_HIVES_PER_APIARY};
 
 use super::theme::terrain_color;
 
@@ -59,6 +59,8 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     ]));
     lines.push(Line::from(label(season_flower_desc(season))));
     lines.push(Line::from(""));
+
+    apiary_section(&mut lines, app);
 
     match app.view {
         ViewMode::Hive => selected_frame_section(&mut lines, app),
@@ -135,12 +137,45 @@ fn selected_tile_section(lines: &mut Vec<Line>, app: &App) {
             )));
         }
     }
-    if app.cursor == app.current_hive().pos {
+    if let Some(hi) = app.apiaries[app.sel_apiary]
+        .hives
+        .iter()
+        .position(|h| h.pos == app.cursor)
+    {
+        let tag = if hi == app.sel_hive { " (selected)" } else { "" };
         lines.push(Line::from(Span::styled(
-            "\u{2302} Your hive \u{2014} press Enter to look inside",
+            format!("\u{2302} Hive {}{} \u{2014} press Enter to look inside", hi + 1, tag),
             Style::default().fg(Color::Rgb(233, 150, 34)),
         )));
     }
+}
+
+/// A short summary of the selected apiary: how many hives it holds (of its
+/// capacity), which one is selected, and the combined bee population.
+fn apiary_section(lines: &mut Vec<Line>, app: &App) {
+    let apiary = &app.apiaries[app.sel_apiary];
+    let n = apiary.hives.len();
+    let total_pop: usize = apiary.hives.iter().map(|h| h.population()).sum();
+    lines.push(heading("\u{2500}\u{2500} Apiary \u{2500}\u{2500}"));
+    let mut hives_line = vec![
+        label("Hives "),
+        value(format!("{n}/{MAX_HIVES_PER_APIARY}")),
+    ];
+    if apiary.is_full() {
+        hives_line.push(Span::styled(
+            "  full",
+            Style::default().fg(Color::Rgb(233, 150, 34)),
+        ));
+    }
+    lines.push(Line::from(hives_line));
+    lines.push(Line::from(vec![
+        label("Selected "),
+        value(format!("hive {}", app.sel_hive + 1)),
+        Span::raw("  "),
+        label("Bees "),
+        value(total_pop.to_string()),
+    ]));
+    lines.push(Line::from(""));
 }
 
 fn selected_frame_section(lines: &mut Vec<Line>, app: &App) {
