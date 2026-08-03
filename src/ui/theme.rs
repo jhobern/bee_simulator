@@ -7,7 +7,9 @@ pub const BEE: Color = Color::Rgb(245, 214, 45);
 /// A waggle dancer, drawn a shade warmer/brighter than a plain worker so the
 /// figure-eight recruitment dance stands out on the comb.
 pub const WAGGLE: Color = Color::Rgb(255, 176, 32);
-pub const HIVE: Color = Color::Rgb(233, 150, 34);
+/// The overworld marker for an apiary: a warm amber honeycomb hexagon (`⬢`),
+/// a shade brighter than the plain hive tone so it reads as a place to enter.
+pub const APIARY: Color = Color::Rgb(233, 170, 40);
 pub const FOLIAGE: Color = Color::Rgb(76, 140, 60);
 
 pub fn terrain_rgb(terrain: Terrain) -> (u8, u8, u8) {

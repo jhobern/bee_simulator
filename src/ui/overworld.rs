@@ -7,7 +7,7 @@ use crate::geometry::hash01;
 use crate::sim::Terrain;
 
 use super::theme::{
-    braille_bit, braille_char, lighten, night_shade, terrain_color, BEE, FOG, FOLIAGE, HIVE,
+    braille_bit, braille_char, lighten, night_shade, terrain_color, APIARY, BEE, FOG, FOLIAGE,
 };
 
 /// Number of visible tiles (partial included) for a span of `cells` at zoom `z`.
@@ -114,22 +114,15 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
         }
     }
 
-    // Hive location markers — one ⌂ per hive in the apiary, laid out in the
-    // readable yard cluster. The selected hive's cell is tracked separately so
-    // it can be drawn highlighted.
-    let mut hive_cells: Vec<usize> = Vec::with_capacity(apiary.hives.len());
-    let mut sel_hive_cell: Option<usize> = None;
-    for (hi, hive) in apiary.hives.iter().enumerate() {
-        let center = (hive.pos.0 as f32 + 0.5, hive.pos.1 as f32 + 0.5);
-        if let Some((cx, cy, _)) =
-            world_to_cell(center.0, center.1, tile_x0, tile_y0, z, cols, rows)
-        {
-            let idx = cy * cols + cx;
-            hive_cells.push(idx);
-            if hi == app.sel_hive {
-                sel_hive_cell = Some(idx);
-            }
-        }
+    // Hive location markers — one ⬢ apiary icon at the yard's tile. The
+    // individual hives live inside the apiary view now, so the overworld just
+    // shows where the apiary sits on the shared landscape.
+    let mut apiary_cell: Option<usize> = None;
+    let ap = world.hive_pos;
+    if let Some((cx, cy, _)) =
+        world_to_cell(ap.0 as f32 + 0.5, ap.1 as f32 + 0.5, tile_x0, tile_y0, z, cols, rows)
+    {
+        apiary_cell = Some(cy * cols + cx);
     }
 
     // --- composite into the buffer ---------------------------------------
@@ -138,12 +131,9 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
         for cx in 0..cols {
             let idx = cy * cols + cx;
             let (mut glyph, mut fg) = (' ', Color::Reset);
-            if Some(idx) == sel_hive_cell {
-                glyph = '\u{2302}'; // ⌂ — the selected hive, brightened
-                fg = lighten(HIVE, 0.5);
-            } else if hive_cells.contains(&idx) {
-                glyph = '\u{2302}'; // ⌂
-                fg = HIVE;
+            if Some(idx) == apiary_cell {
+                glyph = '\u{2b22}'; // ⬢ — the apiary yard
+                fg = APIARY;
             } else if bee_bits[idx] != 0 {
                 glyph = braille_char(bee_bits[idx]);
                 fg = BEE;
