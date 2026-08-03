@@ -300,6 +300,19 @@ pub struct Hive {
     /// excluder, so she may roam the whole stack.
     #[serde(default)]
     pub queen_excluder: Option<usize>,
+    /// The material of each stacked box, parallel to the box stack (index 0 is
+    /// the brood box). Kept in step with `boxes()` by `sync_box_material`; the
+    /// tier sets how much winter honey the box's airspace costs to keep warm.
+    #[serde(default)]
+    box_material: Vec<Material>,
+    /// The hive floor's material. Together with the lid it forms the thermal
+    /// envelope: a better-insulated floor and lid slow the nest's heat loss on
+    /// cold days.
+    #[serde(default)]
+    pub floor: Material,
+    /// The hive lid's material (see `floor`).
+    #[serde(default)]
+    pub lid: Material,
     pub bees: Vec<Bee>,
     pub settings: SeasonalSettings,
     pub known_flowers: Vec<(i32, i32)>,
@@ -586,6 +599,9 @@ impl Hive {
             queen_frame: BROOD_FRAMES[0],
             queen_cell: (FRAME_COLS / 2, FRAME_ROWS / 2),
             queen_excluder: None,
+            box_material: vec![Material::Pine; NUM_FRAMES / FRAMES_PER_BOX],
+            floor: Material::Pine,
+            lid: Material::Pine,
             bees,
             settings: SeasonalSettings::default(),
             known_flowers: Vec::new(),
@@ -756,6 +772,7 @@ impl Hive {
     /// changed), so loading such a save can't panic on out-of-range cell
     /// indexing. A mismatched frame is reset to bare comb of the right size.
     pub fn normalize_frames(&mut self) {
+        self.sync_box_material();
         let mut changed = false;
         for f in &mut self.frames {
             let want = f.rows * FRAME_COLS;
@@ -1000,22 +1017,48 @@ impl Hive {
         }
     }
 
-    /// Stack another empty full-depth honey super on top.
+    /// The material of box `box_i` (falls back to pine if the parallel record
+    /// is short, e.g. a save that predates per-box materials).
+    pub fn box_material(&self, box_i: usize) -> Material {
+        self.box_material.get(box_i).copied().unwrap_or_default()
+    }
+
+    /// Keep the per-box material record the same length as the box stack. New
+    /// slots default to pine; this repairs any mismatch after a load.
+    fn sync_box_material(&mut self) {
+        let n = self.boxes();
+        if self.box_material.len() != n {
+            self.box_material.resize(n, Material::Pine);
+        }
+    }
+
+    /// Stack another empty full-depth honey super on top (pine by default).
+    /// Ergonomic default-material wrapper; the game builds boxes through the
+    /// store-consuming `add_box_of`, so this is currently exercised by tests.
+    #[allow(dead_code)]
     pub fn add_box(&mut self) -> bool {
-        self.add_box_kind(BoxKind::Deep)
+        self.add_box_kind(BoxKind::Deep, Material::Pine)
     }
 
     /// Stack an empty shallow (half-height) super on top. It holds half the
     /// comb of a full box and, having less airspace, adds only half the
     /// cold-weather heating cost.
+    #[allow(dead_code)]
     pub fn add_half_box(&mut self) -> bool {
-        self.add_box_kind(BoxKind::Shallow)
+        self.add_box_kind(BoxKind::Shallow, Material::Pine)
+    }
+
+    /// Stack a super of the given depth and material on top. Used by the
+    /// purchase economy so the box's tier carries through to the heat model.
+    pub fn add_box_of(&mut self, deep: bool, mat: Material) -> bool {
+        let kind = if deep { BoxKind::Deep } else { BoxKind::Shallow };
+        self.add_box_kind(kind, mat)
     }
 
     /// Stack another (empty) super of the given depth on top. Its frames start
     /// as bare undrawn comb the bees must build out. Returns false if already at
     /// the box limit.
-    fn add_box_kind(&mut self, kind: BoxKind) -> bool {
+    fn add_box_kind(&mut self, kind: BoxKind, mat: Material) -> bool {
         if self.boxes() >= MAX_BOXES {
             self.note(MsgLevel::Info, "Already at the maximum hive height");
             return false;
@@ -1023,11 +1066,16 @@ impl Hive {
         for _ in 0..FRAMES_PER_BOX {
             self.frames.push(Frame::with_rows(kind.rows()));
         }
+        self.box_material.push(mat);
         self.recount();
         let depth = if kind == BoxKind::Shallow { "shallow" } else { "deep" };
         self.note(
             MsgLevel::Notice,
-            format!("Added a {depth} box \u{2014} hive is now {} high", self.boxes()),
+            format!(
+                "Added a {} {depth} box \u{2014} hive is now {} high",
+                mat.name(),
+                self.boxes()
+            ),
         );
         true
     }
@@ -1048,6 +1096,7 @@ impl Hive {
             return false;
         }
         self.frames.truncate(start);
+        self.box_material.pop();
         let last = self.frames.len() - 1;
         // Fix up everything that could still be pointing at a frame in the box
         // we just removed, or the panic below strikes the next time an interior
@@ -1675,11 +1724,16 @@ impl Hive {
         // rises the further the temperature sits below a comfortable level. A
         // taller hive has more empty airspace to keep warm, so each super above
         // the brood box amplifies the cold-weather heating cost — a shallow
-        // super counts only half as much as a full-depth one.
+        // super counts only half as much as a full-depth one. A better-
+        // insulating floor and lid (the hive's thermal envelope) hold that heat
+        // in, so the cluster burns proportionally less honey to stay warm.
         let cold = (COMFORT_TEMP - temp).max(0.0);
-        let extra_airspace: f32 = (1..self.boxes()).map(|bi| self.box_kind(bi).heat()).sum();
+        let extra_airspace: f32 = (1..self.boxes())
+            .map(|bi| self.box_kind(bi).heat() * self.box_material(bi).insulation())
+            .sum();
         let airspace = 1.0 + extra_airspace * BOX_HEAT_PENALTY;
-        let heat_factor = 1.0 + (cold / COLD_FEED_SCALE) * airspace;
+        let envelope = (self.floor.insulation() + self.lid.insulation()) * 0.5;
+        let heat_factor = 1.0 + (cold / COLD_FEED_SCALE) * airspace * envelope;
         self.feed_debt += pop * FEED_PER_BEE_DAY * heat_factor * dt_days;
         // In winter the cluster eats from the centre of the nest outward, so a
         // hole opens in the middle of the comb for the queen to lay into come
@@ -1775,8 +1829,12 @@ impl Hive {
         let cluster = (home / CLUSTER_FULL).clamp(0.0, 1.0);
 
         // Wall area grows with stack height (shallow supers count half); more
-        // surface means faster heat exchange with the outside.
-        let stack: f32 = (0..self.boxes()).map(|bi| self.box_kind(bi).heat()).sum();
+        // surface means faster heat exchange with the outside. A better-
+        // insulating box material shrinks its effective wall area, so a
+        // well-clad hive swaps heat with the outside more slowly.
+        let stack: f32 = (0..self.boxes())
+            .map(|bi| self.box_kind(bi).heat() * self.box_material(bi).insulation())
+            .sum();
         let surface = HIVE_SURFACE_BASE + stack;
 
         // Fanning only helps when the outside air is cooler than the nest.
@@ -1786,7 +1844,17 @@ impl Hive {
         } else {
             1.0
         };
-        let mut delta = HIVE_CONDUCT * surface * vent * (ambient - self.hive_temp) * dt_days;
+        // The floor and lid form the hive's thermal envelope. On cold days a
+        // better-insulated envelope slows the nest's heat loss; the warm-side
+        // (fanning/overheating) path is left untouched, so an overheating hive
+        // still sheds heat freely.
+        let envelope = if ambient < self.hive_temp && !fanning {
+            (self.floor.insulation() + self.lid.insulation()) * 0.5
+        } else {
+            1.0
+        };
+        let mut delta =
+            HIVE_CONDUCT * surface * vent * envelope * (ambient - self.hive_temp) * dt_days;
 
         // Cluster body heat: warm the nest up toward the brood ideal when cool,
         // limited by how many bees are home to generate the heat.
@@ -3347,6 +3415,98 @@ mod tests {
         for _ in 0..80 {
             hive.interior_step(&clock, 1.0, &mut rng);
         }
+    }
+
+    #[test]
+    fn better_box_insulation_saves_winter_honey() {
+        use crate::sim::Clock;
+        // Burn honey through a hard, sustained frost with a second super whose
+        // material is the only thing that varies between runs. A better-
+        // insulating super leaks less airspace heat, so the colony should have
+        // to metabolise less honey to stay warm.
+        let honey_burned = |mat: Material| -> u32 {
+            let mut rng = StdRng::seed_from_u64(99);
+            let mut hive = Hive::new((10, 10), 0, &mut rng);
+            assert!(hive.add_box_of(true, mat), "should stack a second box");
+            // Flood every cell with honey so adult feeding is the only sink,
+            // and give the bees long lives so the population (and thus the
+            // feeding rate) is identical between the two runs.
+            for f in &mut hive.frames {
+                for c in &mut f.cells {
+                    *c = Cell::Honey;
+                }
+            }
+            for b in &mut hive.bees {
+                b.dies = 100_000_000;
+            }
+            hive.recount();
+            let start = hive.counts.honey;
+            let mut fe = StdRng::seed_from_u64(5);
+            for step in 1..=1500u64 {
+                let clock = Clock { tick: step * ECON_INTERVAL };
+                hive.economy_step(&clock, -5.0, &mut fe);
+            }
+            start - hive.counts.honey
+        };
+
+        let pine = honey_burned(Material::Pine);
+        let poly = honey_burned(Material::Poly);
+        assert!(
+            poly < pine,
+            "a well-insulated poly super should burn less winter honey than pine ({poly} vs {pine})"
+        );
+    }
+
+    #[test]
+    fn better_envelope_saves_winter_honey() {
+        use crate::sim::Clock;
+        // Same setup as the box-insulation test, but here the only thing that
+        // varies is the floor + lid (the hive's thermal envelope). A poly
+        // envelope holds heat in, so the cluster burns less honey to stay warm.
+        let honey_burned = |floor: Material, lid: Material| -> u32 {
+            let mut rng = StdRng::seed_from_u64(99);
+            let mut hive = Hive::new((10, 10), 0, &mut rng);
+            hive.floor = floor;
+            hive.lid = lid;
+            for f in &mut hive.frames {
+                for c in &mut f.cells {
+                    *c = Cell::Honey;
+                }
+            }
+            for b in &mut hive.bees {
+                b.dies = 100_000_000;
+            }
+            hive.recount();
+            let start = hive.counts.honey;
+            let mut fe = StdRng::seed_from_u64(5);
+            for step in 1..=1500u64 {
+                let clock = Clock { tick: step * ECON_INTERVAL };
+                hive.economy_step(&clock, -5.0, &mut fe);
+            }
+            start - hive.counts.honey
+        };
+
+        let pine = honey_burned(Material::Pine, Material::Pine);
+        let poly = honey_burned(Material::Poly, Material::Poly);
+        assert!(
+            poly < pine,
+            "a poly floor+lid should burn less winter honey than pine ({poly} vs {pine})"
+        );
+    }
+
+    #[test]
+    fn adding_a_box_records_its_material() {
+        let mut rng = StdRng::seed_from_u64(4);
+        let mut hive = Hive::new((10, 10), 0, &mut rng);
+        assert_eq!(hive.box_material(0), Material::Pine, "starter box is pine");
+        assert!(hive.add_box_of(true, Material::Cedar));
+        assert!(hive.add_box_of(false, Material::Poly));
+        assert_eq!(hive.box_material(1), Material::Cedar);
+        assert_eq!(hive.box_material(2), Material::Poly);
+        // Removing the top box drops its material record with it.
+        assert!(hive.remove_box());
+        assert_eq!(hive.boxes(), 2);
+        assert_eq!(hive.box_material(1), Material::Cedar);
     }
 
     #[test]

@@ -165,6 +165,54 @@ mod tests {
     }
 
     #[test]
+    fn shop_buys_supplies_and_building_consumes_them() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+
+        let mut app = App::new();
+        let start_wallet = app.wallet;
+        assert_eq!(
+            app.apiaries[0].stores.boxes.iter().sum::<u16>(),
+            0,
+            "an apiary starts with no spare boxes"
+        );
+
+        // Open the shop, buy the highlighted first row (a pine box).
+        app.on_key(key(KeyCode::Char('$')));
+        assert!(app.shop_mode, "$ opens the supplies shop");
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.apiaries[0].stores.boxes[0], 1, "buying stocks a pine box");
+        assert!(app.wallet < start_wallet, "buying costs money");
+        app.on_key(key(KeyCode::Char('$')));
+        assert!(!app.shop_mode, "$ closes the shop again");
+
+        // Building a box in the hive view spends the spare box from stores.
+        app.view = crate::app::ViewMode::Hive;
+        let boxes_before = app.current_hive().boxes();
+        app.on_key(key(KeyCode::Char('b')));
+        assert_eq!(
+            app.current_hive().boxes(),
+            boxes_before + 1,
+            "the box should be built"
+        );
+        assert_eq!(app.apiaries[0].stores.boxes[0], 0, "the spare box was consumed");
+        assert_eq!(
+            app.current_hive().box_material(boxes_before),
+            crate::sim::Material::Pine,
+            "the new box carries the built material"
+        );
+
+        // With stores empty, building is refused and nothing changes.
+        let boxes_now = app.current_hive().boxes();
+        app.on_key(key(KeyCode::Char('b')));
+        assert_eq!(
+            app.current_hive().boxes(),
+            boxes_now,
+            "no box may be built without a spare in stores"
+        );
+    }
+
+    #[test]
     fn overworld_keeps_foraging_while_in_hive_view() {
         // Regression: entering the hive view must NOT freeze the overworld
         // simulation. Previously all bees piled up InHive and then launched in
@@ -672,7 +720,9 @@ mod tests {
 
         let mut app = App::new();
         app.view = crate::app::ViewMode::Hive;
-        // Adding a box raises a logged Notice event.
+        // Stock a spare box so the build succeeds, then adding it raises a
+        // logged Notice event.
+        app.apiaries[0].stores.boxes[0] = 1;
         app.on_key(key(KeyCode::Char('b')));
         assert!(!app.current_hive().log.is_empty(), "adding a box should log an event");
 
@@ -1147,6 +1197,12 @@ mod tests {
         app.zoom = 3;
         app.cursor = (17, 23);
         app.selected_setting = 2;
+        // Phase 2 economy state: a wallet balance, spare stores and a
+        // non-default hive material should all survive a round-trip.
+        app.wallet = 742;
+        app.apiaries[0].stores.boxes[1] = 3;
+        app.apiaries[0].stores.lids[2] = 1;
+        app.apiaries[0].hives[0].lid = crate::sim::Material::Poly;
 
         // Snapshot some observable state.
         let tick = app.clock.tick;
@@ -1154,6 +1210,7 @@ mod tests {
         let boxes = app.current_hive().boxes();
         let explored = app.world.tiles.iter().filter(|t| t.explored).count();
         let honey = app.current_hive().counts.honey;
+        let wallet = app.wallet;
 
         // Save to a temp path, mutate the live app, then load it back.
         let path = std::env::temp_dir().join(format!("bee_save_test_{}.dat", std::process::id()));
@@ -1182,6 +1239,14 @@ mod tests {
         assert_eq!(app.current_hive().population(), pop, "population not restored");
         assert_eq!(app.current_hive().boxes(), boxes, "box count not restored");
         assert_eq!(app.current_hive().counts.honey, honey, "stores not restored");
+        assert_eq!(app.wallet, wallet, "wallet not restored");
+        assert_eq!(app.apiaries[0].stores.boxes[1], 3, "spare boxes not restored");
+        assert_eq!(app.apiaries[0].stores.lids[2], 1, "spare lids not restored");
+        assert_eq!(
+            app.apiaries[0].hives[0].lid,
+            crate::sim::Material::Poly,
+            "hive lid material not restored"
+        );
         assert_eq!(app.zoom, 3);
         assert_eq!(app.cursor, (17, 23));
         assert_eq!(app.view, crate::app::ViewMode::Hive);
@@ -1291,6 +1356,15 @@ mod tests {
             terminal.draw(|f| ui::render(f, &app)).unwrap();
             println!("=== RESOURCE (meadow, daytime, bees) ===\n{}", terminal.backend());
         }
+
+        // Supplies shop overlay with some stock already on hand.
+        app.view = crate::app::ViewMode::Apiary;
+        app.apiaries[0].stores.boxes = [2, 1, 0];
+        app.apiaries[0].stores.lids = [1, 0, 0];
+        app.shop_mode = true;
+        app.shop_sel = 4;
+        terminal.draw(|f| ui::render(f, &app)).unwrap();
+        println!("=== APIARY + SHOP ===\n{}", terminal.backend());
     }
 }
 

@@ -5,6 +5,30 @@ use crate::sim::Hive;
 /// The most hives a single apiary can hold (design §2 / §6.4).
 pub const MAX_HIVES_PER_APIARY: usize = 8;
 
+/// Number of woodenware material tiers (Pine / Cedar / Poly).
+pub const N_TIERS: usize = 3;
+
+/// Purchase price of a spare box, by material tier (Pine / Cedar / Poly).
+/// Better-insulating tiers cost more but save winter honey (design §6.4).
+pub const BOX_COST: [u64; N_TIERS] = [40, 90, 150];
+/// Purchase price of a spare lid, by material tier (about half a box).
+pub const LID_COST: [u64; N_TIERS] = [20, 45, 75];
+/// Purchase price of a spare floor, by material tier (about half a box).
+pub const FLOOR_COST: [u64; N_TIERS] = [20, 45, 75];
+
+/// Spare, unused beekeeping components held at an apiary, counted by material
+/// tier. The player buys these into an apiary's stores, then spends them adding
+/// boxes to hives or upgrading a hive's woodenware.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Stores {
+    #[serde(default)]
+    pub boxes: [u16; N_TIERS],
+    #[serde(default)]
+    pub lids: [u16; N_TIERS],
+    #[serde(default)]
+    pub floors: [u16; N_TIERS],
+}
+
 /// Yard-slot offsets (in tiles) from the apiary's base position. Hives are laid
 /// out in a **readable cluster** a few tiles apart — legible on screen, not to
 /// real scale — while their foragers fan out across the surrounding landscape.
@@ -29,12 +53,18 @@ pub const YARD_SLOTS: [(i32, i32); MAX_HIVES_PER_APIARY] = [
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Apiary {
     pub hives: Vec<Hive>,
+    /// Spare boxes/lids/floors bought into this apiary, ready to build with.
+    #[serde(default)]
+    pub stores: Stores,
 }
 
 impl Apiary {
     /// A new apiary seeded with a single starter hive.
     pub fn with_hive(hive: Hive) -> Self {
-        Apiary { hives: vec![hive] }
+        Apiary {
+            hives: vec![hive],
+            stores: Stores::default(),
+        }
     }
 
     /// Whether the apiary has reached its hive capacity.

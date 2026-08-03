@@ -53,6 +53,9 @@ pub fn render(frame: &mut Frame, app: &App) {
     if app.quit_prompt {
         draw_quit_prompt(frame);
     }
+    if app.shop_mode {
+        draw_shop(frame, app);
+    }
     if app.show_help {
         draw_help(frame);
     }
@@ -119,11 +122,84 @@ fn draw_log(frame: &mut Frame, app: &App) {
     frame.render_widget(para, rect);
 }
 
+/// A modal supplies-shop overlay: buy boxes, lids and floors (by material tier)
+/// into the current apiary's stores, spending the wallet. Prices and current
+/// stock are listed; the highlighted row is bought with Enter.
+fn draw_shop(frame: &mut Frame, app: &App) {
+    use crate::sim::{Material, BOX_COST, FLOOR_COST, LID_COST, N_TIERS};
+    let area = frame.area();
+    let w = 52.min(area.width);
+    let h = 18.min(area.height);
+    if w < 30 || h < 12 {
+        return;
+    }
+    let rect = Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - h) / 2,
+        width: w,
+        height: h,
+    };
+    frame.render_widget(Clear, rect);
+
+    let dim = Style::default().fg(Color::Rgb(150, 150, 160));
+    let stores = &app.current_apiary().stores;
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled("  Wallet ", dim),
+        Span::styled(
+            format!("${}", app.wallet),
+            Style::default()
+                .fg(Color::Rgb(120, 210, 120))
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    lines.push(Line::from(""));
+
+    let comps: [(&str, [u64; N_TIERS], [u16; N_TIERS]); 3] = [
+        ("Box", BOX_COST, stores.boxes),
+        ("Lid", LID_COST, stores.lids),
+        ("Floor", FLOOR_COST, stores.floors),
+    ];
+    for (ci, (name, cost, stock)) in comps.iter().enumerate() {
+        for (ti, mat) in Material::ALL.iter().enumerate() {
+            let row = ci * N_TIERS + ti;
+            let selected = row == app.shop_sel;
+            let marker = if selected { "\u{25b8} " } else { "  " };
+            let afford = app.wallet >= cost[ti];
+            let price_style = if afford {
+                Style::default().fg(Color::Rgb(120, 210, 120))
+            } else {
+                Style::default().fg(Color::Rgb(200, 90, 80))
+            };
+            let name_style = if selected {
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Rgb(210, 210, 215))
+            };
+            lines.push(Line::from(vec![
+                Span::styled(marker, Style::default().fg(Color::Rgb(235, 190, 90))),
+                Span::styled(format!("{:<5} {:<6}", mat.name(), name), name_style),
+                Span::styled(format!("${:<4}", cost[ti]), price_style),
+                Span::styled(format!("  have {}", stock[ti]), dim),
+            ]));
+        }
+    }
+
+    let block = Block::bordered()
+        .title(" Supplies \u{2014} \u{2191}\u{2193} pick, Enter buy, $ close ")
+        .border_style(Style::default().fg(Color::Rgb(235, 190, 90)))
+        .style(Style::default().bg(Color::Rgb(20, 20, 28)));
+    let para = Paragraph::new(lines).block(block);
+    frame.render_widget(para, rect);
+}
+
 /// A modal help overlay listing keys and the comb legend, centred on screen.
 fn draw_help(frame: &mut Frame) {
     let area = frame.area();
     let w = 60.min(area.width);
-    let h = 29.min(area.height);
+    let h = 31.min(area.height);
     if w < 20 || h < 10 {
         return;
     }
@@ -154,6 +230,7 @@ fn draw_help(frame: &mut Frame) {
         kv("1 / 2 / 3", "speed 1x / 2x / 4x"),
         kv("4 / 5", "speed 8x / 16x"),
         kv("F5 / F9", "save / load game"),
+        kv("$", "supplies shop (buy woodenware)"),
         kv("s", "toggle hive settings sliders"),
         kv("? ", "toggle this help"),
         kv("L", "colony event log"),
@@ -171,6 +248,7 @@ fn draw_help(frame: &mut Frame) {
         Line::from(Span::styled("Hive", head)),
         kv("arrows", "select frame    b/H add box/half"),
         kv("B / e", "remove box / toggle excluder"),
+        kv("t / u", "build material / fit better lid+floor"),
         kv("m", "pick up / drop frame to swap"),
         Line::from(""),
         Line::from(Span::styled("Comb legend", head)),
@@ -296,8 +374,8 @@ fn status_line(app: &App) -> Paragraph<'static> {
                     Span::styled("look inside  ", dim),
                     Span::styled("n ", key),
                     Span::styled("add hive  ", dim),
-                    Span::styled("s ", key),
-                    Span::styled("settings  ", dim),
+                    Span::styled("$ ", key),
+                    Span::styled("shop  ", dim),
                     Span::styled("q ", key),
                     Span::styled("back to map  ", dim),
                 ]);
@@ -305,17 +383,17 @@ fn status_line(app: &App) -> Paragraph<'static> {
             ViewMode::Hive => {
                 spans.extend([
                     Span::styled(" ↑↓←→ ", key),
-                    Span::styled("navigate frames  ", dim),
+                    Span::styled("frames  ", dim),
                     Span::styled("b/H ", key),
-                    Span::styled("add box/half-box  ", dim),
+                    Span::styled("add box/half  ", dim),
                     Span::styled("B ", key),
                     Span::styled("remove box  ", dim),
-                    Span::styled("e ", key),
-                    Span::styled("excluder  ", dim),
-                    Span::styled("s ", key),
-                    Span::styled("settings  ", dim),
+                    Span::styled("t/u ", key),
+                    Span::styled("material/upgrade  ", dim),
+                    Span::styled("$ ", key),
+                    Span::styled("shop  ", dim),
                     Span::styled("q ", key),
-                    Span::styled("back to yard  ", dim),
+                    Span::styled("back  ", dim),
                 ]);
             }
             ViewMode::Resource => {

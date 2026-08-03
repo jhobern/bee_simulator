@@ -46,6 +46,56 @@ impl BoxKind {
     }
 }
 
+/// The material a box, floor or lid is made from. Woodenware is sold in a few
+/// price tiers; a better-insulating material loses less heat, so the colony
+/// burns less honey holding the brood nest warm. The `insulation` factor scales
+/// the heat the component leaks or the airspace it costs to warm — **lower is
+/// warmer** (Poly holds heat best), so a Poly hive needs less winter stores.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Material {
+    #[default]
+    Pine,
+    Cedar,
+    Poly,
+}
+
+impl Material {
+    /// Every tier, cheapest (and least insulating) first.
+    pub const ALL: [Material; 3] = [Material::Pine, Material::Cedar, Material::Poly];
+
+    /// Relative heat-loss factor: 1.0 = plain pine, lower = better insulated.
+    pub fn insulation(self) -> f32 {
+        match self {
+            Material::Pine => 1.00,
+            Material::Cedar => 0.80,
+            Material::Poly => 0.55,
+        }
+    }
+
+    /// Position in the price/insulation ladder (0 = cheapest).
+    pub fn tier(self) -> usize {
+        match self {
+            Material::Pine => 0,
+            Material::Cedar => 1,
+            Material::Poly => 2,
+        }
+    }
+
+    /// The material for a ladder position, clamped to the top tier.
+    pub fn from_tier(t: usize) -> Material {
+        Material::ALL[t.min(Material::ALL.len() - 1)]
+    }
+
+    /// Human-readable material name for panels and menus.
+    pub fn name(self) -> &'static str {
+        match self {
+            Material::Pine => "Pine",
+            Material::Cedar => "Cedar",
+            Material::Poly => "Poly",
+        }
+    }
+}
+
 /// How far below the frame (in cell rows) the entrance/landing approach sits.
 /// Bees fly this whole distance in/out, so a taller approach shows the traffic.
 pub const ENTRANCE_DEPTH: f32 = 4.0;
