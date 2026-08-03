@@ -213,6 +213,71 @@ mod tests {
     }
 
     #[test]
+    fn half_boxes_are_a_separate_cheaper_store_and_building_uses_them() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+        let mut app = App::new();
+
+        // A half box is cheaper than a full box of the same tier.
+        assert!(crate::sim::HALF_BOX_COST[0] < crate::sim::BOX_COST[0]);
+
+        // Buy the half-box row (component 1, pine tier), then build a shallow box.
+        app.on_key(key(KeyCode::Char('$')));
+        app.shop_sel = crate::sim::N_TIERS; // first half-box row
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.apiaries[0].stores.half_boxes[0], 1, "bought a pine half box");
+        assert_eq!(app.apiaries[0].stores.boxes[0], 0, "full-box store untouched");
+        app.on_key(key(KeyCode::Char('$')));
+
+        app.view = crate::app::ViewMode::Hive;
+        let before = app.current_hive().boxes();
+        app.on_key(key(KeyCode::Char('H'))); // build a half box
+        assert_eq!(app.current_hive().boxes(), before + 1, "half box built");
+        assert_eq!(app.apiaries[0].stores.half_boxes[0], 0, "half-box store spent");
+        assert_eq!(
+            app.current_hive().box_kind(before),
+            crate::sim::BoxKind::Shallow,
+            "the built box is shallow"
+        );
+
+        // Removing it returns a half box (not a full box) to stores.
+        app.on_key(key(KeyCode::Char('B')));
+        assert_eq!(app.current_hive().boxes(), before, "half box removed");
+        assert_eq!(app.apiaries[0].stores.half_boxes[0], 1, "half box restocked");
+        assert_eq!(app.apiaries[0].stores.boxes[0], 0, "full-box store still empty");
+    }
+
+    #[test]
+    fn buying_a_box_preselects_its_tier_for_a_one_key_build() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+        let mut app = App::new();
+        app.wallet = 10_000; // plenty to shop with
+
+        // Buy a Poly full box (component 0, top tier) — no material cycling.
+        app.on_key(key(KeyCode::Char('$')));
+        app.shop_sel = crate::sim::N_TIERS - 1; // pine..=poly within the box rows
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.build_material(),
+            crate::sim::Material::Poly,
+            "buying a poly box preselects poly as the build tier"
+        );
+        app.on_key(key(KeyCode::Char('$')));
+
+        // A single build keypress places the poly box, no `t` needed.
+        app.view = crate::app::ViewMode::Hive;
+        let before = app.current_hive().boxes();
+        app.on_key(key(KeyCode::Char('b')));
+        assert_eq!(app.current_hive().boxes(), before + 1);
+        assert_eq!(
+            app.current_hive().box_material(before),
+            crate::sim::Material::Poly,
+            "the freshly-bought poly box went straight on"
+        );
+    }
+
+    #[test]
     fn overworld_keeps_foraging_while_in_hive_view() {
         // Regression: entering the hive view must NOT freeze the overworld
         // simulation. Previously all bees piled up InHive and then launched in
@@ -1201,6 +1266,7 @@ mod tests {
         // non-default hive material should all survive a round-trip.
         app.wallet = 742;
         app.apiaries[0].stores.boxes[1] = 3;
+        app.apiaries[0].stores.half_boxes[0] = 2;
         app.apiaries[0].stores.lids[2] = 1;
         app.apiaries[0].hives[0].lid = crate::sim::Material::Poly;
 
@@ -1241,6 +1307,10 @@ mod tests {
         assert_eq!(app.current_hive().counts.honey, honey, "stores not restored");
         assert_eq!(app.wallet, wallet, "wallet not restored");
         assert_eq!(app.apiaries[0].stores.boxes[1], 3, "spare boxes not restored");
+        assert_eq!(
+            app.apiaries[0].stores.half_boxes[0], 2,
+            "spare half boxes not restored"
+        );
         assert_eq!(app.apiaries[0].stores.lids[2], 1, "spare lids not restored");
         assert_eq!(
             app.apiaries[0].hives[0].lid,
@@ -1360,6 +1430,7 @@ mod tests {
         // Supplies shop overlay with some stock already on hand.
         app.view = crate::app::ViewMode::Apiary;
         app.apiaries[0].stores.boxes = [2, 1, 0];
+        app.apiaries[0].stores.half_boxes = [0, 3, 0];
         app.apiaries[0].stores.lids = [1, 0, 0];
         app.shop_mode = true;
         app.shop_sel = 4;

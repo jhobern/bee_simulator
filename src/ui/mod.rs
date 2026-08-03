@@ -126,10 +126,10 @@ fn draw_log(frame: &mut Frame, app: &App) {
 /// into the current apiary's stores, spending the wallet. Prices and current
 /// stock are listed; the highlighted row is bought with Enter.
 fn draw_shop(frame: &mut Frame, app: &App) {
-    use crate::sim::{Material, BOX_COST, FLOOR_COST, LID_COST, N_TIERS};
+    use crate::sim::{Material, BOX_COST, FLOOR_COST, HALF_BOX_COST, LID_COST, N_TIERS};
     let area = frame.area();
     let w = 52.min(area.width);
-    let h = 18.min(area.height);
+    let h = 21.min(area.height);
     if w < 30 || h < 12 {
         return;
     }
@@ -155,8 +155,9 @@ fn draw_shop(frame: &mut Frame, app: &App) {
     ]));
     lines.push(Line::from(""));
 
-    let comps: [(&str, [u64; N_TIERS], [u16; N_TIERS]); 3] = [
+    let comps: [(&str, [u64; N_TIERS], [u16; N_TIERS]); 4] = [
         ("Box", BOX_COST, stores.boxes),
+        ("Half box", HALF_BOX_COST, stores.half_boxes),
         ("Lid", LID_COST, stores.lids),
         ("Floor", FLOOR_COST, stores.floors),
     ];
@@ -180,7 +181,7 @@ fn draw_shop(frame: &mut Frame, app: &App) {
             };
             lines.push(Line::from(vec![
                 Span::styled(marker, Style::default().fg(Color::Rgb(235, 190, 90))),
-                Span::styled(format!("{:<5} {:<6}", mat.name(), name), name_style),
+                Span::styled(format!("{:<5} {:<9}", mat.name(), name), name_style),
                 Span::styled(format!("${:<4}", cost[ti]), price_style),
                 Span::styled(format!("  have {}", stock[ti]), dim),
             ]));

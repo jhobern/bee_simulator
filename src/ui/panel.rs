@@ -190,6 +190,8 @@ fn apiary_section(lines: &mut Vec<Line>, app: &App) {
         label("Spare "),
         value(format!("{} box", s.boxes.iter().sum::<u16>())),
         Span::raw("  "),
+        value(format!("{} half", s.half_boxes.iter().sum::<u16>())),
+        Span::raw("  "),
         value(format!("{} lid", s.lids.iter().sum::<u16>())),
         Span::raw("  "),
         value(format!("{} floor", s.floors.iter().sum::<u16>())),
