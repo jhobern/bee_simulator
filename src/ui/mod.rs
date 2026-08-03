@@ -315,7 +315,7 @@ fn draw_split(frame: &mut Frame, app: &App) {
 fn draw_help(frame: &mut Frame) {
     let area = frame.area();
     let w = 60.min(area.width);
-    let h = 31.min(area.height);
+    let h = 32.min(area.height);
     if w < 20 || h < 10 {
         return;
     }
@@ -355,6 +355,7 @@ fn draw_help(frame: &mut Frame) {
         Line::from(Span::styled("Overworld", head)),
         kv("arrows/hjkl", "move cursor    +/-  zoom"),
         kv("Enter", "open apiary or flower resource"),
+        kv("a", "buy & place a new apiary on this tile"),
         Line::from(""),
         Line::from(Span::styled("Apiary", head)),
         kv("arrows/Tab", "select a hive"),
@@ -480,6 +481,8 @@ fn status_line(app: &App) -> Paragraph<'static> {
                     Span::styled(format!("zoom {}x  ", app.zoom), dim),
                     Span::styled("Enter ", key),
                     Span::styled("open apiary/flowers  ", dim),
+                    Span::styled("a ", key),
+                    Span::styled("buy apiary  ", dim),
                     Span::styled("s ", key),
                     Span::styled("settings  ", dim),
                 ]);

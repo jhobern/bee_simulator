@@ -165,8 +165,127 @@ mod tests {
     }
 
     #[test]
-    fn shop_buys_supplies_and_building_consumes_them() {
+    fn buying_an_apiary_places_a_second_yard_and_charges_the_wallet() {
+        use crate::sim::{Terrain, APIARY_COST, MIN_APIARY_DIST};
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+
+        let mut app = App::new();
+        // The starter apiary sits on the world home tile.
+        assert_eq!(app.apiaries.len(), 1);
+        assert_eq!(app.apiaries[0].pos, app.world.hive_pos);
+
+        // Find an explored patch of open land well clear of the home yard.
+        let home = app.world.hive_pos;
+        let clear = (MIN_APIARY_DIST + 4) * (MIN_APIARY_DIST + 4);
+        let mut target = None;
+        'find: for y in 0..app.world.h {
+            for x in 0..app.world.w {
+                let (dx, dy) = (x - home.0, y - home.1);
+                if dx * dx + dy * dy < clear {
+                    continue;
+                }
+                if let Some(t) = app
+                    .world
+                    .get_mut(x, y)
+                    .filter(|t| matches!(t.terrain, Terrain::Grass | Terrain::Meadow | Terrain::Forest))
+                {
+                    t.explored = true;
+                    target = Some((x, y));
+                    break 'find;
+                }
+            }
+        }
+        let target = target.expect("a valid placement tile exists");
+
+        app.wallet = APIARY_COST + 50;
+        let wallet0 = app.wallet;
+
+        // Too close to the home yard is refused (no charge, no new apiary).
+        app.cursor = (home.0 + 1, home.1);
+        app.on_key(key(KeyCode::Char('a')));
+        assert_eq!(app.apiaries.len(), 1, "cannot crowd another apiary");
+        assert_eq!(app.wallet, wallet0, "a refused placement costs nothing");
+
+        // A clear tile places a second apiary and charges the wallet.
+        app.cursor = target;
+        assert!(app.can_place_apiary_here());
+        app.on_key(key(KeyCode::Char('a')));
+        assert_eq!(app.apiaries.len(), 2, "a new apiary is placed");
+        assert_eq!(app.apiaries[1].pos, target);
+        assert_eq!(app.apiaries[1].hives.len(), 1, "comes with a starter hive");
+        assert_eq!(app.apiaries[1].hives[0].pos, target, "hive sits on the base");
+        assert_eq!(app.wallet, wallet0 - APIARY_COST, "wallet charged the cost");
+        assert_eq!(app.sel_apiary, 1, "new apiary becomes selected");
+        assert_eq!(app.apiary_at(target), Some(1));
+
+        // Enter on the tile opens the new yard.
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.view, crate::app::ViewMode::Apiary);
+
+        // Placing again on the same tile is refused — apiaries don't stack.
+        app.view = crate::app::ViewMode::Overworld;
+        app.wallet = APIARY_COST + 50;
+        app.on_key(key(KeyCode::Char('a')));
+        assert_eq!(app.apiaries.len(), 2, "cannot stack apiaries on one tile");
+    }
+
+    #[test]
+    fn a_placed_apiary_forages_around_its_own_base() {
+        use crate::sim::{Terrain, APIARY_COST, MIN_APIARY_DIST};
+
+        let mut app = App::new();
+        let home = app.world.hive_pos;
+        let clear = (MIN_APIARY_DIST + 4) * (MIN_APIARY_DIST + 4);
+        let mut target = None;
+        'find: for y in 0..app.world.h {
+            for x in 0..app.world.w {
+                let (dx, dy) = (x - home.0, y - home.1);
+                if dx * dx + dy * dy < clear {
+                    continue;
+                }
+                if let Some(t) = app
+                    .world
+                    .get_mut(x, y)
+                    .filter(|t| matches!(t.terrain, Terrain::Grass | Terrain::Meadow | Terrain::Forest))
+                {
+                    t.explored = true;
+                    target = Some((x, y));
+                    break 'find;
+                }
+            }
+        }
+        let target = target.expect("a valid placement tile exists");
+        app.wallet = APIARY_COST;
+        app.cursor = target;
+        app.on_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Char('a'),
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(app.apiaries.len(), 2);
+
+        // The new colony's bees must operate near its own base, not the home
+        // apiary's — confirm at least one bee is closer to the new base.
+        let mut saw_local = false;
+        for _ in 0..4000 {
+            app.tick();
+            for bee in &app.apiaries[1].hives[0].bees {
+                let dh = (bee.pos.x - home.0 as f32).hypot(bee.pos.y - home.1 as f32);
+                let dt = (bee.pos.x - target.0 as f32).hypot(bee.pos.y - target.1 as f32);
+                if dt < dh {
+                    saw_local = true;
+                    break;
+                }
+            }
+            if saw_local {
+                break;
+            }
+        }
+        assert!(saw_local, "the placed apiary's bees work around its own base");
+    }
+
+    #[test]
+    fn shop_buys_supplies_and_building_consumes_them() {        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
 
         let mut app = App::new();

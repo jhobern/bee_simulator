@@ -96,16 +96,17 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
     }
 
     // --- bees -------------------------------------------------------------
-    // Draw the foragers of every hive in the selected apiary. They all work the
-    // one shared landscape, so a crowded yard is visibly seen competing over
-    // the same flowers.
-    let apiary = &app.apiaries[app.sel_apiary];
-    for hive in &apiary.hives {
-        for bee in &hive.bees {
-            if let Some((cx, cy, bit)) =
-                world_to_cell(bee.pos.x, bee.pos.y, tile_x0, tile_y0, z, cols, rows)
-            {
-                bee_bits[cy * cols + cx] |= bit;
+    // Draw the foragers of every hive in every apiary. They all work the one
+    // shared landscape, so the whole island is visibly alive and crowded yards
+    // are seen competing over the same flowers.
+    for apiary in &app.apiaries {
+        for hive in &apiary.hives {
+            for bee in &hive.bees {
+                if let Some((cx, cy, bit)) =
+                    world_to_cell(bee.pos.x, bee.pos.y, tile_x0, tile_y0, z, cols, rows)
+                {
+                    bee_bits[cy * cols + cx] |= bit;
+                }
             }
         }
     }
@@ -162,9 +163,10 @@ fn viewport_origin(area: Rect, app: &App) -> (i32, i32) {
     (tile_x0, tile_y0)
 }
 
-/// Stamp the apiary yard icon (⬢) centred in its map tile, on top of everything
-/// including the weather overlay so it never flickers under rain. Called after
-/// `draw` and `weather::draw` for the overworld view.
+/// Stamp the apiary yard icon (⬢) centred in each apiary's map tile, on top of
+/// everything including the weather overlay so it never flickers under rain.
+/// Called after `draw` and `weather::draw` for the overworld view. The apiary
+/// the cursor sits on is drawn brighter so the current selection stands out.
 pub fn draw_apiary_marker(buf: &mut Buffer, area: Rect, app: &App) {
     let cols = area.width as i32;
     let rows = area.height as i32;
@@ -173,17 +175,25 @@ pub fn draw_apiary_marker(buf: &mut Buffer, area: Rect, app: &App) {
     }
     let z = app.zoom as i32;
     let (tile_x0, tile_y0) = viewport_origin(area, app);
-    let ap = app.world.hive_pos;
-    // Centre the glyph within the tile's z×z block of cells.
-    let cx = (ap.0 - tile_x0) * z + z / 2;
-    let cy = (ap.1 - tile_y0) * z + z / 2;
-    if cx < 0 || cy < 0 || cx >= cols || cy >= rows {
-        return;
-    }
-    let fg = night_shade(APIARY, app.clock.light());
-    if let Some(cell) = buf.cell_mut((area.x + cx as u16, area.y + cy as u16)) {
-        cell.set_char('\u{2b22}'); // ⬢ — the apiary yard
-        cell.set_fg(fg);
+    let light = app.clock.light();
+    for apiary in &app.apiaries {
+        let ap = apiary.pos;
+        // Centre the glyph within the tile's z×z block of cells.
+        let cx = (ap.0 - tile_x0) * z + z / 2;
+        let cy = (ap.1 - tile_y0) * z + z / 2;
+        if cx < 0 || cy < 0 || cx >= cols || cy >= rows {
+            continue;
+        }
+        let base = if ap == app.cursor {
+            lighten(APIARY, 0.25)
+        } else {
+            APIARY
+        };
+        let fg = night_shade(base, light);
+        if let Some(cell) = buf.cell_mut((area.x + cx as u16, area.y + cy as u16)) {
+            cell.set_char('\u{2b22}'); // ⬢ — the apiary yard
+            cell.set_fg(fg);
+        }
     }
 }
 

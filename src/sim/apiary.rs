@@ -25,6 +25,15 @@ pub const FLOOR_COST: [u64; N_TIERS] = [20, 45, 75];
 /// colony to rear its own (design §6.4).
 pub const QUEEN_COST: u64 = 120;
 
+/// Up-front cost of buying and placing a fresh apiary onto a map tile. It comes
+/// stocked with nothing but its first starter hive; woodenware and gear are
+/// bought separately into its stores.
+pub const APIARY_COST: u64 = 250;
+
+/// Apiaries must sit at least this many tiles apart, so their yards and the
+/// forage fields around them don't overlap into one another.
+pub const MIN_APIARY_DIST: i32 = 10;
+
 /// Cost of a honey extractor (bought once per apiary). Owning one lets the
 /// player spin the honey out of a frame and keep the drawn comb, instead of
 /// selling the whole comb; extracted honey then pools in the apiary's bulk
@@ -136,15 +145,22 @@ pub const YARD_SLOTS: [(i32, i32); MAX_HIVES_PER_APIARY] = [
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Apiary {
     pub hives: Vec<Hive>,
+    /// The map tile this apiary occupies. Every hive in the yard forages the
+    /// world around this base, so two apiaries placed far apart draw on
+    /// separate blossom fields.
+    #[serde(default)]
+    pub pos: (i32, i32),
     /// Spare boxes/lids/floors bought into this apiary, ready to build with.
     #[serde(default)]
     pub stores: Stores,
 }
 
 impl Apiary {
-    /// A new apiary seeded with a single starter hive.
+    /// A new apiary seeded with a single starter hive. The yard base is taken
+    /// from that hive's own map position.
     pub fn with_hive(hive: Hive) -> Self {
         Apiary {
+            pos: hive.pos,
             hives: vec![hive],
             stores: Stores::default(),
         }
