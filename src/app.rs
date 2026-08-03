@@ -18,9 +18,13 @@ const SAVE_VERSION: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ViewMode {
-    /// The zoomed-in grounds of the selected apiary: a top-down view of the
-    /// yard showing every hive it holds and their foragers working the shared
-    /// surrounding landscape.
+    /// The top-down overworld map: the shared foraging landscape, with each
+    /// apiary shown as a single icon. Selecting an apiary icon opens the
+    /// zoomed-in [`ViewMode::Apiary`] view.
+    Overworld,
+    /// The zoomed-in grounds of the selected apiary: an illustrative view that
+    /// draws every hive it holds as a little box stack, with their foragers
+    /// streaming off toward the real bearings they're working out on the map.
     Apiary,
     Hive,
     Resource,
@@ -190,6 +194,10 @@ pub struct App {
     banner: Option<(MsgLevel, String, Instant)>,
     /// When true, the colony event-log overlay is shown. Runtime-only.
     pub show_log: bool,
+    /// A monotonic clock started at launch, used to animate purely-decorative
+    /// motion (the apiary yard's ambient bees) smoothly at render rate rather
+    /// than in choppy sim ticks. Runtime-only, never persisted.
+    anim_start: Instant,
     rng: StdRng,
 }
 
@@ -242,7 +250,7 @@ impl App {
             weather: Weather::new(),
             cursor,
             zoom: 2,
-            view: ViewMode::Apiary,
+            view: ViewMode::Overworld,
             speed: Speed::X1,
             running: true,
             last_speed: Speed::X1,
@@ -257,6 +265,7 @@ impl App {
             toast: None,
             banner: None,
             show_log: false,
+            anim_start: Instant::now(),
             rng,
         }
     }
@@ -276,6 +285,12 @@ impl App {
     /// instead of going through this accessor.
     pub fn current_hive_mut(&mut self) -> &mut Hive {
         &mut self.apiaries[self.sel_apiary].hives[self.sel_hive]
+    }
+
+    /// Seconds elapsed since launch, as a smooth wall-clock time base for
+    /// decorative animation (independent of sim speed / pause).
+    pub fn anim_secs(&self) -> f32 {
+        self.anim_start.elapsed().as_secs_f32()
     }
 
     /// Show a short-lived status message in the UI.
@@ -529,7 +544,7 @@ impl App {
         }
     }
 
-    fn on_key_apiary(&mut self, key: KeyEvent) {
+    fn on_key_overworld(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.quit_prompt = true,
             KeyCode::Left | KeyCode::Char('h') => self.move_cursor(-1, 0),
@@ -541,10 +556,11 @@ impl App {
                 self.zoom = self.zoom.saturating_sub(1).max(1)
             }
             KeyCode::Enter => {
-                if let Some(hi) = self.hive_at(self.cursor) {
-                    self.sel_hive = hi;
-                    self.view = ViewMode::Hive;
-                    self.current_hive_mut().reset_interior_anim();
+                if let Some(ai) = self.apiary_at(self.cursor) {
+                    // Open the zoomed-in apiary yard.
+                    self.sel_apiary = ai;
+                    self.sel_hive = self.sel_hive.min(self.apiaries[ai].hives.len().saturating_sub(1));
+                    self.view = ViewMode::Apiary;
                 } else if self
                     .world
                     .get(self.cursor.0, self.cursor.1)
@@ -562,32 +578,54 @@ impl App {
                     self.view = ViewMode::Resource;
                 }
             }
-            KeyCode::Tab | KeyCode::BackTab => self.cycle_selected_hive(),
+            KeyCode::Char('s') => self.settings_mode = true,
+            _ => {}
+        }
+    }
+
+    /// Handle a key while looking at the zoomed-in apiary yard: select among the
+    /// hives, dive into one, add a hive, or step back out to the overworld.
+    fn on_key_apiary(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => self.view = ViewMode::Overworld,
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Up | KeyCode::Char('k') => {
+                self.select_hive_dir(-1)
+            }
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Down | KeyCode::Char('j') => {
+                self.select_hive_dir(1)
+            }
+            KeyCode::Tab | KeyCode::BackTab => self.select_hive_dir(1),
+            KeyCode::Enter => {
+                if !self.apiaries[self.sel_apiary].hives.is_empty() {
+                    self.view = ViewMode::Hive;
+                    self.current_hive_mut().reset_interior_anim();
+                }
+            }
             KeyCode::Char('n') => self.add_hive_to_current_apiary(),
             KeyCode::Char('s') => self.settings_mode = true,
             _ => {}
         }
     }
 
-    /// Index (within the selected apiary) of a hive standing on `pos`, if any.
-    fn hive_at(&self, pos: (i32, i32)) -> Option<usize> {
-        self.apiaries[self.sel_apiary]
-            .hives
-            .iter()
-            .position(|h| h.pos == pos)
+    /// The index of an apiary standing on `pos`, if any. For now a single apiary
+    /// lives at the world's home tile; this is where multi-apiary placement will
+    /// resolve which icon the cursor is over.
+    fn apiary_at(&self, pos: (i32, i32)) -> Option<usize> {
+        if pos == self.world.hive_pos && !self.apiaries.is_empty() {
+            Some(0)
+        } else {
+            None
+        }
     }
 
-    /// Advance the selection to the next hive in the apiary, wrapping around,
-    /// and recentre the cursor on it so the eye follows the choice.
-    fn cycle_selected_hive(&mut self) {
-        let n = self.apiaries[self.sel_apiary].hives.len();
+    /// Move the hive selection within the current apiary by `delta`, wrapping.
+    fn select_hive_dir(&mut self, delta: i32) {
+        let n = self.apiaries[self.sel_apiary].hives.len() as i32;
         if n == 0 {
             return;
         }
-        self.sel_hive = (self.sel_hive + 1) % n;
-        self.cursor = self.current_hive().pos;
+        self.sel_hive = ((self.sel_hive as i32 + delta).rem_euclid(n)) as usize;
     }
-
     /// Drop a new hive into the selected apiary's next free yard slot. A
     /// sandbox convenience for now (free, keyboard-driven) so several hives can
     /// be watched competing immediately; the purchase economy lands in Phase 2.
@@ -609,7 +647,6 @@ impl App {
         hive.water_source = self.world.nearest_water(pos);
         self.apiaries[a].hives.push(hive);
         self.sel_hive = self.apiaries[a].hives.len() - 1;
-        self.cursor = pos;
         let n = self.apiaries[a].hives.len();
         self.set_toast(format!("New hive added \u{2014} {n} in this apiary"));
     }
@@ -856,11 +893,12 @@ impl App {
             return;
         }
         match self.view {
+            ViewMode::Overworld => self.on_key_overworld(key),
             ViewMode::Apiary => self.on_key_apiary(key),
             ViewMode::Hive => self.on_key_hive(key),
             ViewMode::Resource => {
                 if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc | KeyCode::Enter) {
-                    self.view = ViewMode::Apiary;
+                    self.view = ViewMode::Overworld;
                 }
             }
         }

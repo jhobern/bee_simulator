@@ -116,11 +116,16 @@ mod tests {
         let mut app = App::new();
         assert_eq!(app.apiaries[0].hives.len(), 1, "starts with one hive");
 
+        // Start on the overworld; Enter on the apiary tile opens the yard view.
+        assert_eq!(app.view, crate::app::ViewMode::Overworld);
+        app.cursor = app.world.hive_pos;
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.view, crate::app::ViewMode::Apiary, "Enter opens the apiary");
+
         // 'n' drops a second hive into the yard cluster and selects it.
         app.on_key(key(KeyCode::Char('n')));
         assert_eq!(app.apiaries[0].hives.len(), 2);
         assert_eq!(app.sel_hive, 1, "the new hive becomes selected");
-        assert_eq!(app.cursor, app.current_hive().pos, "cursor follows the new hive");
         assert_ne!(
             app.apiaries[0].hives[0].pos, app.apiaries[0].hives[1].pos,
             "hives take distinct yard slots"
@@ -130,11 +135,10 @@ mod tests {
         app.on_key(key(KeyCode::Tab));
         assert_eq!(app.sel_hive, 0);
 
-        // Enter on a hive tile opens *that* hive's interior.
-        app.cursor = app.apiaries[0].hives[1].pos;
+        // Enter opens the *selected* hive's interior.
         app.on_key(key(KeyCode::Enter));
         assert_eq!(app.view, crate::app::ViewMode::Hive);
-        assert_eq!(app.sel_hive, 1, "Enter selects the hive under the cursor");
+        assert_eq!(app.sel_hive, 0, "Enter opens the selected hive");
         app.view = crate::app::ViewMode::Apiary;
 
         // Both hives forage the shared world: run a while and confirm each one
@@ -189,7 +193,7 @@ mod tests {
 
         // Returning to the overworld and stepping once must not release a huge
         // simultaneous burst of departures.
-        app.view = crate::app::ViewMode::Apiary;
+        app.view = crate::app::ViewMode::Overworld;
         let waiting_before = pop - app.current_hive().bees_foraging();
         app.tick();
         let waiting_after = app.current_hive().population() - app.current_hive().bees_foraging();
@@ -1101,7 +1105,7 @@ mod tests {
         for _ in 0..600 {
             app.tick();
         }
-        app.view = crate::app::ViewMode::Apiary;
+        app.view = crate::app::ViewMode::Overworld;
 
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
 
@@ -1202,6 +1206,37 @@ mod tests {
         terminal.draw(|f| ui::render(f, &app)).unwrap();
         println!("=== OVERWORLD ===\n{}", terminal.backend());
 
+        // Apiary yard with a few hives of differing box counts.
+        app.view = crate::app::ViewMode::Apiary;
+        app.on_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Char('n'),
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+        app.on_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Char('n'),
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+        app.apiaries[0].hives[1].add_box();
+        app.apiaries[0].hives[2].add_half_box();
+        app.sel_hive = 1;
+        terminal.draw(|f| ui::render(f, &app)).unwrap();
+        println!("=== APIARY (3 hives) ===\n{}", terminal.backend());
+
+        // Force a busy daytime yard: many foragers out so the ambient bee
+        // density is visible in the dump.
+        app.clock = crate::sim::Clock::new();
+        for h in &mut app.apiaries[0].hives {
+            for bee in h.bees.iter_mut() {
+                bee.state = crate::sim::BeeState::Gathering {
+                    tile: h.pos,
+                    kind: crate::sim::Resource::Nectar,
+                    ticks_since: 0,
+                };
+            }
+        }
+        terminal.draw(|f| ui::render(f, &app)).unwrap();
+        println!("=== APIARY (busy daytime) ===\n{}", terminal.backend());
+
         app.view = crate::app::ViewMode::Hive;
         app.current_hive_mut().selected_frame = 3;
         for _ in 0..300 {
@@ -1228,7 +1263,7 @@ mod tests {
         println!("=== HIVE (4 boxes, brood frame selected) ===\n{}", terminal.backend());
 
         // Settings edit mode overlay (slider list highlighted).
-        app.view = crate::app::ViewMode::Apiary;
+        app.view = crate::app::ViewMode::Overworld;
         app.settings_mode = true;
         app.selected_setting = 1;
         terminal.draw(|f| ui::render(f, &app)).unwrap();

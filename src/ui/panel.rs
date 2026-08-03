@@ -64,6 +64,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
 
     match app.view {
         ViewMode::Hive => selected_frame_section(&mut lines, app),
+        ViewMode::Apiary => {}
         _ => selected_tile_section(&mut lines, app),
     }
     lines.push(Line::from(""));
@@ -137,15 +138,10 @@ fn selected_tile_section(lines: &mut Vec<Line>, app: &App) {
             )));
         }
     }
-    if let Some(hi) = app.apiaries[app.sel_apiary]
-        .hives
-        .iter()
-        .position(|h| h.pos == app.cursor)
-    {
-        let tag = if hi == app.sel_hive { " (selected)" } else { "" };
+    if app.world.hive_pos == app.cursor {
         lines.push(Line::from(Span::styled(
-            format!("\u{2302} Hive {}{} \u{2014} press Enter to look inside", hi + 1, tag),
-            Style::default().fg(Color::Rgb(233, 150, 34)),
+            "\u{2b22} Apiary \u{2014} press Enter to open the yard",
+            Style::default().fg(Color::Rgb(233, 170, 40)),
         )));
     }
 }

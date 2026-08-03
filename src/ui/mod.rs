@@ -1,3 +1,4 @@
+mod apiary;
 mod hive;
 mod overworld;
 mod panel;
@@ -24,11 +25,18 @@ pub fn render(frame: &mut Frame, app: &App) {
     let panel_area = cols[1];
 
     match app.view {
+        ViewMode::Overworld => {
+            let block = Block::bordered().title(" Overworld ");
+            let inner = block.inner(world_area);
+            frame.render_widget(block, world_area);
+            overworld::draw(frame.buffer_mut(), inner, app);
+            weather::draw(frame.buffer_mut(), inner, app.weather.sky, app.clock.light());
+        }
         ViewMode::Apiary => {
             let block = Block::bordered().title(" Apiary ");
             let inner = block.inner(world_area);
             frame.render_widget(block, world_area);
-            overworld::draw(frame.buffer_mut(), inner, app);
+            apiary::draw(frame.buffer_mut(), inner, app);
             weather::draw(frame.buffer_mut(), inner, app.weather.sky, app.clock.light());
         }
         ViewMode::Hive => {
@@ -115,7 +123,7 @@ fn draw_log(frame: &mut Frame, app: &App) {
 fn draw_help(frame: &mut Frame) {
     let area = frame.area();
     let w = 60.min(area.width);
-    let h = 26.min(area.height);
+    let h = 29.min(area.height);
     if w < 20 || h < 10 {
         return;
     }
@@ -151,10 +159,13 @@ fn draw_help(frame: &mut Frame) {
         kv("L", "colony event log"),
         kv("q / Esc", "quit (with confirm) or leave a view"),
         Line::from(""),
-        Line::from(Span::styled("Apiary", head)),
+        Line::from(Span::styled("Overworld", head)),
         kv("arrows/hjkl", "move cursor    +/-  zoom"),
-        kv("Enter", "open hive under cursor or flower resource"),
-        kv("Tab", "cycle selected hive"),
+        kv("Enter", "open apiary or flower resource"),
+        Line::from(""),
+        Line::from(Span::styled("Apiary", head)),
+        kv("arrows/Tab", "select a hive"),
+        kv("Enter", "look inside the selected hive"),
         kv("n", "add a new hive to the apiary"),
         Line::from(""),
         Line::from(Span::styled("Hive", head)),
@@ -265,20 +276,30 @@ fn status_line(app: &App) -> Paragraph<'static> {
         ]);
     } else {
         match app.view {
-            ViewMode::Apiary => {
+            ViewMode::Overworld => {
                 spans.extend([
                     Span::styled(" ↑↓←→/hjkl ", key),
                     Span::styled("move  ", dim),
                     Span::styled("+/- ", key),
                     Span::styled(format!("zoom {}x  ", app.zoom), dim),
                     Span::styled("Enter ", key),
-                    Span::styled("open hive/flowers  ", dim),
-                    Span::styled("Tab ", key),
-                    Span::styled("next hive  ", dim),
+                    Span::styled("open apiary/flowers  ", dim),
+                    Span::styled("s ", key),
+                    Span::styled("settings  ", dim),
+                ]);
+            }
+            ViewMode::Apiary => {
+                spans.extend([
+                    Span::styled(" ↑↓←→/Tab ", key),
+                    Span::styled("select hive  ", dim),
+                    Span::styled("Enter ", key),
+                    Span::styled("look inside  ", dim),
                     Span::styled("n ", key),
                     Span::styled("add hive  ", dim),
                     Span::styled("s ", key),
                     Span::styled("settings  ", dim),
+                    Span::styled("q ", key),
+                    Span::styled("back to map  ", dim),
                 ]);
             }
             ViewMode::Hive => {
@@ -294,7 +315,7 @@ fn status_line(app: &App) -> Paragraph<'static> {
                     Span::styled("s ", key),
                     Span::styled("settings  ", dim),
                     Span::styled("q ", key),
-                    Span::styled("back to world  ", dim),
+                    Span::styled("back to yard  ", dim),
                 ]);
             }
             ViewMode::Resource => {

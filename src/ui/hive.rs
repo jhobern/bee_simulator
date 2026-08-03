@@ -10,7 +10,7 @@ use crate::sim::interior::{
     MAX_BOXES,
 };
 use crate::sim::{HallJob, Resource};
-use crate::sim::{Season, DAYS_PER_SEASON};
+use crate::sim::{Hive, Season, DAYS_PER_SEASON};
 
 use super::theme::{
     cell_style, pollen_color, pollen_legend_hues, BARE, BEE, BROOD, COMB, DRONE, HONEY, NECTAR,
@@ -87,6 +87,13 @@ const STACK_LABEL_W: u16 = 4;
 const WOOD: Color = Color::Rgb(120, 85, 50);
 const WOOD_DK: Color = Color::Rgb(74, 52, 30);
 const ROOF: Color = Color::Rgb(98, 68, 42);
+/// The dark opening of a hive's entrance, and the seam between stacked boxes in
+/// the compact apiary rendering.
+const WOOD_SEAM: Color = Color::Rgb(50, 35, 20);
+const ENTRANCE: Color = Color::Rgb(24, 17, 10);
+/// Column width of a box in the compact (apiary yard) hive drawing. Odd so the
+/// entrance has a centre column.
+pub(super) const MINI_BOX_COLS: u16 = 7;
 
 /// Most drones ever loafing on a single frame (at high-summer peak).
 const DRONE_MAX: u32 = 5;
@@ -205,33 +212,144 @@ fn print(buf: &mut Buffer, x: u16, y: u16, s: &str, style: Style) {
 /// the view it scrolls to keep the selected frame visible while the base stays
 /// pinned to the bottom. Each box is a row of thin colour-coded frame strips; a
 /// queen-excluder grate is drawn between boxes when present.
+/// Options controlling how [`draw_hive_stack`] renders a hive: the vertical
+/// scale of each part and which interactive decorations (box labels, frame
+/// selection, queen marker) to overlay. The interactive hive view uses the
+/// full size with every decoration; the apiary yard reuses the very same
+/// drawing shrunk down — a deep box just two rows tall, a shallow box one — so
+/// the half-height supers still read as half height, with the decorations off.
+pub(super) struct StackOpts {
+    pub base_h: i32,
+    pub lid_h: i32,
+    pub div_h: i32,
+    pub deep_h: i32,
+    pub shallow_h: i32,
+    pub strip_w: u16,
+    pub label_w: u16,
+    /// When set, boxes are drawn as plain solid wooden blocks (the apiary yard
+    /// view): no interior comb, both edges, a merged dark seam between boxes and
+    /// a rendered entrance on the bottom box. When unset, boxes show their comb
+    /// frames (the interactive hive view).
+    pub solid: bool,
+    pub show_labels: bool,
+    pub show_selection: bool,
+    pub show_queen: bool,
+    pub scroll_to_sel: bool,
+    pub sel_frame: usize,
+    pub held_frame: Option<usize>,
+}
+
+impl StackOpts {
+    /// Full-size settings for the interactive hive view.
+    fn full(app: &App) -> Self {
+        StackOpts {
+            base_h: 2,
+            lid_h: 2,
+            div_h: 1,
+            deep_h: BoxKind::Deep.render_h() as i32,
+            shallow_h: BoxKind::Shallow.render_h() as i32,
+            strip_w: STACK_STRIP_W,
+            label_w: STACK_LABEL_W,
+            solid: false,
+            show_labels: true,
+            show_selection: true,
+            show_queen: true,
+            scroll_to_sel: true,
+            sel_frame: app.current_hive().selected_frame,
+            held_frame: app.frame_swap,
+        }
+    }
+
+    /// Compact settings for a hive drawn in the apiary yard: a little solid
+    /// wooden box stack, deep boxes two rows tall and shallow supers one.
+    pub(super) fn mini() -> Self {
+        StackOpts {
+            base_h: 1,
+            lid_h: 1,
+            div_h: 1,
+            deep_h: 2,
+            shallow_h: 1,
+            strip_w: 1,
+            label_w: 0,
+            solid: true,
+            show_labels: false,
+            show_selection: false,
+            show_queen: false,
+            scroll_to_sel: false,
+            sel_frame: 0,
+            held_frame: None,
+        }
+    }
+
+    fn box_h(&self, kind: BoxKind) -> i32 {
+        match kind {
+            BoxKind::Deep => self.deep_h,
+            BoxKind::Shallow => self.shallow_h,
+        }
+    }
+
+    /// Total on-screen height (terminal rows) `hive` occupies at this scale.
+    pub(super) fn stack_height(&self, hive: &Hive) -> u16 {
+        let boxes = hive.boxes();
+        let sum_h: i32 = (0..boxes).map(|bi| self.box_h(hive.box_kind(bi))).sum();
+        (self.base_h + sum_h + (boxes as i32 - 1).max(0) * self.div_h + self.lid_h).max(0) as u16
+    }
+
+    /// Total drawn width (terminal cols) at this scale, including lid overhang.
+    pub(super) fn stack_width(&self) -> u16 {
+        if self.solid {
+            MINI_BOX_COLS + 2
+        } else {
+            self.label_w + FRAMES_PER_BOX as u16 * self.strip_w.max(1) + 2
+        }
+    }
+}
+
 fn draw_stack(buf: &mut Buffer, area: Rect, app: &App) {
-    let boxes = app.current_hive().boxes();
-    if boxes == 0 || app.current_hive().frames.is_empty() {
+    draw_hive_stack(buf, area, app.current_hive(), &StackOpts::full(app));
+}
+
+/// The hive drawn as a vertical Langstroth stack — a lid on top, boxes in the
+/// middle (the highest box index at the top of the screen, the brood box at the
+/// bottom) and a stand underneath — pinned to the bottom of `area`. Each box's
+/// height follows its depth so a shallow super is visibly half a full box; if
+/// the whole stack is taller than the view it can scroll to keep the selected
+/// frame visible while the base stays pinned. Shared by the interactive hive
+/// view and the apiary yard (see [`StackOpts`]).
+pub(super) fn draw_hive_stack(buf: &mut Buffer, area: Rect, hive: &Hive, o: &StackOpts) {
+    let boxes = hive.boxes();
+    if boxes == 0 || hive.frames.is_empty() {
         return;
     }
 
-    let label_w: u16 = STACK_LABEL_W;
-    if area.width <= label_w + FRAMES_PER_BOX as u16 {
-        return;
-    }
-    let bars_x = area.x + label_w;
-    let bars_w = area.width - label_w;
-    let strip_w = (bars_w / FRAMES_PER_BOX as u16).clamp(1, STACK_STRIP_W);
-    let box_w = FRAMES_PER_BOX as u16 * strip_w;
-    let wall_l = bars_x - 1;
-    let wall_r = bars_x + box_w; // one past the last strip's separator
+    // Horizontal layout differs by mode. In the solid (apiary) mode a box is a
+    // plain wooden block `MINI_BOX_COLS` wide with no label column; in the
+    // detailed mode there's a left label margin, a left wall and per-frame
+    // strips whose separators form the right edge.
+    let (wall_l, wall_r, bars_x, strip_w) = if o.solid {
+        let w = MINI_BOX_COLS.min(area.width.max(1));
+        let bl = area.x + (area.width - w) / 2;
+        (bl, bl + w.saturating_sub(1), bl, 1u16)
+    } else {
+        let label_w = o.label_w;
+        if area.width <= label_w + FRAMES_PER_BOX as u16 {
+            return;
+        }
+        let bars_x = area.x + label_w;
+        let bars_w = area.width - label_w;
+        let strip_w = (bars_w / FRAMES_PER_BOX as u16).clamp(1, o.strip_w.max(1));
+        let box_w = FRAMES_PER_BOX as u16 * strip_w;
+        (bars_x - 1, bars_x + box_w, bars_x, strip_w)
+    };
 
-    let base_h = 2i32;
-    let lid_h = 2i32;
-    let div_h = 1i32;
+    let base_h = o.base_h;
+    let lid_h = o.lid_h;
+    let div_h = o.div_h;
 
     // Each box keeps a fixed on-screen height for its depth (a full box is
     // taller than a shallow half-box) so the hive looks like a real Langstroth
     // stack. Measure a virtual layout upward from the bottom of the area.
-    let heights: Vec<i32> = (0..boxes)
-        .map(|bi| app.current_hive().box_kind(bi).render_h() as i32)
-        .collect();
+    let heights: Vec<i32> = (0..boxes).map(|bi| o.box_h(hive.box_kind(bi))).collect();
     let mut box_vb = vec![0i32; boxes];
     let mut v = base_h;
     for bi in 0..boxes {
@@ -244,13 +362,13 @@ fn draw_stack(buf: &mut Buffer, area: Rect, app: &App) {
     let sb = area.y as i32 + view_h; // exclusive bottom screen row
 
     // Keep the base pinned to the bottom until the selected box climbs high
-    // enough that it must scroll up to stay visible.
-    let sel_box = (app.current_hive().selected_frame / FRAMES_PER_BOX).min(boxes - 1);
-    let sel_top_v = box_vb[sel_box] + heights[sel_box];
-    let max_off = (total_h - view_h).max(0);
-    let off = if total_h <= view_h {
+    // enough that it must scroll up to stay visible (interactive view only).
+    let off = if !o.scroll_to_sel || total_h <= view_h {
         0
     } else {
+        let sel_box = (o.sel_frame / FRAMES_PER_BOX).min(boxes - 1);
+        let sel_top_v = box_vb[sel_box] + heights[sel_box];
+        let max_off = (total_h - view_h).max(0);
         (sel_top_v - view_h).clamp(0, max_off)
     };
     // Top screen row of a virtual segment whose bottom row is `vb`, height `h`.
@@ -259,59 +377,88 @@ fn draw_stack(buf: &mut Buffer, area: Rect, app: &App) {
     // Base / stand at the very bottom.
     let base_top = top_row(0, base_h);
     hfill(buf, area, wall_l, wall_r + 1, base_top, ' ', WOOD_DK, WOOD);
-    vset(buf, area, wall_l + 1, base_top + 1, '\u{2588}', WOOD_DK, Color::Reset);
-    vset(buf, area, wall_r - 1, base_top + 1, '\u{2588}', WOOD_DK, Color::Reset);
+    if base_h >= 2 {
+        vset(buf, area, wall_l + 1, base_top + 1, '\u{2588}', WOOD_DK, Color::Reset);
+        vset(buf, area, wall_r - 1, base_top + 1, '\u{2588}', WOOD_DK, Color::Reset);
+    }
 
     for box_i in 0..boxes {
         let bh = heights[box_i];
         let band_top = top_row(box_vb[box_i], bh);
 
-        // Side walls of the box.
-        for r in 0..bh {
-            vset(buf, area, wall_l, band_top + r, '\u{2502}', WOOD, Color::Reset);
-        }
-
-        // Box label to the left.
-        let kind = app.current_hive().box_kind(box_i);
-        let role = if box_i == 0 {
-            "Brd"
-        } else if kind == BoxKind::Shallow {
-            "Hlf"
-        } else {
-            "Sup"
-        };
-        let lstyle = Style::default().fg(Color::Rgb(185, 155, 115));
-        vprint(buf, area, area.x, band_top + bh / 2, role, lstyle);
-        vprint(
-            buf,
-            area,
-            area.x,
-            band_top + bh / 2 + 1,
-            &format!("{}", box_i + 1),
-            lstyle,
-        );
-
-        // Frame strips.
-        let base = box_i * FRAMES_PER_BOX;
-        for fpos in 0..FRAMES_PER_BOX {
-            let fi = base + fpos;
-            if fi >= app.current_hive().frames.len() {
-                break;
+        if o.solid {
+            // A plain wooden block: fill the whole box, edges included.
+            for r in 0..bh {
+                hfill(buf, area, wall_l, wall_r + 1, band_top + r, ' ', Color::Reset, WOOD);
             }
-            let sx = bars_x + fpos as u16 * strip_w;
-            draw_frame_strip(buf, area, sx, band_top, strip_w, bh as u16, fi, fpos, app);
+            // Entrance: a dark opening across the front of the bottom box.
+            if box_i == 0 {
+                let ew = (wall_r - wall_l).saturating_sub(1).clamp(1, 3);
+                let ex0 = wall_l + 1 + (wall_r - wall_l - 1 - ew) / 2;
+                let ey = band_top + bh - 1;
+                hfill(buf, area, ex0, ex0 + ew, ey, ' ', Color::Reset, ENTRANCE);
+            }
+        } else {
+            // Side wall of the box (the right edge is the last frame's separator).
+            for r in 0..bh {
+                vset(buf, area, wall_l, band_top + r, '\u{2502}', WOOD, Color::Reset);
+            }
+
+            // Box label to the left.
+            if o.show_labels {
+                let kind = hive.box_kind(box_i);
+                let role = if box_i == 0 {
+                    "Brd"
+                } else if kind == BoxKind::Shallow {
+                    "Hlf"
+                } else {
+                    "Sup"
+                };
+                let lstyle = Style::default().fg(Color::Rgb(185, 155, 115));
+                vprint(buf, area, area.x, band_top + bh / 2, role, lstyle);
+                vprint(
+                    buf,
+                    area,
+                    area.x,
+                    band_top + bh / 2 + 1,
+                    &format!("{}", box_i + 1),
+                    lstyle,
+                );
+            }
+
+            // Frame strips.
+            let base = box_i * FRAMES_PER_BOX;
+            for fpos in 0..FRAMES_PER_BOX {
+                let fi = base + fpos;
+                if fi >= hive.frames.len() {
+                    break;
+                }
+                let sx = bars_x + fpos as u16 * strip_w;
+                draw_frame_strip(buf, area, sx, band_top, strip_w, bh as u16, fi, fpos, hive, o);
+            }
         }
 
-        // Divider / excluder between this box and the one above it.
+        // Divider between this box and the one above it.
         if box_i + 1 < boxes {
             let div_y = band_top - div_h;
-            let is_excluder = app.current_hive().queen_excluder == Some(box_i);
-            let (ch, fg) = if is_excluder {
-                ('\u{2550}', Color::Rgb(160, 170, 185)) // steel grate
+            let is_excluder = hive.queen_excluder == Some(box_i);
+            if o.solid {
+                // A dark seam on a wooden background, so the boxes read as
+                // stacked timber rather than being split apart by a gap.
+                let (ch, fg) = if is_excluder {
+                    ('\u{2550}', Color::Rgb(150, 158, 170))
+                } else {
+                    ('\u{2500}', WOOD_SEAM)
+                };
+                hfill(buf, area, wall_l, wall_r + 1, div_y, ch, fg, WOOD);
             } else {
-                ('\u{2500}', WOOD) // wooden rim
-            };
-            hfill(buf, area, wall_l, wall_r + 1, div_y, ch, fg, Color::Reset);
+                let (ch, fg) = if is_excluder {
+                    ('\u{2550}', Color::Rgb(160, 170, 185)) // steel grate
+                } else {
+                    ('\u{2500}', WOOD) // wooden rim
+                };
+                hfill(buf, area, wall_l, wall_r + 1, div_y, ch, fg, Color::Reset);
+            }
         }
     }
 
@@ -319,7 +466,9 @@ fn draw_stack(buf: &mut Buffer, area: Rect, app: &App) {
     let lid_vb = box_vb[boxes - 1] + heights[boxes - 1];
     let lid_top = top_row(lid_vb, lid_h);
     hfill(buf, area, wall_l - 1, wall_r + 2, lid_top, ' ', Color::Reset, ROOF);
-    hfill(buf, area, wall_l, wall_r + 1, lid_top + 1, ' ', Color::Reset, WOOD);
+    if lid_h >= 2 {
+        hfill(buf, area, wall_l, wall_r + 1, lid_top + 1, ' ', Color::Reset, WOOD);
+    }
 }
 
 /// One hanging frame drawn as a thin vertical composition bar, clipped to the
@@ -335,9 +484,10 @@ fn draw_frame_strip(
     box_h: u16,
     fi: usize,
     fpos: usize,
-    app: &App,
+    hive: &Hive,
+    o: &StackOpts,
 ) {
-    let f = &app.current_hive().frames[fi];
+    let f = &hive.frames[fi];
     let honey = f.count(|c| c == Cell::Honey);
     let nectar = f.count(|c| c == Cell::Nectar);
     let pollen = f.count(|c| c == Cell::Pollen);
@@ -386,7 +536,7 @@ fn draw_frame_strip(
     }
 
     // Queen marker on her current frame.
-    if app.current_hive().queen_frame == fi {
+    if o.show_queen && hive.queen_frame == fi {
         let qx = sx + bar_w / 2;
         let qy = band_top + box_h as i32 / 2;
         vset(buf, area, qx, qy, '\u{265B}', QUEEN, Color::Reset);
@@ -395,8 +545,8 @@ fn draw_frame_strip(
     // Selection highlight: bright cap + position label. A frame that has been
     // picked up for relocation gets a distinct cyan cap so the player can see
     // what they're carrying.
-    let selected = fi == app.current_hive().selected_frame;
-    let held = app.frame_swap == Some(fi);
+    let selected = o.show_selection && fi == o.sel_frame;
+    let held = o.show_selection && o.held_frame == Some(fi);
     if held {
         for dx in 0..bar_w {
             vset(buf, area, sx + dx, band_top, '\u{2580}', Color::Rgb(120, 220, 235), Color::Reset);
@@ -406,20 +556,22 @@ fn draw_frame_strip(
             vset(buf, area, sx + dx, band_top, '\u{2580}', Color::Rgb(240, 220, 130), Color::Reset);
         }
     }
-    let lstyle = if held {
-        Style::default()
-            .fg(Color::Black)
-            .bg(Color::Rgb(120, 220, 235))
-            .add_modifier(Modifier::BOLD)
-    } else if selected {
-        Style::default()
-            .fg(Color::Black)
-            .bg(Color::Rgb(240, 220, 130))
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(Color::Rgb(160, 160, 170))
-    };
-    vprint(buf, area, sx, bottom - 1, &format!("{}", fpos + 1), lstyle);
+    if o.show_labels {
+        let lstyle = if held {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Rgb(120, 220, 235))
+                .add_modifier(Modifier::BOLD)
+        } else if selected {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Rgb(240, 220, 130))
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Rgb(160, 160, 170))
+        };
+        vprint(buf, area, sx, bottom - 1, &format!("{}", fpos + 1), lstyle);
+    }
 }
 
 /// The selected frame's comb grid, with hall bees and the queen overlaid. When
