@@ -153,6 +153,33 @@ fn set(buf: &mut Buffer, x: u16, y: u16, ch: char, fg: Color, bg: Color) {
     }
 }
 
+/// Stamp a bee/queen glyph over the comb cell at column `cx`, row `cy`. When
+/// comb cells are two terminal columns wide, the cell's second column is blanked
+/// (keeping its background) so the cell's own glyph — e.g. a capped-honey wax
+/// cap `▀` — can't peek out beside the body and look like it's on top of it.
+fn place_overlay(
+    buf: &mut Buffer,
+    origin: (u16, u16),
+    cx: usize,
+    cy: usize,
+    cell_w: u16,
+    ch: char,
+    fg: Color,
+) {
+    let sx = origin.0 + cx as u16 * cell_w;
+    let sy = origin.1 + cy as u16;
+    if let Some(cell) = buf.cell_mut((sx, sy)) {
+        cell.set_char(ch);
+        cell.set_fg(fg);
+    }
+    if cell_w != 2 {
+        return;
+    }
+    if let Some(cell) = buf.cell_mut((sx + 1, sy)) {
+        cell.set_char(' ');
+    }
+}
+
 /// Draw a simple wooden frame border (used around the comb grid).
 fn draw_box(buf: &mut Buffer, x: u16, y: u16, w: u16, h: u16, color: Color) {
     if w < 2 || h < 2 {
@@ -657,12 +684,7 @@ fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_legend: boo
         if matches!(f.get(cx, cy), Cell::Bare) {
             continue; // never float over bare, undrawn foundation
         }
-        let sx = gx0 + cx as u16 * cell_w;
-        let sy = gy0 + cy as u16;
-        if let Some(cell) = buf.cell_mut((sx, sy)) {
-            cell.set_char('\u{25cf}'); // ●, a chunkier body than the workers' •
-            cell.set_fg(DRONE);
-        }
+        place_overlay(buf, (gx0, gy0), cx, cy, cell_w, '\u{25cf}', DRONE); // ●
     }
 
     // Bees currently crawling over this frame (residents milling about plus any
@@ -700,12 +722,7 @@ fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_legend: boo
     // The queen.
     if app.current_hive().queen_frame == sel {
         let (qx, qy) = app.current_hive().queen_cell;
-        let sx = gx0 + qx as u16 * cell_w;
-        let sy = gy0 + qy as u16;
-        if let Some(cell) = buf.cell_mut((sx, sy)) {
-            cell.set_char('\u{265b}');
-            cell.set_fg(QUEEN);
-        }
+        place_overlay(buf, (gx0, gy0), qx, qy, cell_w, '\u{265b}', QUEEN);
     }
 
     // Nest-temperature banner: warn the player when the internal temperature
