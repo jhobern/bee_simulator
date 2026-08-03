@@ -95,6 +95,36 @@ impl Clock {
         Season::from_index(self.total_days() / DAYS_PER_SEASON)
     }
 
+    /// The season's baseline temperature, but eased smoothly across season
+    /// boundaries instead of snapping. Over the final day of a season the base
+    /// slides a quarter of the way toward the next season's baseline; over the
+    /// first day of the new season it keeps easing in from that same midpoint.
+    /// The two halves meet exactly at the boundary (each at the midpoint), so
+    /// the curve is continuous and there's a gentle two-day handover — e.g. a
+    /// 27 °C summer into a 13 °C autumn reads ~23 °C on summer's last day and
+    /// ~17 °C on autumn's first, rather than jumping 27 → 13 overnight.
+    pub fn blended_base_temp(&self) -> f32 {
+        let season_f = self.tick as f32 / (DAYS_PER_SEASON * TICKS_PER_DAY) as f32;
+        let s = season_f.floor();
+        let frac = season_f - s; // 0..1 through the current season
+        let s_idx = s as i64;
+        let cur = Season::from_index(s_idx.max(0) as u64).base_temp();
+        let edge = 1.0 / DAYS_PER_SEASON as f32; // one day, as a fraction of a season
+        if frac >= 1.0 - edge {
+            // Final day: ease out toward the season that's about to begin.
+            let local = (frac - (1.0 - edge)) / edge; // 0..1 across the last day
+            let next = Season::from_index((s_idx + 1) as u64).base_temp();
+            cur + (next - cur) * (local * 0.5)
+        } else if frac < edge {
+            // First day: keep easing in from the season that just ended.
+            let local = frac / edge; // 0..1 across the first day
+            let prev = Season::from_index((s_idx + 3) as u64).base_temp(); // (s - 1) mod 4
+            cur + (prev - cur) * ((1.0 - local) * 0.5)
+        } else {
+            cur
+        }
+    }
+
     /// Fraction through the current day, 0.0 = midnight .. 1.0 = next midnight.
     pub fn time_of_day(&self) -> f32 {
         (self.tick % TICKS_PER_DAY) as f32 / TICKS_PER_DAY as f32
@@ -315,7 +345,7 @@ impl Weather {
     }
 
     pub fn temperature(&self, clock: &Clock) -> f32 {
-        let base = clock.season().base_temp();
+        let base = clock.blended_base_temp();
         let daily = clock.sun_elevation() * 6.0;
         base + daily + self.sky.temp_offset() + self.temp_offset
     }
@@ -372,6 +402,44 @@ mod tests {
         assert!(w.temperature(&clock) > clear, "heatwave should be hotter");
         w.sky = Sky::Snow;
         assert!(w.temperature(&clock) < clear, "snow should be colder");
+    }
+
+    #[test]
+    fn season_base_temperature_eases_across_the_boundary() {
+        let summer = Season::Summer.base_temp();
+        let autumn = Season::Autumn.base_temp();
+        let boundary = 2 * DAYS_PER_SEASON * TICKS_PER_DAY; // start of autumn
+
+        // Deep inside a season we sit on its plain baseline.
+        let deep_summer = Clock { tick: 15 * TICKS_PER_DAY };
+        assert!(
+            (deep_summer.blended_base_temp() - summer).abs() < 0.01,
+            "mid-season should read the plain baseline"
+        );
+
+        // The last day of summer has already cooled toward autumn, but isn't
+        // there yet.
+        let last_summer_day = Clock { tick: boundary - TICKS_PER_DAY / 2 };
+        let lb = last_summer_day.blended_base_temp();
+        assert!(
+            lb < summer && lb > autumn,
+            "the last summer day should ease toward autumn: {lb}"
+        );
+
+        // No snap at the boundary: a tick either side is almost identical...
+        let before = Clock { tick: boundary - 1 }.blended_base_temp();
+        let after = Clock { tick: boundary + 1 }.blended_base_temp();
+        assert!(
+            (before - after).abs() < 0.1,
+            "temperature must not jump at the boundary ({before} vs {after})"
+        );
+
+        // ...and the handover sits near the midpoint of the two seasons.
+        let mid = (summer + autumn) / 2.0;
+        assert!(
+            (after - mid).abs() < 1.0,
+            "the boundary should read near the season midpoint ({after})"
+        );
     }
 
     #[test]

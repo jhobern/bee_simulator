@@ -609,6 +609,40 @@ mod tests {
     }
 
     #[test]
+    fn colony_log_overlay_lists_events() {
+        use ratatui::backend::TestBackend;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::Terminal;
+        let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+
+        let mut app = App::new();
+        app.view = crate::app::ViewMode::Hive;
+        // Adding a box raises a logged Notice event.
+        app.on_key(key(KeyCode::Char('b')));
+        assert!(!app.hive.log.is_empty(), "adding a box should log an event");
+
+        assert!(!app.show_log);
+        app.on_key(key(KeyCode::Char('L')));
+        assert!(app.show_log, "L should open the colony log overlay");
+
+        let mut terminal = Terminal::new(TestBackend::new(110, 40)).unwrap();
+        terminal.draw(|f| ui::render(f, &app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("Colony log"), "the log overlay should render its title");
+        assert!(text.contains("Added a"), "the log should list the box-added event");
+
+        // Any key dismisses it.
+        app.on_key(key(KeyCode::Char(' ')));
+        assert!(!app.show_log, "any key should close the colony log overlay");
+    }
+
+    #[test]
     fn autosave_fires_once_per_season_change() {
         let mut app = App::new();
         // Same season: no autosave.
@@ -1067,16 +1101,25 @@ mod tests {
         let honey = app.hive.counts.honey;
 
         // Save to a temp path, mutate the live app, then load it back.
-        let path = std::env::temp_dir().join(format!("bee_save_test_{}.json", std::process::id()));
-        let json = serde_json::to_string(&app.save_snapshot()).unwrap();
-        std::fs::write(&path, json).unwrap();
+        let path = std::env::temp_dir().join(format!("bee_save_test_{}.dat", std::process::id()));
+        let bytes = app.encode_save().unwrap();
+        // The compact binary format should be dramatically smaller than the old
+        // JSON snapshot of the same state.
+        let json_len = serde_json::to_string(&app.save_snapshot()).unwrap().len();
+        assert!(
+            bytes.len() < json_len / 4,
+            "binary save ({} bytes) should be far smaller than JSON ({} bytes)",
+            bytes.len(),
+            json_len
+        );
+        std::fs::write(&path, &bytes).unwrap();
 
         // Trash the running app, then restore from the file.
         for _ in 0..500 {
             app.tick();
         }
-        let restored: crate::app::SaveGame =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let restored =
+            crate::app::App::decode_save(&std::fs::read(&path).unwrap()).unwrap();
         app.apply_snapshot(restored);
         std::fs::remove_file(&path).ok();
 

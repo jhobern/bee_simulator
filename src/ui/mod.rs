@@ -48,6 +48,67 @@ pub fn render(frame: &mut Frame, app: &App) {
     if app.show_help {
         draw_help(frame);
     }
+    if app.show_log {
+        draw_log(frame, app);
+    }
+}
+
+/// A modal overlay listing the colony's recent event log, newest first, with an
+/// in-game timestamp for each entry. Only `Notice`/`Alert` messages are logged,
+/// so this is the running history of shortages, swarms and hive edits.
+fn draw_log(frame: &mut Frame, app: &App) {
+    use crate::sim::{Clock, MsgLevel};
+    let area = frame.area();
+    let w = 64.min(area.width);
+    let h = 24.min(area.height);
+    if w < 24 || h < 8 {
+        return;
+    }
+    let rect = Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - h) / 2,
+        width: w,
+        height: h,
+    };
+    frame.render_widget(Clear, rect);
+
+    let dim = Style::default().fg(Color::Rgb(150, 150, 160));
+    let mut lines: Vec<Line> = Vec::new();
+    if app.hive.log.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  No events yet \u{2014} the colony's history will appear here.",
+            dim,
+        )));
+    } else {
+        // Newest first, capped to what fits in the overlay.
+        let rows = (h.saturating_sub(2)) as usize;
+        for entry in app.hive.log.iter().rev().take(rows) {
+            let c = Clock { tick: entry.tick };
+            let (hh, mm) = c.hhmm();
+            let stamp = format!(
+                "{} D{} {:02}:{:02}",
+                c.season().name(),
+                c.day_of_season() + 1,
+                hh,
+                mm
+            );
+            let color = match entry.level {
+                MsgLevel::Alert => Color::Rgb(240, 90, 70),
+                MsgLevel::Notice => Color::Rgb(235, 190, 90),
+                MsgLevel::Info => Color::Rgb(150, 200, 235),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {stamp:<16} "), dim),
+                Span::styled(entry.text.clone(), Style::default().fg(color)),
+            ]));
+        }
+    }
+    let block = Block::bordered()
+        .title(" Colony log \u{2014} press any key to close ")
+        .border_style(Style::default().fg(Color::Rgb(235, 190, 90)))
+        .style(Style::default().bg(Color::Rgb(20, 20, 28)));
+    let para = Paragraph::new(lines).block(block).wrap(Wrap { trim: true });
+    frame.render_widget(para, rect);
 }
 
 /// A modal help overlay listing keys and the comb legend, centred on screen.
@@ -87,6 +148,7 @@ fn draw_help(frame: &mut Frame) {
         kv("F5 / F9", "save / load game"),
         kv("s", "toggle hive settings sliders"),
         kv("? ", "toggle this help"),
+        kv("L", "colony event log"),
         kv("q / Esc", "quit (with confirm) or leave a view"),
         Line::from(""),
         Line::from(Span::styled("Overworld", head)),

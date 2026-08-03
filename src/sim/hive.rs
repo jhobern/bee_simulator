@@ -74,6 +74,9 @@ pub enum HallJob {
     /// A worker that has walked to a cell to build or fill it and is loitering
     /// there until the job completes at the given tick.
     Working { until: u64 },
+    /// A returned forager performing a waggle dance on the comb near the
+    /// entrance to recruit nestmates, looping a figure-eight until `until`.
+    Dancing { until: u64 },
 }
 
 /// A bee animated inside the hive view. Each is bound to a single frame face and
@@ -259,6 +262,31 @@ impl Default for SeasonalSettings {
     }
 }
 
+/// Importance of a colony message. Higher levels win the on-screen banner when
+/// several are raised together, and everything at `Notice` or above is kept in
+/// the colony's rolling event log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum MsgLevel {
+    /// Fleeting UI feedback (a frame move, an excluder toggle). Banner only.
+    Info,
+    /// Something the colony did that's worth recording (comb full, box edits).
+    Notice,
+    /// A problem the player likely wants to react to (starvation, swarming).
+    Alert,
+}
+
+/// One entry in the colony's rolling event log: what happened, how important it
+/// was, and the in-game tick it happened at (so the log can show a timestamp).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub tick: u64,
+    pub level: MsgLevel,
+    pub text: String,
+}
+
+/// How many events the rolling log keeps before the oldest fall off the end.
+const MSG_LOG_MAX: usize = 60;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Hive {
     pub pos: (i32, i32),
@@ -298,7 +326,19 @@ pub struct Hive {
     /// Which frame `snap` was taken from (so a frame change re-snaps cleanly).
     #[serde(skip)]
     snap_frame: usize,
-    pub warning: Option<String>,
+    /// The latest transient banner the panel is showing, if any, chosen by
+    /// `note`. Drained by the app each tick into a wall-clock timer so it
+    /// lingers a few seconds regardless of sim speed. Never persisted.
+    #[serde(skip)]
+    banner_pending: Option<(MsgLevel, String)>,
+    /// A rolling log of noteworthy colony events (swarms, shortages, structural
+    /// changes) stamped with the in-game tick, viewable from the hive.
+    #[serde(default)]
+    pub log: Vec<LogEntry>,
+    /// Cached current tick, so message helpers can stamp log entries even when
+    /// called from methods that don't take the clock (box edits, frame swaps).
+    #[serde(skip)]
+    now: u64,
     /// Number of water carriers currently loitering at the hive with water
     /// ready for cooling (recomputed each forage step).
     pub water: u32,
@@ -376,6 +416,11 @@ const WAGGLE_BOOST: f32 = 1.0;
 const WAGGLE_MAX: f32 = 4.0;
 const WAGGLE_DECAY: f32 = 0.985;
 const WAGGLE_GAIN: f32 = 0.6;
+/// Minimum standing patch advertising before returning foragers put on a
+/// visible waggle dance in the interior view, and the most dancers shown at
+/// once. Purely cosmetic — the recruitment maths lives in `choose_flower`.
+const WAGGLE_DANCE_MIN: f32 = 0.8;
+const WAGGLE_DANCERS_MAX: usize = 5;
 /// Unload time when there are plenty of house bees to take the load.
 const UNLOAD_FAST: u32 = 6;
 /// Unload time when the returning bee has to stash its own load.
@@ -549,7 +594,9 @@ impl Hive {
             work_spots: Vec::new(),
             snap: Vec::new(),
             snap_frame: usize::MAX,
-            warning: None,
+            banner_pending: None,
+            log: Vec::new(),
+            now,
             water: 0,
             water_source: None,
             hive_temp: BROOD_IDEAL,
@@ -570,6 +617,40 @@ impl Hive {
         hive.seed(rng);
         hive.recount();
         hive
+    }
+
+    /// Raise a colony message: show it on the panel banner and, for anything at
+    /// `Notice` or above, record it in the rolling event log. Consecutive
+    /// duplicate log entries are collapsed so a persistent condition (e.g. a
+    /// season of "comb full") logs once rather than flooding the history. The
+    /// banner keeps the most important message raised since it was last drained.
+    pub fn note(&mut self, level: MsgLevel, text: impl Into<String>) {
+        let text = text.into();
+        if level >= MsgLevel::Notice {
+            let dup = self.log.last().is_some_and(|e| e.text == text);
+            if !dup {
+                self.log.push(LogEntry { tick: self.now, level, text: text.clone() });
+                if self.log.len() > MSG_LOG_MAX {
+                    let overflow = self.log.len() - MSG_LOG_MAX;
+                    self.log.drain(0..overflow);
+                }
+            }
+        }
+        // Keep the most important message until the app drains it, so a stray
+        // low-priority note can't bump a fresh alert off the banner mid-tick.
+        let keep = self
+            .banner_pending
+            .as_ref()
+            .is_some_and(|(l, _)| *l > level);
+        if !keep {
+            self.banner_pending = Some((level, text));
+        }
+    }
+
+    /// Take the pending banner message (level + text), if any, clearing it. The
+    /// app calls this each tick to feed its wall-clock banner timer.
+    pub fn take_banner(&mut self) -> Option<(MsgLevel, String)> {
+        self.banner_pending.take()
     }
 
     /// Give the starting colony a lived-in look: drawn comb, some stores and a
@@ -838,6 +919,19 @@ impl Hive {
         out
     }
 
+    /// Identity seeds of the foragers currently sitting on `tile` gathering, in
+    /// the same `b.born ^ (b.dies << 1)` form as `bees_arriving`/`bees_departing`
+    /// use. The side-view seats each resting bee on the flower that seed maps to,
+    /// so a forager lands, works, and lifts off from one and the same blossom
+    /// instead of teleporting to a random spot when it heads home.
+    pub fn bees_resting(&self, tile: (i32, i32)) -> Vec<u64> {
+        self.bees
+            .iter()
+            .filter(|b| matches!(b.state, BeeState::Gathering { tile: t, .. } if t == tile))
+            .map(|b| b.born ^ (b.dies << 1))
+            .collect()
+    }
+
     /// True when the internal nest temperature is above the brood's safe band.
     pub fn nest_overheating(&self) -> bool {
         self.hive_temp > BROOD_MAX
@@ -923,13 +1017,18 @@ impl Hive {
     /// the box limit.
     fn add_box_kind(&mut self, kind: BoxKind) -> bool {
         if self.boxes() >= MAX_BOXES {
-            self.warning = Some("Already at the maximum hive height".to_string());
+            self.note(MsgLevel::Info, "Already at the maximum hive height");
             return false;
         }
         for _ in 0..FRAMES_PER_BOX {
             self.frames.push(Frame::with_rows(kind.rows()));
         }
         self.recount();
+        let depth = if kind == BoxKind::Shallow { "shallow" } else { "deep" };
+        self.note(
+            MsgLevel::Notice,
+            format!("Added a {depth} box \u{2014} hive is now {} high", self.boxes()),
+        );
         true
     }
 
@@ -937,7 +1036,7 @@ impl Hive {
     /// brood box) and it holds no brood or stores, so nothing is thrown away.
     pub fn remove_box(&mut self) -> bool {
         if self.boxes() <= 1 {
-            self.warning = Some("Can't remove the brood box".to_string());
+            self.note(MsgLevel::Info, "Can't remove the brood box");
             return false;
         }
         let start = self.frames.len() - FRAMES_PER_BOX;
@@ -945,7 +1044,7 @@ impl Hive {
             f.count(|c| c.is_brood() || matches!(c, Cell::Honey | Cell::Nectar | Cell::Pollen)) > 0
         });
         if occupied {
-            self.warning = Some("Top box still has brood or stores".to_string());
+            self.note(MsgLevel::Info, "Top box still has brood or stores");
             return false;
         }
         self.frames.truncate(start);
@@ -974,6 +1073,10 @@ impl Hive {
             }
         }
         self.recount();
+        self.note(
+            MsgLevel::Notice,
+            format!("Removed the top box \u{2014} hive is now {} high", self.boxes()),
+        );
         true
     }
 
@@ -1444,13 +1547,13 @@ impl Hive {
     /// the current outside temperature in °C, driving water use for cooling.
     pub fn economy_step(&mut self, clock: &Clock, temp: f32, rng: &mut impl Rng) {
         let tick = clock.tick;
+        self.now = tick;
         // Bees die of old age.
         self.bees.retain(|b| tick < b.dies);
 
         if tick % ECON_INTERVAL != 0 {
             return;
         }
-        self.warning = None;
 
         // Colony behaviour follows the settings the player chose for the season.
         let cfg = *self.settings.get(clock.season());
@@ -1587,7 +1690,7 @@ impl Hive {
             if ate {
                 self.feed_debt -= 1.0;
             } else {
-                self.warning = Some("Starving! Stores empty".to_string());
+                self.note(MsgLevel::Alert, "Starving! Stores empty");
                 self.feed_debt = 0.0;
                 break;
             }
@@ -1625,8 +1728,10 @@ impl Hive {
             if starved > 0 {
                 self.brood_starve_debt -= starved as f32;
                 if self.kill_larvae(starved) > 0 {
-                    self.warning =
-                        Some("No pollen \u{2014} nurse bees can't feed the brood".to_string());
+                    self.note(
+                        MsgLevel::Alert,
+                        "No pollen \u{2014} nurse bees can't feed the brood",
+                    );
                 }
             }
         } else {
@@ -1748,11 +1853,14 @@ impl Hive {
             if n > 0 {
                 self.brood_loss_debt -= n as f32;
                 if self.kill_brood(n) > 0 {
-                    self.warning = Some(if self.hive_temp > BROOD_MAX {
-                        "Nest overheating \u{2014} brood dying, fetch water".to_string()
-                    } else {
-                        "Nest too cold \u{2014} brood chilled".to_string()
-                    });
+                    self.note(
+                        MsgLevel::Alert,
+                        if self.hive_temp > BROOD_MAX {
+                            "Nest overheating \u{2014} brood dying, fetch water"
+                        } else {
+                            "Nest too cold \u{2014} brood chilled"
+                        },
+                    );
                 }
             }
         } else {
@@ -1770,9 +1878,10 @@ impl Hive {
                 self.bees.truncate(keep);
                 self.last_swarm = tick;
                 self.swarms_issued += 1;
-                self.warning = Some(format!(
-                    "Swarm issued \u{2014} {leaving} bees left with the queen"
-                ));
+                self.note(
+                    MsgLevel::Alert,
+                    format!("Swarm issued \u{2014} {leaving} bees left with the queen"),
+                );
             }
         }
     }
@@ -1791,6 +1900,7 @@ impl Hive {
         rng: &mut impl Rng,
     ) {
         let tick = clock.tick;
+        self.now = tick;
         let cfg = *self.settings.get(clock.season());
         let season = clock.season();
         let flight_speed = FLIGHT_SPEED * flight_mul.max(0.1);
@@ -1928,9 +2038,14 @@ impl Hive {
                 } => {
                     // Light rain: a foraging bee simply shelters where it is,
                     // sitting out the drizzle on its blossom rather than heading
-                    // home, and resumes once it clears. Water carriers at the
-                    // river are unbothered and keep working.
+                    // home, and resumes once it clears. But at dusk it still flies
+                    // home rather than roosting on a flower all night. Water
+                    // carriers at the river are unbothered and keep working.
                     if rain == RainKind::Light && kind != Resource::Water {
+                        if clock.is_day() {
+                            continue;
+                        }
+                        send_home(bee, center, tick, flight_speed);
                         continue;
                     }
                     let mut ts = ticks_since + 1;
@@ -2018,8 +2133,8 @@ impl Hive {
             requested += n;
             placed += self.store(kind, n);
         }
-        if placed < requested && self.warning.is_none() {
-            self.warning = Some("Comb full \u{2014} nowhere to store forage".to_string());
+        if placed < requested {
+            self.note(MsgLevel::Notice, "Comb full \u{2014} nowhere to store forage");
         }
         for k in discoveries {
             if !self.known_flowers.contains(&k) {
@@ -2106,6 +2221,12 @@ impl Hive {
                         survivors.push(b);
                     }
                 }
+                HallJob::Dancing { .. } => {
+                    // The dance is over; the recruiter rejoins the milling crowd.
+                    self.wander_resident(&mut b, tick, rng);
+                    b.job = HallJob::Resident;
+                    survivors.push(b);
+                }
             }
         }
         self.hall_bees = survivors;
@@ -2137,6 +2258,36 @@ impl Hive {
         let has_comb = self.frames[sel].cells.iter().any(|c| !c.is_bare());
         let below_y = sel_rows + ENTRANCE_DEPTH; // just past the bottom edge
         let above_y = -ENTRANCE_DEPTH; // just past the top edge, up the stack
+
+        // 2b. Waggle dancers: when foragers are actively advertising a rich
+        //     patch, a few of them dance a figure-eight on the comb near the
+        //     entrance to recruit nestmates — the classic waggle dance. Purely
+        //     cosmetic; the recruitment itself is handled in `choose_flower`.
+        let best_ad = self.flower_ads.values().copied().fold(0.0_f32, f32::max);
+        let dancers = self
+            .hall_bees
+            .iter()
+            .filter(|b| matches!(b.job, HallJob::Dancing { .. }))
+            .count();
+        if has_comb && light > 0.05 && best_ad > WAGGLE_DANCE_MIN && dancers < WAGGLE_DANCERS_MAX {
+            let vigor = (best_ad / WAGGLE_MAX).clamp(0.0, 1.0);
+            if rng.random::<f32>() < 0.18 * vigor {
+                // Anchor on drawn comb in the lower-central "dance floor".
+                let anchor_guess = (FRAME_COLS as f32 / 2.0, sel_rows * 0.72);
+                if let Some((cx, cy)) = self.nearest_comb(sel, anchor_guess) {
+                    let anchor = (cx as f32, cy as f32);
+                    let until = tick + rng.random_range(70..=150);
+                    self.hall_bees.push(HallBee {
+                        frame: sel,
+                        from: anchor,
+                        to: anchor,
+                        depart: tick,
+                        arrive: until,
+                        job: HallJob::Dancing { until },
+                    });
+                }
+            }
+        }
 
         // 3. Forager climbing up from the entrance to stash a load on THIS
         //    frame — only if the frame actually has drawn comb to store into.
@@ -2542,8 +2693,7 @@ impl Hive {
             return false;
         }
         if self.frames[a].rows != self.frames[b].rows {
-            self.warning =
-                Some("Frames of different depth can't swap slots".to_string());
+            self.note(MsgLevel::Info, "Frames of different depth can't swap slots");
             return false;
         }
         self.frames.swap(a, b);
@@ -2585,7 +2735,7 @@ impl Hive {
     /// or below it; toggling the same spot removes it.
     pub fn toggle_excluder(&mut self) {
         if self.boxes() < 2 {
-            self.warning = Some("Need a second box to fit an excluder".to_string());
+            self.note(MsgLevel::Info, "Need a second box to fit an excluder");
             return;
         }
         // The excluder sits above a box, so it can cap boxes 0..=boxes-2.
@@ -2593,7 +2743,7 @@ impl Hive {
         let pos = sel_box.min(self.boxes() - 2);
         if self.queen_excluder == Some(pos) {
             self.queen_excluder = None;
-            self.warning = Some("Queen excluder removed".to_string());
+            self.note(MsgLevel::Notice, "Queen excluder removed");
         } else {
             self.queen_excluder = Some(pos);
             // If the queen was above the new excluder, drop her back into the
@@ -2603,7 +2753,10 @@ impl Hive {
                 self.queen_frame = BROOD_FRAMES[0];
                 self.queen_cell = (FRAME_COLS / 2, FRAME_ROWS / 2);
             }
-            self.warning = Some(format!("Queen excluder set above box {}", pos + 1));
+            self.note(
+                MsgLevel::Notice,
+                format!("Queen excluder set above box {}", pos + 1),
+            );
         }
     }
 
@@ -3197,6 +3350,63 @@ mod tests {
     }
 
     #[test]
+    fn active_recruitment_puts_on_a_waggle_dance() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut hive = Hive::new((5, 5), 0, &mut rng);
+        // Strongly advertise a rich patch — the trigger for recruitment dances.
+        hive.flower_ads.insert((7, 5), WAGGLE_MAX);
+
+        // Step the interior animation through midday; a dancer should appear.
+        let base = TICKS_PER_DAY / 2;
+        let mut danced = false;
+        for i in 0..500 {
+            let c = Clock { tick: base + i };
+            hive.interior_step(&c, 1.0, &mut rng);
+            if hive
+                .hall_bees
+                .iter()
+                .any(|b| matches!(b.job, HallJob::Dancing { .. }))
+            {
+                danced = true;
+                break;
+            }
+        }
+        assert!(
+            danced,
+            "a strongly-advertised patch should trigger a visible waggle dance"
+        );
+    }
+
+    #[test]
+    fn colony_messages_log_events_and_banner_prioritises_alerts() {
+        let mut rng = StdRng::seed_from_u64(1);
+        let mut hive = Hive::new((5, 5), 0, &mut rng);
+        hive.log.clear();
+
+        // Fleeting UI feedback banners but isn't kept in the history.
+        hive.note(MsgLevel::Info, "picked up a frame");
+        assert!(hive.log.is_empty(), "Info messages must not be logged");
+
+        // Notices and alerts are recorded.
+        hive.note(MsgLevel::Notice, "comb full");
+        hive.note(MsgLevel::Alert, "starving");
+        assert_eq!(hive.log.len(), 2);
+        // Consecutive identical events collapse so a lasting condition logs once.
+        hive.note(MsgLevel::Alert, "starving");
+        assert_eq!(hive.log.len(), 2, "duplicate consecutive events collapse");
+
+        // Within a tick (before the app drains it) a lesser message must not
+        // bump a fresh alert off the banner.
+        let mut hive2 = Hive::new((5, 5), 0, &mut rng);
+        hive2.note(MsgLevel::Alert, "swarm issued");
+        hive2.note(MsgLevel::Notice, "comb full");
+        let (lvl, text) = hive2.take_banner().expect("a banner should be pending");
+        assert_eq!(lvl, MsgLevel::Alert);
+        assert_eq!(text, "swarm issued");
+        assert!(hive2.take_banner().is_none(), "draining clears the banner");
+    }
+
+    #[test]
     fn heavy_rain_recalls_foragers_but_light_rain_lets_them_shelter() {
         use crate::sim::world::{Terrain, Tile, World};
         use crate::sim::RainKind;
@@ -3215,7 +3425,9 @@ mod tests {
             }
             World { w: 11, h: 11, tiles, hive_pos: (5, 5) }
         };
-        let clock = Clock::new();
+        // Midday, so daylight-gated shelter behaviour is in effect (a bee
+        // shelters through light rain by day; only at dusk would it head home).
+        let clock = Clock { tick: TICKS_PER_DAY / 2 };
 
         // Heavy rain: a bee out gathering abandons the trip and heads home.
         let mut rng = StdRng::seed_from_u64(101);
