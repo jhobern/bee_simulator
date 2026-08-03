@@ -1,0 +1,438 @@
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::Color;
+use ratatui::widgets::Block;
+use ratatui::Frame;
+
+use crate::app::App;
+use crate::sim::world::{FlowerPatch, Tile};
+use crate::sim::{Season, Terrain};
+
+use super::theme::{night_shade, BEE};
+
+const BLOSSOM: char = '\u{273f}'; // ✿
+const BEE_GLYPH: char = '\u{25cf}'; // ●
+
+fn set(buf: &mut Buffer, x: u16, y: u16, ch: char, fg: Color, bg: Color) {
+    if let Some(cell) = buf.cell_mut((x, y)) {
+        cell.set_char(ch);
+        cell.set_fg(fg);
+        cell.set_bg(bg);
+    }
+}
+
+/// Draw a glyph over whatever is already in the cell, keeping the existing
+/// background. Used for bees so a bee flitting across foliage or sky doesn't
+/// punch a black hole in the scene behind it.
+fn dot(buf: &mut Buffer, x: u16, y: u16, ch: char, fg: Color) {
+    if let Some(cell) = buf.cell_mut((x, y)) {
+        cell.set_char(ch);
+        cell.set_fg(fg);
+    }
+}
+
+fn lerp(a: u16, b: u16, t: f32) -> f32 {
+    a as f32 + (b as f32 - a as f32) * t
+}
+
+/// A relaxing side-on portrait of the selected resource tile: a flowering tree
+/// or a meadow, with the colony's bees shown sitting on the blossoms they are
+/// currently working and a few more flying in.
+pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
+    let (tx, ty) = app.resource_tile.unwrap_or(app.cursor);
+    let tile = app.world.get(tx, ty).cloned();
+    let here = app.hive.bees_on_tile((tx, ty));
+    let incoming = app.hive.bees_incoming((tx, ty));
+    let arriving = app.hive.bees_arriving((tx, ty), app.clock.tick);
+    let departing = app.hive.bees_departing((tx, ty), app.clock.tick);
+    let terrain_name = tile.as_ref().map(|t| t.terrain.name()).unwrap_or("?");
+    let title = format!(
+        " Resource \u{2500} {} ({},{})  \u{00b7}  {} bees here  \u{00b7}  {} incoming ",
+        terrain_name, tx, ty, here, incoming
+    );
+    let block = Block::bordered().title(title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width < 6 || inner.height < 6 {
+        return;
+    }
+
+    let tile = match tile {
+        Some(t) if t.explored => t,
+        _ => return,
+    };
+    let light = app.clock.light();
+    let season = app.clock.season();
+    let tick = app.clock.tick;
+    let buf = frame.buffer_mut();
+
+    // A stable per-tile seed so the scene doesn't shimmer between frames.
+    let seed = ((tx as i64) << 24 ^ (ty as i64) ^ 0x5eed_1234).unsigned_abs();
+
+    draw_sky_and_ground(buf, inner, light);
+
+    match tile.terrain {
+        Terrain::Forest => draw_tree(
+            buf, inner, &tile, season, here, &arriving, &departing, seed, tick, light,
+        ),
+        _ => draw_meadow(
+            buf, inner, &tile, season, here, &arriving, &departing, seed, tick, light,
+        ),
+    }
+
+    super::weather::draw(buf, inner, app.weather.sky, light);
+}
+
+fn ground_top(inner: Rect) -> u16 {
+    inner.y + inner.height.saturating_sub(2)
+}
+
+fn draw_sky_and_ground(buf: &mut Buffer, inner: Rect, light: f32) {
+    let gtop = ground_top(inner);
+    for y in inner.y..inner.y + inner.height {
+        for x in inner.x..inner.x + inner.width {
+            let color = if y >= gtop {
+                // Grass on top of the soil.
+                if y == gtop { (70, 120, 50) } else { (86, 66, 42) }
+            } else {
+                // Vertical sky gradient: paler toward the horizon.
+                let f = (y - inner.y) as f32 / (gtop.saturating_sub(inner.y).max(1)) as f32;
+                let top = (120.0, 170.0, 230.0);
+                let hor = (200.0, 222.0, 240.0);
+                let mix = |a: f32, b: f32| (a + (b - a) * f) as u8;
+                (mix(top.0, hor.0), mix(top.1, hor.1), mix(top.2, hor.2))
+            };
+            let (r, g, b) = color;
+            set(buf, x, y, ' ', Color::Reset, night_shade(Color::Rgb(r, g, b), light));
+        }
+    }
+}
+
+fn flower_color(f: &FlowerPatch, light: f32) -> Color {
+    night_shade(Color::Rgb(f.color.0, f.color.1, f.color.2), light)
+}
+
+/// The two leaf shades a tree wears this season, or `None` in winter when the
+/// tree is bare.
+fn tree_foliage(season: Season, light: f32) -> Option<(Color, Color)> {
+    let shades = match season {
+        Season::Spring => Some(((96, 176, 72), (64, 138, 54))),
+        Season::Summer => Some(((76, 140, 60), (54, 110, 46))),
+        Season::Autumn => Some(((198, 120, 42), (150, 82, 32))),
+        Season::Winter => None,
+    };
+    shades.map(|(a, b)| {
+        (
+            night_shade(Color::Rgb(a.0, a.1, a.2), light),
+            night_shade(Color::Rgb(b.0, b.1, b.2), light),
+        )
+    })
+}
+
+/// Colour of the grass/leaves on the ground this season.
+fn grass_shade(season: Season, light: f32) -> Color {
+    let (r, g, b) = match season {
+        Season::Spring => (90, 168, 68),
+        Season::Summer => (72, 140, 56),
+        Season::Autumn => (156, 132, 62),
+        Season::Winter => (126, 126, 102),
+    };
+    night_shade(Color::Rgb(r, g, b), light)
+}
+
+/// How lush the meadow grass is (coverage, height factor) this season.
+fn grass_lushness(season: Season) -> (f32, f32) {
+    match season {
+        Season::Spring => (0.70, 1.0),
+        Season::Summer => (0.62, 0.95),
+        Season::Autumn => (0.48, 0.75),
+        Season::Winter => (0.26, 0.5),
+    }
+}
+
+/// Draw a straight branch/twig line from `(x0,y0)` to `(x1,y1)`.
+fn draw_line(buf: &mut Buffer, x0: i32, y0: i32, x1: i32, y1: i32, color: Color) {
+    let dx = (x1 - x0).abs();
+    let dy = -(y1 - y0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    let (mut x, mut y) = (x0, y0);
+    loop {
+        let glyph = if x == x0 && y == y0 {
+            '\u{2502}'
+        } else if sx == sy {
+            '\u{2572}' // ╲
+        } else {
+            '\u{2571}' // ╱
+        };
+        if x >= 0 && y >= 0 {
+            set(buf, x as u16, y as u16, glyph, color, Color::Reset);
+        }
+        if x == x1 && y == y1 {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 >= dy {
+            err += dy;
+            x += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y += sy;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_tree(
+    buf: &mut Buffer,
+    inner: Rect,
+    tile: &Tile,
+    season: Season,
+    here: usize,
+    arriving: &[(f32, u64)],
+    departing: &[(f32, u64)],
+    seed: u64,
+    tick: u64,
+    light: f32,
+) {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let flowers = tile.flowers.as_ref();
+    let gtop = ground_top(inner);
+    let trunk_color = night_shade(Color::Rgb(110, 80, 45), light);
+    let branch_color = night_shade(Color::Rgb(96, 68, 40), light);
+
+    let cx = inner.x + inner.width / 2;
+    let trunk_w: u16 = if inner.width >= 20 { 2 } else { 1 };
+
+    match tree_foliage(season, light) {
+        // Leafy seasons: trunk into a filled canopy, sprinkled with blossoms.
+        Some((foliage, foliage_dark)) => {
+            let canopy_cy = inner.y as f32 + inner.height as f32 * 0.38;
+            let trunk_top = canopy_cy as u16;
+            for tx in 0..trunk_w {
+                let x = cx.saturating_sub(trunk_w / 2) + tx;
+                for y in trunk_top..gtop {
+                    set(buf, x, y, '\u{2588}', trunk_color, Color::Reset);
+                }
+            }
+
+            let cxf = cx as f32;
+            let rx = (inner.width as f32) * 0.40;
+            let ry = (inner.height as f32) * 0.30;
+            let mut blossoms: Vec<(u16, u16)> = Vec::new();
+            let mut foliage_cells: Vec<(u16, u16)> = Vec::new();
+            for y in inner.y..gtop {
+                for x in inner.x..inner.x + inner.width {
+                    let dx = (x as f32 - cxf) / rx.max(1.0);
+                    let dy = (y as f32 - canopy_cy) / ry.max(1.0);
+                    if dx * dx + dy * dy <= 1.0 {
+                        let leaf = if rng.random::<f32>() < 0.5 { foliage } else { foliage_dark };
+                        set(buf, x, y, ' ', Color::Reset, leaf);
+                        foliage_cells.push((x, y));
+                        if let Some(f) = flowers {
+                            if rng.random::<f32>() < f.density {
+                                set(buf, x, y, BLOSSOM, flower_color(f, light), leaf);
+                                blossoms.push((x, y));
+                            }
+                        }
+                    }
+                }
+            }
+            place_bees(
+                buf, inner, here, &blossoms, &foliage_cells, arriving, departing, seed, tick, light,
+            );
+        }
+        // Winter: a bare tree — taller trunk with a few forking branches.
+        None => {
+            let fork_y = inner.y as f32 + inner.height as f32 * 0.52;
+            let trunk_top = fork_y as u16;
+            for tx in 0..trunk_w {
+                let x = cx.saturating_sub(trunk_w / 2) + tx;
+                for y in trunk_top..gtop {
+                    set(buf, x, y, '\u{2588}', trunk_color, Color::Reset);
+                }
+            }
+            let w = inner.width as f32;
+            let h = inner.height as f32;
+            let ends = [
+                (-0.30, -0.28),
+                (0.28, -0.30),
+                (-0.17, -0.42),
+                (0.16, -0.44),
+                (0.0, -0.48),
+            ];
+            for (fx, fy) in ends {
+                let ex = (cx as f32 + w * fx).round() as i32;
+                let ey = (fork_y + h * fy).round().max(inner.y as f32) as i32;
+                draw_line(buf, cx as i32, trunk_top as i32, ex, ey, branch_color);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_meadow(
+    buf: &mut Buffer,
+    inner: Rect,
+    tile: &Tile,
+    season: Season,
+    here: usize,
+    arriving: &[(f32, u64)],
+    departing: &[(f32, u64)],
+    seed: u64,
+    tick: u64,
+    light: f32,
+) {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let flowers = tile.flowers.as_ref();
+    let gtop = ground_top(inner);
+    let stem_color = grass_shade(season, light);
+    let (cover, tall) = grass_lushness(season);
+
+    // A field of grass tufts of varying height rising from the ground; where
+    // the tile is flowering, some tufts are topped with a blossom.
+    let sky_top = inner.y + 1;
+    let span = gtop.saturating_sub(sky_top).max(1);
+    let max_h = ((span as f32) * 0.6 * tall).round() as u16;
+    let max_h = max_h.clamp(1, span);
+    let mut blossoms: Vec<(u16, u16)> = Vec::new();
+    let mut tuft_tops: Vec<(u16, u16)> = Vec::new();
+    for x in inner.x..inner.x + inner.width {
+        if rng.random::<f32>() > cover {
+            continue;
+        }
+        let h = rng.random_range(1..=max_h);
+        let top = gtop.saturating_sub(h);
+        for y in (top + 1)..gtop {
+            set(buf, x, y, '\u{2502}', stem_color, Color::Reset);
+        }
+        // Blossom on top only if this tile has flowers (density-weighted).
+        let blooming = flowers.map(|f| rng.random::<f32>() < f.density).unwrap_or(false);
+        if let (true, Some(f)) = (blooming, flowers) {
+            set(buf, x, top, BLOSSOM, flower_color(f, light), Color::Reset);
+            blossoms.push((x, top));
+        } else {
+            set(buf, x, top, '\u{2502}', stem_color, Color::Reset);
+        }
+        tuft_tops.push((x, top));
+    }
+
+    place_bees(
+        buf, inner, here, &blossoms, &tuft_tops, arriving, departing, seed, tick, light,
+    );
+}
+
+/// Animate `here` bees working the flowers plus the foragers flying into and
+/// out of the scene. Resident bees sit on a blossom, then every so often lift
+/// off, buzz across, and settle on another. Arriving foragers descend from the
+/// sky onto a flower (`s` 0\u{2192}1), and departing foragers climb from a flower up
+/// and out of the scene. Every choice is derived deterministically from the
+/// tile seed and a per-bee seed so the motion is smooth and stable between
+/// frames while the current tick drives position — no per-bee state is stored.
+/// Sitting bees are solid dots, bees in flight smaller buzzing dots.
+#[allow(clippy::too_many_arguments)]
+fn place_bees(
+    buf: &mut Buffer,
+    inner: Rect,
+    here: usize,
+    blossoms: &[(u16, u16)],
+    fallback: &[(u16, u16)],
+    arriving: &[(f32, u64)],
+    departing: &[(f32, u64)],
+    seed: u64,
+    tick: u64,
+    light: f32,
+) {
+    let bee = night_shade(BEE, (light + 0.6).min(1.0));
+    let mut spots: Vec<(u16, u16)> = blossoms.to_vec();
+    if spots.len() < here {
+        spots.extend_from_slice(fallback);
+    }
+    let gtop = ground_top(inner);
+
+    // Flowers foragers aim for / lift off from; fall back to tuft tops, then to
+    // a point just above the ground if the tile has nothing blooming.
+    let landing: Vec<(u16, u16)> = if !blossoms.is_empty() {
+        blossoms.to_vec()
+    } else if !fallback.is_empty() {
+        fallback.to_vec()
+    } else {
+        vec![(
+            inner.x + inner.width / 2,
+            gtop.saturating_sub(1),
+        )]
+    };
+    let land_pt = |bseed: u64| -> (f32, f32) {
+        let (x, y) = landing[(bseed as usize) % landing.len()];
+        (x as f32, y as f32)
+    };
+    // A point up in the sky where a bee enters or leaves the frame.
+    let sky_pt = |bseed: u64| -> (f32, f32) {
+        let x = inner.x as f32 + (bseed % inner.width.max(1) as u64) as f32;
+        (x, inner.y as f32)
+    };
+    let plot = |buf: &mut Buffer, x: f32, y: f32| {
+        let px = (x.round() as i32).clamp(inner.x as i32, (inner.x + inner.width) as i32 - 1);
+        let py = (y.round() as i32).clamp(inner.y as i32, gtop as i32 - 1);
+        dot(buf, px as u16, py as u16, '\u{2022}', bee);
+    };
+
+    // Resident bees hopping between the flowers.
+    if !spots.is_empty() {
+        let n = here.min(spots.len()).min(64);
+        for i in 0..n {
+            let mut brng =
+                StdRng::seed_from_u64(seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let a = spots[brng.random_range(0..spots.len())];
+            let b = spots[brng.random_range(0..spots.len())];
+            let period: u64 = brng.random_range(120..=260);
+            let phase: u64 = brng.random_range(0..period);
+            let fly = (period / 5).max(1);
+            let t = (tick + phase) % period;
+            let half = period / 2;
+
+            let (fx, fy, flying) = if t < fly {
+                let f = t as f32 / fly as f32;
+                (lerp(a.0, b.0, f), lerp(a.1, b.1, f), true)
+            } else if t < half {
+                (b.0 as f32, b.1 as f32, false)
+            } else if t < half + fly {
+                let f = (t - half) as f32 / fly as f32;
+                (lerp(b.0, a.0, f), lerp(b.1, a.1, f), true)
+            } else {
+                (a.0 as f32, a.1 as f32, false)
+            };
+            let buzz = if flying {
+                ((tick as f32) * 0.7 + i as f32 * 1.3).sin() * 1.3
+            } else {
+                0.0
+            };
+            let px = fx.round() as i32;
+            let py = (fy + buzz).round() as i32;
+            let px = px.clamp(inner.x as i32, (inner.x + inner.width) as i32 - 1);
+            let py = py.clamp(inner.y as i32, gtop as i32 - 1);
+            let glyph = if flying { '\u{2022}' } else { BEE_GLYPH };
+            dot(buf, px as u16, py as u16, glyph, bee);
+        }
+    }
+
+    // Foragers gliding down into the scene toward a flower.
+    for &(s, bseed) in arriving.iter().take(12) {
+        let (ax, ay) = sky_pt(bseed);
+        let (bx, by) = land_pt(bseed);
+        let buzz = ((tick as f32) * 0.6 + (bseed & 15) as f32).sin() * 1.0;
+        plot(buf, ax + (bx - ax) * s + buzz, ay + (by - ay) * s);
+    }
+    // Foragers lifting off a flower and climbing out of the scene.
+    for &(s, bseed) in departing.iter().take(12) {
+        let (ax, ay) = land_pt(bseed);
+        let (bx, by) = sky_pt(bseed ^ 0x5151_5151);
+        let buzz = ((tick as f32) * 0.6 + (bseed & 15) as f32).sin() * 1.0;
+        plot(buf, ax + (bx - ax) * s + buzz, ay + (by - ay) * s);
+    }
+}

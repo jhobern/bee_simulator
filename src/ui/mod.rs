@@ -1,0 +1,253 @@
+mod hive;
+mod overworld;
+mod panel;
+mod resource;
+mod theme;
+mod weather;
+
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+use ratatui::Frame;
+
+use crate::app::{App, ViewMode};
+
+pub fn render(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    let rows = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(area);
+    let body = rows[0];
+    let status = rows[1];
+
+    let cols = Layout::horizontal([Constraint::Min(20), Constraint::Length(38)]).split(body);
+    let world_area = cols[0];
+    let panel_area = cols[1];
+
+    match app.view {
+        ViewMode::Overworld => {
+            let block = Block::bordered().title(" Overworld ");
+            let inner = block.inner(world_area);
+            frame.render_widget(block, world_area);
+            overworld::draw(frame.buffer_mut(), inner, app);
+            weather::draw(frame.buffer_mut(), inner, app.weather.sky, app.clock.light());
+        }
+        ViewMode::Hive => {
+            hive::draw(frame, world_area, app);
+        }
+        ViewMode::Resource => {
+            resource::draw(frame, world_area, app);
+        }
+    }
+
+    panel::draw(frame, panel_area, app);
+    frame.render_widget(status_line(app), status);
+
+    if app.quit_prompt {
+        draw_quit_prompt(frame);
+    }
+    if app.show_help {
+        draw_help(frame);
+    }
+}
+
+/// A modal help overlay listing keys and the comb legend, centred on screen.
+fn draw_help(frame: &mut Frame) {
+    let area = frame.area();
+    let w = 60.min(area.width);
+    let h = 23.min(area.height);
+    if w < 20 || h < 10 {
+        return;
+    }
+    let rect = Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - h) / 2,
+        width: w,
+        height: h,
+    };
+    frame.render_widget(Clear, rect);
+
+    let key = Style::default()
+        .fg(Color::Rgb(240, 210, 120))
+        .add_modifier(Modifier::BOLD);
+    let dim = Style::default().fg(Color::Rgb(205, 205, 215));
+    let head = Style::default()
+        .fg(Color::Rgb(150, 210, 250))
+        .add_modifier(Modifier::BOLD);
+    let kv = |k: &str, v: &str| {
+        Line::from(vec![
+            Span::styled(format!("  {k:<10}"), key),
+            Span::styled(v.to_string(), dim),
+        ])
+    };
+    let lines = vec![
+        Line::from(Span::styled("Global", head)),
+        kv("space", "pause / resume"),
+        kv("1 / 2 / 3", "speed 1x / 2x / 4x"),
+        kv("4 / 5", "speed 8x / 16x"),
+        kv("F5 / F9", "save / load game"),
+        kv("s", "toggle hive settings sliders"),
+        kv("? ", "toggle this help"),
+        kv("q / Esc", "quit (with confirm) or leave a view"),
+        Line::from(""),
+        Line::from(Span::styled("Overworld", head)),
+        kv("arrows/hjkl", "move cursor    +/-  zoom"),
+        kv("Enter", "open hive or flower resource"),
+        Line::from(""),
+        Line::from(Span::styled("Hive", head)),
+        kv("arrows", "select frame    b/H add box/half"),
+        kv("B / e", "remove box / toggle excluder"),
+        kv("m", "pick up / drop frame to swap"),
+        Line::from(""),
+        Line::from(Span::styled("Comb legend", head)),
+        Line::from(vec![
+            Span::styled("  bare ", dim),
+            Span::styled("░", Style::default().fg(Color::Rgb(90, 80, 70))),
+            Span::styled("  comb ", dim),
+            Span::styled("⬡", Style::default().fg(Color::Rgb(210, 180, 90))),
+            Span::styled("  honey ", dim),
+            Span::styled("▓", Style::default().fg(Color::Rgb(240, 190, 60))),
+            Span::styled("  nectar ", dim),
+            Span::styled("▒", Style::default().fg(Color::Rgb(150, 200, 90))),
+        ]),
+        Line::from(vec![
+            Span::styled("  pollen ", dim),
+            Span::styled("▒", Style::default().fg(Color::Rgb(230, 160, 40))),
+            Span::styled("  egg ", dim),
+            Span::styled("·", Style::default().fg(Color::White)),
+            Span::styled("  larva ", dim),
+            Span::styled("◦", Style::default().fg(Color::Rgb(245, 235, 200))),
+            Span::styled("  capped ", dim),
+            Span::styled("∩", Style::default().fg(Color::Rgb(200, 170, 120))),
+        ]),
+    ];
+    let block = Block::bordered()
+        .title(" Help \u{2014} press any key to close ")
+        .border_style(Style::default().fg(Color::Rgb(150, 210, 250)))
+        .style(Style::default().bg(Color::Rgb(20, 20, 28)));
+    let para = Paragraph::new(lines).block(block).wrap(Wrap { trim: true });
+    frame.render_widget(para, rect);
+}
+
+/// A modal "save before quitting?" confirmation, centred over the whole screen.
+fn draw_quit_prompt(frame: &mut Frame) {
+    let area = frame.area();
+    let w = 48.min(area.width);
+    let h = 7.min(area.height);
+    if w < 10 || h < 5 {
+        return;
+    }
+    let rect = Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - h) / 2,
+        width: w,
+        height: h,
+    };
+    frame.render_widget(Clear, rect);
+
+    let key = Style::default()
+        .fg(Color::Rgb(240, 210, 120))
+        .add_modifier(Modifier::BOLD);
+    let dim = Style::default().fg(Color::Rgb(205, 205, 215));
+    let lines = vec![
+        Line::from(Span::styled(
+            "Save your hive before you go?",
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("[S]", key),
+            Span::styled(" save & quit    ", dim),
+            Span::styled("[D]", key),
+            Span::styled(" quit, no save", dim),
+        ]),
+        Line::from(vec![
+            Span::styled("[C]", key),
+            Span::styled(" or Esc \u{2014} keep playing", dim),
+        ]),
+    ];
+    let block = Block::bordered()
+        .title(" Quit \u{2014} are you sure? ")
+        .border_style(Style::default().fg(Color::Rgb(240, 180, 90)))
+        .style(Style::default().bg(Color::Rgb(24, 22, 30)));
+    let para = Paragraph::new(lines).block(block).wrap(Wrap { trim: true });
+    frame.render_widget(para, rect);
+}
+
+fn status_line(app: &App) -> Paragraph<'static> {
+    let dim = Style::default().fg(Color::Rgb(140, 140, 150));
+    let key = Style::default().fg(Color::Rgb(220, 200, 120));
+
+    // A transient status message (save/load feedback) takes over the line.
+    if let Some(msg) = app.toast() {
+        let style = Style::default()
+            .fg(Color::Rgb(120, 230, 140))
+            .add_modifier(ratatui::style::Modifier::BOLD);
+        return Paragraph::new(Line::from(Span::styled(format!(" {msg}"), style)))
+            .style(Style::default().bg(Color::Rgb(20, 20, 28)));
+    }
+
+    let speed = app.speed.label();
+    let mut spans = Vec::new();
+    if app.settings_mode {
+        spans.extend([
+            Span::styled(" ↑↓ ", key),
+            Span::styled("pick  ", dim),
+            Span::styled("←→ ", key),
+            Span::styled("adjust  ", dim),
+            Span::styled("s/Esc ", key),
+            Span::styled("done  ", dim),
+        ]);
+    } else {
+        match app.view {
+            ViewMode::Overworld => {
+                spans.extend([
+                    Span::styled(" ↑↓←→/hjkl ", key),
+                    Span::styled("move  ", dim),
+                    Span::styled("+/- ", key),
+                    Span::styled(format!("zoom {}x  ", app.zoom), dim),
+                    Span::styled("Enter ", key),
+                    Span::styled("open hive/flowers  ", dim),
+                    Span::styled("s ", key),
+                    Span::styled("settings  ", dim),
+                ]);
+            }
+            ViewMode::Hive => {
+                spans.extend([
+                    Span::styled(" ↑↓←→ ", key),
+                    Span::styled("navigate frames  ", dim),
+                    Span::styled("b/H ", key),
+                    Span::styled("add box/half-box  ", dim),
+                    Span::styled("B ", key),
+                    Span::styled("remove box  ", dim),
+                    Span::styled("e ", key),
+                    Span::styled("excluder  ", dim),
+                    Span::styled("s ", key),
+                    Span::styled("settings  ", dim),
+                    Span::styled("q ", key),
+                    Span::styled("back to world  ", dim),
+                ]);
+            }
+            ViewMode::Resource => {
+                spans.extend([
+                    Span::styled(" q ", key),
+                    Span::styled("back to world  ", dim),
+                ]);
+            }
+        }
+    }
+    spans.extend([
+        Span::styled("space ", key),
+        Span::styled("pause  ", dim),
+        Span::styled("1/2/3/4/5 ", key),
+        Span::styled(format!("speed [{}]  ", speed), dim),
+        Span::styled("F5/F9 ", key),
+        Span::styled("save/load  ", dim),
+        Span::styled("? ", key),
+        Span::styled("help  ", dim),
+        Span::styled("q ", key),
+        Span::styled("quit", dim),
+    ]);
+    Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Rgb(20, 20, 28)))
+}

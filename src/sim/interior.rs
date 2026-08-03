@@ -1,0 +1,235 @@
+use serde::{Deserialize, Serialize};
+
+/// Cell grid dimensions for a single frame.
+pub const FRAME_COLS: usize = 40;
+/// Cell rows in a full-depth (brood / standard) box's frames.
+pub const FRAME_ROWS: usize = 14;
+/// Cell rows in a shallow (half-height) box's frames.
+pub const FRAME_ROWS_SHALLOW: usize = 7;
+/// Frames in one Langstroth box.
+pub const FRAMES_PER_BOX: usize = 8;
+/// The colony starts with a single brood box.
+pub const NUM_FRAMES: usize = FRAMES_PER_BOX;
+/// The player can stack up to this many boxes on the hive.
+pub const MAX_BOXES: usize = 4;
+
+/// A box is either full-depth (brood or standard super) or shallow (a
+/// half-height super): the shallow box holds half the comb and, having less
+/// airspace, costs the colony less honey to keep warm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BoxKind {
+    Deep,
+    Shallow,
+}
+
+impl BoxKind {
+    /// Cell rows in each of this box's frames.
+    pub fn rows(self) -> usize {
+        match self {
+            BoxKind::Deep => FRAME_ROWS,
+            BoxKind::Shallow => FRAME_ROWS_SHALLOW,
+        }
+    }
+    /// On-screen height (terminal rows) of this box in the stacked side-view.
+    pub fn render_h(self) -> u16 {
+        match self {
+            BoxKind::Deep => 8,
+            BoxKind::Shallow => 4,
+        }
+    }
+    /// Relative amount of airspace to heat compared to a full-depth box.
+    pub fn heat(self) -> f32 {
+        match self {
+            BoxKind::Deep => 1.0,
+            BoxKind::Shallow => 0.5,
+        }
+    }
+}
+
+/// How far below the frame (in cell rows) the entrance/landing approach sits.
+/// Bees fly this whole distance in/out, so a taller approach shows the traffic.
+pub const ENTRANCE_DEPTH: f32 = 4.0;
+
+// Frames are specialised by the colony the way real bees organise a box:
+// brood in the warm centre, a band of pollen either side, honey/nectar at the
+// flanks.
+pub const BROOD_FRAMES: [usize; 2] = [3, 4];
+pub const POLLEN_FRAMES: [usize; 2] = [2, 5];
+pub const HONEY_FRAMES: [usize; 4] = [0, 1, 6, 7];
+
+/// What the colony prefers to keep on a given frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameRole {
+    Brood,
+    Pollen,
+    Honey,
+}
+
+/// The role of frame index `fi`. The bottom box (frames 0..FRAMES_PER_BOX) is
+/// the brood nest laid out brood/pollen/honey; every box stacked above it is a
+/// honey super used purely for stores.
+pub fn frame_role(fi: usize) -> FrameRole {
+    if fi >= FRAMES_PER_BOX {
+        return FrameRole::Honey;
+    }
+    if BROOD_FRAMES.contains(&fi) {
+        FrameRole::Brood
+    } else if POLLEN_FRAMES.contains(&fi) {
+        FrameRole::Pollen
+    } else {
+        FrameRole::Honey
+    }
+}
+
+pub fn is_brood_frame(fi: usize) -> bool {
+    frame_role(fi) == FrameRole::Brood
+}
+pub fn is_pollen_frame(fi: usize) -> bool {
+    frame_role(fi) == FrameRole::Pollen
+}
+pub fn is_honey_frame(fi: usize) -> bool {
+    frame_role(fi) == FrameRole::Honey
+}
+
+/// Which box (0-based) a frame index belongs to.
+pub fn frame_box(fi: usize) -> usize {
+    fi / FRAMES_PER_BOX
+}
+
+// Brood development durations, in ticks (1000 ticks = 1 day).
+pub const EGG_TICKS: u32 = 900;
+pub const LARVA_TICKS: u32 = 1600;
+pub const CAPPED_TICKS: u32 = 2500;
+
+/// The contents of a single comb cell. `Copy` so frames are cheap to mutate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Cell {
+    /// No comb drawn here yet.
+    Bare,
+    /// Empty drawn comb, ready to receive stores or an egg.
+    Comb,
+    /// Ripened, capped honey.
+    Honey,
+    /// Fresh, uncapped nectar.
+    Nectar,
+    /// Stored pollen ("bee bread").
+    Pollen,
+    Egg { age: u32 },
+    Larva { age: u32 },
+    Capped { age: u32 },
+}
+
+impl Cell {
+    pub fn is_comb(self) -> bool {
+        matches!(self, Cell::Comb)
+    }
+    pub fn is_bare(self) -> bool {
+        matches!(self, Cell::Bare)
+    }
+    pub fn is_brood(self) -> bool {
+        matches!(self, Cell::Egg { .. } | Cell::Larva { .. } | Cell::Capped { .. })
+    }
+    /// A stable discriminant that ignores brood `age`, so cells can be compared
+    /// for a *category* change (e.g. Bare→Comb, Larva→Capped) without a mere
+    /// ageing tick counting as a change.
+    pub fn category(self) -> u8 {
+        match self {
+            Cell::Bare => 0,
+            Cell::Comb => 1,
+            Cell::Honey => 2,
+            Cell::Nectar => 3,
+            Cell::Pollen => 4,
+            Cell::Egg { .. } => 5,
+            Cell::Larva { .. } => 6,
+            Cell::Capped { .. } => 7,
+        }
+    }
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Cell::Bare => "bare",
+            Cell::Comb => "empty comb",
+            Cell::Honey => "capped honey",
+            Cell::Nectar => "open nectar",
+            Cell::Pollen => "pollen",
+            Cell::Egg { .. } => "egg",
+            Cell::Larva { .. } => "larva",
+            Cell::Capped { .. } => "capped brood",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Frame {
+    pub cells: Vec<Cell>,
+    /// Cell rows in this frame (full-depth frames have `FRAME_ROWS`, shallow
+    /// ones `FRAME_ROWS_SHALLOW`). Defaulted for older saves that predate
+    /// shallow boxes, where every frame was full-depth.
+    #[serde(default = "default_frame_rows")]
+    pub rows: usize,
+}
+
+fn default_frame_rows() -> usize {
+    FRAME_ROWS
+}
+
+impl Frame {
+    pub fn new() -> Self {
+        Self::with_rows(FRAME_ROWS)
+    }
+
+    /// A frame with `rows` cell rows (all bare comb to start).
+    pub fn with_rows(rows: usize) -> Self {
+        Frame { cells: vec![Cell::Bare; rows * FRAME_COLS], rows }
+    }
+
+    pub fn idx(x: usize, y: usize) -> usize {
+        y * FRAME_COLS + x
+    }
+
+    pub fn get(&self, x: usize, y: usize) -> Cell {
+        self.cells[Self::idx(x, y)]
+    }
+
+    pub fn set(&mut self, x: usize, y: usize, c: Cell) {
+        self.cells[Self::idx(x, y)] = c;
+    }
+
+    /// Total comb cells this frame can hold.
+    pub fn capacity(&self) -> usize {
+        self.cells.len()
+    }
+
+    pub fn count(&self, pred: impl Fn(Cell) -> bool) -> usize {
+        self.cells.iter().copied().filter(|c| pred(*c)).count()
+    }
+}
+
+/// Aggregate tallies of the whole hive's comb, recomputed cheaply from the
+/// frames each economy step for display and gameplay maths.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct CombCounts {
+    pub bare: u32,
+    pub comb: u32,
+    pub honey: u32,
+    pub nectar: u32,
+    pub pollen: u32,
+    pub eggs: u32,
+    pub larvae: u32,
+    pub capped: u32,
+}
+
+impl CombCounts {
+    /// Total cells that have comb drawn (empty or filled).
+    pub fn drawn(&self) -> u32 {
+        self.comb + self.honey + self.nectar + self.pollen + self.eggs + self.larvae + self.capped
+    }
+    /// Cells currently holding something.
+    pub fn used(&self) -> u32 {
+        self.honey + self.nectar + self.pollen + self.eggs + self.larvae + self.capped
+    }
+    #[allow(dead_code)]
+    pub fn food(&self) -> u32 {
+        self.honey + self.nectar
+    }
+}
