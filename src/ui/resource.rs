@@ -324,14 +324,16 @@ fn draw_meadow(
     );
 }
 
-/// Animate the foragers working `tile`: bees currently gathering sit on the
-/// blossom their identity seed maps to (with a gentle buzz), foragers flying in
-/// descend from the sky onto that same blossom (`s` 0\u{2192}1), and departing foragers
-/// lift off it and climb out of the scene. Because arrival, rest, and departure
-/// all key off one seed \u{2192} one flower, a bee lands, works, and leaves from a
-/// single blossom instead of snapping to a random spot when it heads home.
-/// Every position is derived deterministically from the tile seed and per-bee
-/// seed, so motion is smooth and stable between frames with no per-bee state.
+/// Animate the foragers working `tile`. A single `rest_anchor(seed, tick)`
+/// function decides where a given bee is at any moment: it wanders a small
+/// cluster of nearby blossoms (dwelling, then gliding to the next) with a gentle
+/// buzz. Resting bees are drawn straight from it; foragers flying in glide from
+/// the sky down onto that exact point (`s` 0\u{2192}1); departing foragers lift off
+/// the same point and climb out. Because arrival, rest, and departure share one
+/// anchor, a bee lands where it will work, roams its cluster, and leaves from
+/// wherever it happens to be — never snapping to a fixed "home" flower. Every
+/// position is derived deterministically from the tile seed and per-bee seed, so
+/// motion is smooth and stable between frames with no per-bee state.
 #[allow(clippy::too_many_arguments)]
 fn place_bees(
     buf: &mut Buffer,
@@ -356,26 +358,13 @@ fn place_bees(
     } else {
         vec![(inner.x + inner.width / 2, gtop.saturating_sub(1))]
     };
-    let land_pt = |bseed: u64| -> (f32, f32) {
-        let (x, y) = landing[(bseed as usize) % landing.len()];
-        (x as f32, y as f32)
-    };
-    // A point up in the sky where a bee enters or leaves the frame.
-    let sky_pt = |bseed: u64| -> (f32, f32) {
-        let x = inner.x as f32 + (bseed % inner.width.max(1) as u64) as f32;
-        (x, inner.y as f32)
-    };
-    let plot = |buf: &mut Buffer, x: f32, y: f32| {
-        let px = (x.round() as i32).clamp(inner.x as i32, (inner.x + inner.width) as i32 - 1);
-        let py = (y.round() as i32).clamp(inner.y as i32, gtop as i32 - 1);
-        dot(buf, px as u16, py as u16, '\u{2022}', bee);
-    };
-
-    // Resident bees working the patch: each tends a little cluster of nearby
-    // blossoms, dwelling on one for a while, then gliding to the next, so the
-    // scene reads as bees moving from flower to flower. Every position is
-    // derived from the tick and per-bee seed, so it stays smooth and stateless.
-    for &bseed in resting.iter().take(64) {
+    // Where a resident bee sits at a given tick: it tends a little cluster of
+    // nearby blossoms, dwelling on one a while then gliding to the next, plus a
+    // gentle buzz. Arrival, rest, and departure all key off this one function,
+    // so a forager glides down onto the exact blossom it will work, wanders its
+    // cluster, and lifts off from wherever it happens to be — no snapping back
+    // to a fixed "home" flower when it lands or heads home.
+    let rest_anchor = |bseed: u64, tick: u64| -> (f32, f32) {
         let home = (bseed as usize) % landing.len();
         let route = nearby_blossoms(&landing, home);
         const DWELL: u64 = 90; // ticks sitting on one blossom
@@ -398,26 +387,40 @@ fn place_bees(
         let phase = (bseed & 0xffff) as f32 * 0.11;
         let bx = ((tick as f32) * 0.25 + phase).sin() * 0.6;
         let by = ((tick as f32) * 0.19 + phase * 1.7).cos() * 0.4;
-        let px = (fx + bx).round() as i32;
-        let py = (fy + by).round() as i32;
-        let px = px.clamp(inner.x as i32, (inner.x + inner.width) as i32 - 1);
-        let py = py.clamp(inner.y as i32, gtop as i32 - 1);
+        (fx + bx, fy + by)
+    };
+    // A point up in the sky where a bee enters or leaves the frame.
+    let sky_pt = |bseed: u64| -> (f32, f32) {
+        let x = inner.x as f32 + (bseed % inner.width.max(1) as u64) as f32;
+        (x, inner.y as f32)
+    };
+    let plot = |buf: &mut Buffer, x: f32, y: f32| {
+        let px = (x.round() as i32).clamp(inner.x as i32, (inner.x + inner.width) as i32 - 1);
+        let py = (y.round() as i32).clamp(inner.y as i32, gtop as i32 - 1);
+        dot(buf, px as u16, py as u16, '\u{2022}', bee);
+    };
+
+    // Resident bees working the patch: each tends a little cluster of nearby
+    // blossoms via the shared `rest_anchor`, so the scene reads as bees moving
+    // from flower to flower.
+    for &bseed in resting.iter().take(64) {
+        let (fx, fy) = rest_anchor(bseed, tick);
+        let px = (fx.round() as i32).clamp(inner.x as i32, (inner.x + inner.width) as i32 - 1);
+        let py = (fy.round() as i32).clamp(inner.y as i32, gtop as i32 - 1);
         dot(buf, px as u16, py as u16, BEE_GLYPH, bee);
     }
 
-    // Foragers gliding down into the scene toward a flower.
+    // Foragers gliding down from the sky onto the exact blossom they'll work.
     for &(s, bseed) in arriving.iter().take(12) {
         let (ax, ay) = sky_pt(bseed);
-        let (bx, by) = land_pt(bseed);
-        let buzz = ((tick as f32) * 0.6 + (bseed & 15) as f32).sin() * 1.0;
-        plot(buf, ax + (bx - ax) * s + buzz, ay + (by - ay) * s);
+        let (bx, by) = rest_anchor(bseed, tick);
+        plot(buf, ax + (bx - ax) * s, ay + (by - ay) * s);
     }
-    // Foragers lifting off a flower and climbing out of the scene.
+    // Foragers lifting off from wherever they were resting and climbing out.
     for &(s, bseed) in departing.iter().take(12) {
-        let (ax, ay) = land_pt(bseed);
+        let (ax, ay) = rest_anchor(bseed, tick);
         let (bx, by) = sky_pt(bseed ^ 0x5151_5151);
-        let buzz = ((tick as f32) * 0.6 + (bseed & 15) as f32).sin() * 1.0;
-        plot(buf, ax + (bx - ax) * s + buzz, ay + (by - ay) * s);
+        plot(buf, ax + (bx - ax) * s, ay + (by - ay) * s);
     }
 }
 
