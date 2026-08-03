@@ -108,6 +108,59 @@ mod tests {
     }
 
     #[test]
+    fn adding_hives_grows_the_apiary_and_all_forage() {
+        use crate::sim::MAX_HIVES_PER_APIARY;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+
+        let mut app = App::new();
+        assert_eq!(app.apiaries[0].hives.len(), 1, "starts with one hive");
+
+        // 'n' drops a second hive into the yard cluster and selects it.
+        app.on_key(key(KeyCode::Char('n')));
+        assert_eq!(app.apiaries[0].hives.len(), 2);
+        assert_eq!(app.sel_hive, 1, "the new hive becomes selected");
+        assert_eq!(app.cursor, app.current_hive().pos, "cursor follows the new hive");
+        assert_ne!(
+            app.apiaries[0].hives[0].pos, app.apiaries[0].hives[1].pos,
+            "hives take distinct yard slots"
+        );
+
+        // Tab cycles the selection round-robin (two hives: 1 -> 0).
+        app.on_key(key(KeyCode::Tab));
+        assert_eq!(app.sel_hive, 0);
+
+        // Enter on a hive tile opens *that* hive's interior.
+        app.cursor = app.apiaries[0].hives[1].pos;
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.view, crate::app::ViewMode::Hive);
+        assert_eq!(app.sel_hive, 1, "Enter selects the hive under the cursor");
+        app.view = crate::app::ViewMode::Apiary;
+
+        // Both hives forage the shared world: run a while and confirm each one
+        // gets bees out of the nest at least once.
+        let mut away = [false; 2];
+        for _ in 0..3000 {
+            app.tick();
+            for (i, h) in app.apiaries[0].hives.iter().enumerate() {
+                if h.bees_foraging() > 0 {
+                    away[i] = true;
+                }
+            }
+        }
+        assert!(away[0] && away[1], "both hives should forage: {away:?}");
+        for h in &app.apiaries[0].hives {
+            assert!(h.population() > 0, "a hive died out");
+        }
+
+        // The 'n' key must respect the apiary's hive capacity.
+        for _ in 0..MAX_HIVES_PER_APIARY + 3 {
+            app.on_key(key(KeyCode::Char('n')));
+        }
+        assert_eq!(app.apiaries[0].hives.len(), MAX_HIVES_PER_APIARY);
+    }
+
+    #[test]
     fn overworld_keeps_foraging_while_in_hive_view() {
         // Regression: entering the hive view must NOT freeze the overworld
         // simulation. Previously all bees piled up InHive and then launched in
@@ -136,7 +189,7 @@ mod tests {
 
         // Returning to the overworld and stepping once must not release a huge
         // simultaneous burst of departures.
-        app.view = crate::app::ViewMode::Overworld;
+        app.view = crate::app::ViewMode::Apiary;
         let waiting_before = pop - app.current_hive().bees_foraging();
         app.tick();
         let waiting_after = app.current_hive().population() - app.current_hive().bees_foraging();
@@ -1048,7 +1101,7 @@ mod tests {
         for _ in 0..600 {
             app.tick();
         }
-        app.view = crate::app::ViewMode::Overworld;
+        app.view = crate::app::ViewMode::Apiary;
 
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
 
@@ -1175,7 +1228,7 @@ mod tests {
         println!("=== HIVE (4 boxes, brood frame selected) ===\n{}", terminal.backend());
 
         // Settings edit mode overlay (slider list highlighted).
-        app.view = crate::app::ViewMode::Overworld;
+        app.view = crate::app::ViewMode::Apiary;
         app.settings_mode = true;
         app.selected_setting = 1;
         terminal.draw(|f| ui::render(f, &app)).unwrap();

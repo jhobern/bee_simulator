@@ -24,8 +24,8 @@ pub fn render(frame: &mut Frame, app: &App) {
     let panel_area = cols[1];
 
     match app.view {
-        ViewMode::Overworld => {
-            let block = Block::bordered().title(" Overworld ");
+        ViewMode::Apiary => {
+            let block = Block::bordered().title(" Apiary ");
             let inner = block.inner(world_area);
             frame.render_widget(block, world_area);
             overworld::draw(frame.buffer_mut(), inner, app);
@@ -115,7 +115,7 @@ fn draw_log(frame: &mut Frame, app: &App) {
 fn draw_help(frame: &mut Frame) {
     let area = frame.area();
     let w = 60.min(area.width);
-    let h = 23.min(area.height);
+    let h = 26.min(area.height);
     if w < 20 || h < 10 {
         return;
     }
@@ -151,9 +151,11 @@ fn draw_help(frame: &mut Frame) {
         kv("L", "colony event log"),
         kv("q / Esc", "quit (with confirm) or leave a view"),
         Line::from(""),
-        Line::from(Span::styled("Overworld", head)),
+        Line::from(Span::styled("Apiary", head)),
         kv("arrows/hjkl", "move cursor    +/-  zoom"),
-        kv("Enter", "open hive or flower resource"),
+        kv("Enter", "open hive under cursor or flower resource"),
+        kv("Tab", "cycle selected hive"),
+        kv("n", "add a new hive to the apiary"),
         Line::from(""),
         Line::from(Span::styled("Hive", head)),
         kv("arrows", "select frame    b/H add box/half"),
@@ -263,7 +265,7 @@ fn status_line(app: &App) -> Paragraph<'static> {
         ]);
     } else {
         match app.view {
-            ViewMode::Overworld => {
+            ViewMode::Apiary => {
                 spans.extend([
                     Span::styled(" ↑↓←→/hjkl ", key),
                     Span::styled("move  ", dim),
@@ -271,6 +273,10 @@ fn status_line(app: &App) -> Paragraph<'static> {
                     Span::styled(format!("zoom {}x  ", app.zoom), dim),
                     Span::styled("Enter ", key),
                     Span::styled("open hive/flowers  ", dim),
+                    Span::styled("Tab ", key),
+                    Span::styled("next hive  ", dim),
+                    Span::styled("n ", key),
+                    Span::styled("add hive  ", dim),
                     Span::styled("s ", key),
                     Span::styled("settings  ", dim),
                 ]);

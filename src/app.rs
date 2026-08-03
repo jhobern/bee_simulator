@@ -17,9 +17,11 @@ const SAVE_MAGIC: &[u8; 4] = b"BEEB";
 const SAVE_VERSION: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(dead_code)] // Hive / Resource views land in later iterations
 pub enum ViewMode {
-    Overworld,
+    /// The zoomed-in grounds of the selected apiary: a top-down view of the
+    /// yard showing every hive it holds and their foragers working the shared
+    /// surrounding landscape.
+    Apiary,
     Hive,
     Resource,
 }
@@ -240,7 +242,7 @@ impl App {
             weather: Weather::new(),
             cursor,
             zoom: 2,
-            view: ViewMode::Overworld,
+            view: ViewMode::Apiary,
             speed: Speed::X1,
             running: true,
             last_speed: Speed::X1,
@@ -462,32 +464,53 @@ impl App {
         self.world.regenerate(&self.clock);
         let ff = self.forage_factor();
         let temp = self.weather.temperature(&self.clock);
-        // The colony economy and the overworld foraging simulation both run
-        // every tick, regardless of which view the player is watching, so the
-        // world stays alive in the background. Only the extra hive-interior
-        // animation is view-gated.
+        // The colony economy and the foraging simulation both run every tick
+        // for *every* hive in *every* apiary, regardless of which view the
+        // player is watching, so the whole world stays alive in the background.
+        // Hives in the same apiary work the shared surrounding landscape, so
+        // crowding one apiary depletes its own flowers (within-apiary
+        // competition falls straight out of the shared `self.world`). Only the
+        // extra hive-interior animation is view-gated to the one open hive.
         //
-        // Indexed directly (rather than via `current_hive_mut`) so the hive and
-        // `self.world` / `self.clock` / `self.rng` are borrowed as disjoint
-        // fields.
-        let (a, h) = (self.sel_apiary, self.sel_hive);
-        let hive = &mut self.apiaries[a].hives[h];
-        hive.economy_step(&self.clock, temp, &mut self.rng);
-        hive.forage_step(
-            &self.clock,
-            &mut self.world,
-            ff,
-            self.weather.sky.flight_speed_factor(),
-            self.weather.sky.scout_range_factor(),
-            self.weather.sky.rain_kind(),
-            &mut self.rng,
-        );
-        if self.view == ViewMode::Hive {
-            hive.interior_step(&self.clock, ff, &mut self.rng);
+        // Sky-derived factors are captured up front as plain values so the loop
+        // below can borrow `self.apiaries` mutably while these are in hand, and
+        // each hive is indexed directly (rather than via `current_hive_mut`) so
+        // the hive and `self.world` / `self.clock` / `self.rng` are borrowed as
+        // disjoint fields.
+        let flight = self.weather.sky.flight_speed_factor();
+        let scout = self.weather.sky.scout_range_factor();
+        let rain = self.weather.sky.rain_kind();
+        let (sa, sh) = (self.sel_apiary, self.sel_hive);
+        let interior_open = self.view == ViewMode::Hive;
+        let mut sel_banner = None;
+        for (ai, ap) in self.apiaries.iter_mut().enumerate() {
+            for (hi, hive) in ap.hives.iter_mut().enumerate() {
+                hive.economy_step(&self.clock, temp, &mut self.rng);
+                hive.forage_step(
+                    &self.clock,
+                    &mut self.world,
+                    ff,
+                    flight,
+                    scout,
+                    rain,
+                    &mut self.rng,
+                );
+                if interior_open && ai == sa && hi == sh {
+                    hive.interior_step(&self.clock, ff, &mut self.rng);
+                }
+                // Drain every hive's message queue each tick. Only the selected
+                // hive's message is surfaced as a banner; draining the others
+                // stops a backlog from bursting onto screen the instant their
+                // hive is selected.
+                let banner = hive.take_banner();
+                if ai == sa && hi == sh {
+                    sel_banner = banner;
+                }
+            }
         }
-        // Surface any colony message the sim raised this tick as a wall-clock
+        // Surface the selected hive's colony message (if any) as a wall-clock
         // banner, so it lingers on screen regardless of sim speed.
-        if let Some((level, msg)) = self.apiaries[a].hives[h].take_banner() {
+        if let Some((level, msg)) = sel_banner {
             self.set_banner(level, msg);
         }
     }
@@ -506,7 +529,7 @@ impl App {
         }
     }
 
-    fn on_key_overworld(&mut self, key: KeyEvent) {
+    fn on_key_apiary(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.quit_prompt = true,
             KeyCode::Left | KeyCode::Char('h') => self.move_cursor(-1, 0),
@@ -518,7 +541,8 @@ impl App {
                 self.zoom = self.zoom.saturating_sub(1).max(1)
             }
             KeyCode::Enter => {
-                if self.cursor == self.current_hive().pos {
+                if let Some(hi) = self.hive_at(self.cursor) {
+                    self.sel_hive = hi;
                     self.view = ViewMode::Hive;
                     self.current_hive_mut().reset_interior_anim();
                 } else if self
@@ -538,9 +562,56 @@ impl App {
                     self.view = ViewMode::Resource;
                 }
             }
+            KeyCode::Tab | KeyCode::BackTab => self.cycle_selected_hive(),
+            KeyCode::Char('n') => self.add_hive_to_current_apiary(),
             KeyCode::Char('s') => self.settings_mode = true,
             _ => {}
         }
+    }
+
+    /// Index (within the selected apiary) of a hive standing on `pos`, if any.
+    fn hive_at(&self, pos: (i32, i32)) -> Option<usize> {
+        self.apiaries[self.sel_apiary]
+            .hives
+            .iter()
+            .position(|h| h.pos == pos)
+    }
+
+    /// Advance the selection to the next hive in the apiary, wrapping around,
+    /// and recentre the cursor on it so the eye follows the choice.
+    fn cycle_selected_hive(&mut self) {
+        let n = self.apiaries[self.sel_apiary].hives.len();
+        if n == 0 {
+            return;
+        }
+        self.sel_hive = (self.sel_hive + 1) % n;
+        self.cursor = self.current_hive().pos;
+    }
+
+    /// Drop a new hive into the selected apiary's next free yard slot. A
+    /// sandbox convenience for now (free, keyboard-driven) so several hives can
+    /// be watched competing immediately; the purchase economy lands in Phase 2.
+    fn add_hive_to_current_apiary(&mut self) {
+        let a = self.sel_apiary;
+        let Some((dx, dy)) = self.apiaries[a].next_slot_offset() else {
+            self.set_toast(format!(
+                "Apiary is full ({} hives max)",
+                crate::sim::MAX_HIVES_PER_APIARY
+            ));
+            return;
+        };
+        let base = self.world.hive_pos;
+        let pos = (
+            (base.0 + dx).clamp(0, self.world.w - 1),
+            (base.1 + dy).clamp(0, self.world.h - 1),
+        );
+        let mut hive = Hive::new(pos, self.clock.tick, &mut self.rng);
+        hive.water_source = self.world.nearest_water(pos);
+        self.apiaries[a].hives.push(hive);
+        self.sel_hive = self.apiaries[a].hives.len() - 1;
+        self.cursor = pos;
+        let n = self.apiaries[a].hives.len();
+        self.set_toast(format!("New hive added \u{2014} {n} in this apiary"));
     }
 
     fn on_key_hive(&mut self, key: KeyEvent) {
@@ -549,7 +620,7 @@ impl App {
                 if self.frame_swap.take().is_some() {
                     self.current_hive_mut().note(MsgLevel::Info, "Frame move cancelled");
                 } else {
-                    self.view = ViewMode::Overworld;
+                    self.view = ViewMode::Apiary;
                 }
             }
             KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('[') => {
@@ -785,11 +856,11 @@ impl App {
             return;
         }
         match self.view {
-            ViewMode::Overworld => self.on_key_overworld(key),
+            ViewMode::Apiary => self.on_key_apiary(key),
             ViewMode::Hive => self.on_key_hive(key),
             ViewMode::Resource => {
                 if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc | KeyCode::Enter) {
-                    self.view = ViewMode::Overworld;
+                    self.view = ViewMode::Apiary;
                 }
             }
         }

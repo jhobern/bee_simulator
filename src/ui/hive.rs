@@ -490,8 +490,13 @@ fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_legend: boo
         let bcy = ((seed / FRAME_COLS as u64) % frame_rows as u64) as f32;
         let t = tick as f32;
         let ph = i as f32 * 1.7;
-        let dx = (t * 0.004 + ph).sin() * 2.2;
-        let dy = (t * 0.0031 + ph * 1.3).cos() * 1.3;
+        // A gentle Lissajous wander around the home cell. The angular rates are
+        // per sim-tick, so — like the foragers — the drift keeps pace with the
+        // game speed. Tuned to be visible loafing, not frantic flitting: the
+        // old rates (~0.004) nudged the position by <0.01 cell/tick, so the
+        // floored cell almost never changed and the drones looked frozen.
+        let dx = (t * 0.09 + ph).sin() * 2.2;
+        let dy = (t * 0.07 + ph * 1.3).cos() * 1.3;
         let cx = (bcx + dx).clamp(0.0, FRAME_COLS as f32 - 1.0) as usize;
         let cy = (bcy + dy).clamp(0.0, frame_rows as f32 - 1.0) as usize;
         if matches!(f.get(cx, cy), Cell::Bare) {

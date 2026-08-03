@@ -100,18 +100,37 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
     }
 
     // --- bees -------------------------------------------------------------
-    for bee in &app.current_hive().bees {
-        if let Some((cx, cy, bit)) =
-            world_to_cell(bee.pos.x, bee.pos.y, tile_x0, tile_y0, z, cols, rows)
-        {
-            bee_bits[cy * cols + cx] |= bit;
+    // Draw the foragers of every hive in the selected apiary. They all work the
+    // one shared landscape, so a crowded yard is visibly seen competing over
+    // the same flowers.
+    let apiary = &app.apiaries[app.sel_apiary];
+    for hive in &apiary.hives {
+        for bee in &hive.bees {
+            if let Some((cx, cy, bit)) =
+                world_to_cell(bee.pos.x, bee.pos.y, tile_x0, tile_y0, z, cols, rows)
+            {
+                bee_bits[cy * cols + cx] |= bit;
+            }
         }
     }
 
-    // Hive location marker.
-    let hive_center = (app.current_hive().pos.0 as f32 + 0.5, app.current_hive().pos.1 as f32 + 0.5);
-    let hive_cell = world_to_cell(hive_center.0, hive_center.1, tile_x0, tile_y0, z, cols, rows)
-        .map(|(cx, cy, _)| cy * cols + cx);
+    // Hive location markers — one ⌂ per hive in the apiary, laid out in the
+    // readable yard cluster. The selected hive's cell is tracked separately so
+    // it can be drawn highlighted.
+    let mut hive_cells: Vec<usize> = Vec::with_capacity(apiary.hives.len());
+    let mut sel_hive_cell: Option<usize> = None;
+    for (hi, hive) in apiary.hives.iter().enumerate() {
+        let center = (hive.pos.0 as f32 + 0.5, hive.pos.1 as f32 + 0.5);
+        if let Some((cx, cy, _)) =
+            world_to_cell(center.0, center.1, tile_x0, tile_y0, z, cols, rows)
+        {
+            let idx = cy * cols + cx;
+            hive_cells.push(idx);
+            if hi == app.sel_hive {
+                sel_hive_cell = Some(idx);
+            }
+        }
+    }
 
     // --- composite into the buffer ---------------------------------------
     let light = app.clock.light();
@@ -119,7 +138,10 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
         for cx in 0..cols {
             let idx = cy * cols + cx;
             let (mut glyph, mut fg) = (' ', Color::Reset);
-            if Some(idx) == hive_cell {
+            if Some(idx) == sel_hive_cell {
+                glyph = '\u{2302}'; // ⌂ — the selected hive, brightened
+                fg = lighten(HIVE, 0.5);
+            } else if hive_cells.contains(&idx) {
                 glyph = '\u{2302}'; // ⌂
                 fg = HIVE;
             } else if bee_bits[idx] != 0 {
