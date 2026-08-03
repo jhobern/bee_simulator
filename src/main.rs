@@ -1222,21 +1222,6 @@ mod tests {
         terminal.draw(|f| ui::render(f, &app)).unwrap();
         println!("=== APIARY (3 hives) ===\n{}", terminal.backend());
 
-        // Force a busy daytime yard: many foragers out so the ambient bee
-        // density is visible in the dump.
-        app.clock = crate::sim::Clock::new();
-        for h in &mut app.apiaries[0].hives {
-            for bee in h.bees.iter_mut() {
-                bee.state = crate::sim::BeeState::Gathering {
-                    tile: h.pos,
-                    kind: crate::sim::Resource::Nectar,
-                    ticks_since: 0,
-                };
-            }
-        }
-        terminal.draw(|f| ui::render(f, &app)).unwrap();
-        println!("=== APIARY (busy daytime) ===\n{}", terminal.backend());
-
         app.view = crate::app::ViewMode::Hive;
         app.current_hive_mut().selected_frame = 3;
         for _ in 0..300 {
