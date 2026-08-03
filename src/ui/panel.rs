@@ -8,7 +8,7 @@ use crate::app::{App, SettingField, ViewMode};
 use crate::sim::interior::{
     frame_box, is_brood_frame, is_honey_frame, is_pollen_frame, Cell, MAX_BOXES,
 };
-use crate::sim::{season_flower_desc, Season, DAYS_PER_SEASON, MAX_HIVES_PER_APIARY};
+use crate::sim::{season_flower_desc, Season, DAYS_PER_SEASON, MAX_HIVES_PER_APIARY, TICKS_PER_DAY};
 
 use super::theme::terrain_color;
 
@@ -178,13 +178,24 @@ fn apiary_section(lines: &mut Vec<Line>, app: &App) {
         ));
     }
     lines.push(Line::from(hives_line));
-    lines.push(Line::from(vec![
+    let mut sel_line = vec![
         label("Selected "),
         value(format!("hive {}", app.sel_hive + 1)),
         Span::raw("  "),
         label("Bees "),
         value(total_pop.to_string()),
-    ]));
+    ];
+    if apiary
+        .hives
+        .get(app.sel_hive)
+        .is_some_and(|h| h.is_queenless())
+    {
+        sel_line.push(Span::styled(
+            "  \u{2717} queenless",
+            Style::default().fg(Color::Rgb(230, 150, 90)),
+        ));
+    }
+    lines.push(Line::from(sel_line));
     let s = &apiary.stores;
     lines.push(Line::from(vec![
         label("Spare "),
@@ -251,6 +262,13 @@ fn selected_frame_section(lines: &mut Vec<Line>, app: &App) {
         lines.push(Line::from(Span::styled(
             "\u{265b} the queen is on this frame",
             Style::default().fg(Color::Rgb(240, 140, 200)),
+        )));
+    }
+    if let Some(rem) = app.current_hive().queenless_remaining(app.clock.tick) {
+        let days = (rem as f32 / TICKS_PER_DAY as f32).ceil() as u64;
+        lines.push(Line::from(Span::styled(
+            format!("\u{2717} queenless \u{2014} new queen in ~{days}d"),
+            Style::default().fg(Color::Rgb(230, 150, 90)),
         )));
     }
 

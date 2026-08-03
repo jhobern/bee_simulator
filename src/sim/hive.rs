@@ -116,7 +116,7 @@ const INTERIOR_SPEED: f32 = 0.6;
 const MAX_RESIDENTS: usize = 220;
 /// Ticks a worker loiters on a cell once it arrives, before the job "completes"
 /// and the cell's new contents are revealed.
-const WORK_LOITER: u64 = 18;
+const WORK_LOITER: u64 = 36;
 /// Cap on how many freshly changed cells get a walk-and-loiter worker per tick,
 /// so an economy burst doesn't spawn a swarm; the rest reveal immediately.
 const WORK_MAX_PER_TICK: usize = 6;
@@ -146,17 +146,16 @@ fn leg_ticks(from: (f32, f32), to: (f32, f32)) -> u64 {
 pub struct HiveSettings {
     /// Target share of foragers seeking pollen vs nectar (0..=1).
     pub pollen_ratio: f32,
-    /// Shares of the worker force assigned to each outdoor/indoor job. These
-    /// four are independent and always sum to <= 1; the remainder are house
-    /// bees (see `house_frac`).
+    /// Shares of the worker force assigned to each outdoor job. These three are
+    /// independent and always sum to <= 1; the remainder are indoor house bees
+    /// (see `house_frac`), who both draw comb and receive incoming forage.
     pub gatherer_frac: f32,
-    pub builder_frac: f32,
     pub water_frac: f32,
     pub scout_frac: f32,
     /// Eggs the queen lays, as a share of her maximum rate (0..=1).
     pub egg_rate: f32,
     /// Target share of comb cells the colony tries to keep as empty drawn comb
-    /// (0..=1). Builders draw fresh comb until this many cells are empty, then
+    /// (0..=1). House bees draw fresh comb until this many cells are empty, then
     /// stop so they don't waste honey building comb that isn't needed.
     #[serde(default = "default_target_empty")]
     pub target_empty: f32,
@@ -169,12 +168,12 @@ fn default_target_empty() -> f32 {
 }
 
 impl HiveSettings {
-    /// Share of the worker force that stays inside as house bees: receiving
-    /// loads from foragers, packing cells and tending brood. This is whatever
-    /// is left after the four explicit roles.
+    /// Share of the worker force that stays inside as house bees: drawing comb
+    /// when the colony needs it, receiving loads from foragers, packing cells
+    /// and tending brood. This is whatever is left after the outdoor roles, so
+    /// one indoor pool covers both building and unloading.
     pub fn house_frac(&self) -> f32 {
-        (1.0 - self.gatherer_frac - self.builder_frac - self.water_frac - self.scout_frac)
-            .clamp(0.0, 1.0)
+        (1.0 - self.gatherer_frac - self.water_frac - self.scout_frac).clamp(0.0, 1.0)
     }
 }
 
@@ -183,7 +182,6 @@ impl Default for HiveSettings {
         HiveSettings {
             pollen_ratio: 0.4,
             gatherer_frac: 0.6,
-            builder_frac: 0.1,
             water_frac: 0.05,
             scout_frac: 0.1,
             egg_rate: 0.5,
@@ -231,28 +229,24 @@ impl Default for SeasonalSettings {
             // Spring: build up hard — plenty of brood and fresh comb.
             spring: HiveSettings {
                 egg_rate: 0.9,
-                builder_frac: 0.15,
                 target_empty: 0.20,
                 ..base
             },
             // Summer: steady laying, keep a little comb ahead of the flow.
             summer: HiveSettings {
                 egg_rate: 0.65,
-                builder_frac: 0.08,
                 target_empty: 0.12,
                 ..base
             },
             // Autumn: wind the brood nest down, stop drawing much comb.
             autumn: HiveSettings {
                 egg_rate: 0.35,
-                builder_frac: 0.03,
                 target_empty: 0.06,
                 ..base
             },
             // Winter: no brood, no building — just conserve honey and stay warm.
             winter: HiveSettings {
                 egg_rate: 0.0,
-                builder_frac: 0.0,
                 water_frac: 0.0,
                 scout_frac: 0.0,
                 target_empty: 0.0,
@@ -374,6 +368,11 @@ pub struct Hive {
     /// Tick of the last swarm, so a colony can't swarm again immediately.
     #[serde(default)]
     last_swarm: u64,
+    /// While `Some(t)`, the colony has no laying queen and lays nothing until
+    /// tick `t`, when a new queen quietly starts (a freshly split colony). The
+    /// player can end it early by buying a queen. `None` = queenright.
+    #[serde(default)]
+    pub queenless_until: Option<u64>,
     /// How many swarms this colony has thrown (shown in the panel).
     #[serde(default)]
     pub swarms_issued: u32,
@@ -408,12 +407,16 @@ fn default_hive_temp() -> f32 {
 
 // Foraging tuning.
 const FLIGHT_SPEED: f32 = 0.22;
-const GATHER_TIME: u32 = 18;
+// Ticks to gather one unit of a CARRY_CAPACITY load. Trimmed so a round trip
+// (travel + gathering + unload) fits comfortably several times into a spring or
+// summer day, giving foragers ~5 trips daily and making house-bee unloading
+// capacity worth having.
+const GATHER_TIME: u32 = 26;
 const CARRY_CAPACITY: f32 = 5.0;
 /// How long a forager spends visibly flying into or out of the resource
 /// side-view near a tile, in ticks. Purely cosmetic: it sets the window over
 /// which arriving bees descend to the flowers and departing bees climb away.
-pub const SCENE_TRANSIT_TICKS: u64 = 120;
+pub const SCENE_TRANSIT_TICKS: u64 = 240;
 /// Characteristic spread (in tiles) of forage-target selection. Foragers pick a
 /// known patch at random with weight `exp(-distance / FORAGE_SPREAD)`, so they
 /// strongly favour nearby patches yet still fan out across many of them within
@@ -444,8 +447,8 @@ const WATER_RESERVE_CAP: usize = 24;
 // Colony tuning.
 const ECON_INTERVAL: u64 = 25;
 const MAX_POP: usize = 640;
-const LIFESPAN_MIN: u64 = 11_000;
-const LIFESPAN_MAX: u64 = 20_000;
+const LIFESPAN_MIN: u64 = 22_000;
+const LIFESPAN_MAX: u64 = 40_000;
 /// Bees reared in autumn and winter become long-lived "winter bees" (the
 /// diutinus caste): with no brood to feed and little foraging to wear them out,
 /// they must carry the colony through to spring, so they live several times
@@ -457,8 +460,8 @@ const FEED_PER_BEE_DAY: f32 = 0.05;
 const COMFORT_TEMP: f32 = 18.0;
 /// Degrees below comfort that double the colony's food consumption.
 const COLD_FEED_SCALE: f32 = 14.0;
-const MAX_EGGS_DAY: f32 = 28.0;
-const BUILD_PER_BUILDER_DAY: f32 = 3.0;
+const MAX_EGGS_DAY: f32 = 56.0;
+const BUILD_PER_BUILDER_DAY: f32 = 9.0;
 /// Nurse rations fed to each open larva per day. Pollen is the protein source
 /// and honey the carbohydrate, so a spell of larvae puts a real, ongoing draw
 /// on the pollen stores (the colony's usual pollen bottleneck) as well as the
@@ -555,6 +558,10 @@ const SWARM_FOOD_FLOOR: u32 = 180;
 /// Fraction of the colony that leaves with the old queen when it swarms.
 const SWARM_LEAVE_FRAC: f32 = 0.5;
 
+/// How long a freshly split colony goes without a laying queen before one
+/// quietly starts (half a season). Buying a queen clears it immediately.
+pub const QUEENLESS_TICKS: u64 = 5 * TICKS_PER_DAY;
+
 /// How far a frame sits from its box's centre line (0 = central frames, larger
 /// = outer frames). Used to pack stores from the outside in and to draw fresh
 /// comb from the centre of a box outward.
@@ -574,24 +581,12 @@ fn birth_lifespan(season: Season, rng: &mut impl Rng) -> u64 {
 }
 
 impl Hive {
-    pub fn new(pos: (i32, i32), now: u64, rng: &mut impl Rng) -> Self {
-        let center: Vec2 = pos.into();
-        let mut bees = Vec::new();
-        for i in 0..50 {
-            let lifespan = rng.random_range(LIFESPAN_MIN..LIFESPAN_MAX);
-            bees.push(Bee {
-                pos: center,
-                state: BeeState::InHive {
-                    until: now + (i as u64) * 8,
-                },
-                carry: 0.0,
-                carry_kind: Resource::Nectar,
-                born: now,
-                dies: now + lifespan,
-            });
-        }
-
-        let mut hive = Hive {
+    /// An empty colony shell: one deep box of bare foundation, no bees, no
+    /// stores or brood, queenright. Shared by [`Hive::new`] (which seeds a
+    /// lived-in starter colony on top) and [`Hive::new_split`] (which leaves it
+    /// bare and queenless for a freshly split nucleus).
+    fn empty(pos: (i32, i32), now: u64) -> Self {
+        Hive {
             pos,
             frames: (0..NUM_FRAMES).map(|_| Frame::new()).collect(),
             counts: CombCounts::default(),
@@ -602,7 +597,7 @@ impl Hive {
             box_material: vec![Material::Pine; NUM_FRAMES / FRAMES_PER_BOX],
             floor: Material::Pine,
             lid: Material::Pine,
-            bees,
+            bees: Vec::new(),
             settings: SeasonalSettings::default(),
             known_flowers: Vec::new(),
             flower_ads: std::collections::HashMap::new(),
@@ -619,6 +614,7 @@ impl Hive {
             brood_temp: BROOD_IDEAL,
             brood_loss_debt: 0.0,
             last_swarm: 0,
+            queenless_until: None,
             swarms_issued: 0,
             lay_debt: 0.0,
             feed_debt: 0.0,
@@ -629,10 +625,118 @@ impl Hive {
             nurse_food_debt: 0.0,
             brood_starve_debt: 0.0,
             adult_pollen_debt: 0.0,
-        };
+        }
+    }
+
+    pub fn new(pos: (i32, i32), now: u64, rng: &mut impl Rng) -> Self {
+        let center: Vec2 = pos.into();
+        let mut hive = Hive::empty(pos, now);
+        for i in 0..50 {
+            let lifespan = rng.random_range(LIFESPAN_MIN..LIFESPAN_MAX);
+            hive.bees.push(Bee {
+                pos: center,
+                state: BeeState::InHive {
+                    until: now + (i as u64) * 8,
+                },
+                carry: 0.0,
+                carry_kind: Resource::Nectar,
+                born: now,
+                dies: now + lifespan,
+            });
+        }
         hive.seed(rng);
         hive.recount();
         hive
+    }
+
+    /// A fresh nucleus colony for a split: an empty deep box with no bees and no
+    /// queen yet — the caller moves half the parent's bees and the chosen frames
+    /// in via [`Hive::split_into`]. Queenless until it rears (or the player
+    /// buys) a laying queen.
+    pub fn new_split(pos: (i32, i32), now: u64) -> Self {
+        let mut hive = Hive::empty(pos, now);
+        hive.queenless_until = Some(now + QUEENLESS_TICKS);
+        hive.recount();
+        hive
+    }
+
+    /// Is this colony currently queenless (freshly split, no laying queen yet)?
+    pub fn is_queenless(&self) -> bool {
+        self.queenless_until.is_some()
+    }
+
+    /// Ticks remaining until a new queen starts laying on her own, or `None`
+    /// when the colony is already queenright.
+    pub fn queenless_remaining(&self, tick: u64) -> Option<u64> {
+        self.queenless_until.map(|until| until.saturating_sub(tick))
+    }
+
+    /// Install a laying queen at once (the player bought one), ending any
+    /// queenless period immediately.
+    pub fn requeen(&mut self) {
+        if self.queenless_until.take().is_some() {
+            self.note(MsgLevel::Notice, "A mated queen was introduced");
+        }
+    }
+
+    /// Frame indices that may be moved to a nucleus in a split: deep frames
+    /// (the nuc is a single deep box) that hold at least one drawn cell, carry
+    /// no brood, and aren't the queen's own frame. Honey/pollen/comb only —
+    /// brood transfer is intentionally excluded for now.
+    pub fn splittable_frames(&self) -> Vec<usize> {
+        (0..self.frames.len())
+            .filter(|&fi| {
+                fi != self.queen_frame
+                    && self.frames[fi].rows == FRAME_ROWS
+                    && self.frames[fi].cells.iter().any(|c| !c.is_bare())
+                    && !self.frames[fi].cells.iter().any(|c| c.is_brood())
+            })
+            .collect()
+    }
+
+    /// Split this colony into a fresh queenless nucleus at `pos`: move half the
+    /// adult bees and the chosen `take` frames (their drawn comb and stores are
+    /// transferred, leaving bare foundation behind in the parent). The parent
+    /// keeps the queen. `take` entries are validated against
+    /// [`Hive::splittable_frames`]; up to a boxful (8) are honoured.
+    pub fn split_into(&mut self, pos: (i32, i32), now: u64, take: &[usize]) -> Hive {
+        let mut child = Hive::new_split(pos, now);
+        let center: Vec2 = pos.into();
+
+        // Half the workforce leaves with the split (round up so a tiny colony
+        // still yields a bee or two).
+        let keep = self.bees.len().div_ceil(2);
+        let mut moved = self.bees.split_off(keep);
+        for bee in &mut moved {
+            bee.pos = center;
+            bee.state = BeeState::InHive { until: now };
+        }
+        child.bees = moved;
+
+        // Move the chosen frames' contents across, oldest-eligible first, into
+        // the nuc's bare deep frames. Reset the vacated parent slots to bare.
+        let eligible = self.splittable_frames();
+        let mut dest = 0usize;
+        for &fi in take {
+            if dest >= child.frames.len() {
+                break;
+            }
+            if !eligible.contains(&fi) {
+                continue;
+            }
+            if child.frames[dest].rows != self.frames[fi].rows {
+                continue;
+            }
+            let len = self.frames[fi].cells.len();
+            child.frames[dest].cells =
+                std::mem::replace(&mut self.frames[fi].cells, vec![Cell::Bare; len]);
+            dest += 1;
+        }
+
+        child.recount();
+        self.recount();
+        self.reset_interior_anim();
+        child
     }
 
     /// Raise a colony message: show it on the panel banner and, for anything at
@@ -1023,6 +1127,14 @@ impl Hive {
         self.box_material.get(box_i).copied().unwrap_or_default()
     }
 
+    /// Set the material of box `box_i` (a no-op if out of range). Used when a
+    /// split's nucleus is fitted out with woodenware taken from the apiary.
+    pub fn set_box_material(&mut self, box_i: usize, mat: Material) {
+        if let Some(m) = self.box_material.get_mut(box_i) {
+            *m = mat;
+        }
+    }
+
     /// Keep the per-box material record the same length as the box stack. New
     /// slots default to pine; this repairs any mismatch after a load.
     fn sync_box_material(&mut self) {
@@ -1186,9 +1298,22 @@ impl Hive {
     /// the centre out, only spilling onto the next frame once it is full.
     fn lay_order(&self) -> Vec<usize> {
         let hi = self.queen_frame_limit();
-        let mut order: Vec<usize> = (0..hi).filter(|&fi| is_brood_frame(fi)).collect();
-        let qf = self.queen_frame as i32;
-        order.sort_by_key(|&fi| (fi as i32 - qf).abs());
+        // The brood nest is centred on the middle frames of the bottom box and
+        // expands outward as it fills: first the flanking pollen frames, then
+        // the honey frames, and finally up into a second brood box below any
+        // excluder. Ranking every reachable frame by distance from its box's
+        // centre (lower boxes first) means she keeps finding fresh comb instead
+        // of stalling once the two central frames are packed.
+        let center = BROOD_FRAMES.iter().sum::<usize>() as f32 / BROOD_FRAMES.len() as f32;
+        let mut order: Vec<usize> = (0..hi).collect();
+        order.sort_by(|&a, &b| {
+            let key = |fi: usize| {
+                let box_i = fi / FRAMES_PER_BOX;
+                let box_center = box_i as f32 * FRAMES_PER_BOX as f32 + center;
+                box_i as f32 * 100.0 + (fi as f32 - box_center).abs()
+            };
+            key(a).total_cmp(&key(b))
+        });
         order
     }
 
@@ -1667,15 +1792,26 @@ impl Hive {
         let dt_days = ECON_INTERVAL as f32 / TICKS_PER_DAY as f32;
         let pop = self.bees.len() as f32;
 
-        // Queen lays eggs.
-        self.lay_debt += MAX_EGGS_DAY * cfg.egg_rate.clamp(0.0, 1.0) * dt_days;
-        while self.lay_debt >= 1.0 {
-            if self.lay_egg() {
-                self.lay_debt -= 1.0;
-            } else {
-                self.lay_debt = 0.0;
-                break;
+        // A freshly split colony is queenless: no laying until a new queen
+        // starts (or the player buys one), when we clear the flag and note it.
+        if self.queenless_until.is_some_and(|until| tick >= until) {
+            self.queenless_until = None;
+            self.note(MsgLevel::Notice, "A new queen has begun laying");
+        }
+
+        // Queen lays eggs (only while the colony is queenright).
+        if self.queenless_until.is_none() {
+            self.lay_debt += MAX_EGGS_DAY * cfg.egg_rate.clamp(0.0, 1.0) * dt_days;
+            while self.lay_debt >= 1.0 {
+                if self.lay_egg() {
+                    self.lay_debt -= 1.0;
+                } else {
+                    self.lay_debt = 0.0;
+                    break;
+                }
             }
+        } else {
+            self.lay_debt = 0.0;
         }
 
         // Ripen nectar into honey.
@@ -1686,15 +1822,16 @@ impl Hive {
             self.ripen(ripen_now);
         }
 
-        // Draw new comb from builder effort (costs food). Builders only work
-        // toward the season's target of empty drawn comb: once that many cells
-        // are already empty and waiting, they stop so no honey is wasted on comb
-        // the colony doesn't need. Idle builders don't bank effort for later.
+        // Draw new comb from house-bee effort (costs food). The indoor pool
+        // only works toward the season's target of empty drawn comb: once that
+        // many cells are already empty and waiting, they stop so no honey is
+        // wasted on comb the colony doesn't need, and instead spend their time
+        // receiving forage. Idle building banks no effort for later.
         let total_cells: f32 = self.frames.iter().map(|f| f.capacity()).sum::<usize>() as f32;
         let target_empty = (cfg.target_empty.clamp(0.0, 1.0) * total_cells) as u32;
         let want_build = self.counts.bare > 0 && self.counts.comb < target_empty;
         if want_build {
-            let builders = pop * cfg.builder_frac;
+            let builders = pop * cfg.house_frac();
             self.build_debt += builders * BUILD_PER_BUILDER_DAY * dt_days;
         } else {
             self.build_debt = 0.0;
@@ -2094,7 +2231,25 @@ impl Hive {
                                         }
                                     }
                                 }
-                                send_home(bee, center, tick, flight_speed);
+                                // Having pushed out this far, work the richest
+                                // flower it turned up before heading home. A full
+                                // load there also dances the distant patch up, so
+                                // the colony gets recruited to fresh far forage.
+                                // If the frontier was barren, just fly home.
+                                let here = (bee.pos.x as i32, bee.pos.y as i32);
+                                if let Some((tile, kind)) =
+                                    best_flower_near(here, want_pollen, world)
+                                {
+                                    bee.state = travel(
+                                        bee.pos,
+                                        tile.into(),
+                                        tick,
+                                        flight_speed,
+                                        Purpose::ToFlower { tile, kind },
+                                    );
+                                } else {
+                                    send_home(bee, center, tick, flight_speed);
+                                }
                             }
                         }
                     }
@@ -2883,9 +3038,20 @@ impl Hive {
             let target = scout_target(self.pos, range, world, rng);
             travel(pos, target.into(), tick, flight_speed, Purpose::Scout)
         } else if r < g + sc {
-            let range = scout_range.min(max_out_dist);
-            let target = scout_target(self.pos, range, world, rng);
-            travel(pos, target.into(), tick, flight_speed, Purpose::Scout)
+            // Dedicated scout: push the fog outward as far as it can fly and
+            // still gather a load and get home before dark. Unlike an ordinary
+            // trip it budgets a *full* load's gathering time, so a far-ranging
+            // scout isn't caught out after dusk, and it aims for the frontier
+            // rather than circling at a fixed radius.
+            let scout_reach = ((daylight_left - CARRY_CAPACITY * GATHER_TIME as f32).max(0.0))
+                * flight_speed
+                / 2.0;
+            if scout_reach < 2.0 {
+                BeeState::InHive { until: tick + 40 }
+            } else {
+                let target = frontier_target(self.pos, scout_reach, world, rng);
+                travel(pos, target.into(), tick, flight_speed, Purpose::Scout)
+            }
         } else if r < g + sc + w {
             // Water crew: fetch water only if the hive isn't already holding a
             // full reserve of loitering carriers, and the source is in reach.
@@ -2995,6 +3161,72 @@ fn scout_target(hive: (i32, i32), range: f32, world: &World, rng: &mut impl Rng)
         }
     }
     best
+}
+
+/// A frontier-seeking target for dedicated scouts: sample across the reachable
+/// disc (biased to its outer half) and keep the *farthest* walkable, unexplored
+/// tile, so each trip pushes the explored edge outward instead of circling at a
+/// fixed radius. Falls back to the farthest walkable tile, then the hive.
+fn frontier_target(hive: (i32, i32), reach: f32, world: &World, rng: &mut impl Rng) -> (i32, i32) {
+    let mut best: Option<((i32, i32), i64)> = None; // farthest unexplored
+    let mut fallback: Option<((i32, i32), i64)> = None; // farthest walkable
+    for _ in 0..24 {
+        let angle = rng.random_range(0.0..std::f32::consts::TAU);
+        let dist = rng.random_range(reach * 0.4..reach);
+        let x = ((hive.0 as f32 + angle.cos() * dist).round() as i32).clamp(0, world.w - 1);
+        let y = ((hive.1 as f32 + angle.sin() * dist).round() as i32).clamp(0, world.h - 1);
+        let tile = world.get(x, y);
+        if !tile.map(|t| t.terrain != Terrain::Water).unwrap_or(false) {
+            continue;
+        }
+        let dx = (x - hive.0) as i64;
+        let dy = (y - hive.1) as i64;
+        let d2 = dx * dx + dy * dy;
+        if tile.map(|t| !t.explored).unwrap_or(false) {
+            if best.is_none_or(|(_, bd)| d2 > bd) {
+                best = Some(((x, y), d2));
+            }
+        } else if fallback.is_none_or(|(_, bd)| d2 > bd) {
+            fallback = Some(((x, y), d2));
+        }
+    }
+    best.or(fallback).map(|(p, _)| p).unwrap_or(hive)
+}
+
+/// The richest flowering tile with usable forage within a small disc of
+/// `center` (preferring pollen when the colony wants it, else nectar). Used by a
+/// scout to work the distant patch it has just discovered before heading home.
+fn best_flower_near(
+    center: (i32, i32),
+    want_pollen: bool,
+    world: &World,
+) -> Option<((i32, i32), Resource)> {
+    let mut best: Option<((i32, i32), Resource, f32)> = None;
+    for dy in -3..=3 {
+        for dx in -3..=3 {
+            if dx * dx + dy * dy > 9 {
+                continue;
+            }
+            let (x, y) = (center.0 + dx, center.1 + dy);
+            let Some(f) = world.get(x, y).and_then(|t| t.flowers.as_ref()) else {
+                continue;
+            };
+            let pick = if want_pollen && f.has_pollen() {
+                Some((Resource::Pollen, f.pollen))
+            } else if f.has_nectar() {
+                Some((Resource::Nectar, f.nectar))
+            } else if f.has_pollen() {
+                Some((Resource::Pollen, f.pollen))
+            } else {
+                None
+            };
+            let Some((kind, amt)) = pick else { continue };
+            if best.is_none_or(|(_, _, b)| amt > b) {
+                best = Some(((x, y), kind, amt));
+            }
+        }
+    }
+    best.map(|(p, k, _)| (p, k))
 }
 
 #[cfg(test)]
@@ -3888,9 +4120,11 @@ mod tests {
                 hive.bees.push(b);
             }
             // Start the box already cold and hit it with a hard frost so the box
-            // air cannot be kept warm this tick.
+            // air cannot be kept warm this tick. Two economy steps span the same
+            // game-time (and so the same chilling dose) regardless of tick scale.
             hive.hive_temp = 22.0;
             let clock = Clock { tick: 100 };
+            hive.economy_step(&clock, -5.0, &mut rng);
             hive.economy_step(&clock, -5.0, &mut rng);
             hive
         };
@@ -4032,7 +4266,7 @@ mod tests {
             for s in [Season::Spring, Season::Summer, Season::Autumn, Season::Winter] {
                 let cfg = hive.settings.get_mut(s);
                 cfg.egg_rate = 0.0;
-                cfg.builder_frac = 0.0;
+                cfg.target_empty = 0.0;
             }
             let before = hive.counts.larvae;
             // Under 1600 ticks so no larva matures to capped and confounds the

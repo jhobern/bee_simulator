@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::sim::{
     Apiary, BoxKind, Clock, Hive, HiveSettings, Material, MsgLevel, Season, Terrain, Weather,
-    World, BOX_COST, FLOOR_COST, HALF_BOX_COST, LID_COST, N_TIERS,
+    World, BOX_COST, FLOOR_COST, HALF_BOX_COST, LID_COST, N_TIERS, QUEEN_COST,
 };
 
 /// Where a saved game is written to / read from. Binary format (see
@@ -17,7 +17,7 @@ pub const SAVE_PATH: &str = "bee_save.dat";
 /// Magic bytes + format version prefixing every save file, so a future format
 /// change can be detected (and old/foreign files rejected) cleanly.
 const SAVE_MAGIC: &[u8; 4] = b"BEEB";
-const SAVE_VERSION: u8 = 4;
+const SAVE_VERSION: u8 = 5;
 
 /// The sandbox starts the player with this much money to buy woodenware.
 const STARTING_WALLET: u64 = 1000;
@@ -50,7 +50,6 @@ pub enum SettingField {
     Season,
     PollenRatio,
     Gatherer,
-    Builder,
     Water,
     Scout,
     EggRate,
@@ -59,11 +58,10 @@ pub enum SettingField {
 }
 
 impl SettingField {
-    pub const ALL: [SettingField; 9] = [
+    pub const ALL: [SettingField; 8] = [
         SettingField::Season,
         SettingField::PollenRatio,
         SettingField::Gatherer,
-        SettingField::Builder,
         SettingField::Water,
         SettingField::Scout,
         SettingField::EggRate,
@@ -76,7 +74,6 @@ impl SettingField {
             SettingField::Season => "Season",
             SettingField::PollenRatio => "Forage aim",
             SettingField::Gatherer => "Gatherers",
-            SettingField::Builder => "Builders",
             SettingField::Water => "Water crew",
             SettingField::Scout => "Scouts",
             SettingField::EggRate => "Egg rate",
@@ -91,7 +88,6 @@ impl SettingField {
             SettingField::Season => 0.0,
             SettingField::PollenRatio => s.pollen_ratio,
             SettingField::Gatherer => s.gatherer_frac,
-            SettingField::Builder => s.builder_frac,
             SettingField::Water => s.water_frac,
             SettingField::Scout => s.scout_frac,
             SettingField::EggRate => s.egg_rate,
@@ -215,6 +211,18 @@ pub struct App {
     pub shop_mode: bool,
     /// The currently-highlighted row in the supplies shop. Runtime-only.
     pub shop_sel: usize,
+    /// When true, the split-a-hive overlay is open, letting the player choose
+    /// which frames to move into a new nucleus and whether to buy it a queen.
+    /// Runtime-only, never persisted.
+    pub split_mode: bool,
+    /// Highlighted row in the split overlay's eligible-frame list. Runtime-only.
+    pub split_cursor: usize,
+    /// Parent-frame indices the player has marked to move into the new nucleus
+    /// (capped at one deep box). Runtime-only.
+    pub split_take: Vec<usize>,
+    /// Whether the player has opted to buy the new nucleus a laying queen (so it
+    /// isn't queenless). Runtime-only.
+    pub split_buy_queen: bool,
     rng: StdRng,
 }
 
@@ -293,6 +301,10 @@ impl App {
             build_tier: 0,
             shop_mode: false,
             shop_sel: 0,
+            split_mode: false,
+            split_cursor: 0,
+            split_take: Vec::new(),
+            split_buy_queen: false,
             rng,
         }
     }
@@ -631,6 +643,7 @@ impl App {
                 }
             }
             KeyCode::Char('n') => self.add_hive_to_current_apiary(),
+            KeyCode::Char('x') => self.open_split(),
             KeyCode::Char('s') => self.settings_mode = true,
             _ => {}
         }
@@ -678,6 +691,144 @@ impl App {
         self.sel_hive = self.apiaries[a].hives.len() - 1;
         let n = self.apiaries[a].hives.len();
         self.set_toast(format!("New hive added \u{2014} {n} in this apiary"));
+    }
+
+    /// Open the split overlay for the selected hive, after checking there's room
+    /// for another hive and the apiary stocks the woodenware a nucleus needs (a
+    /// spare box, lid and floor). Refuses with a hint otherwise.
+    fn open_split(&mut self) {
+        let a = self.sel_apiary;
+        if self.apiaries[a].hives.is_empty() {
+            return;
+        }
+        if self.apiaries[a].is_full() {
+            self.set_toast(format!(
+                "Apiary is full ({} hives max) \u{2014} no room to split",
+                crate::sim::MAX_HIVES_PER_APIARY
+            ));
+            return;
+        }
+        let stores = &self.apiaries[a].stores;
+        let have_all = stores.boxes.iter().any(|&n| n > 0)
+            && stores.lids.iter().any(|&n| n > 0)
+            && stores.floors.iter().any(|&n| n > 0);
+        if !have_all {
+            self.set_toast("Split needs a spare box, lid and floor \u{2014} press $ to buy");
+            return;
+        }
+        self.split_mode = true;
+        self.split_cursor = 0;
+        self.split_take.clear();
+        self.split_buy_queen = false;
+        // Point the inspection cursor at the first takeable frame so the split
+        // view (which reuses the hive-inspection renderer) opens on it.
+        if let Some(&fi) = self.current_hive().splittable_frames().first() {
+            self.current_hive_mut().selected_frame = fi;
+        }
+    }
+
+    /// Handle input while the split-a-hive overlay is open.
+    fn on_key_split(&mut self, key: KeyEvent) {
+        let eligible = self.current_hive().splittable_frames();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('x') => self.split_mode = false,
+            KeyCode::Up | KeyCode::Char('k') => {
+                if !eligible.is_empty() {
+                    self.split_cursor = (self.split_cursor + eligible.len() - 1) % eligible.len();
+                    self.current_hive_mut().selected_frame = eligible[self.split_cursor];
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !eligible.is_empty() {
+                    self.split_cursor = (self.split_cursor + 1) % eligible.len();
+                    self.current_hive_mut().selected_frame = eligible[self.split_cursor];
+                }
+            }
+            KeyCode::Char(' ') => {
+                if let Some(&fi) = eligible.get(self.split_cursor) {
+                    if let Some(pos) = self.split_take.iter().position(|&x| x == fi) {
+                        self.split_take.remove(pos);
+                    } else if self.split_take.len() < crate::sim::interior::NUM_FRAMES {
+                        self.split_take.push(fi);
+                    } else {
+                        self.set_toast("A nucleus holds one box \u{2014} 8 frames at most");
+                    }
+                }
+            }
+            KeyCode::Char('Q') => {
+                if self.wallet >= QUEEN_COST {
+                    self.split_buy_queen = !self.split_buy_queen;
+                } else {
+                    self.set_toast(format!("A queen costs ${QUEEN_COST} \u{2014} not enough money"));
+                }
+            }
+            KeyCode::Enter => self.do_split(),
+            _ => {}
+        }
+    }
+
+    /// Perform the split the overlay has been configuring: consume a box, lid
+    /// and floor (lowest tier in stock) from the apiary, optionally buy a queen,
+    /// then move half the parent's bees and the chosen frames into a fresh
+    /// nucleus placed in the next free yard slot and select it.
+    fn do_split(&mut self) {
+        let a = self.sel_apiary;
+        let Some((dx, dy)) = self.apiaries[a].next_slot_offset() else {
+            self.set_toast("Apiary is full \u{2014} no room to split");
+            self.split_mode = false;
+            return;
+        };
+        let stores = &self.apiaries[a].stores;
+        let (box_t, lid_t, floor_t) = (
+            Self::lowest_tier(&stores.boxes),
+            Self::lowest_tier(&stores.lids),
+            Self::lowest_tier(&stores.floors),
+        );
+        let (Some(bt), Some(lt), Some(ft)) = (box_t, lid_t, floor_t) else {
+            self.set_toast("Split needs a spare box, lid and floor");
+            self.split_mode = false;
+            return;
+        };
+        let buy_queen = self.split_buy_queen && self.wallet >= QUEEN_COST;
+
+        self.apiaries[a].stores.boxes[bt] -= 1;
+        self.apiaries[a].stores.lids[lt] -= 1;
+        self.apiaries[a].stores.floors[ft] -= 1;
+        if buy_queen {
+            self.wallet -= QUEEN_COST;
+        }
+
+        let base = self.world.hive_pos;
+        let pos = (
+            (base.0 + dx).clamp(0, self.world.w - 1),
+            (base.1 + dy).clamp(0, self.world.h - 1),
+        );
+        let now = self.clock.tick;
+        let take = std::mem::take(&mut self.split_take);
+        let parent = self.sel_hive;
+        let mut child = self.apiaries[a].hives[parent].split_into(pos, now, &take);
+        child.water_source = self.world.nearest_water(pos);
+        child.set_box_material(0, Material::from_tier(bt));
+        child.lid = Material::from_tier(lt);
+        child.floor = Material::from_tier(ft);
+        if buy_queen {
+            child.requeen();
+        }
+        self.apiaries[a].hives.push(child);
+        self.sel_hive = self.apiaries[a].hives.len() - 1;
+        self.split_mode = false;
+
+        if buy_queen {
+            self.set_toast("Split off a new hive with a bought laying queen");
+        } else {
+            self.set_toast("Split off a queenless nucleus \u{2014} a queen comes in ~half a season");
+        }
+    }
+
+    /// The lowest material tier with at least one piece in stock, or `None` when
+    /// the store is empty. Splits spend the cheapest woodenware first.
+    fn lowest_tier(stock: &[u16; N_TIERS]) -> Option<usize> {
+        (0..N_TIERS).find(|&t| stock[t] > 0)
     }
 
     fn on_key_hive(&mut self, key: KeyEvent) {
@@ -805,10 +956,41 @@ impl App {
             upgraded = true;
         }
 
+        // Upgrade the boxes themselves without disturbing their frames: a box's
+        // woodenware is independent of the comb inside it, so even the starting
+        // brood box — full of frames and bees — can be swapped for a warmer poly
+        // one. Work from the bottom (brood) box up so the most thermally
+        // important box gets first pick of limited stock. The displaced box goes
+        // back to stores at its own depth and tier.
+        let boxes = self.current_hive().boxes();
+        for bi in 0..boxes {
+            let cur = self.current_hive().box_material(bi).tier();
+            let deep = self.current_hive().box_kind(bi) == BoxKind::Deep;
+            let best = {
+                let store = if deep {
+                    &self.apiaries[a].stores.boxes
+                } else {
+                    &self.apiaries[a].stores.half_boxes
+                };
+                Self::best_above(store, cur)
+            };
+            if let Some(t) = best {
+                let store = if deep {
+                    &mut self.apiaries[a].stores.boxes
+                } else {
+                    &mut self.apiaries[a].stores.half_boxes
+                };
+                store[t] -= 1;
+                store[cur] = store[cur].saturating_add(1);
+                self.current_hive_mut().set_box_material(bi, Material::from_tier(t));
+                upgraded = true;
+            }
+        }
+
         if upgraded {
             self.set_toast("Fitted better woodenware from stores");
         } else {
-            self.set_toast("No better lid or floor in store");
+            self.set_toast("No better woodenware in store");
         }
     }
 
@@ -922,7 +1104,6 @@ impl App {
         match field {
             SettingField::Season => self.cycle_edit_season(dir),
             SettingField::Gatherer
-            | SettingField::Builder
             | SettingField::Water
             | SettingField::Scout => self.set_role_frac(field, d * 0.05),
             SettingField::PollenRatio => {
@@ -959,29 +1140,15 @@ impl App {
         let season = self.edit_season;
         let s = self.current_hive_mut().settings.get_mut(season);
         let (cur, others) = match field {
-            SettingField::Gatherer => (
-                s.gatherer_frac,
-                s.builder_frac + s.water_frac + s.scout_frac,
-            ),
-            SettingField::Builder => (
-                s.builder_frac,
-                s.gatherer_frac + s.water_frac + s.scout_frac,
-            ),
-            SettingField::Water => (
-                s.water_frac,
-                s.gatherer_frac + s.builder_frac + s.scout_frac,
-            ),
-            SettingField::Scout => (
-                s.scout_frac,
-                s.gatherer_frac + s.builder_frac + s.water_frac,
-            ),
+            SettingField::Gatherer => (s.gatherer_frac, s.water_frac + s.scout_frac),
+            SettingField::Water => (s.water_frac, s.gatherer_frac + s.scout_frac),
+            SettingField::Scout => (s.scout_frac, s.gatherer_frac + s.water_frac),
             _ => return,
         };
         let ceiling = (1.0 - others).max(0.0);
         let new_val = (cur + delta).clamp(0.0, ceiling);
         match field {
             SettingField::Gatherer => s.gatherer_frac = new_val,
-            SettingField::Builder => s.builder_frac = new_val,
             SettingField::Water => s.water_frac = new_val,
             SettingField::Scout => s.scout_frac = new_val,
             _ => {}
@@ -1026,6 +1193,15 @@ impl App {
         // player can browse and buy woodenware without disturbing the view.
         if self.shop_mode {
             self.on_key_shop(key);
+            return;
+        }
+        // The split overlay is modal: it captures input while the player picks
+        // frames and confirms (or cancels) splitting the selected hive.
+        if self.split_mode {
+            self.on_key_split(key);
+            if let Some((level, msg)) = self.current_hive_mut().take_banner() {
+                self.set_banner(level, msg);
+            }
             return;
         }
         // Global controls available in every view.

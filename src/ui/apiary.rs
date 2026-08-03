@@ -80,13 +80,16 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
         let hx = slot_x + slot_w.saturating_sub(sw) / 2;
         let ex = hx as f32 + sw as f32 / 2.0; // hive entrance, in buffer coords
         let ey = baseline as f32 - 0.5;
+        // How far to the side a bee must clear before it may climb, so it reads
+        // as leaving/entering through the entrance rather than the hive's top.
+        let clear = sw as f32 / 2.0 + 1.5;
 
         let shown = bee_count(hive.bees_foraging());
         for j in 0..shown {
             let ha = |k: u32| hash01(hi as i32, j as i32, k);
-            let speed = 0.03 + ha(4) * 0.05; // ~12..33s round trips
+            let speed = 0.015 + ha(4) * 0.025; // ~25..67s round trips
             let u = (t * speed + ha(3)).fract();
-            let Some((dx, dy)) = bee_offset(u, ha(1), ha(2), ha(5), rmax) else {
+            let Some((dx, dy)) = bee_offset(u, ha(1), ha(2), ha(5), rmax, clear) else {
                 continue; // off-screen leg of the loop
             };
             let px = ex + dx;
@@ -170,42 +173,50 @@ fn bee_count(foraging: usize) -> usize {
 
 /// The screen-space offset (in cells) of an ambient bee from its hive entrance,
 /// at loop phase `u` in `0..1`. Returns `None` while the bee is off past the
-/// top edge (the pause between leaving and coming back). The angles fan the
-/// bees generally upward but in varied directions, a wandering wiggle keeps the
-/// arcs from being straight lines, and the final leg loops a couple of times
-/// around the entrance before the bee settles home.
-fn bee_offset(u: f32, r_ang: f32, r_ang2: f32, r_wob: f32, rmax: f32) -> Option<(f32, f32)> {
-    let up = -FRAC_PI_2; // screen-up
-    let spread = 2.3; // how wide the departures fan out
-    let ang_out = up + (r_ang - 0.5) * spread;
-    let ang_in = up + (r_ang2 - 0.5) * spread;
-    let wob = 0.35 + r_wob * 0.55; // wiggle amplitude (radians)
+/// top edge (the pause between leaving and coming back). Bees skim sideways out
+/// of the entrance and only then climb — so they read as leaving through the
+/// doorway at the bottom, not the hive's roof — fanning in varied directions
+/// with a wandering wiggle, and on the way home they drop back to the entrance
+/// from the side and loop a couple of times before settling in. `clear` is how
+/// far to the side (past the hive's edge) a bee reaches before climbing.
+fn bee_offset(u: f32, r_ang: f32, r_ang2: f32, r_wob: f32, rmax: f32, clear: f32) -> Option<(f32, f32)> {
+    let ss = |x: f32| x * x * (3.0 - 2.0 * x); // smoothstep
+    let side_out = if r_ang < 0.5 { -1.0 } else { 1.0 };
+    let side_in = if r_ang2 < 0.5 { -1.0 } else { 1.0 };
+    let reach_x = rmax * 0.45; // extra sideways drift on top of `clear`
+    let wob = 1.2 + r_wob * 2.4; // wiggle amplitude (cells)
     let wobn = 2.0 + (r_wob * 3.0).floor(); // wiggle frequency
     let phase = r_ang * TAU;
-    let ss = |x: f32| x * x * (3.0 - 2.0 * x); // smoothstep
 
     if u < 0.42 {
-        // Outbound: climb away from the hive along a curving path.
+        // Outbound: slide sideways out of the entrance first (dy ~ 0), briefly
+        // dipping onto the grass, then climb up and away.
         let d = u / 0.42;
-        let r = ss(d) * rmax;
-        let a = ang_out + (d * wobn * TAU + phase).sin() * wob * (1.0 - 0.3 * d);
-        Some((a.cos() * r, a.sin() * r))
-    } else if u < 0.52 {
+        let skim = ss((d / 0.30).min(1.0));
+        let climb = ss(((d - 0.20) / 0.80).max(0.0));
+        let wiggle = climb * ((d * wobn * TAU + phase).sin()) * wob;
+        let dx = side_out * (clear * skim + reach_x * climb) + wiggle;
+        let dy = -rmax * climb + skim * (1.0 - skim) * 1.2; // grass dip while low
+        Some((dx, dy))
+    } else if u < 0.50 {
         // Briefly out of sight beyond the top of the yard.
         None
-    } else if u < 0.82 {
-        // Inbound: drift back down toward home from a fresh direction.
-        let d = (u - 0.52) / 0.30;
-        let r = (1.0 - ss(d)) * rmax;
-        let a = ang_in + (d * wobn * TAU + phase).sin() * wob * (0.4 + 0.6 * (1.0 - d));
-        Some((a.cos() * r, a.sin() * r))
+    } else if u < 0.80 {
+        // Inbound: descend from a fresh side back toward the entrance, ending
+        // just outside it at doorway height.
+        let d = (u - 0.50) / 0.30;
+        let fall = ss(d);
+        let wiggle = (1.0 - fall) * ((d * wobn * TAU + phase).sin()) * wob;
+        let dx = side_in * (clear + reach_x * (1.0 - fall)) + wiggle;
+        let dy = -rmax * (1.0 - fall);
+        Some((dx, dy))
     } else {
         // Landing: loop a couple of times around the entrance, spiralling in.
-        let d = (u - 0.82) / 0.18;
+        let d = (u - 0.80) / 0.20;
         let loops = 2.0;
-        let a = ang_in + TAU * loops * d;
-        let r = 3.5 * (1.0 - d);
-        Some((a.cos() * r * 1.2, a.sin() * r * 0.7))
+        let a = side_in * FRAC_PI_2 + TAU * loops * d;
+        let r = clear * (1.0 - ss(d));
+        Some((a.cos() * r, a.sin() * r * 0.6 - 0.4))
     }
 }
 

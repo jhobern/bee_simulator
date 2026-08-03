@@ -326,16 +326,16 @@ mod tests {
         app.settings_mode = true;
         let season = app.edit_season;
 
-        // Push each forager role (Gatherer, Builder, Water, Scout) to its max in
-        // turn. The four must never sum past 1, and the leftover is house bees.
-        // (Setting indices: 0 = Season, 1 = Forage aim, 2..=5 = the four roles.)
-        for field_idx in 2..=5 {
+        // Push each forager role (Gatherer, Water, Scout) to its max in turn.
+        // The three must never sum past 1, and the leftover is house bees.
+        // (Setting indices: 0 = Season, 1 = Forage aim, 2..=4 = the three roles.)
+        for field_idx in 2..=4 {
             app.selected_setting = field_idx;
             for _ in 0..40 {
                 app.on_key(key(KeyCode::Right));
             }
             let s = app.current_hive().settings.get(season);
-            let sum = s.gatherer_frac + s.builder_frac + s.water_frac + s.scout_frac;
+            let sum = s.gatherer_frac + s.water_frac + s.scout_frac;
             assert!(sum <= 1.0 + 1e-4, "role fractions exceeded 1: {sum}");
             assert!(s.house_frac() >= -1e-4, "house fraction went negative");
         }
@@ -396,7 +396,6 @@ mod tests {
         {
             let s = app.current_hive_mut().settings.get_mut(season);
             s.gatherer_frac = 0.0;
-            s.builder_frac = 0.0;
             s.water_frac = 0.0;
             s.scout_frac = 0.0;
         }
@@ -435,7 +434,7 @@ mod tests {
         // in-flight bees actually progress and land.)
         loop {
             app.tick();
-            if app.clock.tick % 1000 == 0 {
+            if app.clock.tick % crate::sim::TICKS_PER_DAY == 0 {
                 break;
             }
         }
@@ -466,7 +465,7 @@ mod tests {
             let mut hive = base.clone();
             for season in [Season::Spring, Season::Summer, Season::Autumn, Season::Winter] {
                 let s = hive.settings.get_mut(season);
-                s.builder_frac = 0.0;
+                s.target_empty = 0.0;
                 s.egg_rate = 0.0;
             }
             let start = food(&hive);
@@ -517,13 +516,13 @@ mod tests {
         let burn = |mut hive: Hive| -> u32 {
             for season in [Season::Spring, Season::Summer, Season::Autumn, Season::Winter] {
                 let s = hive.settings.get_mut(season);
-                s.builder_frac = 0.0;
+                s.target_empty = 0.0;
                 s.egg_rate = 0.0;
             }
             let start = food(&hive);
             let mut clock = Clock::new();
             let mut rng = StdRng::seed_from_u64(3);
-            for _ in 0..4000 {
+            for _ in 0..8000 {
                 clock.tick += 1;
                 hive.economy_step(&clock, -6.0, &mut rng);
             }
@@ -662,7 +661,7 @@ mod tests {
         for s in [Season::Spring, Season::Summer, Season::Autumn, Season::Winter] {
             let cfg = template.settings.get_mut(s);
             cfg.egg_rate = 0.0;
-            cfg.builder_frac = 0.0;
+            cfg.target_empty = 0.0;
         }
         // A block of fresh eggs on a brood frame (well short of emerging within
         // the run, so emergence can't confound the comparison).
@@ -1034,7 +1033,11 @@ mod tests {
             {
                 let s = hive.settings.get_mut(Season::Spring);
                 s.egg_rate = 0.0; // no laying, so comb isn't turned into brood
-                s.builder_frac = 1.0; // a strong builder force
+                // A strong indoor force: no outdoor roles, so the whole colony
+                // stays in as house bees drawing comb.
+                s.gatherer_frac = 0.0;
+                s.water_frac = 0.0;
+                s.scout_frac = 0.0;
                 s.target_empty = target;
             }
             let bare0 = hive.counts.bare;
@@ -1064,11 +1067,11 @@ mod tests {
         let mut hive = base.clone();
         assert_eq!(hive.settings.get(Season::Winter).egg_rate, 0.0);
         assert!(hive.settings.get(Season::Spring).egg_rate > 0.0);
-        let spring_builder = hive.settings.get(Season::Spring).builder_frac;
-        hive.settings.get_mut(Season::Summer).builder_frac = 0.42;
+        let spring_target = hive.settings.get(Season::Spring).target_empty;
+        hive.settings.get_mut(Season::Summer).target_empty = 0.42;
         assert_eq!(
-            hive.settings.get(Season::Spring).builder_frac,
-            spring_builder,
+            hive.settings.get(Season::Spring).target_empty,
+            spring_target,
             "editing summer must not disturb spring"
         );
     }
@@ -1200,7 +1203,7 @@ mod tests {
         assert_eq!(spring_branches, 0, "spring forest should not draw bare branches");
 
         // Winter (season index 3): bare forking branches, canopy gone.
-        app.clock.tick = 30 * 1000 + 300;
+        app.clock.tick = 30 * crate::sim::TICKS_PER_DAY + 300;
         let (winter_foliage, winter_branches) = render(&app, &mut terminal);
         assert!(winter_branches > 0, "winter forest should draw bare branches");
         assert!(

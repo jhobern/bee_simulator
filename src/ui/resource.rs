@@ -371,11 +371,30 @@ fn place_bees(
         dot(buf, px as u16, py as u16, '\u{2022}', bee);
     };
 
-    // Resident bees sitting on the blossom their seed maps to, with a gentle
-    // buzz so they shimmer in place. Keyed by the same seed the arriving and
-    // departing animations use, so lift-off is seamless from this exact spot.
+    // Resident bees working the patch: each tends a little cluster of nearby
+    // blossoms, dwelling on one for a while, then gliding to the next, so the
+    // scene reads as bees moving from flower to flower. Every position is
+    // derived from the tick and per-bee seed, so it stays smooth and stateless.
     for &bseed in resting.iter().take(64) {
-        let (fx, fy) = land_pt(bseed);
+        let home = (bseed as usize) % landing.len();
+        let route = nearby_blossoms(&landing, home);
+        const DWELL: u64 = 90; // ticks sitting on one blossom
+        const GLIDE: u64 = 18; // ticks drifting to the next
+        let step = DWELL + GLIDE;
+        let cycle = (step * route.len() as u64).max(1);
+        // Stagger bees so a cluster doesn't hop in unison.
+        let t = (tick + bseed % cycle) % cycle;
+        let seg = (t / step) as usize % route.len();
+        let into = t % step;
+        let cur = landing[route[seg]];
+        let (cx, cy) = (cur.0 as f32, cur.1 as f32);
+        let (fx, fy) = if into < DWELL {
+            (cx, cy)
+        } else {
+            let nxt = landing[route[(seg + 1) % route.len()]];
+            let g = (into - DWELL) as f32 / GLIDE as f32;
+            (cx + (nxt.0 as f32 - cx) * g, cy + (nxt.1 as f32 - cy) * g)
+        };
         let phase = (bseed & 0xffff) as f32 * 0.11;
         let bx = ((tick as f32) * 0.25 + phase).sin() * 0.6;
         let by = ((tick as f32) * 0.19 + phase * 1.7).cos() * 0.4;
@@ -400,4 +419,23 @@ fn place_bees(
         let buzz = ((tick as f32) * 0.6 + (bseed & 15) as f32).sin() * 1.0;
         plot(buf, ax + (bx - ax) * s + buzz, ay + (by - ay) * s);
     }
+}
+
+/// A resident bee's little foraging round: its home blossom plus the two
+/// nearest others, so it wanders a tight cluster rather than zipping across the
+/// scene. Falls back to just the home blossom when the patch is too sparse.
+fn nearby_blossoms(landing: &[(u16, u16)], home: usize) -> Vec<usize> {
+    let mut route = vec![home];
+    if landing.len() <= 1 {
+        return route;
+    }
+    let (hx, hy) = (landing[home].0 as i32, landing[home].1 as i32);
+    let mut others: Vec<usize> = (0..landing.len()).filter(|&i| i != home).collect();
+    others.sort_by_key(|&i| {
+        let dx = landing[i].0 as i32 - hx;
+        let dy = landing[i].1 as i32 - hy;
+        dx * dx + dy * dy
+    });
+    route.extend(others.into_iter().take(2));
+    route
 }

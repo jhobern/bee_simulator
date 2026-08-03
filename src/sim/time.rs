@@ -3,7 +3,15 @@ use std::f32::consts::PI;
 
 use rand::RngExt;
 
-pub const TICKS_PER_DAY: u64 = 1000;
+/// Ticks per game-day. A day spans this many simulation ticks; day/night,
+/// seasons and every tick-denominated rate below are derived from it.
+///
+/// Deliberately generous so that, at a given tick rate, the day/night and
+/// seasonal clock passes at a relaxed pace while foragers — which move a fixed
+/// distance *per tick* — still cover ground quickly enough to follow by eye.
+/// All the tick-based biology (lifespans, brood stages) is sized against this,
+/// so colony life per game-day is independent of the exact value.
+pub const TICKS_PER_DAY: u64 = 2000;
 pub const DAYS_PER_SEASON: u64 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,11 +63,12 @@ impl Season {
 
     /// Photoperiod: the fraction of the day that is daylight this season. Short
     /// winter days give foragers much less time (and therefore range) than the
-    /// long days of summer.
+    /// long days of summer. Spring and summer run generously long so foragers
+    /// can fit ~5 round trips into a day (fitting Tasmania's long summer light).
     pub fn day_length(self) -> f32 {
         match self {
-            Season::Spring => 0.50,
-            Season::Summer => 0.62,
+            Season::Spring => 0.66,
+            Season::Summer => 0.80,
             Season::Autumn => 0.46,
             Season::Winter => 0.34,
         }

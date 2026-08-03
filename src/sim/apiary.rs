@@ -19,6 +19,11 @@ pub const LID_COST: [u64; N_TIERS] = [20, 45, 75];
 /// Purchase price of a spare floor, by material tier (about half a box).
 pub const FLOOR_COST: [u64; N_TIERS] = [20, 45, 75];
 
+/// Cost of a mated, laying queen. Buying one for a freshly split nucleus ends
+/// its queenless period at once instead of waiting ~half a season for the
+/// colony to rear its own (design §6.4).
+pub const QUEEN_COST: u64 = 120;
+
 /// Spare, unused beekeeping components held at an apiary, counted by material
 /// tier. The player buys these into an apiary's stores, then spends them adding
 /// boxes to hives or upgrading a hive's woodenware.

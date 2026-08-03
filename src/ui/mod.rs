@@ -57,6 +57,9 @@ pub fn render(frame: &mut Frame, app: &App) {
     if app.shop_mode {
         draw_shop(frame, app);
     }
+    if app.split_mode {
+        draw_split(frame, app);
+    }
     if app.show_help {
         draw_help(frame);
     }
@@ -197,6 +200,26 @@ fn draw_shop(frame: &mut Frame, app: &App) {
     frame.render_widget(para, rect);
 }
 
+/// A modal split-a-hive overlay, laid out like the hive-inspection view so the
+/// player can examine frames at full size while choosing which to carry into a
+/// new nucleus (drawn filling up beside the parent), plus whether to buy that
+/// nucleus a queen. See [`hive::draw_split`].
+fn draw_split(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    // A near-full-screen modal, leaving a one-cell margin so the underlying
+    // view still frames it.
+    let margin_x = if area.width > 8 { 2 } else { 0 };
+    let margin_y = if area.height > 6 { 1 } else { 0 };
+    let rect = Rect {
+        x: area.x + margin_x,
+        y: area.y + margin_y,
+        width: area.width.saturating_sub(margin_x * 2),
+        height: area.height.saturating_sub(margin_y * 2),
+    };
+    frame.render_widget(Clear, rect);
+    hive::draw_split(frame, rect, app);
+}
+
 /// A modal help overlay listing keys and the comb legend, centred on screen.
 fn draw_help(frame: &mut Frame) {
     let area = frame.area();
@@ -246,11 +269,12 @@ fn draw_help(frame: &mut Frame) {
         kv("arrows/Tab", "select a hive"),
         kv("Enter", "look inside the selected hive"),
         kv("n", "add a new hive to the apiary"),
+        kv("x", "split the selected hive into a nucleus"),
         Line::from(""),
         Line::from(Span::styled("Hive", head)),
         kv("arrows", "select frame    b/H add box/half"),
         kv("B / e", "remove box / toggle excluder"),
-        kv("t / u", "build material / fit better lid+floor"),
+        kv("t / u", "build material / fit better boxes+lid+floor"),
         kv("m", "pick up / drop frame to swap"),
         Line::from(""),
         Line::from(Span::styled("Comb legend", head)),
@@ -376,6 +400,8 @@ fn status_line(app: &App) -> Paragraph<'static> {
                     Span::styled("look inside  ", dim),
                     Span::styled("n ", key),
                     Span::styled("add hive  ", dim),
+                    Span::styled("x ", key),
+                    Span::styled("split  ", dim),
                     Span::styled("$ ", key),
                     Span::styled("shop  ", dim),
                     Span::styled("q ", key),
