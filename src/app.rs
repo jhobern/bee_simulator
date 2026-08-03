@@ -6,8 +6,9 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use serde::{Deserialize, Serialize};
 
 use crate::sim::{
-    Apiary, BoxKind, Clock, Hive, HiveSettings, Material, MsgLevel, Season, Terrain, Weather,
-    World, BOX_COST, FLOOR_COST, HALF_BOX_COST, LID_COST, N_TIERS, QUEEN_COST,
+    Apiary, BoxKind, Clock, Hive, HiveSettings, Market, Material, MsgLevel, Season, Terrain,
+    Weather, World, BOX_COST, EXTRACTOR_COST, FLOOR_COST, HALF_BOX_COST, HONEY_PER_JAR, JAR_PACK,
+    JAR_PACK_COST, JAR_SALES_PER_DAY, LID_COST, N_TIERS, QUEEN_COST, TICKS_PER_DAY,
 };
 
 /// Where a saved game is written to / read from. Binary format (see
@@ -17,7 +18,7 @@ pub const SAVE_PATH: &str = "bee_save.dat";
 /// Magic bytes + format version prefixing every save file, so a future format
 /// change can be detected (and old/foreign files rejected) cleanly.
 const SAVE_MAGIC: &[u8; 4] = b"BEEB";
-const SAVE_VERSION: u8 = 5;
+const SAVE_VERSION: u8 = 6;
 
 /// The sandbox starts the player with this much money to buy woodenware.
 const STARTING_WALLET: u64 = 1000;
@@ -153,6 +154,29 @@ impl Speed {
     }
 }
 
+/// One selectable row in the market/supplies overlay. Market actions come
+/// first, then buyable woodenware by tier. Built by [`App::shop_rows`] so the
+/// renderer and input handler agree on ordering.
+#[derive(Clone, Copy, Debug)]
+pub enum ShopRow {
+    /// Sell all bulk (extracted) honey at the current bulk price.
+    SellBulk,
+    /// Pack as many jars as bulk honey and empty jars allow.
+    PackJars,
+    /// Buy a honey extractor (hidden once the apiary owns one).
+    BuyExtractor,
+    /// Buy a pack of empty jars.
+    BuyJars,
+    /// Buy a full-depth box of the given material tier.
+    Box(usize),
+    /// Buy a shallow (half) box of the given tier.
+    HalfBox(usize),
+    /// Buy a lid of the given tier.
+    Lid(usize),
+    /// Buy a floor of the given tier.
+    Floor(usize),
+}
+
 pub struct App {
     pub world: World,
     pub apiaries: Vec<Apiary>,
@@ -164,6 +188,8 @@ pub struct App {
     /// The player's global money balance. Buying woodenware into an apiary's
     /// stores draws from this single sandbox wallet.
     pub wallet: u64,
+    /// The global honey market: current comb/bulk/jar prices, drifting daily.
+    pub market: Market,
     pub clock: Clock,
     pub weather: Weather,
     pub cursor: (i32, i32),
@@ -238,6 +264,8 @@ pub struct SaveGame {
     sel_hive: usize,
     #[serde(default = "default_wallet")]
     wallet: u64,
+    #[serde(default)]
+    market: Market,
     clock: Clock,
     weather: Weather,
     cursor: (i32, i32),
@@ -278,6 +306,7 @@ impl App {
             sel_apiary: 0,
             sel_hive: 0,
             wallet: STARTING_WALLET,
+            market: Market::default(),
             clock,
             weather: Weather::new(),
             cursor,
@@ -372,6 +401,7 @@ impl App {
             sel_apiary: self.sel_apiary,
             sel_hive: self.sel_hive,
             wallet: self.wallet,
+            market: self.market,
             clock: self.clock,
             weather: self.weather,
             cursor: self.cursor,
@@ -396,6 +426,7 @@ impl App {
             .map_or(0, |a| a.hives.len());
         self.sel_hive = save.sel_hive.min(hive_count.saturating_sub(1));
         self.wallet = save.wallet;
+        self.market = save.market;
         for ap in &mut self.apiaries {
             for hive in &mut ap.hives {
                 hive.normalize_frames();
@@ -516,6 +547,11 @@ impl App {
 
     pub fn tick(&mut self) {
         self.clock.advance();
+        // Once per simulated day, nudge market prices and trickle out jar sales.
+        if self.clock.tick.is_multiple_of(TICKS_PER_DAY) {
+            self.market.drift(&mut self.rng);
+            self.sell_packed_jars();
+        }
         self.weather.update(&self.clock, &mut self.rng);
         self.world.regenerate(&self.clock);
         let ff = self.forage_factor();
@@ -854,6 +890,8 @@ impl App {
             KeyCode::Char('B') => self.remove_top_box(),
             KeyCode::Char('t') => self.cycle_build_tier(),
             KeyCode::Char('u') => self.upgrade_woodenware(),
+            KeyCode::Char('c') => self.sell_comb(),
+            KeyCode::Char('X') => self.extract_honey(),
             KeyCode::Char('e') => self.current_hive_mut().toggle_excluder(),
             KeyCode::Char('s') => self.settings_mode = true,
             _ => {}
@@ -863,6 +901,11 @@ impl App {
     /// The apiary the player is currently viewing.
     pub fn current_apiary(&self) -> &Apiary {
         &self.apiaries[self.sel_apiary]
+    }
+
+    /// Mutable counterpart to [`current_apiary`].
+    pub fn current_apiary_mut(&mut self) -> &mut Apiary {
+        &mut self.apiaries[self.sel_apiary]
     }
 
     /// The material the next built box will use.
@@ -1001,23 +1044,64 @@ impl App {
 
     /// Handle input while the supplies-shop overlay is open.
     fn on_key_shop(&mut self, key: KeyEvent) {
-        const ROWS: usize = 4 * N_TIERS;
+        let rows = self.shop_rows().len().max(1);
+        self.shop_sel = self.shop_sel.min(rows - 1);
         match key.code {
             KeyCode::Char('$') | KeyCode::Esc | KeyCode::Char('q') => self.shop_mode = false,
             KeyCode::Up | KeyCode::Char('k') => {
-                self.shop_sel = (self.shop_sel + ROWS - 1) % ROWS
+                self.shop_sel = (self.shop_sel + rows - 1) % rows
             }
-            KeyCode::Down | KeyCode::Char('j') => self.shop_sel = (self.shop_sel + 1) % ROWS,
-            KeyCode::Enter | KeyCode::Char('+') | KeyCode::Char('b') => self.shop_buy(),
+            KeyCode::Down | KeyCode::Char('j') => self.shop_sel = (self.shop_sel + 1) % rows,
+            KeyCode::Enter | KeyCode::Char('+') | KeyCode::Char('b') => self.shop_activate(),
             _ => {}
         }
     }
 
-    /// Buy the currently-highlighted shop item into the selected apiary's
-    /// stores, drawing its price from the wallet.
-    fn shop_buy(&mut self) {
-        let comp = self.shop_sel / N_TIERS;
-        let tier = self.shop_sel % N_TIERS;
+    /// Rows shown in the market/supplies overlay, in display order. The
+    /// extractor row disappears once one is owned. Both the renderer and the
+    /// input handler build the list from here so their indices always agree.
+    pub fn shop_rows(&self) -> Vec<ShopRow> {
+        let mut rows = vec![ShopRow::SellBulk, ShopRow::PackJars];
+        if !self.current_apiary().stores.extractor {
+            rows.push(ShopRow::BuyExtractor);
+        }
+        rows.push(ShopRow::BuyJars);
+        for t in 0..N_TIERS {
+            rows.push(ShopRow::Box(t));
+        }
+        for t in 0..N_TIERS {
+            rows.push(ShopRow::HalfBox(t));
+        }
+        for t in 0..N_TIERS {
+            rows.push(ShopRow::Lid(t));
+        }
+        for t in 0..N_TIERS {
+            rows.push(ShopRow::Floor(t));
+        }
+        rows
+    }
+
+    /// Perform the highlighted shop row's action (sell, pack, or buy).
+    fn shop_activate(&mut self) {
+        let rows = self.shop_rows();
+        let Some(&row) = rows.get(self.shop_sel) else {
+            return;
+        };
+        match row {
+            ShopRow::SellBulk => self.sell_bulk_honey(),
+            ShopRow::PackJars => self.pack_jars(),
+            ShopRow::BuyExtractor => self.buy_extractor(),
+            ShopRow::BuyJars => self.buy_jars(),
+            ShopRow::Box(t) => self.buy_component(0, t),
+            ShopRow::HalfBox(t) => self.buy_component(1, t),
+            ShopRow::Lid(t) => self.buy_component(2, t),
+            ShopRow::Floor(t) => self.buy_component(3, t),
+        }
+    }
+
+    /// Buy one woodenware component (0=box, 1=half box, 2=lid, 3=floor) of the
+    /// given tier into the selected apiary's stores, drawing from the wallet.
+    fn buy_component(&mut self, comp: usize, tier: usize) {
         let (cost, label) = match comp {
             0 => (BOX_COST[tier], "box"),
             1 => (HALF_BOX_COST[tier], "half box"),
@@ -1043,6 +1127,123 @@ impl App {
         }
         let mat = Material::from_tier(tier);
         self.set_toast(format!("Bought a {} {label} for ${cost}", mat.name()));
+    }
+
+    /// Buy a honey extractor into the selected apiary (one per apiary).
+    fn buy_extractor(&mut self) {
+        if self.current_apiary().stores.extractor {
+            self.set_toast("This apiary already has an extractor");
+            return;
+        }
+        if self.wallet < EXTRACTOR_COST {
+            self.set_toast(format!("Not enough money (need ${EXTRACTOR_COST})"));
+            return;
+        }
+        self.wallet -= EXTRACTOR_COST;
+        self.current_apiary_mut().stores.extractor = true;
+        self.set_toast(format!("Bought a honey extractor for ${EXTRACTOR_COST}"));
+    }
+
+    /// Buy a pack of empty jars into the selected apiary's stores.
+    fn buy_jars(&mut self) {
+        if self.wallet < JAR_PACK_COST {
+            self.set_toast(format!("Not enough money (need ${JAR_PACK_COST})"));
+            return;
+        }
+        self.wallet -= JAR_PACK_COST;
+        let s = &mut self.current_apiary_mut().stores;
+        s.jars = s.jars.saturating_add(JAR_PACK);
+        self.set_toast(format!("Bought {JAR_PACK} jars for ${JAR_PACK_COST}"));
+    }
+
+    /// Sell all of the selected apiary's bulk (extracted) honey at once, at the
+    /// current bulk price.
+    fn sell_bulk_honey(&mut self) {
+        let honey = self.current_apiary().stores.honey;
+        if honey == 0 {
+            self.set_toast("No extracted honey to sell \u{2014} extract a frame first (X)");
+            return;
+        }
+        let earned = (honey as f32 * self.market.bulk).round() as u64;
+        self.current_apiary_mut().stores.honey = 0;
+        self.wallet += earned;
+        self.set_toast(format!("Sold {honey} bulk honey for ${earned}"));
+    }
+
+    /// Pack as many jars as the apiary's bulk honey and empty jars allow.
+    fn pack_jars(&mut self) {
+        let s = self.current_apiary().stores.clone();
+        let possible = (s.honey / HONEY_PER_JAR).min(s.jars);
+        if possible == 0 {
+            self.set_toast(format!(
+                "Need {HONEY_PER_JAR} honey + an empty jar per jar packed"
+            ));
+            return;
+        }
+        let s = &mut self.current_apiary_mut().stores;
+        s.honey -= possible * HONEY_PER_JAR;
+        s.jars -= possible;
+        s.packed_jars = s.packed_jars.saturating_add(possible);
+        self.set_toast(format!("Packed {possible} jar(s) of honey"));
+    }
+
+    /// Sell the selected frame's capped honey as cut comb: immediate premium
+    /// cash, but the drawn comb goes with it (the cells drop to bare).
+    fn sell_comb(&mut self) {
+        if self.view != ViewMode::Hive {
+            return;
+        }
+        let fi = self.current_hive().selected_frame;
+        let n = self.current_hive_mut().sell_comb_frame(fi);
+        if n == 0 {
+            self.set_toast("No capped honey on this frame to sell");
+            return;
+        }
+        let earned = (n as f32 * self.market.comb).round() as u64;
+        self.wallet += earned;
+        self.set_toast(format!("Sold frame {} as comb for ${earned}", fi + 1));
+    }
+
+    /// Extract the selected frame's honey (needs an extractor): the honey pools
+    /// into the apiary's bulk store and the drawn comb is kept on the frame.
+    fn extract_honey(&mut self) {
+        if self.view != ViewMode::Hive {
+            return;
+        }
+        if !self.current_apiary().stores.extractor {
+            self.set_toast("No extractor \u{2014} buy one at the $ shop (or sell as comb, c)");
+            return;
+        }
+        let fi = self.current_hive().selected_frame;
+        let n = self.current_hive_mut().extract_frame(fi);
+        if n == 0 {
+            self.set_toast("No capped honey on this frame to extract");
+            return;
+        }
+        let s = &mut self.current_apiary_mut().stores;
+        s.honey = s.honey.saturating_add(n);
+        self.set_toast(format!("Extracted {n} honey from frame {} into bulk", fi + 1));
+    }
+
+    /// Sell up to `JAR_SALES_PER_DAY` packed jars from each apiary at the day's
+    /// jar price, trickling the premium jar income into the wallet.
+    fn sell_packed_jars(&mut self) {
+        let price = self.market.jar;
+        let mut sold = 0u32;
+        let mut earned = 0u64;
+        for ap in &mut self.apiaries {
+            let n = ap.stores.packed_jars.min(JAR_SALES_PER_DAY);
+            if n == 0 {
+                continue;
+            }
+            ap.stores.packed_jars -= n;
+            sold += n;
+            earned += (n as f32 * price).round() as u64;
+        }
+        if sold > 0 {
+            self.wallet += earned;
+            self.set_toast(format!("Sold {sold} jar(s) of honey for ${earned}"));
+        }
     }
 
     /// Pick up the selected frame for relocation, or — if a frame is already

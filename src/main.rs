@@ -177,9 +177,14 @@ mod tests {
             "an apiary starts with no spare boxes"
         );
 
-        // Open the shop, buy the highlighted first row (a pine box).
+        // Open the shop, buy a pine box (first full-box row).
         app.on_key(key(KeyCode::Char('$')));
         assert!(app.shop_mode, "$ opens the supplies shop");
+        app.shop_sel = app
+            .shop_rows()
+            .iter()
+            .position(|r| matches!(r, crate::app::ShopRow::Box(0)))
+            .unwrap();
         app.on_key(key(KeyCode::Enter));
         assert_eq!(app.apiaries[0].stores.boxes[0], 1, "buying stocks a pine box");
         assert!(app.wallet < start_wallet, "buying costs money");
@@ -221,9 +226,13 @@ mod tests {
         // A half box is cheaper than a full box of the same tier.
         assert!(crate::sim::HALF_BOX_COST[0] < crate::sim::BOX_COST[0]);
 
-        // Buy the half-box row (component 1, pine tier), then build a shallow box.
+        // Buy the half-box row (pine tier), then build a shallow box.
         app.on_key(key(KeyCode::Char('$')));
-        app.shop_sel = crate::sim::N_TIERS; // first half-box row
+        app.shop_sel = app
+            .shop_rows()
+            .iter()
+            .position(|r| matches!(r, crate::app::ShopRow::HalfBox(0)))
+            .unwrap();
         app.on_key(key(KeyCode::Enter));
         assert_eq!(app.apiaries[0].stores.half_boxes[0], 1, "bought a pine half box");
         assert_eq!(app.apiaries[0].stores.boxes[0], 0, "full-box store untouched");
@@ -254,9 +263,13 @@ mod tests {
         let mut app = App::new();
         app.wallet = 10_000; // plenty to shop with
 
-        // Buy a Poly full box (component 0, top tier) — no material cycling.
+        // Buy a Poly full box (top tier) — no material cycling.
         app.on_key(key(KeyCode::Char('$')));
-        app.shop_sel = crate::sim::N_TIERS - 1; // pine..=poly within the box rows
+        app.shop_sel = app
+            .shop_rows()
+            .iter()
+            .position(|r| matches!(r, crate::app::ShopRow::Box(t) if *t == crate::sim::N_TIERS - 1))
+            .unwrap();
         app.on_key(key(KeyCode::Enter));
         assert_eq!(
             app.build_material(),
@@ -1439,6 +1452,120 @@ mod tests {
         app.shop_sel = 4;
         terminal.draw(|f| ui::render(f, &app)).unwrap();
         println!("=== APIARY + SHOP ===\n{}", terminal.backend());
+    }
+
+    #[test]
+    fn selling_a_frame_as_comb_empties_it_and_pays() {
+        use crate::sim::interior::Cell;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+        let mut app = App::new();
+        app.view = crate::app::ViewMode::Hive;
+        let fi = app.current_hive().selected_frame;
+        for i in 0..100 {
+            app.current_hive_mut().frames[fi].cells[i] = Cell::Honey;
+        }
+        app.current_hive_mut().recount();
+        assert_eq!(app.current_hive().frame_honey(fi), 100);
+        let wallet0 = app.wallet;
+
+        app.on_key(key(KeyCode::Char('c')));
+        assert_eq!(app.current_hive().frame_honey(fi), 0, "comb sold empties the frame");
+        let expected = (100.0 * app.market.comb).round() as u64;
+        assert_eq!(app.wallet, wallet0 + expected, "comb sale pays the comb price");
+        let bare = (0..100)
+            .filter(|&i| app.current_hive().frames[fi].cells[i].is_bare())
+            .count();
+        assert_eq!(bare, 100, "sold honey cells drop to bare (the comb is cut out)");
+    }
+
+    #[test]
+    fn extracting_needs_an_extractor_and_keeps_the_comb() {
+        use crate::sim::interior::Cell;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+        let mut app = App::new();
+        app.view = crate::app::ViewMode::Hive;
+        let fi = app.current_hive().selected_frame;
+        for i in 0..80 {
+            app.current_hive_mut().frames[fi].cells[i] = Cell::Honey;
+        }
+        app.current_hive_mut().recount();
+
+        // No extractor: X is refused and the honey stays put.
+        app.on_key(key(KeyCode::Char('X')));
+        assert_eq!(app.current_hive().frame_honey(fi), 80, "no extractor: honey stays");
+        assert_eq!(app.current_apiary().stores.honey, 0);
+
+        // With an extractor: honey pools into bulk and the drawn comb remains.
+        app.current_apiary_mut().stores.extractor = true;
+        app.on_key(key(KeyCode::Char('X')));
+        assert_eq!(app.current_hive().frame_honey(fi), 0, "honey spun off the frame");
+        assert_eq!(app.current_apiary().stores.honey, 80, "extracted honey pools in bulk");
+        let comb = (0..80)
+            .filter(|&i| app.current_hive().frames[fi].cells[i].is_comb())
+            .count();
+        assert_eq!(comb, 80, "extraction leaves those cells as drawn comb");
+    }
+
+    #[test]
+    fn packing_bulk_selling_and_jar_trickle() {
+        use crate::sim::{HONEY_PER_JAR, TICKS_PER_DAY};
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+        let mut app = App::new();
+        app.current_apiary_mut().stores.honey = HONEY_PER_JAR * 2 + 5;
+        app.current_apiary_mut().stores.jars = 5;
+
+        // Pack jars via the market overlay.
+        app.on_key(key(KeyCode::Char('$')));
+        app.shop_sel = app
+            .shop_rows()
+            .iter()
+            .position(|r| matches!(r, crate::app::ShopRow::PackJars))
+            .unwrap();
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.current_apiary().stores.packed_jars, 2, "packed as many jars as honey allowed");
+        assert_eq!(app.current_apiary().stores.honey, 5, "each jar consumes HONEY_PER_JAR honey");
+        assert_eq!(app.current_apiary().stores.jars, 3, "empty jars consumed by packing");
+
+        // Bulk-sell the remaining loose honey.
+        let wallet0 = app.wallet;
+        app.shop_sel = app
+            .shop_rows()
+            .iter()
+            .position(|r| matches!(r, crate::app::ShopRow::SellBulk))
+            .unwrap();
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.current_apiary().stores.honey, 0, "bulk sale clears loose honey");
+        assert!(app.wallet > wallet0, "bulk sale pays out immediately");
+        app.on_key(key(KeyCode::Char('$')));
+
+        // Packed jars sell a few per day: advance to the next day boundary.
+        let packed0 = app.current_apiary().stores.packed_jars;
+        let wallet1 = app.wallet;
+        let until_day = TICKS_PER_DAY - (app.clock.tick % TICKS_PER_DAY);
+        for _ in 0..until_day {
+            app.tick();
+        }
+        assert!(app.current_apiary().stores.packed_jars < packed0, "some jars sold overnight");
+        assert!(app.wallet > wallet1, "jar sales trickle into the wallet");
+    }
+
+    #[test]
+    fn market_prices_drift_within_bounds() {
+        use crate::sim::{BULK_BASE, COMB_BASE, JAR_BASE};
+        use rand::rngs::StdRng;
+        use rand::SeedableRng;
+        let mut app = App::new();
+        let mut rng = StdRng::seed_from_u64(7);
+        for _ in 0..2000 {
+            app.market.drift(&mut rng);
+        }
+        let within = |p: f32, base: f32| p >= base * 0.75 - 1e-3 && p <= base * 1.25 + 1e-3;
+        assert!(within(app.market.comb, COMB_BASE), "comb price stays bounded");
+        assert!(within(app.market.bulk, BULK_BASE), "bulk price stays bounded");
+        assert!(within(app.market.jar, JAR_BASE), "jar price stays bounded");
     }
 }
 

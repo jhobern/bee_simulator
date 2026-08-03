@@ -126,14 +126,21 @@ fn draw_log(frame: &mut Frame, app: &App) {
     frame.render_widget(para, rect);
 }
 
-/// A modal supplies-shop overlay: buy boxes, lids and floors (by material tier)
-/// into the current apiary's stores, spending the wallet. Prices and current
-/// stock are listed; the highlighted row is bought with Enter.
+/// A modal market & supplies overlay. The top shows the wallet and the current
+/// honey market; below, market actions (sell bulk honey, pack jars) then buyable
+/// gear (extractor, jars, boxes/lids/floors by tier). The highlighted row is
+/// activated with Enter. Rows come from [`App::shop_rows`] so indices match the
+/// input handler.
 fn draw_shop(frame: &mut Frame, app: &App) {
-    use crate::sim::{Material, BOX_COST, FLOOR_COST, HALF_BOX_COST, LID_COST, N_TIERS};
+    use crate::app::ShopRow;
+    use crate::sim::{
+        Material, BOX_COST, EXTRACTOR_COST, FLOOR_COST, HALF_BOX_COST, HONEY_PER_JAR, JAR_PACK,
+        JAR_PACK_COST, LID_COST,
+    };
     let area = frame.area();
-    let w = 52.min(area.width);
-    let h = 21.min(area.height);
+    let rows = app.shop_rows();
+    let w = 56.min(area.width);
+    let h = (rows.len() as u16 + 9).min(area.height);
     if w < 30 || h < 12 {
         return;
     }
@@ -147,53 +154,137 @@ fn draw_shop(frame: &mut Frame, app: &App) {
 
     let dim = Style::default().fg(Color::Rgb(150, 150, 160));
     let stores = &app.current_apiary().stores;
+    let money = Style::default()
+        .fg(Color::Rgb(120, 210, 120))
+        .add_modifier(Modifier::BOLD);
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(vec![
         Span::styled("  Wallet ", dim),
+        Span::styled(format!("${}", app.wallet), money),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("  Market ", dim),
         Span::styled(
-            format!("${}", app.wallet),
-            Style::default()
-                .fg(Color::Rgb(120, 210, 120))
-                .add_modifier(Modifier::BOLD),
+            format!(
+                "comb ${:.2}   bulk ${:.2}   jar ${:.2}",
+                app.market.comb, app.market.bulk, app.market.jar
+            ),
+            Style::default().fg(Color::Rgb(220, 200, 120)),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("  Bulk honey ", dim),
+        Span::styled(format!("{}", stores.honey), Style::default().fg(Color::Rgb(233, 190, 70))),
+        Span::styled("   Jars ", dim),
+        Span::styled(format!("{}", stores.jars), Style::default().fg(Color::Rgb(210, 210, 215))),
+        Span::styled("   Packed ", dim),
+        Span::styled(format!("{}", stores.packed_jars), Style::default().fg(Color::Rgb(210, 210, 215))),
+        Span::styled(
+            if stores.extractor { "   \u{2713} extractor" } else { "" },
+            Style::default().fg(Color::Rgb(120, 210, 120)),
         ),
     ]));
     lines.push(Line::from(""));
 
-    let comps: [(&str, [u64; N_TIERS], [u16; N_TIERS]); 4] = [
-        ("Box", BOX_COST, stores.boxes),
-        ("Half box", HALF_BOX_COST, stores.half_boxes),
-        ("Lid", LID_COST, stores.lids),
-        ("Floor", FLOOR_COST, stores.floors),
-    ];
-    for (ci, (name, cost, stock)) in comps.iter().enumerate() {
-        for (ti, mat) in Material::ALL.iter().enumerate() {
-            let row = ci * N_TIERS + ti;
-            let selected = row == app.shop_sel;
-            let marker = if selected { "\u{25b8} " } else { "  " };
-            let afford = app.wallet >= cost[ti];
-            let price_style = if afford {
-                Style::default().fg(Color::Rgb(120, 210, 120))
-            } else {
-                Style::default().fg(Color::Rgb(200, 90, 80))
+    for (i, row) in rows.iter().enumerate() {
+        // Per row: display name, right-hand detail, an optional price, whether
+        // it's a (green) sell action, and whether it can be done right now.
+        let (name, detail, price, sell, enabled): (String, String, Option<u64>, bool, bool) =
+            match *row {
+                ShopRow::SellBulk => {
+                    let n = stores.honey;
+                    let value = (n as f32 * app.market.bulk).round() as u64;
+                    (
+                        "Sell bulk honey".into(),
+                        format!("{n} \u{2192} ${value}"),
+                        None,
+                        true,
+                        n > 0,
+                    )
+                }
+                ShopRow::PackJars => {
+                    let can = (stores.honey / HONEY_PER_JAR).min(stores.jars);
+                    (
+                        "Pack jars".into(),
+                        format!("fill {can}  ({HONEY_PER_JAR} honey each)"),
+                        None,
+                        true,
+                        can > 0,
+                    )
+                }
+                ShopRow::BuyExtractor => (
+                    "Honey extractor".into(),
+                    "keeps comb on extract".into(),
+                    Some(EXTRACTOR_COST),
+                    false,
+                    app.wallet >= EXTRACTOR_COST,
+                ),
+                ShopRow::BuyJars => (
+                    format!("Empty jars \u{00d7}{JAR_PACK}"),
+                    format!("have {}", stores.jars),
+                    Some(JAR_PACK_COST),
+                    false,
+                    app.wallet >= JAR_PACK_COST,
+                ),
+                ShopRow::Box(t) => (
+                    format!("{:<5} box", Material::from_tier(t).name()),
+                    format!("have {}", stores.boxes[t]),
+                    Some(BOX_COST[t]),
+                    false,
+                    app.wallet >= BOX_COST[t],
+                ),
+                ShopRow::HalfBox(t) => (
+                    format!("{:<5} half box", Material::from_tier(t).name()),
+                    format!("have {}", stores.half_boxes[t]),
+                    Some(HALF_BOX_COST[t]),
+                    false,
+                    app.wallet >= HALF_BOX_COST[t],
+                ),
+                ShopRow::Lid(t) => (
+                    format!("{:<5} lid", Material::from_tier(t).name()),
+                    format!("have {}", stores.lids[t]),
+                    Some(LID_COST[t]),
+                    false,
+                    app.wallet >= LID_COST[t],
+                ),
+                ShopRow::Floor(t) => (
+                    format!("{:<5} floor", Material::from_tier(t).name()),
+                    format!("have {}", stores.floors[t]),
+                    Some(FLOOR_COST[t]),
+                    false,
+                    app.wallet >= FLOOR_COST[t],
+                ),
             };
-            let name_style = if selected {
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::Rgb(210, 210, 215))
-            };
-            lines.push(Line::from(vec![
-                Span::styled(marker, Style::default().fg(Color::Rgb(235, 190, 90))),
-                Span::styled(format!("{:<5} {:<9}", mat.name(), name), name_style),
-                Span::styled(format!("${:<4}", cost[ti]), price_style),
-                Span::styled(format!("  have {}", stock[ti]), dim),
-            ]));
-        }
+        let selected = i == app.shop_sel;
+        let marker = if selected { "\u{25b8} " } else { "  " };
+        let name_style = if selected {
+            Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+        } else if sell {
+            Style::default().fg(Color::Rgb(150, 210, 150))
+        } else {
+            Style::default().fg(Color::Rgb(210, 210, 215))
+        };
+        let right = match price {
+            Some(c) => format!("${c}"),
+            None => String::new(),
+        };
+        let right_style = if !enabled {
+            Style::default().fg(Color::Rgb(120, 120, 130))
+        } else if sell {
+            money
+        } else {
+            Style::default().fg(Color::Rgb(120, 210, 120))
+        };
+        lines.push(Line::from(vec![
+            Span::styled(marker, Style::default().fg(Color::Rgb(235, 190, 90))),
+            Span::styled(format!("{name:<16}"), name_style),
+            Span::styled(format!("{right:<6}"), right_style),
+            Span::styled(detail, dim),
+        ]));
     }
 
     let block = Block::bordered()
-        .title(" Supplies \u{2014} \u{2191}\u{2193} pick, Enter buy, $ close ")
+        .title(" Market \u{2014} \u{2191}\u{2193} pick, Enter do, $ close ")
         .border_style(Style::default().fg(Color::Rgb(235, 190, 90)))
         .style(Style::default().bg(Color::Rgb(20, 20, 28)));
     let para = Paragraph::new(lines).block(block);
@@ -255,7 +346,7 @@ fn draw_help(frame: &mut Frame) {
         kv("1 / 2 / 3", "speed 1x / 2x / 4x"),
         kv("4 / 5", "speed 8x / 16x"),
         kv("F5 / F9", "save / load game"),
-        kv("$", "supplies shop (buy woodenware)"),
+        kv("$", "market: sell honey, jars & buy gear"),
         kv("s", "toggle hive settings sliders"),
         kv("? ", "toggle this help"),
         kv("L", "colony event log"),
@@ -275,6 +366,7 @@ fn draw_help(frame: &mut Frame) {
         kv("arrows", "select frame    b/H add box/half"),
         kv("B / e", "remove box / toggle excluder"),
         kv("t / u", "build material / fit better boxes+lid+floor"),
+        kv("c / X", "sell frame as comb / extract its honey"),
         kv("m", "pick up / drop frame to swap"),
         Line::from(""),
         Line::from(Span::styled("Comb legend", head)),
@@ -403,7 +495,7 @@ fn status_line(app: &App) -> Paragraph<'static> {
                     Span::styled("x ", key),
                     Span::styled("split  ", dim),
                     Span::styled("$ ", key),
-                    Span::styled("shop  ", dim),
+                    Span::styled("market  ", dim),
                     Span::styled("q ", key),
                     Span::styled("back to map  ", dim),
                 ]);
@@ -418,8 +510,10 @@ fn status_line(app: &App) -> Paragraph<'static> {
                     Span::styled("remove box  ", dim),
                     Span::styled("t/u ", key),
                     Span::styled("material/upgrade  ", dim),
+                    Span::styled("c/X ", key),
+                    Span::styled("sell/extract  ", dim),
                     Span::styled("$ ", key),
-                    Span::styled("shop  ", dim),
+                    Span::styled("market  ", dim),
                     Span::styled("q ", key),
                     Span::styled("back  ", dim),
                 ]);

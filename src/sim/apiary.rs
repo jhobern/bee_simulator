@@ -1,3 +1,4 @@
+use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
 
 use crate::sim::Hive;
@@ -24,6 +25,65 @@ pub const FLOOR_COST: [u64; N_TIERS] = [20, 45, 75];
 /// colony to rear its own (design §6.4).
 pub const QUEEN_COST: u64 = 120;
 
+/// Cost of a honey extractor (bought once per apiary). Owning one lets the
+/// player spin the honey out of a frame and keep the drawn comb, instead of
+/// selling the whole comb; extracted honey then pools in the apiary's bulk
+/// store to be sold in bulk or packed into jars (design §4).
+pub const EXTRACTOR_COST: u64 = 200;
+/// Empty jars are bought a pack at a time; this many per purchase.
+pub const JAR_PACK: u32 = 10;
+/// Cost of one pack of empty jars.
+pub const JAR_PACK_COST: u64 = 15;
+/// How much bulk honey (counted in comb-cells' worth) fills a single jar.
+pub const HONEY_PER_JAR: u32 = 40;
+/// At most this many packed jars sell per day per apiary, so a big batch
+/// trickles out slowly rather than paying out all at once.
+pub const JAR_SALES_PER_DAY: u32 = 3;
+
+/// Base market prices, in dollars. Cut comb is the premium immediate sale but
+/// destroys the drawn comb; bulk (extracted) honey pays less per cell yet keeps
+/// the comb; jars pay the best per-cell rate of all but dribble in over days.
+/// (All placeholder values, to be balanced later.)
+pub const COMB_BASE: f32 = 0.30; // $ per honey cell sold as cut comb
+pub const BULK_BASE: f32 = 0.12; // $ per honey cell sold as liquid bulk
+pub const JAR_BASE: f32 = 10.0; // $ per packed jar sold
+
+/// How far each price may drift from its base, and the size of one day's step.
+const MARKET_SPREAD: f32 = 0.25;
+const MARKET_STEP: f32 = 0.06;
+
+/// The single, global honey market. Prices wander gently by a bounded random
+/// walk each day so the player can time their sales, but never swing wildly.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Market {
+    pub comb: f32,
+    pub bulk: f32,
+    pub jar: f32,
+}
+
+impl Default for Market {
+    fn default() -> Self {
+        Market { comb: COMB_BASE, bulk: BULK_BASE, jar: JAR_BASE }
+    }
+}
+
+impl Market {
+    /// Nudge every price one day's step along a bounded random walk around its
+    /// base, keeping each within ±`MARKET_SPREAD` of that base.
+    pub fn drift(&mut self, rng: &mut impl Rng) {
+        for (p, base) in [
+            (&mut self.comb, COMB_BASE),
+            (&mut self.bulk, BULK_BASE),
+            (&mut self.jar, JAR_BASE),
+        ] {
+            let step = (rng.random::<f32>() * 2.0 - 1.0) * MARKET_STEP * base;
+            let lo = base * (1.0 - MARKET_SPREAD);
+            let hi = base * (1.0 + MARKET_SPREAD);
+            *p = (*p + step).clamp(lo, hi);
+        }
+    }
+}
+
 /// Spare, unused beekeeping components held at an apiary, counted by material
 /// tier. The player buys these into an apiary's stores, then spends them adding
 /// boxes to hives or upgrading a hive's woodenware.
@@ -37,6 +97,19 @@ pub struct Stores {
     pub lids: [u16; N_TIERS],
     #[serde(default)]
     pub floors: [u16; N_TIERS],
+    /// Whether this apiary owns a honey extractor: lets the player spin honey
+    /// out of a frame and keep the drawn comb, instead of selling the comb.
+    #[serde(default)]
+    pub extractor: bool,
+    /// Empty jars in stock, ready to be packed with extracted honey.
+    #[serde(default)]
+    pub jars: u32,
+    /// Extracted liquid honey held in bulk, counted in comb-cells' worth.
+    #[serde(default)]
+    pub honey: u32,
+    /// Jars filled with honey, waiting to sell slowly on the market.
+    #[serde(default)]
+    pub packed_jars: u32,
 }
 
 /// Yard-slot offsets (in tiles) from the apiary's base position. Hives are laid
