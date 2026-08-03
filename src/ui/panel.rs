@@ -138,10 +138,15 @@ fn selected_tile_section(lines: &mut Vec<Line>, app: &App) {
             )));
         }
     }
-    if app.world.hive_pos == app.cursor {
+    if app.apiary_at(app.cursor).is_some() {
         lines.push(Line::from(Span::styled(
             "\u{2b22} Apiary \u{2014} press Enter to open the yard",
             Style::default().fg(Color::Rgb(233, 170, 40)),
+        )));
+    } else if app.can_place_apiary_here() {
+        lines.push(Line::from(Span::styled(
+            format!("press a to buy an apiary here (${})", crate::sim::APIARY_COST),
+            Style::default().fg(Color::Rgb(120, 180, 120)),
         )));
     }
 }

@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::sim::{
     Apiary, BoxKind, Clock, Hive, HiveSettings, Market, Material, MsgLevel, Season, Terrain,
-    Weather, World, BOX_COST, EXTRACTOR_COST, FLOOR_COST, HALF_BOX_COST, HONEY_PER_JAR, JAR_PACK,
-    JAR_PACK_COST, JAR_SALES_PER_DAY, LID_COST, N_TIERS, QUEEN_COST, TICKS_PER_DAY,
+    Weather, World, APIARY_COST, BOX_COST, EXTRACTOR_COST, FLOOR_COST, HALF_BOX_COST, HONEY_PER_JAR,
+    JAR_PACK, JAR_PACK_COST, JAR_SALES_PER_DAY, LID_COST, MIN_APIARY_DIST, N_TIERS, QUEEN_COST,
+    TICKS_PER_DAY,
 };
 
 /// Where a saved game is written to / read from. Binary format (see
@@ -18,7 +19,7 @@ pub const SAVE_PATH: &str = "bee_save.dat";
 /// Magic bytes + format version prefixing every save file, so a future format
 /// change can be detected (and old/foreign files rejected) cleanly.
 const SAVE_MAGIC: &[u8; 4] = b"BEEB";
-const SAVE_VERSION: u8 = 6;
+const SAVE_VERSION: u8 = 7;
 
 /// The sandbox starts the player with this much money to buy woodenware.
 const STARTING_WALLET: u64 = 1000;
@@ -656,10 +657,66 @@ impl App {
                 }
             }
             KeyCode::Char('s') => self.settings_mode = true,
+            KeyCode::Char('a') => self.buy_apiary(),
             _ => {}
         }
     }
 
+    /// Buy and place a fresh apiary on the cursor's map tile. Validates the
+    /// wallet, that the tile is explored open land (not water), and that it sits
+    /// clear of every existing apiary, then deducts the cost, spawns a starter
+    /// hive there and selects the new yard.
+    fn buy_apiary(&mut self) {
+        let pos = self.cursor;
+        if self.apiary_at(pos).is_some() {
+            self.set_toast("An apiary already stands here");
+            return;
+        }
+        let land_ok = self
+            .world
+            .get(pos.0, pos.1)
+            .map(|t| {
+                t.explored && matches!(t.terrain, Terrain::Grass | Terrain::Meadow | Terrain::Forest)
+            })
+            .unwrap_or(false);
+        if !land_ok {
+            self.set_toast("Need explored open land (grass, meadow or forest) to place an apiary");
+            return;
+        }
+        let too_close = self.apiaries.iter().any(|a| {
+            let (dx, dy) = (a.pos.0 - pos.0, a.pos.1 - pos.1);
+            dx * dx + dy * dy < MIN_APIARY_DIST * MIN_APIARY_DIST
+        });
+        if too_close {
+            self.set_toast(format!(
+                "Too close to another apiary \u{2014} keep {MIN_APIARY_DIST} tiles clear"
+            ));
+            return;
+        }
+        if self.wallet < APIARY_COST {
+            self.set_toast(format!(
+                "An apiary costs ${APIARY_COST} \u{2014} not enough money"
+            ));
+            return;
+        }
+        self.wallet -= APIARY_COST;
+        let mut hive = Hive::new(pos, self.clock.tick, &mut self.rng);
+        hive.water_source = self.world.nearest_water(pos);
+        self.apiaries.push(Apiary::with_hive(hive));
+        // Clear the fog around the new home so its bees have somewhere to forage.
+        for dy in -5..=5 {
+            for dx in -5..=5 {
+                if dx * dx + dy * dy <= 25 {
+                    self.world.reveal(pos.0 + dx, pos.1 + dy);
+                }
+            }
+        }
+        self.sel_apiary = self.apiaries.len() - 1;
+        self.sel_hive = 0;
+        self.set_toast(format!(
+            "Apiary placed for ${APIARY_COST} \u{2014} press Enter to open the yard"
+        ));
+    }
     /// Handle a key while looking at the zoomed-in apiary yard: select among the
     /// hives, dive into one, add a hive, or step back out to the overworld.
     fn on_key_apiary(&mut self, key: KeyEvent) {
@@ -685,15 +742,34 @@ impl App {
         }
     }
 
-    /// The index of an apiary standing on `pos`, if any. For now a single apiary
-    /// lives at the world's home tile; this is where multi-apiary placement will
-    /// resolve which icon the cursor is over.
-    fn apiary_at(&self, pos: (i32, i32)) -> Option<usize> {
-        if pos == self.world.hive_pos && !self.apiaries.is_empty() {
-            Some(0)
-        } else {
-            None
+    /// The index of the apiary standing on `pos`, if any. Each apiary owns a map
+    /// tile (`Apiary::pos`), so this resolves which yard icon the cursor is over.
+    pub fn apiary_at(&self, pos: (i32, i32)) -> Option<usize> {
+        self.apiaries.iter().position(|a| a.pos == pos)
+    }
+
+    /// Whether a new apiary could be bought onto the cursor tile: explored open
+    /// land, empty of any apiary, and clear of every existing yard. Ignores the
+    /// wallet so the panel can advertise the price even when the player is short.
+    pub fn can_place_apiary_here(&self) -> bool {
+        let pos = self.cursor;
+        if self.apiary_at(pos).is_some() {
+            return false;
         }
+        let land_ok = self
+            .world
+            .get(pos.0, pos.1)
+            .map(|t| {
+                t.explored && matches!(t.terrain, Terrain::Grass | Terrain::Meadow | Terrain::Forest)
+            })
+            .unwrap_or(false);
+        if !land_ok {
+            return false;
+        }
+        !self.apiaries.iter().any(|a| {
+            let (dx, dy) = (a.pos.0 - pos.0, a.pos.1 - pos.1);
+            dx * dx + dy * dy < MIN_APIARY_DIST * MIN_APIARY_DIST
+        })
     }
 
     /// Move the hive selection within the current apiary by `delta`, wrapping.
@@ -716,7 +792,7 @@ impl App {
             ));
             return;
         };
-        let base = self.world.hive_pos;
+        let base = self.apiaries[a].pos;
         let pos = (
             (base.0 + dx).clamp(0, self.world.w - 1),
             (base.1 + dy).clamp(0, self.world.h - 1),
@@ -834,7 +910,7 @@ impl App {
             self.wallet -= QUEEN_COST;
         }
 
-        let base = self.world.hive_pos;
+        let base = self.apiaries[a].pos;
         let pos = (
             (base.0 + dx).clamp(0, self.world.w - 1),
             (base.1 + dy).clamp(0, self.world.h - 1),
