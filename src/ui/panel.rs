@@ -135,7 +135,7 @@ fn selected_tile_section(lines: &mut Vec<Line>, app: &App) {
             )));
         }
     }
-    if app.cursor == app.hive.pos {
+    if app.cursor == app.current_hive().pos {
         lines.push(Line::from(Span::styled(
             "\u{2302} Your hive \u{2014} press Enter to look inside",
             Style::default().fg(Color::Rgb(233, 150, 34)),
@@ -144,7 +144,7 @@ fn selected_tile_section(lines: &mut Vec<Line>, app: &App) {
 }
 
 fn selected_frame_section(lines: &mut Vec<Line>, app: &App) {
-    let fi = app.hive.selected_frame;
+    let fi = app.current_hive().selected_frame;
     let role = if is_brood_frame(fi) {
         "brood frame"
     } else if is_pollen_frame(fi) {
@@ -160,10 +160,10 @@ fn selected_frame_section(lines: &mut Vec<Line>, app: &App) {
         value(format!("#{} \u{2014} {}", fi + 1, role)),
         Span::raw("  "),
         label("Box "),
-        value(format!("{}/{}", frame_box(fi) + 1, app.hive.boxes())),
+        value(format!("{}/{}", frame_box(fi) + 1, app.current_hive().boxes())),
     ]));
 
-    let frame = &app.hive.frames[fi];
+    let frame = &app.current_hive().frames[fi];
     let c = |p: fn(Cell) -> bool| frame.count(p);
     lines.push(Line::from(vec![
         label("Comb "),
@@ -191,7 +191,7 @@ fn selected_frame_section(lines: &mut Vec<Line>, app: &App) {
             c(|x| matches!(x, Cell::Capped { .. }))
         )),
     ]));
-    if app.hive.queen_frame == fi {
+    if app.current_hive().queen_frame == fi {
         lines.push(Line::from(Span::styled(
             "\u{265b} the queen is on this frame",
             Style::default().fg(Color::Rgb(240, 140, 200)),
@@ -200,7 +200,7 @@ fn selected_frame_section(lines: &mut Vec<Line>, app: &App) {
 }
 
 fn stores_section(lines: &mut Vec<Line>, app: &App) {
-    let hive = &app.hive;
+    let hive = app.current_hive();
     let c = &hive.counts;
     lines.push(heading("\u{2500}\u{2500} Hive stores \u{2500}\u{2500}"));
     lines.push(Line::from(vec![
@@ -356,7 +356,7 @@ fn settings_season_row(lines: &mut Vec<Line>, selected: bool, edit: Season, live
 fn settings_section(lines: &mut Vec<Line>, app: &App) {
     let live_season = app.clock.season();
     let edit_season = app.edit_season;
-    let s = app.hive.settings.get(edit_season);
+    let s = app.current_hive().settings.get(edit_season);
     let editing = app.settings_mode;
     lines.push(heading("\u{2500}\u{2500} Settings \u{2500}\u{2500}"));
 

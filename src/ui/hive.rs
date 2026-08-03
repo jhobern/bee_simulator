@@ -18,10 +18,10 @@ use super::theme::{
 };
 
 pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
-    let sel = app.hive.selected_frame;
-    let n = app.hive.frames.len();
-    let boxes = app.hive.boxes();
-    let excl = match app.hive.queen_excluder {
+    let sel = app.current_hive().selected_frame;
+    let n = app.current_hive().frames.len();
+    let boxes = app.current_hive().boxes();
+    let excl = match app.current_hive().queen_excluder {
         Some(p) => format!("excluder \u{2500} above box {}", p + 1),
         None => "no excluder".to_string(),
     };
@@ -206,8 +206,8 @@ fn print(buf: &mut Buffer, x: u16, y: u16, s: &str, style: Style) {
 /// pinned to the bottom. Each box is a row of thin colour-coded frame strips; a
 /// queen-excluder grate is drawn between boxes when present.
 fn draw_stack(buf: &mut Buffer, area: Rect, app: &App) {
-    let boxes = app.hive.boxes();
-    if boxes == 0 || app.hive.frames.is_empty() {
+    let boxes = app.current_hive().boxes();
+    if boxes == 0 || app.current_hive().frames.is_empty() {
         return;
     }
 
@@ -230,7 +230,7 @@ fn draw_stack(buf: &mut Buffer, area: Rect, app: &App) {
     // taller than a shallow half-box) so the hive looks like a real Langstroth
     // stack. Measure a virtual layout upward from the bottom of the area.
     let heights: Vec<i32> = (0..boxes)
-        .map(|bi| app.hive.box_kind(bi).render_h() as i32)
+        .map(|bi| app.current_hive().box_kind(bi).render_h() as i32)
         .collect();
     let mut box_vb = vec![0i32; boxes];
     let mut v = base_h;
@@ -245,7 +245,7 @@ fn draw_stack(buf: &mut Buffer, area: Rect, app: &App) {
 
     // Keep the base pinned to the bottom until the selected box climbs high
     // enough that it must scroll up to stay visible.
-    let sel_box = (app.hive.selected_frame / FRAMES_PER_BOX).min(boxes - 1);
+    let sel_box = (app.current_hive().selected_frame / FRAMES_PER_BOX).min(boxes - 1);
     let sel_top_v = box_vb[sel_box] + heights[sel_box];
     let max_off = (total_h - view_h).max(0);
     let off = if total_h <= view_h {
@@ -272,7 +272,7 @@ fn draw_stack(buf: &mut Buffer, area: Rect, app: &App) {
         }
 
         // Box label to the left.
-        let kind = app.hive.box_kind(box_i);
+        let kind = app.current_hive().box_kind(box_i);
         let role = if box_i == 0 {
             "Brd"
         } else if kind == BoxKind::Shallow {
@@ -295,7 +295,7 @@ fn draw_stack(buf: &mut Buffer, area: Rect, app: &App) {
         let base = box_i * FRAMES_PER_BOX;
         for fpos in 0..FRAMES_PER_BOX {
             let fi = base + fpos;
-            if fi >= app.hive.frames.len() {
+            if fi >= app.current_hive().frames.len() {
                 break;
             }
             let sx = bars_x + fpos as u16 * strip_w;
@@ -305,7 +305,7 @@ fn draw_stack(buf: &mut Buffer, area: Rect, app: &App) {
         // Divider / excluder between this box and the one above it.
         if box_i + 1 < boxes {
             let div_y = band_top - div_h;
-            let is_excluder = app.hive.queen_excluder == Some(box_i);
+            let is_excluder = app.current_hive().queen_excluder == Some(box_i);
             let (ch, fg) = if is_excluder {
                 ('\u{2550}', Color::Rgb(160, 170, 185)) // steel grate
             } else {
@@ -337,7 +337,7 @@ fn draw_frame_strip(
     fpos: usize,
     app: &App,
 ) {
-    let f = &app.hive.frames[fi];
+    let f = &app.current_hive().frames[fi];
     let honey = f.count(|c| c == Cell::Honey);
     let nectar = f.count(|c| c == Cell::Nectar);
     let pollen = f.count(|c| c == Cell::Pollen);
@@ -386,7 +386,7 @@ fn draw_frame_strip(
     }
 
     // Queen marker on her current frame.
-    if app.hive.queen_frame == fi {
+    if app.current_hive().queen_frame == fi {
         let qx = sx + bar_w / 2;
         let qy = band_top + box_h as i32 / 2;
         vset(buf, area, qx, qy, '\u{265B}', QUEEN, Color::Reset);
@@ -395,7 +395,7 @@ fn draw_frame_strip(
     // Selection highlight: bright cap + position label. A frame that has been
     // picked up for relocation gets a distinct cyan cap so the player can see
     // what they're carrying.
-    let selected = fi == app.hive.selected_frame;
+    let selected = fi == app.current_hive().selected_frame;
     let held = app.frame_swap == Some(fi);
     if held {
         for dx in 0..bar_w {
@@ -426,8 +426,8 @@ fn draw_frame_strip(
 /// `inline_legend` is set the cell-contents key is drawn under the grid;
 /// otherwise it lives in its own column (see `draw_legend_panel`).
 fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_legend: bool) {
-    let sel = app.hive.selected_frame;
-    let f: &CombFrame = &app.hive.frames[sel];
+    let sel = app.current_hive().selected_frame;
+    let f: &CombFrame = &app.current_hive().frames[sel];
     let frame_rows = f.rows;
 
     let cell_w: u16 = if area.width >= (FRAME_COLS as u16) * 2 + 2 { 2 } else { 1 };
@@ -454,7 +454,7 @@ fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_legend: boo
             // A cell being built/filled keeps its old look until the worker on
             // it has finished loitering (see WorkSpot).
             let shown = app
-                .hive
+                .current_hive()
                 .work_spots
                 .iter()
                 .find(|w| w.frame == sel && w.idx == idx)
@@ -507,7 +507,7 @@ fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_legend: boo
 
     // Bees currently crawling over this frame (residents milling about plus any
     // forager climbing in from the entrance to stash a load on it).
-    for b in &app.hive.hall_bees {
+    for b in &app.current_hive().hall_bees {
         if b.frame != sel {
             continue;
         }
@@ -538,8 +538,8 @@ fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_legend: boo
     }
 
     // The queen.
-    if app.hive.queen_frame == sel {
-        let (qx, qy) = app.hive.queen_cell;
+    if app.current_hive().queen_frame == sel {
+        let (qx, qy) = app.current_hive().queen_cell;
         let sx = gx0 + qx as u16 * cell_w;
         let sy = gy0 + qy as u16;
         if let Some(cell) = buf.cell_mut((sx, sy)) {
@@ -553,18 +553,18 @@ fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_legend: boo
     // the comb box so it never overwrites the grid.
     let box_top = gy0.saturating_sub(1);
     if box_top > area.y {
-        let (msg, style) = if app.hive.nest_overheating() {
+        let (msg, style) = if app.current_hive().nest_overheating() {
             (
-                format!("\u{25b2} Nest overheating {:.0}\u{b0}C \u{2014} fetch water", app.hive.hive_temp),
+                format!("\u{25b2} Nest overheating {:.0}\u{b0}C \u{2014} fetch water", app.current_hive().hive_temp),
                 Style::default()
                     .fg(Color::Rgb(255, 120, 90))
                     .add_modifier(Modifier::BOLD),
             )
-        } else if app.hive.nest_chilled() {
+        } else if app.current_hive().nest_chilled() {
             (
                 format!(
                     "\u{25bc} Brood core chilled {:.0}\u{b0}C \u{2014} cluster losing hold",
-                    app.hive.brood_temp
+                    app.current_hive().brood_temp
                 ),
                 Style::default()
                     .fg(Color::Rgb(120, 180, 255))
@@ -685,8 +685,8 @@ fn draw_landing(buf: &mut Buffer, area: Rect, app: &App) {
     // the comb maps onto the depth of the approach zone; only foragers coming or
     // going travel here (residents stay up on the comb). The comb depth depends
     // on the selected frame (a shallow box's frames are shorter).
-    let sel = app.hive.selected_frame;
-    let frame_rows = app.hive.frames[sel].rows as f32;
+    let sel = app.current_hive().selected_frame;
+    let frame_rows = app.current_hive().frames[sel].rows as f32;
     let tick = app.clock.tick;
 
     // Bearding: on hot afternoons workers spill out of the crowded entrance and
@@ -697,7 +697,7 @@ fn draw_landing(buf: &mut Buffer, area: Rect, app: &App) {
         let temp = app.weather.temperature(&app.clock);
         let day = app.clock.sun_elevation().max(0.0); // 0 at night .. 1 at noon
         let mut heat = ((temp - BEARD_TEMP_LO) / (BEARD_TEMP_HI - BEARD_TEMP_LO)).clamp(0.0, 1.0);
-        if app.hive.nest_overheating() {
+        if app.current_hive().nest_overheating() {
             heat = heat.max(0.6); // an overheating nest always sends some out
         }
         let n = (BEARD_MAX as f32 * heat * day).round() as u32;
@@ -720,7 +720,7 @@ fn draw_landing(buf: &mut Buffer, area: Rect, app: &App) {
         }
     }
 
-    for b in &app.hive.hall_bees {
+    for b in &app.current_hive().hall_bees {
         if b.frame != sel || matches!(b.job, HallJob::Resident | HallJob::Working { .. }) {
             continue;
         }
