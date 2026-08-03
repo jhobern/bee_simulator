@@ -5,7 +5,10 @@ use rand::SeedableRng;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use serde::{Deserialize, Serialize};
 
-use crate::sim::{Apiary, Clock, Hive, HiveSettings, MsgLevel, Season, Terrain, Weather, World};
+use crate::sim::{
+    Apiary, Clock, Hive, HiveSettings, Material, MsgLevel, Season, Terrain, Weather, World,
+    BOX_COST, FLOOR_COST, LID_COST, N_TIERS,
+};
 
 /// Where a saved game is written to / read from. Binary format (see
 /// [`App::encode_save`]), no longer the old human-readable JSON.
@@ -14,7 +17,10 @@ pub const SAVE_PATH: &str = "bee_save.dat";
 /// Magic bytes + format version prefixing every save file, so a future format
 /// change can be detected (and old/foreign files rejected) cleanly.
 const SAVE_MAGIC: &[u8; 4] = b"BEEB";
-const SAVE_VERSION: u8 = 2;
+const SAVE_VERSION: u8 = 3;
+
+/// The sandbox starts the player with this much money to buy woodenware.
+const STARTING_WALLET: u64 = 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ViewMode {
@@ -159,6 +165,9 @@ pub struct App {
     /// Index (within the selected apiary) of the hive the player is currently
     /// viewing / interacting with.
     pub sel_hive: usize,
+    /// The player's global money balance. Buying woodenware into an apiary's
+    /// stores draws from this single sandbox wallet.
+    pub wallet: u64,
     pub clock: Clock,
     pub weather: Weather,
     pub cursor: (i32, i32),
@@ -198,6 +207,14 @@ pub struct App {
     /// motion (the apiary yard's ambient bees) smoothly at render rate rather
     /// than in choppy sim ticks. Runtime-only, never persisted.
     anim_start: Instant,
+    /// The material tier (0=Pine, 1=Cedar, 2=Poly) the next box the player
+    /// builds will use, cycled in the hive view. Runtime-only UI preference.
+    build_tier: usize,
+    /// When true, the supplies-shop overlay is open, capturing input so the
+    /// player can buy woodenware into the current apiary. Runtime-only.
+    pub shop_mode: bool,
+    /// The currently-highlighted row in the supplies shop. Runtime-only.
+    pub shop_sel: usize,
     rng: StdRng,
 }
 
@@ -211,6 +228,8 @@ pub struct SaveGame {
     sel_apiary: usize,
     #[serde(default)]
     sel_hive: usize,
+    #[serde(default = "default_wallet")]
+    wallet: u64,
     clock: Clock,
     weather: Weather,
     cursor: (i32, i32),
@@ -225,6 +244,10 @@ pub struct SaveGame {
 
 fn default_edit_season() -> Season {
     Season::Spring
+}
+
+fn default_wallet() -> u64 {
+    STARTING_WALLET
 }
 
 impl App {
@@ -246,6 +269,7 @@ impl App {
             apiaries: vec![Apiary::with_hive(hive)],
             sel_apiary: 0,
             sel_hive: 0,
+            wallet: STARTING_WALLET,
             clock,
             weather: Weather::new(),
             cursor,
@@ -266,6 +290,9 @@ impl App {
             banner: None,
             show_log: false,
             anim_start: Instant::now(),
+            build_tier: 0,
+            shop_mode: false,
+            shop_sel: 0,
             rng,
         }
     }
@@ -332,6 +359,7 @@ impl App {
             apiaries: self.apiaries.clone(),
             sel_apiary: self.sel_apiary,
             sel_hive: self.sel_hive,
+            wallet: self.wallet,
             clock: self.clock,
             weather: self.weather,
             cursor: self.cursor,
@@ -355,6 +383,7 @@ impl App {
             .get(self.sel_apiary)
             .map_or(0, |a| a.hives.len());
         self.sel_hive = save.sel_hive.min(hive_count.saturating_sub(1));
+        self.wallet = save.wallet;
         for ap in &mut self.apiaries {
             for hive in &mut ap.hives {
                 hive.normalize_frames();
@@ -669,19 +698,139 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => self.current_hive_mut().select_frame_dir(0, 1),
             KeyCode::Down | KeyCode::Char('j') => self.current_hive_mut().select_frame_dir(0, -1),
             KeyCode::Char('m') => self.toggle_frame_swap(),
-            KeyCode::Char('b') => {
-                self.current_hive_mut().add_box();
-            }
-            KeyCode::Char('H') => {
-                self.current_hive_mut().add_half_box();
-            }
-            KeyCode::Char('B') => {
-                self.current_hive_mut().remove_box();
-            }
+            KeyCode::Char('b') => self.build_box(true),
+            KeyCode::Char('H') => self.build_box(false),
+            KeyCode::Char('B') => self.remove_top_box(),
+            KeyCode::Char('t') => self.cycle_build_tier(),
+            KeyCode::Char('u') => self.upgrade_woodenware(),
             KeyCode::Char('e') => self.current_hive_mut().toggle_excluder(),
             KeyCode::Char('s') => self.settings_mode = true,
             _ => {}
         }
+    }
+
+    /// The apiary the player is currently viewing.
+    pub fn current_apiary(&self) -> &Apiary {
+        &self.apiaries[self.sel_apiary]
+    }
+
+    /// The material the next built box will use.
+    pub fn build_material(&self) -> Material {
+        Material::from_tier(self.build_tier)
+    }
+
+    /// Cycle the material the next box will be built from (Pine → Cedar → Poly).
+    fn cycle_build_tier(&mut self) {
+        self.build_tier = (self.build_tier + 1) % N_TIERS;
+        let m = Material::from_tier(self.build_tier);
+        self.set_toast(format!("Build material: {}", m.name()));
+    }
+
+    /// Add a box of the current build tier to the selected hive, spending a
+    /// spare box from the apiary's stores. Refuses (without consuming) if the
+    /// apiary has no box of that tier or the hive is already at full height.
+    fn build_box(&mut self, deep: bool) {
+        let a = self.sel_apiary;
+        let tier = self.build_tier;
+        let mat = Material::from_tier(tier);
+        if self.apiaries[a].stores.boxes[tier] == 0 {
+            self.set_toast(format!(
+                "No {} boxes in store \u{2014} press $ to buy",
+                mat.name()
+            ));
+            return;
+        }
+        if self.current_hive_mut().add_box_of(deep, mat) {
+            self.apiaries[a].stores.boxes[tier] -= 1;
+        }
+    }
+
+    /// Remove the selected hive's top box; if it comes off cleanly the reclaimed
+    /// woodenware returns to the apiary's stores at its own tier.
+    fn remove_top_box(&mut self) {
+        let a = self.sel_apiary;
+        let bi = self.current_hive().boxes().saturating_sub(1);
+        let mat = self.current_hive().box_material(bi);
+        if self.current_hive_mut().remove_box() {
+            self.apiaries[a].stores.boxes[mat.tier()] =
+                self.apiaries[a].stores.boxes[mat.tier()].saturating_add(1);
+        }
+    }
+
+    /// Swap in the best-insulating lid and floor the apiary has in stock, if
+    /// they beat what the selected hive currently wears. The displaced pieces go
+    /// back into stores so nothing is wasted.
+    fn upgrade_woodenware(&mut self) {
+        let a = self.sel_apiary;
+        let mut upgraded = false;
+
+        let cur = self.current_hive().floor.tier();
+        if let Some(t) = Self::best_above(&self.apiaries[a].stores.floors, cur) {
+            self.apiaries[a].stores.floors[t] -= 1;
+            self.apiaries[a].stores.floors[cur] =
+                self.apiaries[a].stores.floors[cur].saturating_add(1);
+            self.current_hive_mut().floor = Material::from_tier(t);
+            upgraded = true;
+        }
+
+        let cur = self.current_hive().lid.tier();
+        if let Some(t) = Self::best_above(&self.apiaries[a].stores.lids, cur) {
+            self.apiaries[a].stores.lids[t] -= 1;
+            self.apiaries[a].stores.lids[cur] =
+                self.apiaries[a].stores.lids[cur].saturating_add(1);
+            self.current_hive_mut().lid = Material::from_tier(t);
+            upgraded = true;
+        }
+
+        if upgraded {
+            self.set_toast("Fitted better woodenware from stores");
+        } else {
+            self.set_toast("No better lid or floor in store");
+        }
+    }
+
+    /// The highest tier above `cur` with at least one piece in stock, or `None`.
+    fn best_above(stock: &[u16; N_TIERS], cur: usize) -> Option<usize> {
+        (cur + 1..N_TIERS).rev().find(|&t| stock[t] > 0)
+    }
+
+    /// Handle input while the supplies-shop overlay is open.
+    fn on_key_shop(&mut self, key: KeyEvent) {
+        const ROWS: usize = 3 * N_TIERS;
+        match key.code {
+            KeyCode::Char('$') | KeyCode::Esc | KeyCode::Char('q') => self.shop_mode = false,
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.shop_sel = (self.shop_sel + ROWS - 1) % ROWS
+            }
+            KeyCode::Down | KeyCode::Char('j') => self.shop_sel = (self.shop_sel + 1) % ROWS,
+            KeyCode::Enter | KeyCode::Char('+') | KeyCode::Char('b') => self.shop_buy(),
+            _ => {}
+        }
+    }
+
+    /// Buy the currently-highlighted shop item into the selected apiary's
+    /// stores, drawing its price from the wallet.
+    fn shop_buy(&mut self) {
+        let comp = self.shop_sel / N_TIERS;
+        let tier = self.shop_sel % N_TIERS;
+        let (cost, label) = match comp {
+            0 => (BOX_COST[tier], "box"),
+            1 => (LID_COST[tier], "lid"),
+            _ => (FLOOR_COST[tier], "floor"),
+        };
+        if self.wallet < cost {
+            self.set_toast(format!("Not enough money (need ${cost})"));
+            return;
+        }
+        self.wallet -= cost;
+        let stores = &mut self.apiaries[self.sel_apiary].stores;
+        match comp {
+            0 => stores.boxes[tier] = stores.boxes[tier].saturating_add(1),
+            1 => stores.lids[tier] = stores.lids[tier].saturating_add(1),
+            _ => stores.floors[tier] = stores.floors[tier].saturating_add(1),
+        }
+        let mat = Material::from_tier(tier);
+        self.set_toast(format!("Bought a {} {label} for ${cost}", mat.name()));
     }
 
     /// Pick up the selected frame for relocation, or — if a frame is already
@@ -843,6 +992,12 @@ impl App {
             self.show_log = false;
             return;
         }
+        // The supplies shop is modal: it captures input until closed so the
+        // player can browse and buy woodenware without disturbing the view.
+        if self.shop_mode {
+            self.on_key_shop(key);
+            return;
+        }
         // Global controls available in every view.
         match key.code {
             KeyCode::Char('?') => {
@@ -851,6 +1006,11 @@ impl App {
             }
             KeyCode::Char('L') => {
                 self.show_log = true;
+                return;
+            }
+            KeyCode::Char('$') => {
+                self.shop_mode = true;
+                self.shop_sel = 0;
                 return;
             }
             KeyCode::Char(' ') => {

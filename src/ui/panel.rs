@@ -153,6 +153,20 @@ fn apiary_section(lines: &mut Vec<Line>, app: &App) {
     let n = apiary.hives.len();
     let total_pop: usize = apiary.hives.iter().map(|h| h.population()).sum();
     lines.push(heading("\u{2500}\u{2500} Apiary \u{2500}\u{2500}"));
+    lines.push(Line::from(vec![
+        label("Wallet "),
+        Span::styled(
+            format!("${}", app.wallet),
+            Style::default()
+                .fg(Color::Rgb(120, 210, 120))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            "$ shop",
+            Style::default().fg(Color::Rgb(120, 120, 130)),
+        ),
+    ]));
     let mut hives_line = vec![
         label("Hives "),
         value(format!("{n}/{MAX_HIVES_PER_APIARY}")),
@@ -170,6 +184,15 @@ fn apiary_section(lines: &mut Vec<Line>, app: &App) {
         Span::raw("  "),
         label("Bees "),
         value(total_pop.to_string()),
+    ]));
+    let s = &apiary.stores;
+    lines.push(Line::from(vec![
+        label("Spare "),
+        value(format!("{} box", s.boxes.iter().sum::<u16>())),
+        Span::raw("  "),
+        value(format!("{} lid", s.lids.iter().sum::<u16>())),
+        Span::raw("  "),
+        value(format!("{} floor", s.floors.iter().sum::<u16>())),
     ]));
     lines.push(Line::from(""));
 }
@@ -228,6 +251,38 @@ fn selected_frame_section(lines: &mut Vec<Line>, app: &App) {
             Style::default().fg(Color::Rgb(240, 140, 200)),
         )));
     }
+
+    woodenware_section(lines, app);
+}
+
+/// Show the selected hive's insulation: floor, lid and per-box materials, plus
+/// the material the next box will be built from.
+fn woodenware_section(lines: &mut Vec<Line>, app: &App) {
+    let hive = app.current_hive();
+    lines.push(Line::from(""));
+    lines.push(heading("\u{2500}\u{2500} Woodenware \u{2500}\u{2500}"));
+    lines.push(Line::from(vec![
+        label("Floor "),
+        value(hive.floor.name().to_string()),
+        Span::raw("  "),
+        label("Lid "),
+        value(hive.lid.name().to_string()),
+    ]));
+    let mats: Vec<String> = (0..hive.boxes())
+        .map(|bi| hive.box_material(bi).name().to_string())
+        .collect();
+    lines.push(Line::from(vec![
+        label("Boxes "),
+        value(mats.join(", ")),
+    ]));
+    lines.push(Line::from(vec![
+        label("Build "),
+        value(app.build_material().name().to_string()),
+        Span::styled(
+            "  (t)  buy $",
+            Style::default().fg(Color::Rgb(120, 120, 130)),
+        ),
+    ]));
 }
 
 fn stores_section(lines: &mut Vec<Line>, app: &App) {
