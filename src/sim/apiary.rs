@@ -8,9 +8,12 @@ pub const MAX_HIVES_PER_APIARY: usize = 8;
 /// Number of woodenware material tiers (Pine / Cedar / Poly).
 pub const N_TIERS: usize = 3;
 
-/// Purchase price of a spare box, by material tier (Pine / Cedar / Poly).
-/// Better-insulating tiers cost more but save winter honey (design §6.4).
+/// Purchase price of a spare full-depth box, by material tier (Pine / Cedar /
+/// Poly). Better-insulating tiers cost more but save winter honey (design §6.4).
 pub const BOX_COST: [u64; N_TIERS] = [40, 90, 150];
+/// Purchase price of a spare half-depth (shallow) box, by material tier. A
+/// shallow super uses less timber, so it's cheaper than a full box.
+pub const HALF_BOX_COST: [u64; N_TIERS] = [25, 55, 90];
 /// Purchase price of a spare lid, by material tier (about half a box).
 pub const LID_COST: [u64; N_TIERS] = [20, 45, 75];
 /// Purchase price of a spare floor, by material tier (about half a box).
@@ -23,6 +26,8 @@ pub const FLOOR_COST: [u64; N_TIERS] = [20, 45, 75];
 pub struct Stores {
     #[serde(default)]
     pub boxes: [u16; N_TIERS],
+    #[serde(default)]
+    pub half_boxes: [u16; N_TIERS],
     #[serde(default)]
     pub lids: [u16; N_TIERS],
     #[serde(default)]

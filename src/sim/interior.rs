@@ -64,11 +64,13 @@ impl Material {
     pub const ALL: [Material; 3] = [Material::Pine, Material::Cedar, Material::Poly];
 
     /// Relative heat-loss factor: 1.0 = plain pine, lower = better insulated.
+    /// Poly hives (e.g. HiveIQ) really do insulate roughly 6–7× better than a
+    /// bare pine box, so Poly leaks only about a seventh of the heat.
     pub fn insulation(self) -> f32 {
         match self {
             Material::Pine => 1.00,
             Material::Cedar => 0.80,
-            Material::Poly => 0.55,
+            Material::Poly => 0.15,
         }
     }
 

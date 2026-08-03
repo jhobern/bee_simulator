@@ -6,8 +6,8 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use serde::{Deserialize, Serialize};
 
 use crate::sim::{
-    Apiary, Clock, Hive, HiveSettings, Material, MsgLevel, Season, Terrain, Weather, World,
-    BOX_COST, FLOOR_COST, LID_COST, N_TIERS,
+    Apiary, BoxKind, Clock, Hive, HiveSettings, Material, MsgLevel, Season, Terrain, Weather,
+    World, BOX_COST, FLOOR_COST, HALF_BOX_COST, LID_COST, N_TIERS,
 };
 
 /// Where a saved game is written to / read from. Binary format (see
@@ -17,7 +17,7 @@ pub const SAVE_PATH: &str = "bee_save.dat";
 /// Magic bytes + format version prefixing every save file, so a future format
 /// change can be detected (and old/foreign files rejected) cleanly.
 const SAVE_MAGIC: &[u8; 4] = b"BEEB";
-const SAVE_VERSION: u8 = 3;
+const SAVE_VERSION: u8 = 4;
 
 /// The sandbox starts the player with this much money to buy woodenware.
 const STARTING_WALLET: u64 = 1000;
@@ -726,34 +726,57 @@ impl App {
         self.set_toast(format!("Build material: {}", m.name()));
     }
 
-    /// Add a box of the current build tier to the selected hive, spending a
-    /// spare box from the apiary's stores. Refuses (without consuming) if the
-    /// apiary has no box of that tier or the hive is already at full height.
+    /// Add a box to the selected hive, spending a spare box from the apiary's
+    /// stores. `deep` chooses a full-depth box (from `boxes`) versus a shallow
+    /// half box (from `half_boxes`). To keep building smooth, this prefers the
+    /// player's chosen build tier but falls back to the best box they actually
+    /// own — so buying a poly box and pressing build "just works" without first
+    /// cycling the material. Refuses (without consuming) if the apiary has no
+    /// matching box or the hive is already at full height.
     fn build_box(&mut self, deep: bool) {
         let a = self.sel_apiary;
-        let tier = self.build_tier;
-        let mat = Material::from_tier(tier);
-        if self.apiaries[a].stores.boxes[tier] == 0 {
-            self.set_toast(format!(
-                "No {} boxes in store \u{2014} press $ to buy",
-                mat.name()
-            ));
+        let tier = {
+            let stock = if deep {
+                &self.apiaries[a].stores.boxes
+            } else {
+                &self.apiaries[a].stores.half_boxes
+            };
+            if stock[self.build_tier] > 0 {
+                Some(self.build_tier)
+            } else {
+                (0..N_TIERS).rev().find(|&t| stock[t] > 0)
+            }
+        };
+        let Some(tier) = tier else {
+            let what = if deep { "full boxes" } else { "half boxes" };
+            self.set_toast(format!("No {what} in store \u{2014} press $ to buy"));
             return;
-        }
+        };
+        let mat = Material::from_tier(tier);
         if self.current_hive_mut().add_box_of(deep, mat) {
-            self.apiaries[a].stores.boxes[tier] -= 1;
+            if deep {
+                self.apiaries[a].stores.boxes[tier] -= 1;
+            } else {
+                self.apiaries[a].stores.half_boxes[tier] -= 1;
+            }
+            self.build_tier = tier;
         }
     }
 
     /// Remove the selected hive's top box; if it comes off cleanly the reclaimed
-    /// woodenware returns to the apiary's stores at its own tier.
+    /// woodenware returns to the apiary's stores at its own tier and depth.
     fn remove_top_box(&mut self) {
         let a = self.sel_apiary;
         let bi = self.current_hive().boxes().saturating_sub(1);
         let mat = self.current_hive().box_material(bi);
+        let deep = self.current_hive().box_kind(bi) == BoxKind::Deep;
         if self.current_hive_mut().remove_box() {
-            self.apiaries[a].stores.boxes[mat.tier()] =
-                self.apiaries[a].stores.boxes[mat.tier()].saturating_add(1);
+            let store = if deep {
+                &mut self.apiaries[a].stores.boxes
+            } else {
+                &mut self.apiaries[a].stores.half_boxes
+            };
+            store[mat.tier()] = store[mat.tier()].saturating_add(1);
         }
     }
 
@@ -796,7 +819,7 @@ impl App {
 
     /// Handle input while the supplies-shop overlay is open.
     fn on_key_shop(&mut self, key: KeyEvent) {
-        const ROWS: usize = 3 * N_TIERS;
+        const ROWS: usize = 4 * N_TIERS;
         match key.code {
             KeyCode::Char('$') | KeyCode::Esc | KeyCode::Char('q') => self.shop_mode = false,
             KeyCode::Up | KeyCode::Char('k') => {
@@ -815,7 +838,8 @@ impl App {
         let tier = self.shop_sel % N_TIERS;
         let (cost, label) = match comp {
             0 => (BOX_COST[tier], "box"),
-            1 => (LID_COST[tier], "lid"),
+            1 => (HALF_BOX_COST[tier], "half box"),
+            2 => (LID_COST[tier], "lid"),
             _ => (FLOOR_COST[tier], "floor"),
         };
         if self.wallet < cost {
@@ -826,8 +850,14 @@ impl App {
         let stores = &mut self.apiaries[self.sel_apiary].stores;
         match comp {
             0 => stores.boxes[tier] = stores.boxes[tier].saturating_add(1),
-            1 => stores.lids[tier] = stores.lids[tier].saturating_add(1),
+            1 => stores.half_boxes[tier] = stores.half_boxes[tier].saturating_add(1),
+            2 => stores.lids[tier] = stores.lids[tier].saturating_add(1),
             _ => stores.floors[tier] = stores.floors[tier].saturating_add(1),
+        }
+        // Buying a (half-)box preselects that tier, so building it in the hive
+        // view is a single keypress with no material-cycling first.
+        if comp == 0 || comp == 1 {
+            self.build_tier = tier;
         }
         let mat = Material::from_tier(tier);
         self.set_toast(format!("Bought a {} {label} for ${cost}", mat.name()));
