@@ -4,6 +4,9 @@ use crate::sim::Terrain;
 
 pub const FOG: Color = Color::Rgb(10, 10, 16);
 pub const BEE: Color = Color::Rgb(245, 214, 45);
+/// A waggle dancer, drawn a shade warmer/brighter than a plain worker so the
+/// figure-eight recruitment dance stands out on the comb.
+pub const WAGGLE: Color = Color::Rgb(255, 176, 32);
 pub const HIVE: Color = Color::Rgb(233, 150, 34);
 pub const FOLIAGE: Color = Color::Rgb(76, 140, 60);
 
@@ -131,4 +134,17 @@ pub fn pollen_color(fi: usize, x: usize, y: usize) -> Color {
         ^ gy.wrapping_mul(2_246_822_519);
     let (r, g, b) = POLLEN_HUES[h % POLLEN_HUES.len()];
     Color::Rgb(r, g, b)
+}
+
+/// A few representative stored-pollen hues for the cell key, spanning the range
+/// (bright yellow \u{2192} brick orange \u{2192} olive \u{2192} dusty violet) so the legend can show
+/// a little multi-coloured swatch — signalling that pollen is stored in many
+/// colours rather than the single orange the other stores use.
+pub fn pollen_legend_hues() -> [Color; 4] {
+    [
+        Color::Rgb(POLLEN_HUES[0].0, POLLEN_HUES[0].1, POLLEN_HUES[0].2), // bright yellow
+        Color::Rgb(POLLEN_HUES[2].0, POLLEN_HUES[2].1, POLLEN_HUES[2].2), // brick orange
+        Color::Rgb(POLLEN_HUES[3].0, POLLEN_HUES[3].1, POLLEN_HUES[3].2), // olive
+        Color::Rgb(POLLEN_HUES[5].0, POLLEN_HUES[5].1, POLLEN_HUES[5].2), // dusty violet
+    ]
 }

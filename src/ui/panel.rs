@@ -70,11 +70,22 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     lines.push(Line::from(""));
     settings_section(&mut lines, app);
 
-    if let Some(w) = &app.hive.warning {
+    if let Some((level, w)) = app.banner() {
+        use crate::sim::MsgLevel;
+        let color = match level {
+            MsgLevel::Alert => Color::Rgb(240, 90, 70),
+            MsgLevel::Notice => Color::Rgb(235, 190, 90),
+            MsgLevel::Info => Color::Rgb(150, 200, 235),
+        };
+        let icon = match level {
+            MsgLevel::Alert => '\u{26a0}',   // warning sign
+            MsgLevel::Notice => '\u{2691}',  // flag
+            MsgLevel::Info => '\u{2139}',    // info
+        };
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            format!("\u{26a0} {w}"),
-            Style::default().fg(Color::Rgb(240, 90, 70)).add_modifier(Modifier::BOLD),
+            format!("{icon} {w}"),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
         )));
     }
 

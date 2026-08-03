@@ -5,10 +5,16 @@ use rand::SeedableRng;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use serde::{Deserialize, Serialize};
 
-use crate::sim::{Clock, Hive, HiveSettings, Season, Terrain, Weather, World};
+use crate::sim::{Clock, Hive, HiveSettings, MsgLevel, Season, Terrain, Weather, World};
 
-/// Where a saved game is written to / read from.
-pub const SAVE_PATH: &str = "bee_save.json";
+/// Where a saved game is written to / read from. Binary format (see
+/// [`App::encode_save`]), no longer the old human-readable JSON.
+pub const SAVE_PATH: &str = "bee_save.dat";
+
+/// Magic bytes + format version prefixing every save file, so a future format
+/// change can be detected (and old/foreign files rejected) cleanly.
+const SAVE_MAGIC: &[u8; 4] = b"BEEB";
+const SAVE_VERSION: u8 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(dead_code)] // Hive / Resource views land in later iterations
@@ -171,6 +177,12 @@ pub struct App {
     last_autosave_season: Season,
     /// A transient status message (e.g. "Game saved") with an expiry time.
     toast: Option<(String, Instant)>,
+    /// The current colony banner: a message raised by the hive with its level
+    /// and a wall-clock expiry, so it lingers a few seconds on screen at any sim
+    /// speed. Runtime-only.
+    banner: Option<(MsgLevel, String, Instant)>,
+    /// When true, the colony event-log overlay is shown. Runtime-only.
+    pub show_log: bool,
     rng: StdRng,
 }
 
@@ -230,6 +242,8 @@ impl App {
             frame_swap: None,
             last_autosave_season: clock.season(),
             toast: None,
+            banner: None,
+            show_log: false,
             rng,
         }
     }
@@ -245,6 +259,25 @@ impl App {
     pub fn toast(&self) -> Option<&str> {
         match &self.toast {
             Some((m, exp)) if Instant::now() < *exp => Some(m.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Show a colony banner. More important messages linger longer so the player
+    /// has time to notice a swarm or a shortage before it fades.
+    fn set_banner(&mut self, level: MsgLevel, msg: String) {
+        let secs = match level {
+            MsgLevel::Info => 5,
+            MsgLevel::Notice => 8,
+            MsgLevel::Alert => 12,
+        };
+        self.banner = Some((level, msg, Instant::now() + Duration::from_secs(secs)));
+    }
+
+    /// The current colony banner (level + text), if one is set and unexpired.
+    pub fn banner(&self) -> Option<(MsgLevel, &str)> {
+        match &self.banner {
+            Some((lvl, m, exp)) if Instant::now() < *exp => Some((*lvl, m.as_str())),
             _ => None,
         }
     }
@@ -288,19 +321,59 @@ impl App {
         }
     }
 
-    /// Serialise the game to `SAVE_PATH` as JSON, using `ok_msg` as the toast
-    /// text on success.
+    /// Encode the current game into the compact binary save format: a small
+    /// magic/version header followed by gzip-compressed bincode. This is far
+    /// smaller than the old JSON (the world grid compresses especially well).
+    pub fn encode_save(&self) -> Result<Vec<u8>, String> {
+        Self::encode_snapshot(&self.save_snapshot())
+    }
+
+    /// Encode an explicit snapshot — shared by [`encode_save`] and tests.
+    pub fn encode_snapshot(snap: &SaveGame) -> Result<Vec<u8>, String> {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let raw = bincode::serialize(snap).map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(raw.len() / 2 + 8);
+        out.extend_from_slice(SAVE_MAGIC);
+        out.push(SAVE_VERSION);
+        let mut gz = GzEncoder::new(out, Compression::default());
+        gz.write_all(&raw).map_err(|e| e.to_string())?;
+        gz.finish().map_err(|e| e.to_string())
+    }
+
+    /// Decode bytes produced by [`encode_save`] back into a snapshot, checking
+    /// the header first so stray/old files fail with a clear message.
+    pub fn decode_save(bytes: &[u8]) -> Result<SaveGame, String> {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        if bytes.len() < 5 || &bytes[..4] != SAVE_MAGIC {
+            return Err("not a bee save file".to_string());
+        }
+        if bytes[4] != SAVE_VERSION {
+            return Err(format!("unsupported save version {}", bytes[4]));
+        }
+        let mut gz = GzDecoder::new(&bytes[5..]);
+        let mut raw = Vec::new();
+        gz.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+        bincode::deserialize(&raw).map_err(|e| e.to_string())
+    }
+
+    /// Serialise the game to `SAVE_PATH`, using `ok_msg` as the toast text on
+    /// success.
     fn write_save(&mut self, ok_msg: String) {
-        let result = serde_json::to_string(&self.save_snapshot())
-            .map_err(|e| e.to_string())
-            .and_then(|json| std::fs::write(SAVE_PATH, json).map_err(|e| e.to_string()));
+        let result = self
+            .encode_save()
+            .and_then(|bytes| std::fs::write(SAVE_PATH, bytes).map_err(|e| e.to_string()));
         match result {
             Ok(()) => self.set_toast(ok_msg),
             Err(e) => self.set_toast(format!("Save failed: {e}")),
         }
     }
 
-    /// Serialise the game to `SAVE_PATH` as JSON (player-initiated save).
+    /// Serialise the game to `SAVE_PATH` (player-initiated save).
     fn save_game(&mut self) {
         self.write_save(format!("Game saved to {SAVE_PATH}"));
     }
@@ -324,11 +397,9 @@ impl App {
 
     /// Restore the game from `SAVE_PATH`, if it exists and parses.
     fn load_game(&mut self) {
-        let parsed = std::fs::read_to_string(SAVE_PATH)
+        let parsed = std::fs::read(SAVE_PATH)
             .map_err(|e| e.to_string())
-            .and_then(|json| {
-                serde_json::from_str::<SaveGame>(&json).map_err(|e| e.to_string())
-            });
+            .and_then(|bytes| Self::decode_save(&bytes));
         match parsed {
             Ok(save) => {
                 self.apply_snapshot(save);
@@ -369,6 +440,11 @@ impl App {
         );
         if self.view == ViewMode::Hive {
             self.hive.interior_step(&self.clock, ff, &mut self.rng);
+        }
+        // Surface any colony message the sim raised this tick as a wall-clock
+        // banner, so it lingers on screen regardless of sim speed.
+        if let Some((level, msg)) = self.hive.take_banner() {
+            self.set_banner(level, msg);
         }
     }
 
@@ -427,7 +503,7 @@ impl App {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc | KeyCode::Enter => {
                 if self.frame_swap.take().is_some() {
-                    self.hive.warning = Some("Frame move cancelled".to_string());
+                    self.hive.note(MsgLevel::Info, "Frame move cancelled");
                 } else {
                     self.view = ViewMode::Overworld;
                 }
@@ -464,19 +540,18 @@ impl App {
         match self.frame_swap.take() {
             None => {
                 self.frame_swap = Some(sel);
-                self.hive.warning =
-                    Some("Frame picked up — move to a slot and press m".to_string());
+                self.hive.note(
+                    MsgLevel::Info,
+                    "Frame picked up \u{2014} move to a slot and press m",
+                );
             }
             Some(src) if src == sel => {
-                self.hive.warning = Some("Frame move cancelled".to_string());
+                self.hive.note(MsgLevel::Info, "Frame move cancelled");
             }
             Some(src) => {
                 if self.hive.swap_frames(src, sel) {
-                    self.hive.warning = Some(format!(
-                        "Swapped frame {} with {}",
-                        src + 1,
-                        sel + 1
-                    ));
+                    self.hive
+                        .note(MsgLevel::Notice, format!("Swapped frame {} with {}", src + 1, sel + 1));
                 } else {
                     // The swap was refused (e.g. different depth); keep the
                     // frame held so the player can pick a valid slot. The hive
@@ -610,10 +685,19 @@ impl App {
             self.show_help = false;
             return;
         }
+        // The colony event-log overlay is modal too: any key closes it.
+        if self.show_log {
+            self.show_log = false;
+            return;
+        }
         // Global controls available in every view.
         match key.code {
             KeyCode::Char('?') => {
                 self.show_help = true;
+                return;
+            }
+            KeyCode::Char('L') => {
+                self.show_log = true;
                 return;
             }
             KeyCode::Char(' ') => {
@@ -663,6 +747,11 @@ impl App {
                     self.view = ViewMode::Overworld;
                 }
             }
+        }
+        // A key press may have raised a colony message (adding a box, moving a
+        // frame); surface it even while paused, when tick() isn't running.
+        if let Some((level, msg)) = self.hive.take_banner() {
+            self.set_banner(level, msg);
         }
     }
 }

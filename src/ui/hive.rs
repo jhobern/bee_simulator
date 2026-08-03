@@ -13,7 +13,8 @@ use crate::sim::{HallJob, Resource};
 use crate::sim::{Season, DAYS_PER_SEASON};
 
 use super::theme::{
-    cell_style, pollen_color, BARE, BEE, BROOD, COMB, DRONE, HONEY, NECTAR, POLLEN, QUEEN,
+    cell_style, pollen_color, pollen_legend_hues, BARE, BEE, BROOD, COMB, DRONE, HONEY, NECTAR,
+    POLLEN, QUEEN, WAGGLE,
 };
 
 pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
@@ -510,7 +511,15 @@ fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_legend: boo
         if b.frame != sel {
             continue;
         }
-        let (bx, by) = b.pos(tick);
+        let (mut bx, mut by) = b.pos(tick);
+        // A waggle dancer loops a tight figure-eight over its dance-floor cell
+        // instead of holding still, so recruitment is visible in the hive.
+        if let HallJob::Dancing { .. } = b.job {
+            let phase = (b.depart % 64) as f32 * 0.1;
+            let tt = tick.saturating_sub(b.depart) as f32 * 0.16 + phase;
+            bx += (tt * 2.0).sin() * 1.3;
+            by += tt.sin() * 1.1;
+        }
         if bx < 0.0 || by < 0.0 || bx >= FRAME_COLS as f32 || by >= frame_rows as f32 {
             continue;
         }
@@ -519,6 +528,7 @@ fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_legend: boo
         let fg = match b.job {
             HallJob::Deliver(Resource::Pollen) => POLLEN,
             HallJob::Deliver(_) => NECTAR,
+            HallJob::Dancing { .. } => WAGGLE,
             _ => BEE,
         };
         if let Some(cell) = buf.cell_mut((sx, sy)) {
@@ -622,6 +632,21 @@ fn draw_legend(buf: &mut Buffer, area: Rect, start_y: u16) {
         let y = start_y + row;
         if x + 3 >= max_x || y >= max_y {
             continue;
+        }
+        // Pollen is stored in a patchwork of hues, so its key entry is a little
+        // multi-coloured swatch instead of a single block — matching how a
+        // pollen frame actually renders. Falls back to the plain swatch if the
+        // wider sample would overrun the column.
+        if matches!(item, Cell::Pollen) {
+            let hues = pollen_legend_hues();
+            let n = hues.len() as u16;
+            if x + n + 2 + item.label().len() as u16 <= max_x {
+                for (k, c) in hues.iter().enumerate() {
+                    set(buf, x + k as u16, y, ' ', Color::Reset, *c);
+                }
+                print(buf, x + n + 1, y, item.label(), label_style);
+                continue;
+            }
         }
         let (ch, fg, bg) = cell_style(*item);
         set(buf, x, y, ch, fg, bg);

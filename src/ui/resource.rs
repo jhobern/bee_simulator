@@ -33,10 +33,6 @@ fn dot(buf: &mut Buffer, x: u16, y: u16, ch: char, fg: Color) {
     }
 }
 
-fn lerp(a: u16, b: u16, t: f32) -> f32 {
-    a as f32 + (b as f32 - a as f32) * t
-}
-
 /// A relaxing side-on portrait of the selected resource tile: a flowering tree
 /// or a meadow, with the colony's bees shown sitting on the blossoms they are
 /// currently working and a few more flying in.
@@ -44,6 +40,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     let (tx, ty) = app.resource_tile.unwrap_or(app.cursor);
     let tile = app.world.get(tx, ty).cloned();
     let here = app.hive.bees_on_tile((tx, ty));
+    let resting = app.hive.bees_resting((tx, ty));
     let incoming = app.hive.bees_incoming((tx, ty));
     let arriving = app.hive.bees_arriving((tx, ty), app.clock.tick);
     let departing = app.hive.bees_departing((tx, ty), app.clock.tick);
@@ -76,10 +73,10 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
 
     match tile.terrain {
         Terrain::Forest => draw_tree(
-            buf, inner, &tile, season, here, &arriving, &departing, seed, tick, light,
+            buf, inner, &tile, season, &resting, &arriving, &departing, seed, tick, light,
         ),
         _ => draw_meadow(
-            buf, inner, &tile, season, here, &arriving, &departing, seed, tick, light,
+            buf, inner, &tile, season, &resting, &arriving, &departing, seed, tick, light,
         ),
     }
 
@@ -193,7 +190,7 @@ fn draw_tree(
     inner: Rect,
     tile: &Tile,
     season: Season,
-    here: usize,
+    resting: &[u64],
     arriving: &[(f32, u64)],
     departing: &[(f32, u64)],
     seed: u64,
@@ -244,7 +241,7 @@ fn draw_tree(
                 }
             }
             place_bees(
-                buf, inner, here, &blossoms, &foliage_cells, arriving, departing, seed, tick, light,
+                buf, inner, resting, &blossoms, &foliage_cells, arriving, departing, tick, light,
             );
         }
         // Winter: a bare tree — taller trunk with a few forking branches.
@@ -281,7 +278,7 @@ fn draw_meadow(
     inner: Rect,
     tile: &Tile,
     season: Season,
-    here: usize,
+    resting: &[u64],
     arriving: &[(f32, u64)],
     departing: &[(f32, u64)],
     seed: u64,
@@ -323,49 +320,41 @@ fn draw_meadow(
     }
 
     place_bees(
-        buf, inner, here, &blossoms, &tuft_tops, arriving, departing, seed, tick, light,
+        buf, inner, resting, &blossoms, &tuft_tops, arriving, departing, tick, light,
     );
 }
 
-/// Animate `here` bees working the flowers plus the foragers flying into and
-/// out of the scene. Resident bees sit on a blossom, then every so often lift
-/// off, buzz across, and settle on another. Arriving foragers descend from the
-/// sky onto a flower (`s` 0\u{2192}1), and departing foragers climb from a flower up
-/// and out of the scene. Every choice is derived deterministically from the
-/// tile seed and a per-bee seed so the motion is smooth and stable between
-/// frames while the current tick drives position — no per-bee state is stored.
-/// Sitting bees are solid dots, bees in flight smaller buzzing dots.
+/// Animate the foragers working `tile`: bees currently gathering sit on the
+/// blossom their identity seed maps to (with a gentle buzz), foragers flying in
+/// descend from the sky onto that same blossom (`s` 0\u{2192}1), and departing foragers
+/// lift off it and climb out of the scene. Because arrival, rest, and departure
+/// all key off one seed \u{2192} one flower, a bee lands, works, and leaves from a
+/// single blossom instead of snapping to a random spot when it heads home.
+/// Every position is derived deterministically from the tile seed and per-bee
+/// seed, so motion is smooth and stable between frames with no per-bee state.
 #[allow(clippy::too_many_arguments)]
 fn place_bees(
     buf: &mut Buffer,
     inner: Rect,
-    here: usize,
+    resting: &[u64],
     blossoms: &[(u16, u16)],
     fallback: &[(u16, u16)],
     arriving: &[(f32, u64)],
     departing: &[(f32, u64)],
-    seed: u64,
     tick: u64,
     light: f32,
 ) {
     let bee = night_shade(BEE, (light + 0.6).min(1.0));
-    let mut spots: Vec<(u16, u16)> = blossoms.to_vec();
-    if spots.len() < here {
-        spots.extend_from_slice(fallback);
-    }
     let gtop = ground_top(inner);
 
-    // Flowers foragers aim for / lift off from; fall back to tuft tops, then to
-    // a point just above the ground if the tile has nothing blooming.
+    // Flowers foragers land on, rest on, and lift off from; fall back to tuft
+    // tops, then to a point just above the ground if nothing is blooming.
     let landing: Vec<(u16, u16)> = if !blossoms.is_empty() {
         blossoms.to_vec()
     } else if !fallback.is_empty() {
         fallback.to_vec()
     } else {
-        vec![(
-            inner.x + inner.width / 2,
-            gtop.saturating_sub(1),
-        )]
+        vec![(inner.x + inner.width / 2, gtop.saturating_sub(1))]
     };
     let land_pt = |bseed: u64| -> (f32, f32) {
         let (x, y) = landing[(bseed as usize) % landing.len()];
@@ -382,43 +371,19 @@ fn place_bees(
         dot(buf, px as u16, py as u16, '\u{2022}', bee);
     };
 
-    // Resident bees hopping between the flowers.
-    if !spots.is_empty() {
-        let n = here.min(spots.len()).min(64);
-        for i in 0..n {
-            let mut brng =
-                StdRng::seed_from_u64(seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-            let a = spots[brng.random_range(0..spots.len())];
-            let b = spots[brng.random_range(0..spots.len())];
-            let period: u64 = brng.random_range(120..=260);
-            let phase: u64 = brng.random_range(0..period);
-            let fly = (period / 5).max(1);
-            let t = (tick + phase) % period;
-            let half = period / 2;
-
-            let (fx, fy, flying) = if t < fly {
-                let f = t as f32 / fly as f32;
-                (lerp(a.0, b.0, f), lerp(a.1, b.1, f), true)
-            } else if t < half {
-                (b.0 as f32, b.1 as f32, false)
-            } else if t < half + fly {
-                let f = (t - half) as f32 / fly as f32;
-                (lerp(b.0, a.0, f), lerp(b.1, a.1, f), true)
-            } else {
-                (a.0 as f32, a.1 as f32, false)
-            };
-            let buzz = if flying {
-                ((tick as f32) * 0.7 + i as f32 * 1.3).sin() * 1.3
-            } else {
-                0.0
-            };
-            let px = fx.round() as i32;
-            let py = (fy + buzz).round() as i32;
-            let px = px.clamp(inner.x as i32, (inner.x + inner.width) as i32 - 1);
-            let py = py.clamp(inner.y as i32, gtop as i32 - 1);
-            let glyph = if flying { '\u{2022}' } else { BEE_GLYPH };
-            dot(buf, px as u16, py as u16, glyph, bee);
-        }
+    // Resident bees sitting on the blossom their seed maps to, with a gentle
+    // buzz so they shimmer in place. Keyed by the same seed the arriving and
+    // departing animations use, so lift-off is seamless from this exact spot.
+    for &bseed in resting.iter().take(64) {
+        let (fx, fy) = land_pt(bseed);
+        let phase = (bseed & 0xffff) as f32 * 0.11;
+        let bx = ((tick as f32) * 0.25 + phase).sin() * 0.6;
+        let by = ((tick as f32) * 0.19 + phase * 1.7).cos() * 0.4;
+        let px = (fx + bx).round() as i32;
+        let py = (fy + by).round() as i32;
+        let px = px.clamp(inner.x as i32, (inner.x + inner.width) as i32 - 1);
+        let py = py.clamp(inner.y as i32, gtop as i32 - 1);
+        dot(buf, px as u16, py as u16, BEE_GLYPH, bee);
     }
 
     // Foragers gliding down into the scene toward a flower.
