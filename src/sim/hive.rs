@@ -871,8 +871,46 @@ impl Hive {
         self.counts = c;
     }
 
-    /// Repair any frame whose stored cell grid doesn't match the current
-    /// compiled frame width (e.g. a save made before the frame size was
+    /// Capped honey cells on frame `fi` — the sellable honey that frame holds.
+    /// Uncapped nectar isn't sellable, so it's excluded.
+    pub fn frame_honey(&self, fi: usize) -> u32 {
+        self.frames
+            .get(fi)
+            .map_or(0, |f| f.count(|c| c == Cell::Honey) as u32)
+    }
+
+    /// Cut the honey out of frame `fi` as comb: every capped-honey cell drops
+    /// back to bare foundation (the drawn comb leaves with the sale). Returns
+    /// how many honey cells were sold, so the caller can pay proportionally.
+    pub fn sell_comb_frame(&mut self, fi: usize) -> u32 {
+        self.convert_frame_honey(fi, Cell::Bare)
+    }
+
+    /// Spin the honey out of frame `fi` with an extractor: every capped-honey
+    /// cell empties to drawn comb (kept for the bees to refill). Returns how
+    /// many honey cells were extracted.
+    pub fn extract_frame(&mut self, fi: usize) -> u32 {
+        self.convert_frame_honey(fi, Cell::Comb)
+    }
+
+    /// Turn every capped-honey cell on frame `fi` into `to`, returning the count
+    /// converted and refreshing the aggregate tallies when anything changed.
+    fn convert_frame_honey(&mut self, fi: usize, to: Cell) -> u32 {
+        let Some(frame) = self.frames.get_mut(fi) else {
+            return 0;
+        };
+        let mut n = 0u32;
+        for cell in frame.cells.iter_mut() {
+            if *cell == Cell::Honey {
+                *cell = to;
+                n += 1;
+            }
+        }
+        if n > 0 {
+            self.recount();
+        }
+        n
+    }
     /// changed), so loading such a save can't panic on out-of-range cell
     /// indexing. A mismatched frame is reset to bare comb of the right size.
     pub fn normalize_frames(&mut self) {

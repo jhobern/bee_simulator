@@ -207,6 +207,27 @@ fn apiary_section(lines: &mut Vec<Line>, app: &App) {
         Span::raw("  "),
         value(format!("{} floor", s.floors.iter().sum::<u16>())),
     ]));
+    let mut honey_line = vec![
+        label("Honey "),
+        value(format!("{}", s.honey)),
+        Span::raw("  "),
+        label("Jars "),
+        value(format!("{} ({} packed)", s.jars, s.packed_jars)),
+    ];
+    if s.extractor {
+        honey_line.push(Span::styled(
+            "  \u{2713} extractor",
+            Style::default().fg(Color::Rgb(120, 210, 120)),
+        ));
+    }
+    lines.push(Line::from(honey_line));
+    lines.push(Line::from(vec![
+        label("Market "),
+        value(format!(
+            "comb ${:.2}  bulk ${:.2}  jar ${:.2}",
+            app.market.comb, app.market.bulk, app.market.jar
+        )),
+    ]));
     lines.push(Line::from(""));
 }
 
@@ -263,6 +284,27 @@ fn selected_frame_section(lines: &mut Vec<Line>, app: &App) {
             "\u{265b} the queen is on this frame",
             Style::default().fg(Color::Rgb(240, 140, 200)),
         )));
+    }
+    // If this frame holds sellable capped honey, show what it's worth as cut
+    // comb (c) versus extracted into bulk (X, needs an extractor).
+    let honey = app.current_hive().frame_honey(fi);
+    if honey > 0 {
+        let comb_val = (honey as f32 * app.market.comb).round() as u64;
+        let has_ext = app.current_apiary().stores.extractor;
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("\u{1f36f} {honey} honey \u{2014} "),
+                Style::default().fg(Color::Rgb(233, 190, 70)),
+            ),
+            Span::styled(
+                format!("comb ${comb_val} (c)"),
+                Style::default().fg(Color::Rgb(150, 210, 150)),
+            ),
+            Span::styled(
+                if has_ext { "  extract (X)" } else { "  extract needs \u{24e7}" },
+                Style::default().fg(Color::Rgb(120, 120, 130)),
+            ),
+        ]));
     }
     if let Some(rem) = app.current_hive().queenless_remaining(app.clock.tick) {
         let days = (rem as f32 / TICKS_PER_DAY as f32).ceil() as u64;
