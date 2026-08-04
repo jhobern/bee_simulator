@@ -1,0 +1,384 @@
+use super::*;
+use crate::geometry::Vec2;
+use crate::sim::time::{Clock, Season, TICKS_PER_DAY};
+use rand::Rng;
+
+impl Hive {
+    /// The colony's internal economy: brood, laying, building, ripening and
+    /// feeding. Runs every tick (cheap; heavy work is on a coarse schedule) so
+    /// the hive stays alive whether or not the player is watching it. `temp` is
+    /// the current outside temperature in °C, driving water use for cooling.
+    pub fn economy_step(&mut self, clock: &Clock, temp: f32, rng: &mut impl Rng) {
+        let tick = clock.tick;
+        self.now = tick;
+        // Bees die of old age.
+        self.bees.retain(|b| tick < b.dies);
+
+        if !tick.is_multiple_of(ECON_INTERVAL) {
+            return;
+        }
+
+        // Colony behaviour follows the settings the player chose for the season.
+        let cfg = *self.settings.get(clock.season());
+
+        // Advance brood; emerge adults.
+        let mut emerged = 0u32;
+        for fi in 0..self.frames.len() {
+            for ci in 0..self.frames[fi].cells.len() {
+                let cell = self.frames[fi].cells[ci];
+                let new = match cell {
+                    Cell::Egg { age } => {
+                        let a = age + ECON_INTERVAL as u32;
+                        if a >= EGG_TICKS {
+                            Some(Cell::Larva { age: 0 })
+                        } else {
+                            Some(Cell::Egg { age: a })
+                        }
+                    }
+                    Cell::Larva { age } => {
+                        let a = age + ECON_INTERVAL as u32;
+                        if a >= LARVA_TICKS {
+                            Some(Cell::Capped { age: 0 })
+                        } else {
+                            Some(Cell::Larva { age: a })
+                        }
+                    }
+                    Cell::Capped { age } => {
+                        let a = age + ECON_INTERVAL as u32;
+                        if a >= CAPPED_TICKS {
+                            emerged += 1;
+                            Some(Cell::Comb)
+                        } else {
+                            Some(Cell::Capped { age: a })
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(n) = new {
+                    self.frames[fi].cells[ci] = n;
+                }
+            }
+        }
+        self.recount();
+
+        // New adult bees.
+        let center: Vec2 = self.pos.into();
+        for _ in 0..emerged {
+            if self.bees.len() >= MAX_POP {
+                break;
+            }
+            let lifespan = birth_lifespan(clock.season(), rng);
+            self.bees.push(Bee {
+                pos: center,
+                state: BeeState::InHive { until: tick },
+                carry: 0.0,
+                carry_kind: Resource::Nectar,
+                born: tick,
+                dies: tick + lifespan,
+            });
+        }
+
+        let dt_days = ECON_INTERVAL as f32 / TICKS_PER_DAY as f32;
+        let pop = self.bees.len() as f32;
+
+        // A freshly split colony is queenless: no laying until a new queen
+        // starts (or the player buys one), when we clear the flag and note it.
+        if self.queenless_until.is_some_and(|until| tick >= until) {
+            self.queenless_until = None;
+            self.note(MsgLevel::Notice, "A new queen has begun laying");
+        }
+
+        // Queen lays eggs (only while the colony is queenright).
+        if self.queenless_until.is_none() {
+            self.lay_debt += MAX_EGGS_DAY * cfg.egg_rate.clamp(0.0, 1.0) * dt_days;
+            while self.lay_debt >= 1.0 {
+                if self.lay_egg() {
+                    self.lay_debt -= 1.0;
+                } else {
+                    self.lay_debt = 0.0;
+                    break;
+                }
+            }
+        } else {
+            self.lay_debt = 0.0;
+        }
+
+        // Ripen nectar into honey. Only full nectar cells cap, so the budget is
+        // carried between steps (a full cell takes several units of budget) and
+        // clamped so a long nectar-poor spell can't bank unlimited ripening.
+        self.ripen_acc += (1.0 + pop / 40.0) * dt_days * 10.0;
+        self.ripen_acc = self.ripen_acc.min(CELL_UNITS * 64.0);
+        if self.ripen_acc >= CELL_UNITS - 0.5 {
+            let spent = self.ripen(self.ripen_acc);
+            self.ripen_acc -= spent;
+        }
+
+        // Draw new comb from house-bee effort (costs food). The indoor pool
+        // only works toward the season's target of empty drawn comb: once that
+        // many cells are already empty and waiting, they stop so no honey is
+        // wasted on comb the colony doesn't need, and instead spend their time
+        // receiving forage. Idle building banks no effort for later.
+        let total_cells: f32 = self.frames.iter().map(|f| f.capacity()).sum::<usize>() as f32;
+        let target_empty = (cfg.target_empty.clamp(0.0, 1.0) * total_cells) as u32;
+        let want_build = self.counts.bare > 0 && self.counts.comb < target_empty;
+        if want_build {
+            let builders = pop * cfg.house_frac();
+            self.build_debt += builders * BUILD_PER_BUILDER_DAY * dt_days;
+        } else {
+            self.build_debt = 0.0;
+        }
+        while self.build_debt >= 1.0 {
+            if self.counts.bare == 0 || self.counts.comb >= target_empty {
+                self.build_debt = 0.0;
+                break;
+            }
+            if !self.build_one() {
+                break;
+            }
+            self.build_debt -= 1.0;
+            self.build_food += FOOD_PER_COMB;
+            while self.build_food >= 1.0 {
+                if !self.take_food() {
+                    self.build_food = 0.0;
+                    self.build_debt = 0.0;
+                    break;
+                }
+                self.build_food -= 1.0;
+            }
+        }
+
+        // Feed the adult population. Colder weather burns extra food: the
+        // cluster has to metabolise honey to generate heat, so the daily ration
+        // rises the further the temperature sits below a comfortable level. A
+        // taller hive has more empty airspace to keep warm, so each super above
+        // the brood box amplifies the cold-weather heating cost — a shallow
+        // super counts only half as much as a full-depth one. A better-
+        // insulating floor and lid (the hive's thermal envelope) hold that heat
+        // in, so the cluster burns proportionally less honey to stay warm.
+        let cold = (COMFORT_TEMP - temp).max(0.0);
+        let extra_airspace: f32 = (1..self.boxes())
+            .map(|bi| self.box_kind(bi).heat() * self.box_material(bi).insulation())
+            .sum();
+        let airspace = 1.0 + extra_airspace * BOX_HEAT_PENALTY;
+        let envelope = (self.floor.insulation() + self.lid.insulation()) * 0.5;
+        let heat_factor = 1.0 + (cold / COLD_FEED_SCALE) * airspace * envelope;
+        self.feed_debt += pop * FEED_PER_BEE_DAY * heat_factor * dt_days;
+        // In winter the cluster eats from the centre of the nest outward, so a
+        // hole opens in the middle of the comb for the queen to lay into come
+        // spring; the rest of the year food is drawn nectar-first as usual.
+        let winter = clock.season() == Season::Winter;
+        while self.feed_debt >= 1.0 {
+            let ate = if winter { self.take_food_centre() } else { self.take_food() };
+            if ate {
+                self.feed_debt -= 1.0;
+            } else {
+                self.note(MsgLevel::Alert, "Starving! Stores empty");
+                self.feed_debt = 0.0;
+                break;
+            }
+        }
+
+        // Nurse feeding: house bees feed the open larvae a daily ration of
+        // pollen (protein) and honey (carbohydrate). This is the colony's main
+        // ongoing pollen draw, so a thin pollen flow now genuinely bites. Larvae
+        // the nurses can't provision with pollen starve and are pulled out.
+        let larvae = self.counts.larvae as f32;
+        self.nurse_food_debt += larvae * NURSE_HONEY_PER_LARVA_DAY * dt_days;
+        while self.nurse_food_debt >= 1.0 {
+            if self.take_food() {
+                self.nurse_food_debt -= 1.0;
+            } else {
+                break;
+            }
+        }
+        self.nurse_pollen_debt += larvae * NURSE_POLLEN_PER_LARVA_DAY * dt_days;
+        let mut pollen_short = false;
+        while self.nurse_pollen_debt >= 1.0 {
+            if self.take_pollen() {
+                self.nurse_pollen_debt -= 1.0;
+            } else {
+                pollen_short = true;
+                break;
+            }
+        }
+        if pollen_short {
+            // Whatever ration is still owed with the pollen bins empty becomes
+            // starved brood, culled a whole larva at a time.
+            self.brood_starve_debt += self.nurse_pollen_debt;
+            self.nurse_pollen_debt = 0.0;
+            let starved = self.brood_starve_debt.floor() as u32;
+            if starved > 0 {
+                self.brood_starve_debt -= starved as f32;
+                if self.kill_larvae(starved) > 0 {
+                    self.note(
+                        MsgLevel::Alert,
+                        "No pollen \u{2014} nurse bees can't feed the brood",
+                    );
+                }
+            }
+        } else {
+            self.brood_starve_debt = 0.0;
+        }
+
+        // Adult pollen upkeep: the standing population eats a little pollen for
+        // its own protein, a small per-bee draw that applies whether or not
+        // there is brood. It is non-fatal — if the beebread is gone the adults
+        // just go without — so its real job is to give stored pollen a sink and
+        // stop it accumulating without bound.
+        self.adult_pollen_debt += pop * ADULT_POLLEN_PER_BEE_DAY * dt_days;
+        while self.adult_pollen_debt >= 1.0 {
+            if self.take_pollen() {
+                self.adult_pollen_debt -= 1.0;
+            } else {
+                self.adult_pollen_debt = 0.0;
+                break;
+            }
+        }
+
+        // --- Internal nest temperature -------------------------------------
+        // The hive has thermal inertia. Heat leaks through the walls toward the
+        // outside temperature at a rate set by the hive's surface area, so a
+        // taller stack swaps heat with the environment faster. The cluster of
+        // bees at home warms the nest with body heat when it is cool; on hot
+        // days the house bees fan to draw cooler outside air through, and
+        // evaporate any water the carriers are holding. Brood health tracks this
+        // internal temperature rather than the raw outside reading.
+        let ambient = temp;
+        let home = self
+            .bees
+            .iter()
+            .filter(|b| {
+                matches!(
+                    b.state,
+                    BeeState::InHive { .. } | BeeState::HoldingWater | BeeState::Unloading { .. }
+                )
+            })
+            .count() as f32;
+        let cluster = (home / CLUSTER_FULL).clamp(0.0, 1.0);
+
+        // Wall area grows with stack height (shallow supers count half); more
+        // surface means faster heat exchange with the outside. A better-
+        // insulating box material shrinks its effective wall area, so a
+        // well-clad hive swaps heat with the outside more slowly.
+        let stack: f32 = (0..self.boxes())
+            .map(|bi| self.box_kind(bi).heat() * self.box_material(bi).insulation())
+            .sum();
+        let surface = HIVE_SURFACE_BASE + stack;
+
+        // Fanning only helps when the outside air is cooler than the nest.
+        let fanning = self.hive_temp > BROOD_IDEAL && ambient < self.hive_temp;
+        let vent = if fanning {
+            1.0 + HIVE_FAN_BOOST * cluster
+        } else {
+            1.0
+        };
+        // The floor and lid form the hive's thermal envelope. On cold days a
+        // better-insulated envelope slows the nest's heat loss; the warm-side
+        // (fanning/overheating) path is left untouched, so an overheating hive
+        // still sheds heat freely.
+        let envelope = if ambient < self.hive_temp && !fanning {
+            (self.floor.insulation() + self.lid.insulation()) * 0.5
+        } else {
+            1.0
+        };
+        let mut delta =
+            HIVE_CONDUCT * surface * vent * envelope * (ambient - self.hive_temp) * dt_days;
+
+        // Cluster body heat: warm the nest up toward the brood ideal when cool,
+        // limited by how many bees are home to generate the heat.
+        if self.hive_temp < BROOD_IDEAL {
+            let capacity = HIVE_HEAT_FULL * cluster * dt_days;
+            let want = BROOD_IDEAL - (self.hive_temp + delta);
+            delta += want.clamp(0.0, capacity);
+        }
+
+        // Evaporative cooling: if still too hot, release held water a carrier at
+        // a time until the projected temperature is back near the ideal or the
+        // reserve is spent.
+        let mut excess = (self.hive_temp + delta) - BROOD_IDEAL;
+        if excess > 0.0 {
+            for bee in &mut self.bees {
+                if excess <= 0.0 {
+                    break;
+                }
+                if matches!(bee.state, BeeState::HoldingWater) {
+                    bee.carry = 0.0;
+                    bee.state = BeeState::InHive { until: tick };
+                    delta -= HIVE_WATER_COOL;
+                    excess -= HIVE_WATER_COOL;
+                }
+            }
+        }
+
+        self.hive_temp = (self.hive_temp + delta).clamp(-5.0, 55.0);
+        self.water = self
+            .bees
+            .iter()
+            .filter(|b| matches!(b.state, BeeState::HoldingWater))
+            .count() as u32;
+
+        // Brood-core temperature: even when the box air can't be kept warm, a
+        // cluster packed over the brood concentrates its body heat on the core.
+        // How close it holds the core to the ideal depends on how many home bees
+        // there are per brood cell — a strong colony protects its brood down to
+        // a cold box, a depleted one cannot. (It still burns extra honey to do
+        // this: see the cold-weather feed factor above.)
+        let brood_cells = (self.counts.eggs + self.counts.larvae + self.counts.capped) as f32;
+        self.brood_temp = if self.hive_temp >= BROOD_IDEAL {
+            self.hive_temp
+        } else {
+            let cover = home / brood_cells.max(1.0);
+            let strength = (cover / BROOD_COVER_FULL).clamp(0.0, 1.0);
+            (self.hive_temp + (BROOD_IDEAL - self.hive_temp) * strength).min(BROOD_IDEAL)
+        };
+
+        // Brood health: developing brood is lost when the core strays out of the
+        // safe band — cooked when the whole box overheats, or chilled when the
+        // cluster can no longer hold the core warm — the loss growing with how
+        // far out of range it sits.
+        let excursion = if self.hive_temp > BROOD_MAX {
+            self.hive_temp - BROOD_MAX
+        } else if self.brood_temp < BROOD_MIN {
+            BROOD_MIN - self.brood_temp
+        } else {
+            0.0
+        };
+        if excursion > 0.0 {
+            self.brood_loss_debt += excursion * BROOD_LOSS_PER_DEG_DAY * dt_days;
+            let n = self.brood_loss_debt.floor() as u32;
+            if n > 0 {
+                self.brood_loss_debt -= n as f32;
+                if self.kill_brood(n) > 0 {
+                    self.note(
+                        MsgLevel::Alert,
+                        if self.hive_temp > BROOD_MAX {
+                            "Nest overheating \u{2014} brood dying, fetch water"
+                        } else {
+                            "Nest too cold \u{2014} brood chilled"
+                        },
+                    );
+                }
+            }
+        } else {
+            self.brood_loss_debt = 0.0;
+        }
+
+        // --- Swarming ------------------------------------------------------
+        // An overcrowded nest with nearly-full comb and good stores throws a
+        // swarm: roughly half the colony leaves with the old queen. A cooldown
+        // and the season gate keep it occasional.
+        if self.can_swarm(tick, clock.season()) {
+            let leaving = (self.bees.len() as f32 * SWARM_LEAVE_FRAC) as usize;
+            if leaving > 0 {
+                let keep = self.bees.len() - leaving;
+                self.bees.truncate(keep);
+                self.last_swarm = tick;
+                self.swarms_issued += 1;
+                self.note(
+                    MsgLevel::Alert,
+                    format!("Swarm issued \u{2014} {leaving} bees left with the queen"),
+                );
+            }
+        }
+    }
+}

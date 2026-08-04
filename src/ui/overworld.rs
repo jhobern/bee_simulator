@@ -103,34 +103,31 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
                     let bit = braille_bit(subcol, subrow);
                     match tile.terrain {
                         Terrain::Forest => {
-                            if let Some(f) = &tile.flowers {
-                                if hash01(tx, ty, dindex * 3 + 1) < f.density {
+                            if let Some(f) = &tile.flowers
+                                && hash01(tx, ty, dindex * 3 + 1) < f.density {
                                     flower_bits[idx] |= bit;
                                     flower_col[idx] = f.color;
                                     continue;
                                 }
-                            }
                             if hash01(tx, ty, dindex * 3) < 0.72 {
                                 foliage_bits[idx] |= bit;
                             }
                         }
                         Terrain::Meadow => {
-                            if let Some(f) = &tile.flowers {
-                                if hash01(tx, ty, dindex * 3 + 1) < f.density {
+                            if let Some(f) = &tile.flowers
+                                && hash01(tx, ty, dindex * 3 + 1) < f.density {
                                     flower_bits[idx] |= bit;
                                     flower_col[idx] = f.color;
                                     continue;
                                 }
-                            }
                             if hash01(tx, ty, dindex * 3) < 0.12 {
                                 foliage_bits[idx] |= bit;
                             }
                         }
-                        Terrain::Grass => {
-                            if hash01(tx, ty, dindex * 3) < 0.10 {
+                        Terrain::Grass
+                            if hash01(tx, ty, dindex * 3) < 0.10 => {
                                 foliage_bits[idx] |= bit;
                             }
-                        }
                         _ => {}
                     }
                 }
@@ -250,6 +247,7 @@ pub fn draw_apiary_marker(buf: &mut Buffer, area: Rect, app: &App) {
 
 /// Map a continuous world position to a (cell col, cell row, braille bit) within
 /// the viewport, or None if outside it.
+#[allow(clippy::too_many_arguments)]
 fn world_to_cell(
     wx: f32,
     wy: f32,

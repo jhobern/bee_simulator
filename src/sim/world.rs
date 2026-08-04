@@ -140,7 +140,7 @@ impl World {
     /// species is currently in bloom, so the forage landscape rises and falls
     /// with the real Tasmanian floral calendar month by month.
     pub fn regenerate(&mut self, clock: &Clock) {
-        if clock.tick % 25 != 0 {
+        if !clock.tick.is_multiple_of(25) {
             return;
         }
         let daylight = 0.3 + 0.7 * clock.light();
@@ -338,8 +338,8 @@ impl World {
             for dy in -r..=r {
                 for dx in -r..=r {
                     let (x, y) = (cx + dx, cy + dy);
-                    if let Some(t) = self.get(x, y) {
-                        if matches!(t.terrain, Terrain::Grass | Terrain::Meadow) {
+                    if let Some(t) = self.get(x, y)
+                        && matches!(t.terrain, Terrain::Grass | Terrain::Meadow) {
                             if fallback.is_none() {
                                 fallback = Some((x, y));
                             }
@@ -357,7 +357,6 @@ impl World {
                                 }
                             }
                         }
-                    }
                 }
             }
         }
