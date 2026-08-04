@@ -661,10 +661,10 @@ impl App {
             KeyCode::Right | KeyCode::Char('l') => self.move_cursor(1, 0),
             KeyCode::Up | KeyCode::Char('k') => self.move_cursor(0, -1),
             KeyCode::Down | KeyCode::Char('j') => self.move_cursor(0, 1),
-            KeyCode::Char('+') | KeyCode::Char('=') => self.zoom = (self.zoom + 1).min(4),
-            KeyCode::Char('-') | KeyCode::Char('_') => {
-                self.zoom = self.zoom.saturating_sub(1).max(1)
+            KeyCode::Char('+') | KeyCode::Char('=') => {
+                self.zoom = (self.zoom + 1).min(crate::ui::overworld::ZOOM_MAX)
             }
+            KeyCode::Char('-') | KeyCode::Char('_') => self.zoom = self.zoom.saturating_sub(1),
             KeyCode::Enter => {
                 if let Some(ai) = self.apiary_at(self.cursor) {
                     // Open the zoomed-in apiary yard.

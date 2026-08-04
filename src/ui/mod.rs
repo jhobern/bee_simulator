@@ -1,6 +1,6 @@
 mod apiary;
 mod hive;
-mod overworld;
+pub(crate) mod overworld;
 mod panel;
 mod resource;
 pub(crate) mod theme;
@@ -478,7 +478,7 @@ fn status_line(app: &App) -> Paragraph<'static> {
                     Span::styled(" ↑↓←→/hjkl ", key),
                     Span::styled("move  ", dim),
                     Span::styled("+/- ", key),
-                    Span::styled(format!("zoom {}x  ", app.zoom), dim),
+                    Span::styled(format!("zoom {}x  ", overworld::zoom_label(app.zoom)), dim),
                     Span::styled("Enter ", key),
                     Span::styled("open apiary/flowers  ", dim),
                     Span::styled("a ", key),
