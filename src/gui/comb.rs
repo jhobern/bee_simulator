@@ -4,7 +4,10 @@
 use egui::{Align2, Color32, FontId, Sense, Stroke, vec2};
 
 use crate::App;
-use crate::sim::interior::{CELL_UNITS, Cell, FRAME_COLS};
+use crate::sim::interior::{
+    CELL_UNITS, CAPPED_TICKS, Cell, EGG_TICKS, FRAME_COLS, LARVA_TICKS,
+};
+use crate::sim::time::TICKS_PER_DAY;
 
 use super::hex::{SQRT3, draw_hex, offset_center};
 use super::overlay;
@@ -106,9 +109,18 @@ fn cell_info(x: usize, y: usize, cell: Cell) -> Vec<String> {
         Cell::Honey(a) => format!("Honey · {:.0}% full", pct(a)),
         Cell::Nectar(a) => format!("Nectar · {:.0}% full", pct(a)),
         Cell::Pollen(a) => format!("Pollen · {:.0}% full", pct(a)),
-        Cell::Egg { age } => format!("Egg · age {age}"),
-        Cell::Larva { age } => format!("Larva · age {age}"),
-        Cell::Capped { age } => format!("Capped brood · age {age}"),
+        Cell::Egg { age } => brood_line("Egg", age, EGG_TICKS, "hatch"),
+        Cell::Larva { age } => brood_line("Larva", age, LARVA_TICKS, "cap"),
+        Cell::Capped { age } => brood_line("Capped brood", age, CAPPED_TICKS, "emerge"),
     };
     vec![format!("Cell ({x}, {y})"), line]
+}
+
+/// Describe a brood cell's development in human terms: how long it has been in
+/// this stage (in simulated days) and how far it is toward the next stage,
+/// rather than a raw tick count.
+fn brood_line(label: &str, age: u32, stage_ticks: u32, next: &str) -> String {
+    let days = age as f32 / TICKS_PER_DAY as f32;
+    let pct = (age as f32 / stage_ticks as f32 * 100.0).clamp(0.0, 100.0);
+    format!("{label} · {days:.1} days ({pct:.0}% to {next})")
 }
