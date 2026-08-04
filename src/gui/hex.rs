@@ -16,7 +16,7 @@
 //! simulation's tile-space weaves very gently on screen (by at most half a hex)
 //! as it crosses columns.
 
-use egui::{Color32, Painter, Pos2, Shape, Stroke, Vec2, pos2, vec2};
+use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2, pos2, vec2};
 
 /// √3, precomputed for the hex maths.
 pub const SQRT3: f32 = 1.732_050_8;
@@ -131,5 +131,23 @@ impl HexView {
         let p0 = Self::inv_lin(self.size, pointer - self.center) + self.cam;
         let cam = Self::inv_lin(new_size, Self::lin(new_size, p0) - (pointer - self.center));
         (cam, new_size)
+    }
+
+    /// Inclusive integer tile bounds `(min_x, min_y, max_x, max_y)` whose cells
+    /// could touch `rect`, so the overworld draw loop can scan only the visible
+    /// window instead of the entire grid (which is millions of tiles for the
+    /// Tasmania map). Derived by inverting the linear map at the rect corners and
+    /// padding by one tile to cover the half-hex column stagger; the caller still
+    /// clamps to the real grid extent.
+    pub fn visible_bounds(&self, rect: Rect) -> (i32, i32, i32, i32) {
+        let inv = |s: Pos2| Self::inv_lin(self.size, s - self.center) + self.cam;
+        let a = inv(rect.left_top());
+        let b = inv(rect.right_bottom());
+        (
+            a.x.floor() as i32 - 1,
+            a.y.floor() as i32 - 1,
+            b.x.ceil() as i32 + 1,
+            b.y.ceil() as i32 + 1,
+        )
     }
 }

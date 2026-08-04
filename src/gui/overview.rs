@@ -1,0 +1,105 @@
+//! A cached, low-resolution raster of the overworld for the zoomed-out view.
+//!
+//! When the player pulls right back to frame the whole island the hexes shrink
+//! below a pixel, so drawing every one of the map's millions of tiles as its
+//! own shape each frame is wasted effort you can't even see. Instead we
+//! rasterise the map — terrain colour, dimmed where it is still unexplored —
+//! into a single texture and simply blit that one quad each frame. The raster
+//! is rebuilt only occasionally (and only while it is actually on screen), so
+//! fog-of-war progress still shows through without the per-frame cost.
+
+use egui::{
+    Color32, ColorImage, Context, TextureFilter, TextureHandle, TextureId, TextureOptions,
+    TextureWrapMode,
+};
+
+use super::palette::{shadowed, terrain_color};
+use crate::sim::world::World;
+
+/// While the overview is on screen, re-rasterise it at most this often (in sim
+/// ticks) so newly explored ground fades in without rebuilding every frame.
+const REFRESH_TICKS: u64 = 120;
+
+/// A cached texture holding a one-texel-per-tile picture of the whole map. On a
+/// map small enough to fit a single GPU texture (every real map does) this is
+/// pixel-for-tile exact; only a hypothetical map larger than the backend's
+/// maximum texture side is downsampled by `ds`.
+pub struct MapOverview {
+    handle: Option<TextureHandle>,
+    /// World dimensions the current texture was built for.
+    dims: (i32, i32),
+    /// Tiles per texel (1 unless the map exceeds the max texture size).
+    ds: i32,
+    /// Tile-space extent the texture covers, so `[0, span]` maps onto UV `[0,1]`.
+    span: (f32, f32),
+    /// Sim tick at the last rebuild, for staleness.
+    built_tick: u64,
+}
+
+impl Default for MapOverview {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MapOverview {
+    pub fn new() -> Self {
+        Self { handle: None, dims: (0, 0), ds: 1, span: (0.0, 0.0), built_tick: 0 }
+    }
+
+    /// The texture to blit and the tile-space span it covers, rasterising or
+    /// refreshing it first if it is stale. Tile-space `[0, span]` maps directly
+    /// onto the texture's UV `[0, 1]`.
+    pub fn texture(&mut self, ctx: &Context, world: &World, tick: u64) -> (TextureId, (f32, f32)) {
+        let max_side = ctx.input(|i| i.max_texture_side) as i32;
+        let ds = ((world.w.max(world.h) + max_side - 1) / max_side.max(1)).max(1);
+        let stale = self.handle.is_none()
+            || self.dims != (world.w, world.h)
+            || self.ds != ds
+            || tick.saturating_sub(self.built_tick) >= REFRESH_TICKS;
+        if stale {
+            self.rebuild(ctx, world, ds, tick);
+        }
+        // `rebuild` always leaves `handle` populated.
+        (self.handle.as_ref().unwrap().id(), self.span)
+    }
+
+    fn rebuild(&mut self, ctx: &Context, world: &World, ds: i32, tick: u64) {
+        let cw = ((world.w + ds - 1) / ds).max(1);
+        let ch = ((world.h + ds - 1) / ds).max(1);
+        let mut pixels = Vec::with_capacity((cw * ch) as usize);
+        for cy in 0..ch {
+            for cx in 0..cw {
+                let (x, y) = (cx * ds, cy * ds);
+                let col = world
+                    .get(x, y)
+                    .map(|t| {
+                        let base = terrain_color(t.terrain);
+                        // Dim unexplored ground just as the hex view does, so the
+                        // overview shows the same fog of war.
+                        if t.explored { base } else { shadowed(base) }
+                    })
+                    .unwrap_or(Color32::from_rgb(10, 12, 16));
+                pixels.push(col);
+            }
+        }
+        let image = ColorImage::new([cw as usize, ch as usize], pixels);
+        // Crisp per-tile squares when magnified (so the switch from hexes is
+        // seamless), smoothed when minified right down to the whole island.
+        let opts = TextureOptions {
+            magnification: TextureFilter::Nearest,
+            minification: TextureFilter::Linear,
+            wrap_mode: TextureWrapMode::ClampToEdge,
+            mipmap_mode: None,
+        };
+        let same = self.dims == (world.w, world.h) && self.ds == ds;
+        match &mut self.handle {
+            Some(h) if same => h.set(image, opts),
+            _ => self.handle = Some(ctx.load_texture("overworld-overview", image, opts)),
+        }
+        self.dims = (world.w, world.h);
+        self.ds = ds;
+        self.span = ((cw * ds) as f32, (ch * ds) as f32);
+        self.built_tick = tick;
+    }
+}

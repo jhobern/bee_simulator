@@ -9,6 +9,7 @@ mod comb;
 mod forage;
 mod hex;
 mod overlay;
+mod overview;
 mod palette;
 mod world;
 
@@ -19,6 +20,13 @@ use egui::{Color32, Key, RichText, Vec2, vec2};
 use crate::App;
 use crate::app::{Speed, ViewMode};
 
+/// Overworld zoom limits: the hex centre-to-corner radius in pixels. The floor
+/// is deliberately tiny so the player can pull right back and frame the whole
+/// Tasmania island at once; the overworld draw loop uses viewport culling plus a
+/// level-of-detail stride so that wide view stays cheap despite the huge grid.
+const MIN_ZOOM: f32 = 0.3;
+const MAX_ZOOM: f32 = 60.0;
+
 /// Total bees currently on `tile`, summed across every hive in every apiary, so
 /// the map hover and forage scene reflect the whole operation rather than just
 /// the selected hive.
@@ -28,6 +36,38 @@ pub(super) fn bees_on_tile(app: &App, tile: (i32, i32)) -> usize {
         .flat_map(|ap| ap.hives.iter())
         .map(|h| h.bees_on_tile(tile))
         .sum()
+}
+
+/// Identity seeds of every bee resting on `tile`, pooled across all hives and
+/// apiaries, for seating them on blossoms in the forage scene.
+pub(super) fn bees_resting(app: &App, tile: (i32, i32)) -> Vec<u64> {
+    app.apiaries
+        .iter()
+        .flat_map(|ap| ap.hives.iter())
+        .flat_map(|h| h.bees_resting(tile))
+        .collect()
+}
+
+/// Foragers in their final approach to `tile` (gliding in from off-scene),
+/// pooled across all hives and apiaries. See [`crate::sim::hive::Hive::bees_arriving`].
+pub(super) fn bees_arriving(app: &App, tile: (i32, i32)) -> Vec<(f32, u64)> {
+    let tick = app.clock.tick;
+    app.apiaries
+        .iter()
+        .flat_map(|ap| ap.hives.iter())
+        .flat_map(|h| h.bees_arriving(tile, tick))
+        .collect()
+}
+
+/// Foragers that have just lifted off `tile` heading home (climbing out of the
+/// scene), pooled across all hives and apiaries.
+pub(super) fn bees_departing(app: &App, tile: (i32, i32)) -> Vec<(f32, u64)> {
+    let tick = app.clock.tick;
+    app.apiaries
+        .iter()
+        .flat_map(|ap| ap.hives.iter())
+        .flat_map(|h| h.bees_departing(tile, tick))
+        .collect()
 }
 
 /// Which hex view the GUI is currently showing.
@@ -75,6 +115,8 @@ struct GuiApp {
     world_size: f32,
     /// Tile-space point shown at the centre of the overworld (pan position).
     cam: Vec2,
+    /// Cached whole-map raster, blitted instead of hexes when zoomed right out.
+    overview: overview::MapOverview,
     last: Instant,
     acc: Duration,
 }
@@ -95,6 +137,7 @@ impl GuiApp {
             view: GuiView::Overworld,
             world_size: 12.0,
             cam: vec2(fx as f32 + 0.5, fy as f32 + 0.5),
+            overview: overview::MapOverview::new(),
             last: Instant::now(),
             acc: Duration::ZERO,
         }
@@ -215,10 +258,10 @@ impl GuiApp {
                 speed_pick = Some(Speed::X16);
             }
             if i.key_pressed(Key::Equals) || i.key_pressed(Key::Plus) {
-                self.world_size = (self.world_size * 1.15).clamp(4.0, 60.0);
+                self.world_size = (self.world_size * 1.15).clamp(MIN_ZOOM, MAX_ZOOM);
             }
             if i.key_pressed(Key::Minus) {
-                self.world_size = (self.world_size / 1.15).clamp(4.0, 60.0);
+                self.world_size = (self.world_size / 1.15).clamp(MIN_ZOOM, MAX_ZOOM);
             }
         });
 
@@ -294,7 +337,8 @@ impl GuiApp {
             clock.day_of_season() + 1
         ));
         ui.label(format!("Year day {}", clock.day_of_year() + 1));
-        ui.label(format!("Daylight {:.0}%", clock.light() * 100.0));
+        let (hh, mm) = clock.hhmm();
+        ui.label(format!("Time {hh:02}:{mm:02} · daylight {:.0}%", clock.light() * 100.0));
         ui.label(format!("Speed: {}", a.speed.label()));
         ui.separator();
 
@@ -360,8 +404,15 @@ impl eframe::App for GuiApp {
 
         egui::CentralPanel::default().show(ui, |ui| match self.view {
             GuiView::Overworld => {
-                let out =
-                    world::draw_overworld(ui, &self.app, self.cam, self.world_size, self.sub_tick());
+                let sub = self.sub_tick();
+                let out = world::draw_overworld(
+                    ui,
+                    &self.app,
+                    &mut self.overview,
+                    self.cam,
+                    self.world_size,
+                    sub,
+                );
                 let view = hex::HexView::new(out.center, self.cam, self.world_size);
 
                 // Drag to pan: shift the camera so the grabbed point follows.
@@ -372,7 +423,7 @@ impl eframe::App for GuiApp {
                 // Scroll to zoom, keeping the tile under the pointer fixed.
                 let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                 if scroll != 0.0 && let Some(pivot) = out.hover_pos {
-                    let new = (self.world_size * (scroll * 0.004).exp()).clamp(4.0, 60.0);
+                    let new = (self.world_size * (scroll * 0.004).exp()).clamp(MIN_ZOOM, MAX_ZOOM);
                     (self.cam, self.world_size) = view.zoomed(pivot, new);
                 }
 
@@ -389,7 +440,7 @@ impl eframe::App for GuiApp {
                 }
             }
             GuiView::Comb => comb::draw_comb(ui, &self.app),
-            GuiView::Forage => forage::draw_forage(ui, &self.app),
+            GuiView::Forage => forage::draw_forage(ui, &self.app, self.sub_tick()),
         });
     }
 }
