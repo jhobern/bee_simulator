@@ -1586,23 +1586,85 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "balancing trajectory dump; run with --ignored --nocapture"]
+    fn colony_trajectory() {
+        use crate::sim::TICKS_PER_DAY;
+        let mut app = App::with_seed(42);
+        // Start looking at the hive so we can read a stable single colony.
+        println!("day mon seas  pop  eggs larv  cap honey nect poll comb bare box food span bmax");
+        let years = 2u64;
+        let total_days = years * crate::sim::time::DAYS_PER_YEAR;
+        let autobox = std::env::var("BEE_AUTOBOX").is_ok();
+        for day in 0..total_days {
+            for _ in 0..TICKS_PER_DAY {
+                app.tick();
+            }
+            if autobox {
+                // Mimic an attentive keeper: give the colony room before it gets
+                // honey-bound so we can see whether comb-building keeps pace.
+                while app.current_hive().counts.bare < 200
+                    && app.current_hive().boxes() < 4
+                {
+                    if !app.current_hive_mut().add_box() {
+                        break;
+                    }
+                }
+            }
+            let h = app.current_hive();
+            let c = &h.counts;
+            let mon = format!("{:?}", app.clock.month());
+            let seas = format!("{:?}", app.clock.season());
+            // Brood spread: how many frames hold a meaningful patch of brood,
+            // and the densest single frame — the "does the ball span ~4 frames?"
+            // signal the scale-up is aiming for.
+            let brood_per_frame: Vec<usize> = h
+                .frames
+                .iter()
+                .map(|f| f.count(|x| x.is_brood()))
+                .collect();
+            let span = brood_per_frame.iter().filter(|&&n| n >= 40).count();
+            let bmax = brood_per_frame.iter().copied().max().unwrap_or(0);
+            println!(
+                "{:3} {:>3} {:>6} {:4} {:4} {:4} {:4} {:5} {:4} {:4} {:4} {:4} {:3} {:4} {:2} {:4}",
+                day,
+                &mon[..3.min(mon.len())],
+                &seas[..6.min(seas.len())],
+                h.population(),
+                c.eggs,
+                c.larvae,
+                c.capped,
+                c.honey,
+                c.nectar,
+                c.pollen,
+                c.comb,
+                c.bare,
+                h.boxes(),
+                c.food(),
+                span,
+                bmax,
+            );
+        }
+    }
+
+    #[test]
     fn selling_a_frame_as_comb_empties_it_and_pays() {
-        use crate::sim::interior::Cell;
+        use crate::sim::interior::{Cell, CELL_UNITS};
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
         let mut app = App::new();
         app.view = crate::app::ViewMode::Hive;
         let fi = app.current_hive().selected_frame;
         for i in 0..100 {
-            app.current_hive_mut().frames[fi].cells[i] = Cell::Honey;
+            app.current_hive_mut().frames[fi].cells[i] = Cell::Honey(CELL_UNITS);
         }
         app.current_hive_mut().recount();
-        assert_eq!(app.current_hive().frame_honey(fi), 100);
+        let units = app.current_hive().frame_honey(fi);
+        assert_eq!(units, (100.0 * CELL_UNITS) as u32);
         let wallet0 = app.wallet;
 
         app.on_key(key(KeyCode::Char('c')));
         assert_eq!(app.current_hive().frame_honey(fi), 0, "comb sold empties the frame");
-        let expected = (100.0 * app.market.comb).round() as u64;
+        let expected = (units as f32 * app.market.comb).round() as u64;
         assert_eq!(app.wallet, wallet0 + expected, "comb sale pays the comb price");
         let bare = (0..100)
             .filter(|&i| app.current_hive().frames[fi].cells[i].is_bare())
@@ -1612,27 +1674,28 @@ mod tests {
 
     #[test]
     fn extracting_needs_an_extractor_and_keeps_the_comb() {
-        use crate::sim::interior::Cell;
+        use crate::sim::interior::{Cell, CELL_UNITS};
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
         let mut app = App::new();
         app.view = crate::app::ViewMode::Hive;
         let fi = app.current_hive().selected_frame;
         for i in 0..80 {
-            app.current_hive_mut().frames[fi].cells[i] = Cell::Honey;
+            app.current_hive_mut().frames[fi].cells[i] = Cell::Honey(CELL_UNITS);
         }
         app.current_hive_mut().recount();
+        let units = (80.0 * CELL_UNITS) as u32;
 
         // No extractor: X is refused and the honey stays put.
         app.on_key(key(KeyCode::Char('X')));
-        assert_eq!(app.current_hive().frame_honey(fi), 80, "no extractor: honey stays");
+        assert_eq!(app.current_hive().frame_honey(fi), units, "no extractor: honey stays");
         assert_eq!(app.current_apiary().stores.honey, 0);
 
         // With an extractor: honey pools into bulk and the drawn comb remains.
         app.current_apiary_mut().stores.extractor = true;
         app.on_key(key(KeyCode::Char('X')));
         assert_eq!(app.current_hive().frame_honey(fi), 0, "honey spun off the frame");
-        assert_eq!(app.current_apiary().stores.honey, 80, "extracted honey pools in bulk");
+        assert_eq!(app.current_apiary().stores.honey, units, "extracted honey pools in bulk");
         let comb = (0..80)
             .filter(|&i| app.current_hive().frames[fi].cells[i].is_comb())
             .count();
@@ -1653,7 +1716,7 @@ mod tests {
         app.current_apiary_mut().stores.lids[0] = 1;
         app.current_apiary_mut().stores.floors[0] = 1;
         for c in app.current_hive_mut().frames[0].cells.iter_mut() {
-            *c = Cell::Honey;
+            *c = Cell::Honey(crate::sim::interior::CELL_UNITS);
         }
         app.current_hive_mut().recount();
         assert!(app.current_hive().splittable_frames().contains(&0));
@@ -1758,7 +1821,7 @@ mod tests {
 
     #[test]
     fn harvesting_wipes_leftover_uncapped_nectar() {
-        use crate::sim::interior::Cell;
+        use crate::sim::interior::{Cell, CELL_UNITS};
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
         let mut app = App::new();
@@ -1770,20 +1833,24 @@ mod tests {
         }
         // A half-ripe frame: 60 capped honey cells and 40 uncapped nectar cells.
         for i in 0..60 {
-            app.current_hive_mut().frames[fi].cells[i] = Cell::Honey;
+            app.current_hive_mut().frames[fi].cells[i] = Cell::Honey(CELL_UNITS);
         }
         for i in 60..100 {
-            app.current_hive_mut().frames[fi].cells[i] = Cell::Nectar;
+            app.current_hive_mut().frames[fi].cells[i] = Cell::Nectar(CELL_UNITS);
         }
         app.current_hive_mut().recount();
-        assert_eq!(app.current_hive().frame_honey(fi), 60);
-        assert_eq!(app.current_hive().frame_nectar(fi), 40);
+        assert_eq!(app.current_hive().frame_honey(fi), (60.0 * CELL_UNITS) as u32);
+        assert_eq!(app.current_hive().frame_nectar(fi), (40.0 * CELL_UNITS) as u32);
 
         // Extract: only the capped honey pays out; the uncapped nectar is spun
         // off and lost, and every one of those cells ends up empty drawn comb.
         app.current_apiary_mut().stores.extractor = true;
         app.on_key(key(KeyCode::Char('X')));
-        assert_eq!(app.current_apiary().stores.honey, 60, "only capped honey is collected");
+        assert_eq!(
+            app.current_apiary().stores.honey,
+            (60.0 * CELL_UNITS) as u32,
+            "only capped honey is collected"
+        );
         assert_eq!(app.current_hive().frame_nectar(fi), 0, "leftover nectar is wiped");
         let comb = (0..100)
             .filter(|&i| app.current_hive().frames[fi].cells[i].is_comb())
@@ -1797,12 +1864,16 @@ mod tests {
             *c = Cell::Comb;
         }
         for i in 0..30 {
-            app.current_hive_mut().frames[fj].cells[i] = Cell::Nectar;
+            app.current_hive_mut().frames[fj].cells[i] = Cell::Nectar(CELL_UNITS);
         }
         app.current_hive_mut().recount();
         app.current_hive_mut().selected_frame = fj;
         app.on_key(key(KeyCode::Char('X')));
-        assert_eq!(app.current_hive().frame_nectar(fj), 30, "a honeyless frame keeps its nectar");
+        assert_eq!(
+            app.current_hive().frame_nectar(fj),
+            (30.0 * CELL_UNITS) as u32,
+            "a honeyless frame keeps its nectar"
+        );
     }
 
     #[test]
@@ -1811,7 +1882,7 @@ mod tests {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
         let mut app = App::new();
-        app.current_apiary_mut().stores.honey = HONEY_PER_JAR * 2 + 5;
+        app.current_apiary_mut().stores.honey = HONEY_PER_JAR * 2 + 60;
         app.current_apiary_mut().stores.jars = 5;
 
         // Pack jars via the market overlay.
@@ -1823,7 +1894,7 @@ mod tests {
             .unwrap();
         app.on_key(key(KeyCode::Enter));
         assert_eq!(app.current_apiary().stores.packed_jars, 2, "packed as many jars as honey allowed");
-        assert_eq!(app.current_apiary().stores.honey, 5, "each jar consumes HONEY_PER_JAR honey");
+        assert_eq!(app.current_apiary().stores.honey, 60, "each jar consumes HONEY_PER_JAR honey");
         assert_eq!(app.current_apiary().stores.jars, 3, "empty jars consumed by packing");
 
         // Bulk-sell the remaining loose honey.

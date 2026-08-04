@@ -113,12 +113,29 @@ pub fn cell_style(cell: crate::sim::interior::Cell) -> (char, Color, Color) {
         Cell::Comb => (' ', Color::Reset, COMB),
         // Capped honey wears a pale wax cap (upper-half block in wax cream over
         // the gold cell), so sealed stores read differently from open nectar.
-        Cell::Honey => ('\u{2580}', WAXCAP, HONEY),
-        Cell::Nectar => (' ', Color::Reset, NECTAR),
-        Cell::Pollen => (' ', Color::Reset, POLLEN),
+        // Open stores shade from empty comb toward their full colour as the
+        // cell fills, so a part-full cell reads as partly stocked.
+        Cell::Honey(_) => ('\u{2580}', WAXCAP, fill_shade(COMB, HONEY, cell.fill_frac())),
+        Cell::Nectar(_) => (' ', Color::Reset, fill_shade(COMB, NECTAR, cell.fill_frac())),
+        Cell::Pollen(_) => (' ', Color::Reset, fill_shade(COMB, POLLEN, cell.fill_frac())),
         Cell::Egg { .. } => ('\u{00b7}', Color::Rgb(245, 245, 245), COMB),
         Cell::Larva { .. } => ('\u{25e6}', Color::Rgb(246, 235, 200), Color::Rgb(74, 60, 30)),
         Cell::Capped { .. } => ('\u{2229}', Color::Rgb(120, 96, 60), BROOD),
+    }
+}
+
+/// Blend `from`→`to` by `t` (0..1), used to fade a store cell from empty comb
+/// to its full colour by fill fraction. Non-RGB colours pass through as `to`.
+pub fn fill_shade(from: Color, to: Color, t: f32) -> Color {
+    // Keep even a nearly-empty cell visibly tinted so a single stored unit still
+    // reads as "some stores here".
+    let t = 0.35 + 0.65 * t.clamp(0.0, 1.0);
+    match (from, to) {
+        (Color::Rgb(fr, fg, fb), Color::Rgb(tr, tg, tb)) => {
+            let lerp = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+            Color::Rgb(lerp(fr, tr), lerp(fg, tg), lerp(fb, tb))
+        }
+        _ => to,
     }
 }
 

@@ -276,6 +276,15 @@ fn selected_frame_section(lines: &mut Vec<Line>, app: &App) {
 
     let frame = &app.current_hive().frames[fi];
     let c = |p: fn(Cell) -> bool| frame.count(p);
+    let units = |p: fn(Cell) -> bool| {
+        frame
+            .cells
+            .iter()
+            .filter(|x| p(**x))
+            .map(|x| x.amount())
+            .sum::<f32>()
+            .round() as u32
+    };
     lines.push(Line::from(vec![
         label("Comb "),
         value(format!("{}", c(|x| x.is_comb()))),
@@ -285,13 +294,13 @@ fn selected_frame_section(lines: &mut Vec<Line>, app: &App) {
     ]));
     lines.push(Line::from(vec![
         label("Honey "),
-        value(format!("{}", c(|x| x == Cell::Honey))),
+        value(format!("{}", units(|x| x.is_honey()))),
         Span::raw("  "),
         label("Nectar "),
-        value(format!("{}", c(|x| x == Cell::Nectar))),
+        value(format!("{}", units(|x| x.is_nectar()))),
         Span::raw("  "),
         label("Pollen "),
-        value(format!("{}", c(|x| x == Cell::Pollen))),
+        value(format!("{}", units(|x| x.is_pollen()))),
     ]));
     lines.push(Line::from(vec![
         label("Brood "),
