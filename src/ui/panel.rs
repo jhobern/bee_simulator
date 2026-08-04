@@ -105,7 +105,8 @@ fn selected_tile_section(lines: &mut Vec<Line>, app: &App) {
         value(format!("({}, {})", app.cursor.0, app.cursor.1)),
     ]));
     match app.world.get(app.cursor.0, app.cursor.1) {
-        Some(t) if t.explored => {
+        Some(t) => {
+            // Terrain is always shown — the whole island is visible on the map.
             lines.push(Line::from(vec![
                 label("Terrain "),
                 Span::styled(
@@ -113,7 +114,12 @@ fn selected_tile_section(lines: &mut Vec<Line>, app: &App) {
                     Style::default().fg(terrain_color(t.terrain)).add_modifier(Modifier::BOLD),
                 ),
             ]));
-            if let Some(f) = &t.flowers {
+            if !t.explored {
+                lines.push(Line::from(Span::styled(
+                    "Forage unknown \u{2014} send bees to scout",
+                    Style::default().fg(Color::Rgb(120, 120, 130)),
+                )));
+            } else if let Some(f) = &t.flowers {
                 lines.push(Line::from(vec![
                     label("Flowers "),
                     value(format!("{:.0}% cover", f.density * 100.0)),
@@ -134,9 +140,9 @@ fn selected_tile_section(lines: &mut Vec<Line>, app: &App) {
                 lines.push(Line::from(label("no flowers here")));
             }
         }
-        _ => {
+        None => {
             lines.push(Line::from(Span::styled(
-                "Unexplored \u{2014} send bees to scout",
+                "Open sea",
                 Style::default().fg(Color::Rgb(120, 120, 130)),
             )));
         }

@@ -707,12 +707,10 @@ impl App {
         let land_ok = self
             .world
             .get(pos.0, pos.1)
-            .map(|t| {
-                t.explored && matches!(t.terrain, Terrain::Grass | Terrain::Meadow | Terrain::Forest)
-            })
+            .map(|t| matches!(t.terrain, Terrain::Grass | Terrain::Meadow | Terrain::Forest))
             .unwrap_or(false);
         if !land_ok {
-            self.set_toast("Need explored open land (grass, meadow or forest) to place an apiary");
+            self.set_toast("Need open land (grass, meadow or forest) to place an apiary");
             return;
         }
         let too_close = self.apiaries.iter().any(|a| {
@@ -791,9 +789,7 @@ impl App {
         let land_ok = self
             .world
             .get(pos.0, pos.1)
-            .map(|t| {
-                t.explored && matches!(t.terrain, Terrain::Grass | Terrain::Meadow | Terrain::Forest)
-            })
+            .map(|t| matches!(t.terrain, Terrain::Grass | Terrain::Meadow | Terrain::Forest))
             .unwrap_or(false);
         if !land_ok {
             return false;

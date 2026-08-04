@@ -1690,6 +1690,72 @@ mod tests {
     }
 
     #[test]
+    fn apiary_can_be_placed_on_unscouted_land() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+        let mut app = App::with_seed(777);
+        app.view = crate::app::ViewMode::Overworld;
+        app.wallet = 1000;
+
+        // Find open land the colony has never scouted, well clear of the start.
+        let home = app.apiaries[0].pos;
+        let far = (0..app.world.tiles.len()).find_map(|i| {
+            let t = &app.world.tiles[i];
+            let x = i as i32 % app.world.w;
+            let y = i as i32 / app.world.w;
+            let (dx, dy) = (x - home.0, y - home.1);
+            let far_enough = dx * dx + dy * dy >= 20 * 20;
+            let open = matches!(
+                t.terrain,
+                crate::sim::Terrain::Grass | crate::sim::Terrain::Meadow | crate::sim::Terrain::Forest
+            );
+            (!t.explored && open && far_enough).then_some((x, y))
+        });
+        let spot = far.expect("the island has unscouted open land far from home");
+        app.cursor = spot;
+
+        assert!(
+            app.can_place_apiary_here(),
+            "unscouted open land is now a valid apiary site"
+        );
+        let before = app.apiaries.len();
+        app.on_key(key(KeyCode::Char('a')));
+        assert_eq!(app.apiaries.len(), before + 1, "the apiary is placed");
+        assert!(app.apiary_at(spot).is_some(), "the new yard sits on the chosen tile");
+    }
+
+    #[test]
+    fn overworld_paints_the_whole_island_not_just_scouted_land() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let app = App::with_seed(777);
+        // Only a small disc around the start is scouted at t=0.
+        let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        terminal.draw(|f| ui::render(f, &app)).unwrap();
+
+        // The fog tint the map falls back to only off the island's edge; every
+        // on-map tile (scouted or not) now paints its terrain, so the vast
+        // majority of the overworld region is no longer fog.
+        let fogshade = ui::theme::night_shade(ui::theme::FOG, app.clock.light());
+        let buf = terminal.backend().buffer();
+        // The overworld fills the left region; sample that column band only.
+        let (mut fog, mut painted) = (0u32, 0u32);
+        for y in 1..29u16 {
+            for x in 1..55u16 {
+                match buf.cell((x, y)).map(|c| c.bg) {
+                    Some(bg) if bg == fogshade => fog += 1,
+                    Some(_) => painted += 1,
+                    None => {}
+                }
+            }
+        }
+        assert!(
+            painted > fog * 3,
+            "most of the overworld should be painted island, not fog (painted {painted}, fog {fog})"
+        );
+    }
+
+    #[test]
     fn harvesting_wipes_leftover_uncapped_nectar() {
         use crate::sim::interior::Cell;
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};

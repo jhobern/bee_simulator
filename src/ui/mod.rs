@@ -3,7 +3,7 @@ mod hive;
 mod overworld;
 mod panel;
 mod resource;
-mod theme;
+pub(crate) mod theme;
 mod weather;
 
 use ratatui::layout::{Constraint, Layout, Rect};

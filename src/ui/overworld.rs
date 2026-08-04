@@ -7,7 +7,7 @@ use crate::geometry::hash01;
 use crate::sim::Terrain;
 
 use super::theme::{
-    braille_bit, braille_char, lighten, night_shade, terrain_color, APIARY, BEE, FOG, FOLIAGE,
+    braille_bit, braille_char, haze, lighten, night_shade, terrain_color, APIARY, BEE, FOG, FOLIAGE,
 };
 
 /// Number of visible tiles (partial included) for a span of `cells` at zoom `z`.
@@ -33,22 +33,30 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
 
     let n = cols * rows;
     let mut bg = vec![FOG; n];
+    let mut explored = vec![false; n];
     let mut flower_bits = vec![0u8; n];
     let mut flower_col = vec![(0u8, 0u8, 0u8); n];
     let mut foliage_bits = vec![0u8; n];
     let mut bee_bits = vec![0u8; n];
 
     // --- terrain + static dots (foliage / flowers) ------------------------
+    // The whole island's terrain is drawn so the overworld reads as a map of
+    // Tasmania; unexplored ground is hazed in the composite pass below, and the
+    // foliage/flower detail dots are only laid down on scouted tiles.
     for cy in 0..rows {
         for cx in 0..cols {
             let idx = cy * cols + cx;
             let tx = tile_x0 + (cx as i32) / z;
             let ty = tile_y0 + (cy as i32) / z;
             let tile = match world.get(tx, ty) {
-                Some(t) if t.explored => t,
-                _ => continue, // leave as fog
+                Some(t) => t,
+                None => continue, // off the map edge: leave as fog
             };
             bg[idx] = terrain_color(tile.terrain);
+            explored[idx] = tile.explored;
+            if !tile.explored {
+                continue; // terrain shows, but forage detail stays hidden
+            }
 
             let lcx = (cx as i32) % z;
             let lcy = (cy as i32) % z;
@@ -133,9 +141,11 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
                 fg = FOLIAGE;
             }
 
-            // Fade the whole scene toward night by the ambient light level.
+            // Fade the whole scene toward night by the ambient light level;
+            // haze land the bees haven't scouted so explored ground reads brighter.
             fg = night_shade(fg, light);
-            let mut cell_bg = night_shade(bg[idx], light);
+            let tile_bg = if explored[idx] { bg[idx] } else { haze(bg[idx]) };
+            let mut cell_bg = night_shade(tile_bg, light);
             // Highlight the cursor tile block (kept bright so it stays visible).
             let tx = tile_x0 + (cx as i32) / z;
             let ty = tile_y0 + (cy as i32) / z;
