@@ -43,16 +43,6 @@ impl Season {
             Season::Winter => "Winter",
         }
     }
-
-    /// How abundant flowers are this season (0..=1), used for resource regen.
-    pub fn flower_factor(self) -> f32 {
-        match self {
-            Season::Spring => 1.0,
-            Season::Summer => 0.85,
-            Season::Autumn => 0.4,
-            Season::Winter => 0.05,
-        }
-    }
 }
 
 /// A calendar month (January–December). Layered on top of the four seasons so

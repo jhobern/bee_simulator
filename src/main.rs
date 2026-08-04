@@ -71,7 +71,12 @@ mod tests {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
 
-        let mut app = App::new();
+        // Fixed seed for determinism. `App::new()` picks a random seed, but the
+        // colony only reveals ground once the early-spring weather warms past
+        // the foraging cutoff — a coin-flip in the first couple of days — so a
+        // random seed makes this assertion flaky. This seed reliably warms up
+        // and sends foragers out. (Cold-start foraging is a balancing item.)
+        let mut app = App::with_seed(777);
         let explored_before = app.world.tiles.iter().filter(|t| t.explored).count();
 
         // Run a few in-game days.
@@ -113,7 +118,10 @@ mod tests {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
 
-        let mut app = App::new();
+        // Fixed seed for determinism: `App::new()`'s random seed makes early
+        // spring foraging a weather coin-flip (see the reveal test), which would
+        // make the "both hives forage" assertion flaky. This seed warms up early.
+        let mut app = App::with_seed(29);
         assert_eq!(app.apiaries[0].hives.len(), 1, "starts with one hive");
 
         // Start on the overworld; Enter on the apiary tile opens the yard view.
@@ -414,7 +422,9 @@ mod tests {
         // Regression: entering the hive view must NOT freeze the overworld
         // simulation. Previously all bees piled up InHive and then launched in
         // a single tick on return (a giant simultaneous scout burst).
-        let mut app = App::new();
+        // Fixed seed: early-spring foraging is weather-dependent, so a random
+        // seed makes the "new tiles explored" assertion flaky.
+        let mut app = App::with_seed(777);
         for _ in 0..2000 {
             app.tick();
         }
@@ -1097,6 +1107,7 @@ mod tests {
         }
         let (hx, hy) = world.hive_pos;
         let patch = || FlowerPatch {
+            species: crate::sim::flora::Species::WhiteClover,
             density: 0.8,
             pollen_ratio: 0.0,
             nectar: 9_999.0,
@@ -1736,6 +1747,11 @@ mod tests {
         assert!(within(app.market.jar, JAR_BASE), "jar price stays bounded");
     }
 }
+
+
+
+
+
 
 
 

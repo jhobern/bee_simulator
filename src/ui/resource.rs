@@ -12,7 +12,6 @@ use crate::sim::{Season, Terrain};
 
 use super::theme::{night_shade, BEE};
 
-const BLOSSOM: char = '\u{273f}'; // ✿
 const BEE_GLYPH: char = '\u{25cf}'; // ●
 
 fn set(buf: &mut Buffer, x: u16, y: u16, ch: char, fg: Color, bg: Color) {
@@ -45,10 +44,22 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     let arriving = app.current_hive().bees_arriving((tx, ty), app.clock.tick);
     let departing = app.current_hive().bees_departing((tx, ty), app.clock.tick);
     let terrain_name = tile.as_ref().map(|t| t.terrain.name()).unwrap_or("?");
-    let title = format!(
-        " Resource \u{2500} {} ({},{})  \u{00b7}  {} bees here  \u{00b7}  {} incoming ",
-        terrain_name, tx, ty, here, incoming
-    );
+    // Name the crop in bloom here, so the resource view reads as a real place
+    // (a field of apple blossom, a leatherwood stand, and so on).
+    let flora_name = tile
+        .as_ref()
+        .and_then(|t| t.flowers.as_ref())
+        .map(|f| f.species.name());
+    let title = match flora_name {
+        Some(name) => format!(
+            " Resource \u{2500} {} ({},{})  \u{00b7}  {}  \u{00b7}  {} bees here  \u{00b7}  {} incoming ",
+            terrain_name, tx, ty, name, here, incoming
+        ),
+        None => format!(
+            " Resource \u{2500} {} ({},{})  \u{00b7}  {} bees here  \u{00b7}  {} incoming ",
+            terrain_name, tx, ty, here, incoming
+        ),
+    };
     let block = Block::bordered().title(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -233,7 +244,7 @@ fn draw_tree(
                         foliage_cells.push((x, y));
                         if let Some(f) = flowers {
                             if rng.random::<f32>() < f.density {
-                                set(buf, x, y, BLOSSOM, flower_color(f, light), leaf);
+                                set(buf, x, y, f.species.glyph(), flower_color(f, light), leaf);
                                 blossoms.push((x, y));
                             }
                         }
@@ -311,7 +322,7 @@ fn draw_meadow(
         // Blossom on top only if this tile has flowers (density-weighted).
         let blooming = flowers.map(|f| rng.random::<f32>() < f.density).unwrap_or(false);
         if let (true, Some(f)) = (blooming, flowers) {
-            set(buf, x, top, BLOSSOM, flower_color(f, light), Color::Reset);
+            set(buf, x, top, f.species.glyph(), flower_color(f, light), Color::Reset);
             blossoms.push((x, top));
         } else {
             set(buf, x, top, '\u{2502}', stem_color, Color::Reset);
