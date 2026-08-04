@@ -4,15 +4,41 @@ use ratatui::style::Color;
 
 use crate::app::App;
 use crate::geometry::hash01;
-use crate::sim::Terrain;
+use crate::sim::{FlowerPatch, Terrain, Tile, World};
 
 use super::theme::{
     braille_bit, braille_char, haze, lighten, night_shade, terrain_color, APIARY, BEE, FOG, FOLIAGE,
 };
 
-/// Number of visible tiles (partial included) for a span of `cells` at zoom `z`.
-fn tiles_span(cells: u16, z: i32) -> i32 {
-    ((cells as i32 + z - 1) / z).max(1)
+/// The overworld zoom ladder, from most zoomed-out (index 0) to most zoomed-in.
+/// Each level is `(tiles-per-cell step, cells-per-tile span)` with exactly one
+/// side > 1: zooming out (`step` > 1) downsamples a `step`×`step` block of tiles
+/// into one cell so far more of the island fits on screen; zooming in (`span` >
+/// 1) blows a single tile up across a `span`×`span` block of cells for detail.
+const ZOOM_LADDER: &[(i32, i32)] = &[(8, 1), (4, 1), (2, 1), (1, 1), (1, 2), (1, 3), (1, 4)];
+
+/// Highest valid zoom index (most zoomed in). Kept in step with [`ZOOM_LADDER`].
+pub const ZOOM_MAX: u16 = 6;
+
+fn zoom_scale(zoom: u16) -> (i32, i32) {
+    ZOOM_LADDER[(zoom as usize).min(ZOOM_LADDER.len() - 1)]
+}
+
+/// A short label for the status bar, e.g. `1/8`, `1`, `4` (× is added by the
+/// caller). Zoomed-out levels read as fractions, zoomed-in as whole multiples.
+pub fn zoom_label(zoom: u16) -> String {
+    let (step, span) = zoom_scale(zoom);
+    if step > 1 {
+        format!("1/{step}")
+    } else {
+        format!("{span}")
+    }
+}
+
+/// Number of tiles (partial included) spanned by `cells` screen cells at the
+/// given `(step, span)` scale.
+fn tiles_span(cells: u16, step: i32, span: i32) -> i32 {
+    (((cells as i32 - 1).max(0) * step) / span + 1).max(1)
 }
 
 /// Render the top-down overworld directly into the buffer for `area`.
@@ -27,7 +53,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
     if cols == 0 || rows == 0 {
         return;
     }
-    let z = app.zoom as i32;
+    let (step, span) = zoom_scale(app.zoom);
     let world = &app.world;
     let (tile_x0, tile_y0) = viewport_origin(area, app);
 
@@ -42,13 +68,14 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
     // --- terrain + static dots (foliage / flowers) ------------------------
     // The whole island's terrain is drawn so the overworld reads as a map of
     // Tasmania; unexplored ground is hazed in the composite pass below, and the
-    // foliage/flower detail dots are only laid down on scouted tiles.
+    // foliage/flower detail dots are only laid down on scouted tiles. When
+    // zoomed out (`step` > 1) each cell downsamples a block of tiles.
     for cy in 0..rows {
         for cx in 0..cols {
             let idx = cy * cols + cx;
-            let tx = tile_x0 + (cx as i32) / z;
-            let ty = tile_y0 + (cy as i32) / z;
-            let tile = match world.get(tx, ty) {
+            let tx = tile_x0 + (cx as i32 * step) / span;
+            let ty = tile_y0 + (cy as i32 * step) / span;
+            let tile = match cell_tile(world, tx, ty, step) {
                 Some(t) => t,
                 None => continue, // off the map edge: leave as fog
             };
@@ -58,13 +85,13 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
                 continue; // terrain shows, but forage detail stays hidden
             }
 
-            let lcx = (cx as i32) % z;
-            let lcy = (cy as i32) % z;
+            let lcx = (cx as i32) % span;
+            let lcy = (cy as i32) % span;
             for subrow in 0..4 {
                 for subcol in 0..2 {
                     let dotcol = lcx * 2 + subcol;
                     let dotrow = lcy * 4 + subrow;
-                    let dindex = (dotrow * (2 * z) + dotcol) as u32;
+                    let dindex = (dotrow * (2 * span) + dotcol) as u32;
                     let bit = braille_bit(subcol, subrow);
                     match tile.terrain {
                         Terrain::Forest => {
@@ -111,7 +138,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
         for hive in &apiary.hives {
             for bee in &hive.bees {
                 if let Some((cx, cy, bit)) =
-                    world_to_cell(bee.pos.x, bee.pos.y, tile_x0, tile_y0, z, cols, rows)
+                    world_to_cell(bee.pos.x, bee.pos.y, tile_x0, tile_y0, step, span, cols, rows)
                 {
                     bee_bits[cy * cols + cx] |= bit;
                 }
@@ -146,10 +173,15 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
             fg = night_shade(fg, light);
             let tile_bg = if explored[idx] { bg[idx] } else { haze(bg[idx]) };
             let mut cell_bg = night_shade(tile_bg, light);
-            // Highlight the cursor tile block (kept bright so it stays visible).
-            let tx = tile_x0 + (cx as i32) / z;
-            let ty = tile_y0 + (cy as i32) / z;
-            if (tx, ty) == app.cursor {
+            // Highlight the cell holding the cursor tile (a zoomed-out cell
+            // covers a whole step×step block, so test containment not equality).
+            let tx = tile_x0 + (cx as i32 * step) / span;
+            let ty = tile_y0 + (cy as i32 * step) / span;
+            if app.cursor.0 >= tx
+                && app.cursor.0 < tx + step
+                && app.cursor.1 >= ty
+                && app.cursor.1 < ty + step
+            {
                 cell_bg = lighten(cell_bg, 0.35);
             }
 
@@ -165,9 +197,9 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
 /// The top-left tile of the viewport for `area`, matching what `draw` renders.
 /// Shared so overlays (the apiary marker) line up exactly with the terrain.
 fn viewport_origin(area: Rect, app: &App) -> (i32, i32) {
-    let z = app.zoom as i32;
-    let tiles_w = tiles_span(area.width, z);
-    let tiles_h = tiles_span(area.height, z);
+    let (step, span) = zoom_scale(app.zoom);
+    let tiles_w = tiles_span(area.width, step, span);
+    let tiles_h = tiles_span(area.height, step, span);
     let tile_x0 = clamp_start(app.cursor.0 - tiles_w / 2, tiles_w, app.world.w);
     let tile_y0 = clamp_start(app.cursor.1 - tiles_h / 2, tiles_h, app.world.h);
     (tile_x0, tile_y0)
@@ -183,14 +215,15 @@ pub fn draw_apiary_marker(buf: &mut Buffer, area: Rect, app: &App) {
     if cols == 0 || rows == 0 {
         return;
     }
-    let z = app.zoom as i32;
+    let (step, span) = zoom_scale(app.zoom);
     let (tile_x0, tile_y0) = viewport_origin(area, app);
     let light = app.clock.light();
     for apiary in &app.apiaries {
         let ap = apiary.pos;
-        // Centre the glyph within the tile's z×z block of cells.
-        let cx = (ap.0 - tile_x0) * z + z / 2;
-        let cy = (ap.1 - tile_y0) * z + z / 2;
+        // Map the apiary tile to its cell, centred within its span×span block
+        // when zoomed in (the +span/2 offset is 0 when zoomed out).
+        let cx = ((ap.0 - tile_x0) * span) / step + span / 2;
+        let cy = ((ap.1 - tile_y0) * span) / step + span / 2;
         if cx < 0 || cy < 0 || cx >= cols || cy >= rows {
             continue;
         }
@@ -214,12 +247,14 @@ fn world_to_cell(
     wy: f32,
     tile_x0: i32,
     tile_y0: i32,
-    z: i32,
+    step: i32,
+    span: i32,
     cols: usize,
     rows: usize,
 ) -> Option<(usize, usize, u8)> {
-    let cellx_f = (wx - tile_x0 as f32) * z as f32;
-    let celly_f = (wy - tile_y0 as f32) * z as f32;
+    let scale = span as f32 / step as f32;
+    let cellx_f = (wx - tile_x0 as f32) * scale;
+    let celly_f = (wy - tile_y0 as f32) * scale;
     if cellx_f < 0.0 || celly_f < 0.0 {
         return None;
     }
@@ -231,6 +266,50 @@ fn world_to_cell(
     let subcol = ((cellx_f - cellx_f.floor()) * 2.0).floor().clamp(0.0, 1.0) as i32;
     let subrow = ((celly_f - celly_f.floor()) * 4.0).floor().clamp(0.0, 3.0) as i32;
     Some((cx as usize, cy as usize, braille_bit(subcol, subrow)))
+}
+
+/// The tile a screen cell represents. At 1:1 (or zoomed in, `step` == 1) this is
+/// just the tile at `(x, y)`. Zoomed out (`step` > 1) it downsamples the
+/// `step`×`step` block rooted at `(x, y)`, preferring land so the coastline and
+/// thin peninsulas survive, marking the cell explored if any land tile in the
+/// block was scouted and carrying a representative flower patch for detail.
+fn cell_tile(world: &World, x: i32, y: i32, step: i32) -> Option<Tile> {
+    if step <= 1 {
+        return world.get(x, y).cloned();
+    }
+    let mut land: Option<Tile> = None;
+    let mut water: Option<Tile> = None;
+    let mut explored = false;
+    let mut flowers: Option<FlowerPatch> = None;
+    for dy in 0..step {
+        for dx in 0..step {
+            match world.get(x + dx, y + dy) {
+                None => {}
+                Some(t) if t.terrain == Terrain::Water => {
+                    if water.is_none() {
+                        water = Some(t.clone());
+                    }
+                }
+                Some(t) => {
+                    if t.explored {
+                        explored = true;
+                    }
+                    if flowers.is_none() {
+                        flowers = t.flowers;
+                    }
+                    if land.is_none() {
+                        land = Some(t.clone());
+                    }
+                }
+            }
+        }
+    }
+    land.map(|mut t| {
+        t.explored = explored;
+        t.flowers = flowers;
+        t
+    })
+    .or(water)
 }
 
 fn clamp_start(start: i32, span: i32, world_len: i32) -> i32 {

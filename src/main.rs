@@ -94,9 +94,10 @@ mod tests {
         assert!(app.current_hive().population() > 0, "colony died out");
         assert!(app.current_hive().population() <= 400, "population unbounded");
 
-        // Rendering the overworld must not panic at any zoom level.
+        // Rendering the overworld must not panic at any zoom level (the ladder
+        // now runs from a downsampled island overview through to zoomed-in).
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
-        for zoom in 1..=4u16 {
+        for zoom in 0..=crate::ui::overworld::ZOOM_MAX {
             app.zoom = zoom;
             terminal.draw(|f| ui::render(f, &app)).unwrap();
         }
