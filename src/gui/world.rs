@@ -25,6 +25,7 @@ use crate::App;
 use crate::sim::hive::BeeState;
 
 use super::hex::{HexView, draw_hex_flat};
+use super::overlay;
 use super::palette::{shadowed, terrain_color};
 
 /// What the user did to the overworld this frame, handed back to the caller so
@@ -32,6 +33,9 @@ use super::palette::{shadowed, terrain_color};
 pub struct Overworld {
     /// Tile the user clicked (to move the cursor), if any.
     pub clicked_tile: Option<(i32, i32)>,
+    /// Apiary marker the user clicked (to select that apiary), if any. Takes
+    /// precedence over `clicked_tile`.
+    pub clicked_apiary: Option<usize>,
     /// Pixels dragged this frame (for panning).
     pub drag_delta: Vec2,
     /// Pointer position while over the map (for zoom-to-cursor), if any.
@@ -46,6 +50,7 @@ pub struct Overworld {
 /// interpolate flying bees so they glide smoothly between ticks even at low
 /// speeds.
 pub fn draw_overworld(ui: &mut egui::Ui, app: &App, cam: Vec2, size: f32, sub_tick: f32) -> Overworld {
+    let time = ui.input(|i| i.time);
     let avail = ui.available_size();
     let (resp, painter) = ui.allocate_painter(avail, Sense::click_and_drag());
     let rect = resp.rect;
@@ -74,6 +79,10 @@ pub fn draw_overworld(ui: &mut egui::Ui, app: &App, cam: Vec2, size: f32, sub_ti
             }
         }
     }
+
+    // Dim the land toward night by the current daylight; drawn over the terrain
+    // but under bees and markers so foragers stay legible after dark.
+    overlay::day_night(&painter, rect, app.clock.light());
 
     // Apiary markers (the selected one highlighted) and their bees.
     for (i, ap) in app.apiaries.iter().enumerate() {
@@ -126,6 +135,9 @@ pub fn draw_overworld(ui: &mut egui::Ui, app: &App, cam: Vec2, size: f32, sub_ti
         );
     }
 
+    // Weather in front of everything: rain streaks, snow or a fog veil.
+    overlay::precip(&painter, rect, app.weather().sky, time);
+
     // HUD corner: world position of the cursor + its terrain.
     let terr = world
         .get(app.cursor.0, app.cursor.1)
@@ -139,15 +151,57 @@ pub fn draw_overworld(ui: &mut egui::Ui, app: &App, cam: Vec2, size: f32, sub_ti
         Color32::from_rgb(220, 224, 235),
     );
 
-    // A plain click (not the tail of a drag) moves the cursor to that tile.
-    let clicked_tile = (resp.clicked() && resp.drag_delta() == Vec2::ZERO)
-        .then(|| resp.interact_pointer_pos().map(|p| view.pick(p)))
+    // Hovering a tile shows a little inspection panel that follows the pointer.
+    if let Some(p) = resp.hover_pos() {
+        let (hx, hy) = view.pick(p);
+        overlay::info_box(&painter, p, rect, &tile_info(app, hx, hy));
+    }
+
+    // A plain click (not the tail of a drag): a marker selects that apiary,
+    // otherwise it moves the cursor to that tile.
+    let click_pos = (resp.clicked() && resp.drag_delta() == Vec2::ZERO)
+        .then(|| resp.interact_pointer_pos())
         .flatten();
+    let hit = (size * 0.5).max(8.0);
+    let clicked_apiary = click_pos.and_then(|p| {
+        app.apiaries
+            .iter()
+            .position(|ap| view.tile_center(ap.pos.0, ap.pos.1).distance(p) <= hit)
+    });
+    let clicked_tile = match (clicked_apiary, click_pos) {
+        (None, Some(p)) => Some(view.pick(p)),
+        _ => None,
+    };
 
     Overworld {
         clicked_tile,
+        clicked_apiary,
         drag_delta: resp.drag_delta(),
         hover_pos: resp.hover_pos(),
         center: rect.center(),
     }
+}
+
+/// The lines shown in the hover inspection panel for tile `(x, y)`.
+fn tile_info(app: &App, x: i32, y: i32) -> Vec<String> {
+    let mut out = vec![format!("Tile ({x}, {y})")];
+    match app.world.get(x, y) {
+        None => out.push("— off the map —".into()),
+        Some(t) if !t.explored => out.push("Unexplored".into()),
+        Some(t) => {
+            out.push(t.terrain.name().to_string());
+            if let Some(f) = &t.flowers {
+                out.push(format!("{} · {:.0}% cover", f.species.name(), f.density * 100.0));
+                out.push(format!("Nectar {:.0}/{:.0}", f.nectar, f.max_nectar));
+                out.push(format!("Pollen {:.0}/{:.0}", f.pollen, f.max_pollen));
+            } else {
+                out.push("No forage here".into());
+            }
+            let n = app.current_hive().bees_on_tile((x, y));
+            if n > 0 {
+                out.push(format!("{n} bee(s) foraging"));
+            }
+        }
+    }
+    out
 }
