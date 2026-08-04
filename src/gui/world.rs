@@ -22,6 +22,7 @@
 use egui::{Align2, Color32, FontId, Pos2, Sense, Stroke, Vec2, vec2};
 
 use crate::App;
+use crate::sim::hive::BeeState;
 
 use super::hex::{HexView, draw_hex_flat};
 use super::palette::{shadowed, terrain_color};
@@ -39,9 +40,12 @@ pub struct Overworld {
     pub center: Pos2,
 }
 
-/// Draw the overworld. `cam` is the tile-space point shown at screen centre and
-/// `size` is the hex radius in pixels (the zoom level).
-pub fn draw_overworld(ui: &mut egui::Ui, app: &App, cam: Vec2, size: f32) -> Overworld {
+/// Draw the overworld. `cam` is the tile-space point shown at screen centre,
+/// `size` is the hex radius in pixels (the zoom level) and `sub_tick` is how far
+/// (0..1) the wall clock has advanced toward the next simulation tick, used to
+/// interpolate flying bees so they glide smoothly between ticks even at low
+/// speeds.
+pub fn draw_overworld(ui: &mut egui::Ui, app: &App, cam: Vec2, size: f32, sub_tick: f32) -> Overworld {
     let avail = ui.available_size();
     let (resp, painter) = ui.allocate_painter(avail, Sense::click_and_drag());
     let rect = resp.rect;
@@ -88,9 +92,20 @@ pub fn draw_overworld(ui: &mut egui::Ui, app: &App, cam: Vec2, size: f32) -> Ove
             for bee in &hive.bees {
                 // Bees use the plain linear map (no brick-wall stagger), so they
                 // fly a perfectly straight, smooth line through the hexes they
-                // reveal. The sim already centres tile (x, y) at (x + 0.5,
-                // y + 0.5), so a bee's raw position is drawn as-is.
-                let bc = view.to_screen(vec2(bee.pos.x, bee.pos.y));
+                // reveal. A flying bee's exact sub-tick position is reconstructed
+                // from the sim's own straight-line trajectory (it moves by
+                // `from.lerp(to, (tick - depart) / (arrive - depart))` each
+                // tick), advanced by `sub_tick` so it glides between ticks rather
+                // than hopping. Settled bees don't move, so they use `pos`.
+                let pos = match bee.state {
+                    BeeState::Traveling { from, to, depart, arrive, .. } => {
+                        let denom = (arrive.saturating_sub(depart)).max(1) as f64;
+                        let elapsed = app.clock.tick.saturating_sub(depart) as f64 + sub_tick as f64;
+                        from.lerp(to, (elapsed / denom) as f32)
+                    }
+                    _ => bee.pos,
+                };
+                let bc = view.to_screen(vec2(pos.x, pos.y));
                 if cull.contains(bc) {
                     painter.circle_filled(bc, (size * 0.16).max(2.0), Color32::from_rgb(20, 16, 8));
                     painter.circle_filled(bc, (size * 0.1).max(1.2), Color32::from_rgb(250, 226, 90));
