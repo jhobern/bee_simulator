@@ -1358,6 +1358,11 @@ fn save_and_load_round_trips_game_state() {
     let explored = app.world.tiles.iter().filter(|t| t.explored).count();
     let honey = app.current_hive().counts.honey;
     let wallet = app.wallet;
+    // The world is regenerated from the seed on load, so its terrain must come
+    // back bit-identical (only forage levels are allowed to reset).
+    let hive_pos = app.world.hive_pos;
+    let terrain: Vec<crate::sim::Terrain> =
+        app.world.tiles.iter().step_by(997).map(|t| t.terrain).collect();
 
     // Save to a temp path, mutate the live app, then load it back.
     let path = std::env::temp_dir().join(format!("bee_save_test_{}.dat", std::process::id()));
@@ -1404,6 +1409,10 @@ fn save_and_load_round_trips_game_state() {
     assert_eq!(app.selected_setting, 2);
     let explored_after = app.world.tiles.iter().filter(|t| t.explored).count();
     assert_eq!(explored_after, explored, "world exploration not restored");
+    assert_eq!(app.world.hive_pos, hive_pos, "hive position not regenerated");
+    let terrain_after: Vec<crate::sim::Terrain> =
+        app.world.tiles.iter().step_by(997).map(|t| t.terrain).collect();
+    assert_eq!(terrain_after, terrain, "regenerated terrain diverged from the seed");
 }
 
 #[test]
@@ -1576,6 +1585,67 @@ fn colony_trajectory() {
             c.food(),
             span,
             bmax,
+        );
+    }
+}
+
+#[test]
+#[ignore = "save-size report; run with --release --ignored --nocapture"]
+fn save_size_report() {
+    let mut app = App::with_seed(42);
+    // Evolve a while and reveal a good chunk of the map so the fog overlay is
+    // non-trivial, then report the encoded save size.
+    for _ in 0..6000 {
+        app.tick();
+    }
+    let explored = app.world.tiles.iter().filter(|t| t.explored).count();
+    let tiles = app.world.tiles.len();
+    let bytes = app.encode_save().unwrap();
+    let json = serde_json::to_string(&app.save_snapshot()).unwrap().len();
+    println!(
+        "tiles {tiles}  explored {explored}  save {} bytes ({:.1} KB)  json {} bytes",
+        bytes.len(),
+        bytes.len() as f64 / 1024.0,
+        json
+    );
+}
+
+#[test]
+#[ignore = "world-gen timing; run with --release --ignored --nocapture"]
+fn worldgen_timing() {
+    use crate::sim::world::World;
+    use rand::{rngs::StdRng, SeedableRng};
+    use std::time::Instant;
+
+    let bench = |label: &str, mut f: Box<dyn FnMut() -> (i32, i32)>| {
+        // Warm up, then take the best of a few runs.
+        let _ = f();
+        let mut best = f64::MAX;
+        let mut dims = (0, 0);
+        for _ in 0..5 {
+            let t = Instant::now();
+            dims = f();
+            best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!("{label:28} {}x{} tiles -> {best:7.1} ms", dims.0, dims.1);
+    };
+
+    bench(
+        "tasmania (current)",
+        Box::new(|| {
+            let mut rng = StdRng::seed_from_u64(42);
+            let w = World::tasmania(42, &mut rng);
+            (w.w, w.h)
+        }),
+    );
+    for &(w, h) in &[(574, 340), (1148, 680)] {
+        bench(
+            "procedural",
+            Box::new(move || {
+                let mut rng = StdRng::seed_from_u64(42);
+                let world = World::generate(w, h, 42, &mut rng);
+                (world.w, world.h)
+            }),
         );
     }
 }

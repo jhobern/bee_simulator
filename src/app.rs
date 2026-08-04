@@ -6,10 +6,10 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use serde::{Deserialize, Serialize};
 
 use crate::sim::{
-    Apiary, BoxKind, Clock, Hive, HiveSettings, Market, Material, MsgLevel, Season, Terrain,
-    Weather, World, APIARY_COST, BOX_COST, EXTRACTOR_COST, FLOOR_COST, HALF_BOX_COST, HONEY_PER_JAR,
-    JAR_PACK, JAR_PACK_COST, JAR_SALES_PER_DAY, LID_COST, MIN_APIARY_DIST, N_TIERS, QUEEN_COST,
-    TICKS_PER_DAY,
+    Apiary, BoxKind, Clock, Hive, HiveSettings, MapKind, Market, Material, MsgLevel, Season,
+    Terrain, Weather, World, APIARY_COST, BOX_COST, EXTRACTOR_COST, FLOOR_COST, HALF_BOX_COST,
+    HONEY_PER_JAR, JAR_PACK, JAR_PACK_COST, JAR_SALES_PER_DAY, LID_COST, MIN_APIARY_DIST, N_TIERS,
+    QUEEN_COST, TICKS_PER_DAY,
 };
 
 /// Where a saved game is written to / read from. Binary format (see
@@ -19,7 +19,7 @@ pub const SAVE_PATH: &str = "bee_save.dat";
 /// Magic bytes + format version prefixing every save file, so a future format
 /// change can be detected (and old/foreign files rejected) cleanly.
 const SAVE_MAGIC: &[u8; 4] = b"BEEB";
-const SAVE_VERSION: u8 = 7;
+const SAVE_VERSION: u8 = 8;
 
 /// The sandbox starts the player with this much money to buy woodenware.
 const STARTING_WALLET: u64 = 1000;
@@ -180,6 +180,11 @@ pub enum ShopRow {
 
 pub struct App {
     pub world: World,
+    /// The world seed and which map this game is, kept so a save can store just
+    /// these (plus the fog overlay) and regenerate the tile grid on load rather
+    /// than serialising every tile.
+    seed: u32,
+    map: MapKind,
     pub apiaries: Vec<Apiary>,
     /// Index of the apiary the player is currently viewing.
     pub sel_apiary: usize,
@@ -276,7 +281,14 @@ pub enum SplitHeld {
 /// leaving out purely-runtime bits like the RNG and the quit flag.
 #[derive(Serialize, Deserialize)]
 pub struct SaveGame {
-    world: World,
+    /// The world seed + map kind the tile grid is regenerated from on load,
+    /// rather than storing every tile (terrain and forage are deterministic).
+    seed: u32,
+    map: MapKind,
+    /// The fog-of-war overlay: one bit per tile (row-major), the only per-tile
+    /// state the player changes. Nectar/pollen levels are intentionally *not*
+    /// saved — they regrow from the regenerated map.
+    explored: Vec<u8>,
     apiaries: Vec<Apiary>,
     #[serde(default)]
     sel_apiary: usize,
@@ -305,6 +317,28 @@ fn default_wallet() -> u64 {
     STARTING_WALLET
 }
 
+/// Bit-pack the world's fog-of-war (`explored`) flags, row-major, one bit per
+/// tile (LSB-first within each byte). This is the only per-tile state a save
+/// carries; gzip then shrinks the long unexplored runs to almost nothing.
+fn pack_explored(world: &World) -> Vec<u8> {
+    let mut bits = vec![0u8; world.tiles.len().div_ceil(8)];
+    for (i, t) in world.tiles.iter().enumerate() {
+        if t.explored {
+            bits[i >> 3] |= 1 << (i & 7);
+        }
+    }
+    bits
+}
+
+/// Re-apply a packed fog overlay onto a freshly regenerated world. Tiles beyond
+/// the overlay (e.g. a grid that somehow grew) default to unexplored.
+fn apply_explored(world: &mut World, bits: &[u8]) {
+    for (i, t) in world.tiles.iter_mut().enumerate() {
+        let byte = bits.get(i >> 3).copied().unwrap_or(0);
+        t.explored = (byte >> (i & 7)) & 1 == 1;
+    }
+}
+
 impl Default for App {
     fn default() -> Self {
         Self::new()
@@ -323,10 +357,14 @@ impl App {
         // The map is Tasmania by default; set BEE_MAP=procedural for the old
         // noise-generated island instead (design §11.6: procedural as an
         // alternative to the baked coastline).
-        let world = if std::env::var("BEE_MAP").as_deref() == Ok("procedural") {
-            World::generate(287, 170, seed, &mut rng)
+        let map = if std::env::var("BEE_MAP").as_deref() == Ok("procedural") {
+            MapKind::Procedural { w: 287, h: 170 }
         } else {
-            World::tasmania(seed, &mut rng)
+            MapKind::Tasmania
+        };
+        let world = match map {
+            MapKind::Procedural { w, h } => World::generate(w, h, seed, &mut rng),
+            MapKind::Tasmania => World::tasmania(seed, &mut rng),
         };
         let clock = Clock::new();
         let mut hive = Hive::new(world.hive_pos, clock.tick, &mut rng);
@@ -334,6 +372,8 @@ impl App {
         let cursor = world.hive_pos;
         App {
             world,
+            seed,
+            map,
             apiaries: vec![Apiary::with_hive(hive)],
             sel_apiary: 0,
             sel_hive: 0,
@@ -429,7 +469,9 @@ impl App {
     /// Capture the current game state into a serialisable snapshot.
     pub fn save_snapshot(&self) -> SaveGame {
         SaveGame {
-            world: self.world.clone(),
+            seed: self.seed,
+            map: self.map,
+            explored: pack_explored(&self.world),
             apiaries: self.apiaries.clone(),
             sel_apiary: self.sel_apiary,
             sel_hive: self.sel_hive,
@@ -447,9 +489,14 @@ impl App {
     }
 
     /// Overwrite the live game state from a snapshot (keeps the RNG and quit
-    /// flag as they are).
+    /// flag as they are). The world is regenerated from the saved seed + map and
+    /// the fog overlay is re-applied; the player's honey stores etc. ride along
+    /// in `apiaries`.
     pub fn apply_snapshot(&mut self, save: SaveGame) {
-        self.world = save.world;
+        self.seed = save.seed;
+        self.map = save.map;
+        self.world = World::from_seed(save.seed, save.map);
+        apply_explored(&mut self.world, &save.explored);
         self.apiaries = save.apiaries;
         self.sel_apiary = save.sel_apiary.min(self.apiaries.len().saturating_sub(1));
         let hive_count = self
