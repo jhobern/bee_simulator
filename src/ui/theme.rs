@@ -37,6 +37,20 @@ pub fn lighten(c: Color, amt: f32) -> Color {
     }
 }
 
+/// Dim a terrain colour toward the fog tint for land the bees haven't scouted
+/// yet. The whole island stays visible (coastline and regions read at a glance),
+/// but explored ground is left brighter so you can see where the colony has
+/// actually foraged.
+pub fn haze(c: Color) -> Color {
+    const AMT: f32 = 0.58;
+    if let (Color::Rgb(r, g, b), Color::Rgb(fr, fg, fb)) = (c, FOG) {
+        let mix = |v: u8, f: u8| (v as f32 * (1.0 - AMT) + f as f32 * AMT) as u8;
+        Color::Rgb(mix(r, fr), mix(g, fg), mix(b, fb))
+    } else {
+        c
+    }
+}
+
 /// Shade a colour for the ambient light level (1.0 = full daylight,
 /// 0.0 = deep night). Blends toward a dark blue night tint so the overworld
 /// visibly darkens overnight and brightens through the day.
