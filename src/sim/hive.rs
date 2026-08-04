@@ -422,6 +422,10 @@ pub const SCENE_TRANSIT_TICKS: u64 = 240;
 /// strongly favour nearby patches yet still fan out across many of them within
 /// roughly this range instead of all beelining to the single closest one.
 const FORAGE_SPREAD: f32 = 6.0;
+/// How far a forager will hop when the blossom it was working runs dry: rather
+/// than trailing home half-loaded it drifts to a nearby patch that still has
+/// forage on offer, but only within this radius of where it is standing.
+const HOP_RADIUS: f32 = 10.0;
 /// Waggle-dance recruitment tuning. Advertising is added to a patch each time a
 /// forager fills a full load there (`WAGGLE_BOOST`), capped (`WAGGLE_MAX`) so a
 /// single bonanza can't monopolise the whole workforce, and decays a little
@@ -460,7 +464,13 @@ const FEED_PER_BEE_DAY: f32 = 0.05;
 const COMFORT_TEMP: f32 = 18.0;
 /// Degrees below comfort that double the colony's food consumption.
 const COLD_FEED_SCALE: f32 = 14.0;
-const MAX_EGGS_DAY: f32 = 56.0;
+/// Peak eggs the queen will lay in a day at full tilt. Tripled from the very
+/// first prototype's rate: with the brood ball now free to spread across four
+/// or more frames and pollen banked around it rather than blocking it, a strong
+/// colony's growth was being throttled by laying alone, leaving too few bees to
+/// forage and build at once. A faster queen lets the population build to a
+/// self-sustaining size instead of stalling.
+const MAX_EGGS_DAY: f32 = 84.0;
 /// How far apart, in comb-cell widths, adjacent frames sit when measuring the
 /// brood ball's spread across the frame stack (see `nest_dist`). Small enough
 /// that a strong nest bulges across four or more frames, large enough that she
@@ -2379,6 +2389,7 @@ impl Hive {
                     }
                     let mut ts = ticks_since + 1;
                     let mut done = false;
+                    let mut hopped = false;
                     if ts >= GATHER_TIME {
                         ts = 0;
                         let took = if kind == Resource::Water {
@@ -2416,9 +2427,36 @@ impl Hive {
                             }
                         } else {
                             done = true;
+                            // The blossom ran dry before the crop was full. If
+                            // there's a nearby patch still in bloom and enough
+                            // daylight to reach it and still get home, hop over
+                            // to it rather than heading back half-loaded.
+                            if kind != Resource::Water && clock.is_day() {
+                                let max_out =
+                                    ((daylight_left - GATHER_TIME as f32).max(0.0)) * flight_speed
+                                        / 2.0;
+                                let next = (max_out >= 2.0)
+                                    .then(|| {
+                                        self.hop_flower(bee.pos, kind, center, max_out, world, rng)
+                                    })
+                                    .flatten();
+                                if let Some((next, k)) = next {
+                                    bee.state = travel(
+                                        bee.pos,
+                                        next.into(),
+                                        tick,
+                                        flight_speed,
+                                        Purpose::ToFlower { tile: next, kind: k },
+                                    );
+                                    done = false;
+                                    hopped = true;
+                                }
+                            }
                         }
                     }
-                    if done {
+                    if hopped {
+                        // bee.state already redirected to the next patch
+                    } else if done {
                         send_home(bee, center, tick, flight_speed);
                     } else {
                         bee.state = BeeState::Gathering {
@@ -3231,6 +3269,52 @@ impl Hive {
         }
         chosen
     }
+
+    /// A forager whose blossom just ran dry looks for another patch of the same
+    /// forage close by. Only patches within `HOP_RADIUS` of where it stands and
+    /// still within `max_out_dist` of home (so it can get back before dark) are
+    /// eligible; among those, nearer ones are strongly preferred via the same
+    /// distance-weighted reservoir draw as `choose_flower`. Returns `None` if
+    /// there's nothing worth hopping to, in which case the bee heads home.
+    fn hop_flower(
+        &self,
+        from: Vec2,
+        kind: Resource,
+        home: Vec2,
+        max_out_dist: f32,
+        world: &World,
+        rng: &mut impl Rng,
+    ) -> Option<((i32, i32), Resource)> {
+        let mut chosen: Option<((i32, i32), Resource)> = None;
+        let mut total = 0.0f32;
+        for &(x, y) in &self.known_flowers {
+            let has = world
+                .get(x, y)
+                .and_then(|t| t.flowers.as_ref())
+                .map(|f| match kind {
+                    Resource::Pollen => f.has_pollen(),
+                    _ => f.has_nectar(),
+                })
+                .unwrap_or(false);
+            if !has {
+                continue;
+            }
+            let p = Vec2::from((x, y));
+            let hop = from.dist(p);
+            if !(0.5..=HOP_RADIUS).contains(&hop) {
+                continue; // the just-emptied tile, or too far to be a hop
+            }
+            if home.dist(p) > max_out_dist {
+                continue; // couldn't get home before dusk from there
+            }
+            let weight = (-hop / FORAGE_SPREAD).exp();
+            total += weight;
+            if rng.random::<f32>() * total < weight {
+                chosen = Some(((x, y), kind));
+            }
+        }
+        chosen
+    }
 }
 
 fn travel(from: Vec2, to: Vec2, tick: u64, speed: f32, purpose: Purpose) -> BeeState {
@@ -4031,6 +4115,138 @@ mod tests {
                 BeeState::Gathering { ticks_since: 2, .. }
             ),
             "light rain should leave a bee sheltering in place, got {:?}",
+            hive.bees[0].state
+        );
+    }
+
+    #[test]
+    fn a_forager_hops_to_a_nearby_patch_when_its_blossom_runs_dry() {
+        use crate::sim::world::{FlowerPatch, Terrain, Tile, World};
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut hive = Hive::new((5, 5), 0, &mut rng);
+        hive.bees.clear();
+
+        // Two patches side by side: the one the bee is working is empty, the
+        // neighbour still has nectar. Home is close enough that a hop is safe.
+        let empty = (2, 5);
+        let full = (3, 5);
+        let mut tiles = Vec::with_capacity(11 * 11);
+        for i in 0..(11 * 11) {
+            let x = i % 11;
+            let y = i / 11;
+            let flowers = if (x, y) == empty || (x, y) == full {
+                let nectar = if (x, y) == full { 5.0 } else { 0.0 };
+                Some(FlowerPatch {
+                    density: 1.0,
+                    pollen_ratio: 0.0,
+                    nectar,
+                    max_nectar: 5.0,
+                    pollen: 0.0,
+                    max_pollen: 5.0,
+                    color: (255, 200, 0),
+                })
+            } else {
+                None
+            };
+            tiles.push(Tile {
+                terrain: Terrain::Grass,
+                elevation: 0.5,
+                explored: true,
+                flowers,
+            });
+        }
+        let mut world = World { w: 11, h: 11, tiles, hive_pos: (5, 5) };
+        hive.known_flowers = vec![empty, full];
+
+        hive.bees.push(Bee {
+            pos: Vec2::from(empty),
+            state: BeeState::Gathering {
+                tile: empty,
+                kind: Resource::Nectar,
+                ticks_since: GATHER_TIME - 1,
+            },
+            carry: 2.0,
+            carry_kind: Resource::Nectar,
+            born: 0,
+            dies: 100_000,
+        });
+
+        let clock = Clock { tick: TICKS_PER_DAY / 2 };
+        hive.forage_step(&clock, &mut world, 1.0, 1.0, 1.0, RainKind::None, &mut rng);
+
+        assert!(
+            matches!(
+                hive.bees[0].state,
+                BeeState::Traveling {
+                    purpose: Purpose::ToFlower { tile: t, .. },
+                    ..
+                } if t == full
+            ),
+            "an emptied forager with room to spare should hop to the neighbouring \
+             patch, got {:?}",
+            hive.bees[0].state
+        );
+    }
+
+    #[test]
+    fn a_forager_heads_home_when_no_nearby_patch_has_forage() {
+        use crate::sim::world::{FlowerPatch, Terrain, Tile, World};
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut hive = Hive::new((5, 5), 0, &mut rng);
+        hive.bees.clear();
+
+        // The only patch the bee knows of is the empty one it is standing on:
+        // nothing to hop to, so it flies home with its partial load.
+        let empty = (2, 5);
+        let mut tiles = Vec::with_capacity(11 * 11);
+        for i in 0..(11 * 11) {
+            let x = i % 11;
+            let y = i / 11;
+            let flowers = if (x, y) == empty {
+                Some(FlowerPatch {
+                    density: 1.0,
+                    pollen_ratio: 0.0,
+                    nectar: 0.0,
+                    max_nectar: 5.0,
+                    pollen: 0.0,
+                    max_pollen: 5.0,
+                    color: (255, 200, 0),
+                })
+            } else {
+                None
+            };
+            tiles.push(Tile {
+                terrain: Terrain::Grass,
+                elevation: 0.5,
+                explored: true,
+                flowers,
+            });
+        }
+        let mut world = World { w: 11, h: 11, tiles, hive_pos: (5, 5) };
+        hive.known_flowers = vec![empty];
+
+        hive.bees.push(Bee {
+            pos: Vec2::from(empty),
+            state: BeeState::Gathering {
+                tile: empty,
+                kind: Resource::Nectar,
+                ticks_since: GATHER_TIME - 1,
+            },
+            carry: 2.0,
+            carry_kind: Resource::Nectar,
+            born: 0,
+            dies: 100_000,
+        });
+
+        let clock = Clock { tick: TICKS_PER_DAY / 2 };
+        hive.forage_step(&clock, &mut world, 1.0, 1.0, 1.0, RainKind::None, &mut rng);
+
+        assert!(
+            matches!(
+                hive.bees[0].state,
+                BeeState::Traveling { purpose: Purpose::ToHive, .. }
+            ),
+            "with no other patch to hop to the bee should head home, got {:?}",
             hive.bees[0].state
         );
     }
