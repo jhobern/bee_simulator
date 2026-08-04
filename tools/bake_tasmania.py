@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Bake the Tasmania land + inland-water masks from Natural Earth vectors.
+
+This is the reproducible offline tool that produces the two static assets the
+game embeds with `include_bytes!`:
+
+  * ``src/sim/tasmania_mask.bin``  -- land / ocean       (magic ``TASM``)
+  * ``src/sim/tasmania_water.bin`` -- inland rivers+lakes (magic ``TASW``)
+
+Both are bit-packed, row-major (bit ``y*cols + x``, MSB first) with a shared
+8-byte header: 4 magic bytes + ``u16`` cols + ``u16`` rows (little-endian). The
+game upsamples them ``TAS_SCALE``x at load, so re-baking at a higher ``--cols``/
+``--rows`` is the one-command way to add coastline/river detail for a bigger
+playable grid (see design doc 11.5).
+
+Data (all public domain, Natural Earth 1:10m physical):
+  * ne_10m_land                       -- land polygons
+  * ne_10m_lakes                      -- lake polygons (Gordon, Pedder, ...)
+  * ne_10m_rivers_lake_centerlines    -- major rivers incl. Tamar + Derwent
+  * ne_10m_rivers_australia           -- finer AU rivers (Gordon, Arthur, ...)
+
+Requires: pyshp, shapely.
+
+Example (matches the checked-in assets):
+  python tools/bake_tasmania.py \
+      --land        data/ne_10m_land/ne_10m_land \
+      --lakes       data/ne_10m_lakes/ne_10m_lakes \
+      --rivers      data/ne_10m_rivers_lake_centerlines/ne_10m_rivers_lake_centerlines \
+      --rivers      data/ne_10m_rivers_australia/ne_10m_rivers_australia \
+      --out-land    src/sim/tasmania_mask.bin \
+      --out-water   src/sim/tasmania_water.bin \
+      --cols 574 --rows 340 \
+      --bbox 143.7 -43.75 148.5 -39.5
+"""
+
+import argparse
+import struct
+
+import shapefile  # pyshp
+from shapely.geometry import Point, shape
+from shapely.ops import unary_union
+from shapely.prepared import prep
+
+
+def _bbox_overlaps(shp_bbox, W, S, E, N):
+    if not shp_bbox:
+        return False
+    xmin, ymin, xmax, ymax = shp_bbox
+    return not (xmax < W or xmin > E or ymax < S or ymin > N)
+
+
+def load_geoms(paths, W, S, E, N):
+    """Union of every shapefile geometry whose bbox meets the frame."""
+    geoms = []
+    for path in paths:
+        reader = shapefile.Reader(path)
+        for sr in reader.iterShapeRecords():
+            if _bbox_overlaps(sr.shape.bbox, W, S, E, N):
+                geoms.append(shape(sr.shape.__geo_interface__))
+    if not geoms:
+        return None
+    return unary_union(geoms)
+
+
+def tile_center(x, y, cols, rows, W, S, E, N):
+    """(lon, lat) at the centre of tile (x, y). Row 0 is the northern edge,
+    matching the game's `lonlat_of_tile`."""
+    lon = W + (E - W) * (x + 0.5) / cols
+    lat = N + (S - N) * (y + 0.5) / rows
+    return lon, lat
+
+
+def rasterize_polygons(geom, cols, rows, W, S, E, N):
+    """Land/lake fill: a cell is set when its centre falls inside `geom`."""
+    grid = bytearray(cols * rows)
+    if geom is None:
+        return grid
+    prepared = prep(geom)
+    for y in range(rows):
+        for x in range(cols):
+            lon, lat = tile_center(x, y, cols, rows, W, S, E, N)
+            if prepared.contains(Point(lon, lat)):
+                grid[y * cols + x] = 1
+    return grid
+
+
+def _lonlat_to_cell(lon, lat, cols, rows, W, S, E, N):
+    fx = (lon - W) / (E - W) * cols - 0.5
+    fy = (lat - N) / (S - N) * rows - 0.5
+    return fx, fy
+
+
+def rasterize_lines(geom, cols, rows, W, S, E, N, grid=None):
+    """Stroke river centrelines one cell wide. Each segment is supersampled in
+    grid space so the marked cells stay 8-connected (no diagonal gaps)."""
+    if grid is None:
+        grid = bytearray(cols * rows)
+    if geom is None:
+        return grid
+
+    def mark(fx, fy):
+        x, y = round(fx), round(fy)
+        if 0 <= x < cols and 0 <= y < rows:
+            grid[y * cols + x] = 1
+
+    def stroke(coords):
+        cells = [_lonlat_to_cell(lon, lat, cols, rows, W, S, E, N) for lon, lat in coords]
+        for (x0, y0), (x1, y1) in zip(cells, cells[1:]):
+            steps = max(1, int((abs(x1 - x0) + abs(y1 - y0)) * 2) + 1)
+            for i in range(steps + 1):
+                t = i / steps
+                mark(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
+
+    def walk(g):
+        if g.geom_type == "LineString":
+            stroke(list(g.coords))
+        elif g.geom_type == "MultiLineString":
+            for part in g.geoms:
+                stroke(list(part.coords))
+        elif g.geom_type == "GeometryCollection":
+            for part in g.geoms:
+                walk(part)
+
+    walk(geom)
+    return grid
+
+
+def pack_bits(grid, cols, rows, magic):
+    """Bit-pack `grid` (row-major, MSB first) behind the shared 8-byte header."""
+    out = bytearray(magic)
+    out += struct.pack("<HH", cols, rows)
+    packed = bytearray((cols * rows + 7) // 8)
+    for i, v in enumerate(grid):
+        if v:
+            packed[i >> 3] |= 1 << (7 - (i & 7))
+    out += packed
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--land", required=True, help="ne_10m_land shapefile (no extension)")
+    ap.add_argument("--lakes", help="ne_10m_lakes shapefile")
+    ap.add_argument("--rivers", action="append", default=[], help="river centreline shapefile (repeatable)")
+    ap.add_argument("--out-land", required=True)
+    ap.add_argument("--out-water", required=True)
+    ap.add_argument("--cols", type=int, required=True)
+    ap.add_argument("--rows", type=int, required=True)
+    ap.add_argument("--bbox", nargs=4, type=float, required=True, metavar=("W", "S", "E", "N"))
+    args = ap.parse_args()
+
+    W, S, E, N = args.bbox
+    cols, rows = args.cols, args.rows
+
+    print(f"Framing {cols}x{rows} over W{W} S{S} E{E} N{N}")
+
+    land = load_geoms([args.land], W, S, E, N)
+    land_grid = rasterize_polygons(land, cols, rows, W, S, E, N)
+    land_bin = pack_bits(land_grid, cols, rows, b"TASM")
+    with open(args.out_land, "wb") as f:
+        f.write(land_bin)
+    print(f"  land : {sum(land_grid):>7} land cells -> {args.out_land} ({len(land_bin)} B)")
+
+    lakes = load_geoms([args.lakes], W, S, E, N) if args.lakes else None
+    rivers = load_geoms(args.rivers, W, S, E, N) if args.rivers else None
+    water_grid = rasterize_polygons(lakes, cols, rows, W, S, E, N)
+    water_grid = rasterize_lines(rivers, cols, rows, W, S, E, N, grid=water_grid)
+    water_bin = pack_bits(water_grid, cols, rows, b"TASW")
+    with open(args.out_water, "wb") as f:
+        f.write(water_bin)
+    print(f"  water: {sum(water_grid):>7} water cells -> {args.out_water} ({len(water_bin)} B)")
+
+
+if __name__ == "__main__":
+    main()

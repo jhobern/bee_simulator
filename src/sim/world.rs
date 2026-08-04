@@ -156,7 +156,7 @@ impl World {
     }
 
     pub fn generate(w: i32, h: i32, seed: u32, rng: &mut impl Rng) -> World {
-        Self::build(w, h, seed, rng, None, (w / 2, h / 2))
+        Self::build(w, h, seed, rng, None, None, (w / 2, h / 2))
     }
 
     /// Build the real map of Tasmania: the baked land mask decides sea vs land,
@@ -166,23 +166,26 @@ impl World {
     /// starter colony is seeded in the apple country around Spreyton on the
     /// north coast (design §11.3).
     pub fn tasmania(seed: u32, rng: &mut impl Rng) -> World {
-        use super::tasmania::{land_mask, tile_of_lonlat, TAS_COLS, TAS_ROWS};
+        use super::tasmania::{land_mask, tile_of_lonlat, water_mask, TAS_COLS, TAS_ROWS};
         let land = land_mask();
+        let water = water_mask();
         let start = tile_of_lonlat(146.32, -41.25); // Spreyton
-        Self::build(TAS_COLS, TAS_ROWS, seed, rng, Some(&land), start)
+        Self::build(TAS_COLS, TAS_ROWS, seed, rng, Some(&land), Some(&water), start)
     }
 
     /// Shared world builder. With `land = None` the whole grid is terrain
     /// (procedural island: low elevation carves lakes/rivers). With a land mask
     /// supplied, off-mask tiles are forced to open water and on-mask tiles are
-    /// always dry land, giving the baked Tasmania coastline. `start` is the tile
-    /// the hive-placement search fans out from.
+    /// always dry land, giving the baked Tasmania coastline; `water` (inland
+    /// rivers + lakes, on-land tiles) is then overpainted as open water. `start`
+    /// is the tile the hive-placement search fans out from.
     fn build(
         w: i32,
         h: i32,
         seed: u32,
         rng: &mut impl Rng,
         land: Option<&[bool]>,
+        water: Option<&[bool]>,
         start: (i32, i32),
     ) -> World {
         let mut elev_fbm = Fbm::<Perlin>::new(seed);
@@ -224,6 +227,7 @@ impl World {
         for y in 0..h {
             for x in 0..w {
                 let is_land = land.map(|m| m[(y * w + x) as usize]);
+                let is_water = water.map(|m| m[(y * w + x) as usize]).unwrap_or(false);
                 // Fast path: ocean tiles off the land mask are always open water
                 // with no forage, so skip the three per-tile noise lookups
                 // entirely. On the real Tasmania map most of the grid is sea, so
@@ -264,6 +268,11 @@ impl World {
                         }
                     }
                 };
+                // Baked inland fresh water (river/lake mask) sits on land tiles;
+                // paint it open water so the Tamar, Derwent and the western
+                // lakes read on the map. The `flowers` block below leaves water
+                // tiles bare, so no forage grows on a river.
+                let terrain = if is_water { Terrain::Water } else { terrain };
 
                 // Flower density is driven by how strongly this spot is in a
                 // bloom field; below the threshold the ground is bare. The

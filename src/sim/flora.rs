@@ -223,17 +223,19 @@ pub fn region_flora(region: Region) -> &'static [(Species, f32)] {
 }
 
 /// The signature crops seeded at the named landmark localities (design §11.3),
-/// as `(lon, lat, species, radius_in_tiles)`. World-gen gives flowering tiles
-/// within `radius` of a landmark that species, so Spreyton really is a sea of
-/// apple blossom and Bridestowe a block of lavender.
+/// as `(lon, lat, species, radius_in_native_tiles)`. World-gen gives flowering
+/// tiles within `radius` (× `TAS_SCALE`) of a landmark that species, so Spreyton
+/// really is a sea of apple blossom and Bridestowe a block of lavender. Radii
+/// are in baked-mask tiles; the mask is currently 574×340 (≈0.7 km/tile), so
+/// e.g. 12 ≈ an 8 km-wide bloom.
 pub const LANDMARKS: &[(f32, f32, Species, i32)] = &[
-    (146.32, -41.25, Species::AppleBlossom, 6),  // Spreyton
-    (147.05, -43.03, Species::AppleBlossom, 6),  // Huon Valley (apples + cherries)
-    (147.05, -43.03, Species::CherryBlossom, 4), // Huon Valley
-    (145.72, -40.94, Species::Tulip, 3),         // Table Cape
-    (147.42, -41.19, Species::Lavender, 4),      // Bridestowe / Nabowla
-    (147.05, -42.03, Species::Poppy, 6),         // Midlands poppy country
-    (147.31, -43.38, Species::BlueGum, 6),       // Bruny Island
+    (146.32, -41.25, Species::AppleBlossom, 12), // Spreyton
+    (147.05, -43.03, Species::AppleBlossom, 12), // Huon Valley (apples + cherries)
+    (147.05, -43.03, Species::CherryBlossom, 8), // Huon Valley
+    (145.72, -40.94, Species::Tulip, 6),         // Table Cape
+    (147.42, -41.19, Species::Lavender, 8),      // Bridestowe / Nabowla
+    (147.05, -42.03, Species::Poppy, 12),        // Midlands poppy country
+    (147.31, -43.38, Species::BlueGum, 12),      // Bruny Island
 ];
 
 /// The default species mix for the procedural (non-Tasmania) island, which has
