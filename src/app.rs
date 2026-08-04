@@ -641,8 +641,12 @@ impl App {
     }
 
     fn move_cursor(&mut self, dx: i32, dy: i32) {
-        self.cursor.0 = (self.cursor.0 + dx).clamp(0, self.world.w - 1);
-        self.cursor.1 = (self.cursor.1 + dy).clamp(0, self.world.h - 1);
+        // When zoomed out, one screen cell covers a `step`×`step` block of
+        // tiles, so step the cursor a whole block per press — otherwise it moves
+        // within the same visible cell and appears not to move at all.
+        let step = crate::ui::overworld::zoom_step(self.zoom);
+        self.cursor.0 = (self.cursor.0 + dx * step).clamp(0, self.world.w - 1);
+        self.cursor.1 = (self.cursor.1 + dy * step).clamp(0, self.world.h - 1);
     }
 
     fn toggle_pause(&mut self) {

@@ -24,6 +24,14 @@ fn zoom_scale(zoom: u16) -> (i32, i32) {
     ZOOM_LADDER[(zoom as usize).min(ZOOM_LADDER.len() - 1)]
 }
 
+/// Tiles compressed into a single screen cell at this zoom (the `step` of the
+/// ladder; 1 when at 1:1 or zoomed in). The overworld cursor advances by this
+/// many tiles per keypress so that, when zoomed out, each press moves the
+/// highlight a whole visible cell instead of shuffling within one.
+pub fn zoom_step(zoom: u16) -> i32 {
+    zoom_scale(zoom).0
+}
+
 /// A short label for the status bar, e.g. `1/8`, `1`, `4` (× is added by the
 /// caller). Zoomed-out levels read as fractions, zoomed-in as whole multiples.
 pub fn zoom_label(zoom: u16) -> String {
