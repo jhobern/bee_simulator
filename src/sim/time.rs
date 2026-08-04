@@ -163,6 +163,12 @@ pub struct Clock {
     pub tick: u64,
 }
 
+impl Default for Clock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Clock {
     pub fn new() -> Self {
         // Start a little after dawn so the first thing the player sees is daytime.
@@ -432,6 +438,12 @@ pub struct Weather {
     #[serde(default)]
     pub temp_delta: f32,
     next_change: u64,
+}
+
+impl Default for Weather {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Weather {

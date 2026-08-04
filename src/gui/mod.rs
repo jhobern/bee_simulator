@@ -1,0 +1,256 @@
+//! The `eframe`/`egui` graphical front-end.
+//!
+//! This is a thin cartoony *view* over the exact same simulation the terminal
+//! UI drives: it owns an [`App`] and advances it with the same time-accumulator
+//! tick loop as `main.rs`, then renders it with hexagons instead of characters.
+//! No simulation logic lives here.
+
+mod comb;
+mod hex;
+mod palette;
+mod world;
+
+use std::time::{Duration, Instant};
+
+use egui::{Color32, Key, RichText};
+
+use crate::App;
+use crate::app::{Speed, ViewMode};
+
+/// Which hex view the GUI is currently showing.
+#[derive(Clone, Copy, PartialEq)]
+enum GuiView {
+    Overworld,
+    Comb,
+}
+
+/// The eframe application: the simulation plus GUI-only view state.
+struct GuiApp {
+    app: App,
+    view: GuiView,
+    /// Overworld hex radius in pixels (zoom).
+    world_size: f32,
+    last: Instant,
+    acc: Duration,
+}
+
+impl GuiApp {
+    fn new() -> Self {
+        let mut app = App::new();
+        app.running = true;
+        app.speed = Speed::X1;
+        Self {
+            app,
+            view: GuiView::Overworld,
+            world_size: 12.0,
+            last: Instant::now(),
+            acc: Duration::ZERO,
+        }
+    }
+
+    /// Advance the simulation by wall-clock time, mirroring `main.rs`'s loop:
+    /// step at the current speed's cadence, capped per frame so a hitch can't
+    /// spiral into a flood of catch-up ticks.
+    fn drive(&mut self) {
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.last);
+        self.last = now;
+
+        // Keep the sim's view in sync so interior animation only runs when the
+        // comb is on screen (matches the TUI's gating).
+        self.app.view = match self.view {
+            GuiView::Comb => ViewMode::Hive,
+            GuiView::Overworld => ViewMode::Overworld,
+        };
+
+        let Some(per) = self.app.speed.tick_interval() else {
+            return;
+        };
+        self.acc += elapsed;
+        let mut steps = 0;
+        while self.acc >= per && steps < 16 {
+            self.app.tick();
+            self.acc -= per;
+            steps += 1;
+        }
+        // Drop any backlog beyond the per-frame budget.
+        if self.acc > per {
+            self.acc = Duration::ZERO;
+        }
+    }
+
+    /// Read keyboard shortcuts. GUI input drives the public `App` state directly
+    /// rather than going through the crossterm-flavoured `App::on_key`.
+    fn handle_input(&mut self, ctx: &egui::Context) {
+        let (mut dx, mut dy) = (0, 0);
+        let mut toggle_pause = false;
+        let mut switch_view = false;
+        let mut speed_pick: Option<Speed> = None;
+
+        ctx.input(|i| {
+            if i.key_pressed(Key::ArrowLeft) {
+                dx -= 1;
+            }
+            if i.key_pressed(Key::ArrowRight) {
+                dx += 1;
+            }
+            if i.key_pressed(Key::ArrowUp) {
+                dy -= 1;
+            }
+            if i.key_pressed(Key::ArrowDown) {
+                dy += 1;
+            }
+            if i.key_pressed(Key::Space) {
+                toggle_pause = true;
+            }
+            if i.key_pressed(Key::Tab) {
+                switch_view = true;
+            }
+            if i.key_pressed(Key::Num1) {
+                speed_pick = Some(Speed::X1);
+            }
+            if i.key_pressed(Key::Num2) {
+                speed_pick = Some(Speed::X2);
+            }
+            if i.key_pressed(Key::Num3) {
+                speed_pick = Some(Speed::X4);
+            }
+            if i.key_pressed(Key::Num4) {
+                speed_pick = Some(Speed::X8);
+            }
+            if i.key_pressed(Key::Num5) {
+                speed_pick = Some(Speed::X16);
+            }
+            if i.key_pressed(Key::Equals) || i.key_pressed(Key::Plus) {
+                self.world_size = (self.world_size * 1.15).min(48.0);
+            }
+            if i.key_pressed(Key::Minus) {
+                self.world_size = (self.world_size / 1.15).max(4.0);
+            }
+        });
+
+        if switch_view {
+            self.view = match self.view {
+                GuiView::Overworld => GuiView::Comb,
+                GuiView::Comb => GuiView::Overworld,
+            };
+        }
+        if toggle_pause {
+            self.app.speed = if self.app.speed == Speed::Paused {
+                Speed::X1
+            } else {
+                Speed::Paused
+            };
+        }
+        if let Some(s) = speed_pick {
+            self.app.speed = s;
+        }
+
+        if dx != 0 || dy != 0 {
+            match self.view {
+                GuiView::Comb => self.app.current_hive_mut().select_frame_dir(dx, dy),
+                GuiView::Overworld => {
+                    let nx = (self.app.cursor.0 + dx).clamp(0, self.app.world.w - 1);
+                    let ny = (self.app.cursor.1 + dy).clamp(0, self.app.world.h - 1);
+                    self.app.cursor = (nx, ny);
+                }
+            }
+        }
+    }
+
+    fn hud(&mut self, ui: &mut egui::Ui) {
+        let a = &self.app;
+        let hdr = |ui: &mut egui::Ui, s: &str| {
+            ui.label(RichText::new(s).strong().color(Color32::from_rgb(240, 210, 120)));
+        };
+
+        hdr(ui, "🐝 Bee Simulator");
+        ui.separator();
+
+        let clock = &a.clock;
+        ui.label(format!(
+            "{} · day {} of season",
+            clock.season().name(),
+            clock.day_of_season() + 1
+        ));
+        ui.label(format!("Year day {}", clock.day_of_year() + 1));
+        ui.label(format!("Daylight {:.0}%", clock.light() * 100.0));
+        ui.label(format!("Speed: {}", a.speed.label()));
+        ui.separator();
+
+        if let Some(ap) = a.apiaries.get(a.sel_apiary) {
+            hdr(ui, "Apiary");
+            ui.label(format!("Region: {}", ap.region().name()));
+            ui.label(format!("At tile ({}, {})", ap.pos.0, ap.pos.1));
+            ui.label(format!("Hives: {}", ap.hives.len()));
+        }
+        ui.separator();
+
+        let hive = a.current_hive();
+        let honey: u32 = (0..hive.frames.len()).map(|fi| hive.frame_honey(fi)).sum();
+        hdr(ui, "Selected hive");
+        ui.label(format!("Population: {}", hive.population()));
+        ui.label(format!("Boxes: {}", hive.boxes()));
+        ui.label(format!("Honey: {honey} units"));
+        ui.label(format!(
+            "Frame {}/{}",
+            hive.selected_frame + 1,
+            hive.frames.len()
+        ));
+        ui.separator();
+
+        ui.label(format!("Wallet: ${}", a.wallet));
+        ui.separator();
+
+        let view = match self.view {
+            GuiView::Overworld => "Overworld",
+            GuiView::Comb => "Hive comb",
+        };
+        hdr(ui, &format!("View: {view}"));
+        ui.label("Tab — switch view");
+        ui.label("Space — pause/resume");
+        ui.label("1–5 — speed 1×/2×/4×/8×/16×");
+        ui.label("Arrows — move cursor / frame");
+        ui.label("+ / − — zoom overworld");
+        ui.label("Click a tile — move cursor");
+    }
+}
+
+impl eframe::App for GuiApp {
+    /// Non-drawing per-frame work: read input and advance the simulation.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_input(ctx);
+        self.drive();
+        // Keep animating even when the pointer is idle.
+        ctx.request_repaint();
+    }
+
+    /// Draw the current frame.
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::Panel::left("hud")
+            .resizable(false)
+            .exact_size(220.0)
+            .show(ui, |ui| self.hud(ui));
+
+        egui::CentralPanel::default().show(ui, |ui| match self.view {
+            GuiView::Overworld => {
+                if let Some(pick) = world::draw_overworld(ui, &self.app, self.world_size) {
+                    let nx = pick.0.clamp(0, self.app.world.w - 1);
+                    let ny = pick.1.clamp(0, self.app.world.h - 1);
+                    self.app.cursor = (nx, ny);
+                }
+            }
+            GuiView::Comb => comb::draw_comb(ui, &self.app),
+        });
+    }
+}
+
+/// Launch the graphical front-end. Entry point for the `gui` binary.
+pub fn run() -> eframe::Result {
+    let options = eframe::NativeOptions::default();
+    eframe::run_native(
+        "Bee Simulator",
+        options,
+        Box::new(|_cc| Ok(Box::new(GuiApp::new()))),
+    )
+}

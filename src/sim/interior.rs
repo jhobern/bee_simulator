@@ -261,6 +261,12 @@ fn default_frame_rows() -> usize {
     FRAME_ROWS
 }
 
+impl Default for Frame {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Frame {
     pub fn new() -> Self {
         Self::with_rows(FRAME_ROWS)
