@@ -8,7 +8,7 @@ use crate::app::{App, SettingField, ViewMode};
 use crate::sim::interior::{
     frame_box, is_brood_frame, is_honey_frame, is_pollen_frame, Cell, MAX_BOXES,
 };
-use crate::sim::{season_flower_desc, Season, DAYS_PER_SEASON, MAX_HIVES_PER_APIARY, TICKS_PER_DAY};
+use crate::sim::{season_flower_desc, Season, MAX_HIVES_PER_APIARY, TICKS_PER_DAY};
 
 use super::theme::terrain_color;
 
@@ -41,8 +41,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
         label("Season "),
         value(season.name().to_string()),
         Span::raw("  "),
-        label("Day "),
-        value(format!("{}/{}", clock.day_of_season() + 1, DAYS_PER_SEASON)),
+        value(format!("{} {}", clock.month().name(), clock.day_of_month() + 1)),
     ]));
     lines.push(Line::from(vec![
         label("Time "),

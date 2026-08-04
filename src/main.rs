@@ -950,7 +950,7 @@ mod tests {
         assert!(!app.should_autosave(), "no autosave without a season change");
 
         // Roll the clock into the next season.
-        app.clock.tick = 10 * crate::sim::TICKS_PER_DAY;
+        app.clock.tick = crate::sim::DAYS_PER_SEASON * crate::sim::TICKS_PER_DAY;
         assert!(app.should_autosave(), "crossing into a new season should autosave");
         // Only once until the next change.
         assert!(!app.should_autosave(), "autosave must not repeat within a season");
@@ -1334,8 +1334,8 @@ mod tests {
         assert!(spring_foliage > 10, "spring forest should draw a leafy canopy");
         assert_eq!(spring_branches, 0, "spring forest should not draw bare branches");
 
-        // Winter (season index 3): bare forking branches, canopy gone.
-        app.clock.tick = 30 * crate::sim::TICKS_PER_DAY + 300;
+        // Winter (July, day-of-year 40): bare forking branches, canopy gone.
+        app.clock.tick = 40 * crate::sim::TICKS_PER_DAY + 300;
         let (winter_foliage, winter_branches) = render(&app, &mut terminal);
         assert!(winter_branches > 0, "winter forest should draw bare branches");
         assert!(
