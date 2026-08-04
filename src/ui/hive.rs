@@ -6,8 +6,8 @@ use ratatui::Frame;
 
 use crate::app::App;
 use crate::sim::interior::{
-    frame_box, BoxKind, Cell, Frame as CombFrame, Material, ENTRANCE_DEPTH, FRAMES_PER_BOX,
-    FRAME_COLS, MAX_BOXES,
+    frame_box, BoxKind, Cell, Frame as CombFrame, Material, CELL_UNITS, ENTRANCE_DEPTH,
+    FRAMES_PER_BOX, FRAME_COLS, MAX_BOXES,
 };
 use crate::sim::{HallJob, Resource};
 use crate::sim::{Hive, Season, DAYS_PER_SEASON};
@@ -720,9 +720,9 @@ fn draw_frame_strip(
     o: &StackOpts,
 ) {
     let f = &hive.frames[fi];
-    let honey = f.count(|c| c == Cell::Honey);
-    let nectar = f.count(|c| c == Cell::Nectar);
-    let pollen = f.count(|c| c == Cell::Pollen);
+    let honey = f.count(|c| c.is_honey());
+    let nectar = f.count(|c| c.is_nectar());
+    let pollen = f.count(|c| c.is_pollen());
     let brood = f.count(|c| c.is_brood());
     let comb = f.count(|c| c.is_comb());
 
@@ -850,8 +850,12 @@ pub(super) fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_
             // Stored pollen ("bee bread") is drawn in a patchwork of natural
             // hues keyed to cell position, so a pollen frame reads as the most
             // colourful comb in the hive.
-            let bg = if matches!(shown, Cell::Pollen) {
-                pollen_color(sel, x, y)
+            let bg = if let Cell::Pollen(_) = shown {
+                crate::ui::theme::fill_shade(
+                    crate::ui::theme::COMB,
+                    pollen_color(sel, x, y),
+                    shown.fill_frac(),
+                )
             } else {
                 bg
             };
@@ -992,9 +996,9 @@ fn draw_legend(buf: &mut Buffer, area: Rect, start_y: u16) {
     let items = [
         Cell::Bare,
         Cell::Comb,
-        Cell::Honey,
-        Cell::Nectar,
-        Cell::Pollen,
+        Cell::Honey(CELL_UNITS),
+        Cell::Nectar(CELL_UNITS),
+        Cell::Pollen(CELL_UNITS),
         Cell::Egg { age: 0 },
         Cell::Larva { age: 0 },
         Cell::Capped { age: 0 },
@@ -1018,7 +1022,7 @@ fn draw_legend(buf: &mut Buffer, area: Rect, start_y: u16) {
         // multi-coloured swatch instead of a single block — matching how a
         // pollen frame actually renders. Falls back to the plain swatch if the
         // wider sample would overrun the column.
-        if matches!(item, Cell::Pollen) {
+        if matches!(item, Cell::Pollen(_)) {
             let hues = pollen_legend_hues();
             let n = hues.len() as u16;
             if x + n + 2 + item.label().len() as u16 <= max_x {

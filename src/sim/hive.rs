@@ -113,7 +113,7 @@ impl HallBee {
 /// Interior walking speed, in cell-widths per tick, used to pace a bee's leg.
 const INTERIOR_SPEED: f32 = 0.6;
 /// Most resting house bees to animate at once (a packed brood box at night).
-const MAX_RESIDENTS: usize = 220;
+const MAX_RESIDENTS: usize = 520;
 /// Ticks a worker loiters on a cell once it arrives, before the job "completes"
 /// and the cell's new contents are revealed.
 const WORK_LOITER: u64 = 36;
@@ -450,7 +450,7 @@ const WATER_RESERVE_CAP: usize = 24;
 
 // Colony tuning.
 const ECON_INTERVAL: u64 = 25;
-const MAX_POP: usize = 640;
+const MAX_POP: usize = 2800;
 const LIFESPAN_MIN: u64 = 22_000;
 const LIFESPAN_MAX: u64 = 40_000;
 /// Bees reared in autumn and winter become long-lived "winter bees" (the
@@ -464,13 +464,13 @@ const FEED_PER_BEE_DAY: f32 = 0.05;
 const COMFORT_TEMP: f32 = 18.0;
 /// Degrees below comfort that double the colony's food consumption.
 const COLD_FEED_SCALE: f32 = 14.0;
-/// Peak eggs the queen will lay in a day at full tilt. Tripled from the very
-/// first prototype's rate: with the brood ball now free to spread across four
-/// or more frames and pollen banked around it rather than blocking it, a strong
-/// colony's growth was being throttled by laying alone, leaving too few bees to
-/// forage and build at once. A faster queen lets the population build to a
-/// self-sustaining size instead of stalling.
-const MAX_EGGS_DAY: f32 = 84.0;
+/// Peak eggs the queen will lay in a day at full tilt. Sized so the brood ball
+/// genuinely spreads across four or more frames: brood spends ~5 days in the
+/// cell, so steady brood ≈ 5× the daily lay, and a strong spring lay of a few
+/// hundred eggs a day fills a rounded ball spanning the central frames. A queen
+/// this prolific builds the colony toward its several-thousand-bee cap instead
+/// of stalling with too few bees to forage and build at once.
+const MAX_EGGS_DAY: f32 = 300.0;
 /// How far apart, in comb-cell widths, adjacent frames sit when measuring the
 /// brood ball's spread across the frame stack (see `nest_dist`). Small enough
 /// that a strong nest bulges across four or more frames, large enough that she
@@ -533,7 +533,9 @@ const HIVE_FAN_BOOST: f32 = 2.0;
 const HIVE_HEAT_FULL: f32 = 60.0;
 /// Number of home bees at which the cluster counts as "full strength" for
 /// heating — a modest cluster already holds the nest well; beyond this there is
-/// no extra benefit.
+/// no extra benefit. Deliberately modest so that small colonies (a fresh 50-bee
+/// package or a just-split nucleus) can still keep their nest warm; a big
+/// colony simply saturates this, which is fine — extra bees don't heat harder.
 const CLUSTER_FULL: f32 = 140.0;
 /// Heat shed per water carrier's load evaporated, per economy step (°C).
 const HIVE_WATER_COOL: f32 = 0.5;
@@ -568,8 +570,10 @@ const SWARM_CROWD_FRAC: f32 = 0.9;
 /// The brood nest counts as honey-bound (no room for the queen to lay) when the
 /// free laying room on her brood frames drops to this fraction of their cells.
 const SWARM_LAY_ROOM_FRAC: f32 = 0.10;
-/// Minimum honey+nectar cells before a colony will risk splitting off a swarm.
-const SWARM_FOOD_FLOOR: u32 = 180;
+/// Minimum honey+nectar stores before a colony will risk splitting off a swarm,
+/// in store units. Scaled by `CELL_UNITS` so it still represents the same
+/// physical amount of food now that a cell holds several units.
+const SWARM_FOOD_FLOOR: u32 = 180 * CELL_UNITS as u32;
 /// Fraction of the colony that leaves with the old queen when it swarms.
 const SWARM_LEAVE_FRAC: f32 = 0.5;
 
@@ -811,9 +815,10 @@ impl Hive {
                     if self.frames[fi].get(x, y).is_comb() {
                         let r: f32 = rng.random();
                         if y < FRAME_ROWS / 2 && r < 0.7 {
-                            self.frames[fi].set(x, y, Cell::Honey);
+                            self.frames[fi].set(x, y, Cell::Honey(CELL_UNITS));
                         } else if r < 0.35 {
-                            self.frames[fi].set(x, y, Cell::Nectar);
+                            self.frames[fi]
+                                .set(x, y, Cell::Nectar(rng.random_range(2..=6) as f32));
                         }
                     }
                 }
@@ -825,7 +830,7 @@ impl Hive {
             for y in 0..FRAME_ROWS {
                 for x in 0..FRAME_COLS {
                     if self.frames[fi].get(x, y).is_comb() && rng.random::<f32>() < 0.5 {
-                        self.frames[fi].set(x, y, Cell::Pollen);
+                        self.frames[fi].set(x, y, Cell::Pollen(rng.random_range(3..=6) as f32));
                     }
                 }
             }
@@ -858,9 +863,9 @@ impl Hive {
                         };
                         self.frames[fi].set(x, y, cell);
                     } else if d < 14.0 && rng.random::<f32>() < 0.6 {
-                        self.frames[fi].set(x, y, Cell::Pollen);
+                        self.frames[fi].set(x, y, Cell::Pollen(rng.random_range(3..=6) as f32));
                     } else if rng.random::<f32>() < 0.3 {
-                        self.frames[fi].set(x, y, Cell::Nectar);
+                        self.frames[fi].set(x, y, Cell::Nectar(rng.random_range(2..=6) as f32));
                     }
                 }
             }
@@ -874,9 +879,18 @@ impl Hive {
                 match cell {
                     Cell::Bare => c.bare += 1,
                     Cell::Comb => c.comb += 1,
-                    Cell::Honey => c.honey += 1,
-                    Cell::Nectar => c.nectar += 1,
-                    Cell::Pollen => c.pollen += 1,
+                    Cell::Honey(a) => {
+                        c.honey += a.round() as u32;
+                        c.store_cells += 1;
+                    }
+                    Cell::Nectar(a) => {
+                        c.nectar += a.round() as u32;
+                        c.store_cells += 1;
+                    }
+                    Cell::Pollen(a) => {
+                        c.pollen += a.round() as u32;
+                        c.store_cells += 1;
+                    }
                     Cell::Egg { .. } => c.eggs += 1,
                     Cell::Larva { .. } => c.larvae += 1,
                     Cell::Capped { .. } => c.capped += 1,
@@ -886,27 +900,29 @@ impl Hive {
         self.counts = c;
     }
 
-    /// Capped honey cells on frame `fi` — the sellable honey that frame holds.
-    /// Uncapped nectar isn't sellable, so it's excluded.
+    /// Capped honey on frame `fi`, in **units** — the sellable honey that frame
+    /// holds. Uncapped nectar isn't sellable, so it's excluded.
     pub fn frame_honey(&self, fi: usize) -> u32 {
-        self.frames
-            .get(fi)
-            .map_or(0, |f| f.count(|c| c == Cell::Honey) as u32)
+        self.frames.get(fi).map_or(0, |f| {
+            f.cells.iter().map(|c| if c.is_honey() { c.amount() } else { 0.0 }).sum::<f32>().round()
+                as u32
+        })
     }
 
-    /// Uncapped nectar cells on frame `fi` — not sellable, and lost if the frame
-    /// is harvested before it caps, so the panel can warn against harvesting a
-    /// half-ripe frame.
+    /// Uncapped nectar on frame `fi`, in **units** — not sellable, and lost if
+    /// the frame is harvested before it caps, so the panel can warn against
+    /// harvesting a half-ripe frame.
     pub fn frame_nectar(&self, fi: usize) -> u32 {
-        self.frames
-            .get(fi)
-            .map_or(0, |f| f.count(|c| c == Cell::Nectar) as u32)
+        self.frames.get(fi).map_or(0, |f| {
+            f.cells.iter().map(|c| if c.is_nectar() { c.amount() } else { 0.0 }).sum::<f32>().round()
+                as u32
+        })
     }
 
     /// Cut the honey out of frame `fi` as comb: every capped-honey cell drops
     /// back to bare foundation (the drawn comb leaves with the sale) and any
-    /// leftover uncapped nectar goes with it. Returns how many honey cells were
-    /// sold, so the caller can pay proportionally.
+    /// leftover uncapped nectar goes with it. Returns how many honey **units**
+    /// were sold, so the caller can pay proportionally.
     pub fn sell_comb_frame(&mut self, fi: usize) -> u32 {
         self.convert_frame_honey(fi, Cell::Bare)
     }
@@ -914,32 +930,32 @@ impl Hive {
     /// Spin the honey out of frame `fi` with an extractor: every capped-honey
     /// cell empties to drawn comb (kept for the bees to refill) and any leftover
     /// uncapped nectar is spun out and lost with it. Returns how many honey
-    /// cells were extracted.
+    /// **units** were extracted.
     pub fn extract_frame(&mut self, fi: usize) -> u32 {
         self.convert_frame_honey(fi, Cell::Comb)
     }
 
-    /// Harvest frame `fi`: turn every capped-honey cell into `to` and return the
-    /// count (the payout basis). Harvesting takes the whole face, so any leftover
-    /// uncapped nectar is cleared to `to` as well but never counted — it pays to
-    /// wait for a frame to cap fully before harvesting. A frame with no capped
-    /// honey is left untouched (returns 0), so an accidental harvest can't wipe a
-    /// half-filled frame's nectar for nothing.
+    /// Harvest frame `fi`: clear every capped-honey (and leftover nectar) cell to
+    /// `to` and return the honey **units** taken (the payout basis). Harvesting
+    /// takes the whole face, so leftover uncapped nectar is cleared too but never
+    /// counted — it pays to wait for a frame to cap fully before harvesting. A
+    /// frame with no capped honey is left untouched (returns 0), so an accidental
+    /// harvest can't wipe a half-filled frame's nectar for nothing.
     fn convert_frame_honey(&mut self, fi: usize, to: Cell) -> u32 {
         let Some(frame) = self.frames.get_mut(fi) else {
             return 0;
         };
-        let n = frame.cells.iter().filter(|c| **c == Cell::Honey).count() as u32;
-        if n == 0 {
+        let units: f32 = frame.cells.iter().map(|c| if c.is_honey() { c.amount() } else { 0.0 }).sum();
+        if units < 0.5 {
             return 0;
         }
         for cell in frame.cells.iter_mut() {
-            if *cell == Cell::Honey || *cell == Cell::Nectar {
+            if cell.is_honey() || cell.is_nectar() {
                 *cell = to;
             }
         }
         self.recount();
-        n
+        units.round() as u32
     }
     /// changed), so loading such a save can't panic on out-of-range cell
     /// indexing. A mismatched frame is reset to bare comb of the right size.
@@ -1269,7 +1285,7 @@ impl Hive {
         }
         let start = self.frames.len() - FRAMES_PER_BOX;
         let occupied = self.frames[start..].iter().any(|f| {
-            f.count(|c| c.is_brood() || matches!(c, Cell::Honey | Cell::Nectar | Cell::Pollen)) > 0
+            f.count(|c| c.is_brood() || c.is_store()) > 0
         });
         if occupied {
             self.note(MsgLevel::Info, "Top box still has brood or stores");
@@ -1399,27 +1415,6 @@ impl Hive {
         best.map(|(p, _)| p)
     }
 
-    /// Empty drawn-comb cell in `fi` furthest from the frame centre — used to
-    /// fill honey stores from the outside in.
-    fn outermost_comb(&self, fi: usize) -> Option<(usize, usize)> {
-        let rows = self.frames[fi].rows;
-        let (cx, cy) = self.frame_center(fi);
-        let mut best: Option<((usize, usize), f32)> = None;
-        for y in 0..rows {
-            for x in 0..FRAME_COLS {
-                if self.frames[fi].get(x, y).is_comb() {
-                    let dx = x as f32 - cx;
-                    let dy = (y as f32 - cy) * 2.0;
-                    let d = dx * dx + dy * dy;
-                    if best.map(|(_, bd)| d > bd).unwrap_or(true) {
-                        best = Some(((x, y), d));
-                    }
-                }
-            }
-        }
-        best.map(|(p, _)| p)
-    }
-
     /// Store one unit of a resource using the colony's frame preferences.
     /// Returns whether a cell was available.
     fn store_unit(&mut self, kind: Resource) -> bool {
@@ -1429,61 +1424,138 @@ impl Hive {
         }
     }
 
-    /// Store one unit of pollen as a band wrapping the brood ball: the empty
-    /// drawn comb with the smallest `nest_dist` that still sits at or beyond the
-    /// brood's outer radius `r`. That hugs the outside of the nest without ever
-    /// claiming the central cells the queen lays in. If every spare cell lies
-    /// *inside* the ball (only interior gaps left), it falls back to the
-    /// innermost of those.
+    /// Drop one unit of `kind` (nectar or pollen) into cell `(fi, x, y)`, which
+    /// must be empty comb or a not-yet-full store cell of that same kind: tops
+    /// the cell up toward `CELL_UNITS`, opening fresh comb into a one-unit cell
+    /// when it started empty. Keeps the tallies in step.
+    fn deposit_cell(&mut self, fi: usize, x: usize, y: usize, kind: Resource) {
+        let c = self.frames[fi].get(x, y);
+        if c.is_comb() {
+            self.counts.store_cells += 1;
+            self.counts.comb = self.counts.comb.saturating_sub(1);
+        }
+        let amt = (c.amount() + 1.0).min(CELL_UNITS);
+        match kind {
+            Resource::Pollen => {
+                self.frames[fi].set(x, y, Cell::Pollen(amt));
+                self.counts.pollen += 1;
+            }
+            _ => {
+                self.frames[fi].set(x, y, Cell::Nectar(amt));
+                self.counts.nectar += 1;
+            }
+        }
+    }
+
+    /// Draw one unit out of the store cell `(fi, x, y)`, emptying it back to
+    /// drawn comb when the last unit leaves. Keeps the tallies in step.
+    fn withdraw_cell(&mut self, fi: usize, x: usize, y: usize) {
+        let c = self.frames[fi].get(x, y);
+        match c {
+            Cell::Honey(_) => self.counts.honey = self.counts.honey.saturating_sub(1),
+            Cell::Nectar(_) => self.counts.nectar = self.counts.nectar.saturating_sub(1),
+            Cell::Pollen(_) => self.counts.pollen = self.counts.pollen.saturating_sub(1),
+            _ => return,
+        }
+        let amt = c.amount() - 1.0;
+        if amt <= 0.5 {
+            self.frames[fi].set(x, y, Cell::Comb);
+            self.counts.store_cells = self.counts.store_cells.saturating_sub(1);
+            self.counts.comb += 1;
+        } else {
+            let cell = match c {
+                Cell::Honey(_) => Cell::Honey(amt),
+                Cell::Nectar(_) => Cell::Nectar(amt),
+                _ => Cell::Pollen(amt),
+            };
+            self.frames[fi].set(x, y, cell);
+        }
+    }
+
+    /// Store one unit of pollen as a band wrapping the brood ball. A part-full
+    /// pollen cell already sitting in the band is topped up first (so cells fill
+    /// solid rather than smearing thin); otherwise the empty comb with the
+    /// smallest `nest_dist` at or beyond the brood radius `r` is opened, hugging
+    /// the outside of the nest without claiming the central cells the queen lays
+    /// in. If the whole ball is packed it falls back to the innermost spare cell.
     fn store_pollen_unit(&mut self, r: f32) -> bool {
-        let mut best: Option<(usize, usize, usize, f32)> = None;
-        let mut fallback: Option<(usize, usize, usize, f32)> = None;
+        let mut band_partial: Option<(usize, usize, usize, f32)> = None;
+        let mut any_partial: Option<(usize, usize, usize, f32)> = None;
+        let mut band_comb: Option<(usize, usize, usize, f32)> = None;
+        let mut any_comb: Option<(usize, usize, usize, f32)> = None;
         for fi in 0..self.frames.len() {
             let rows = self.frames[fi].rows;
             for y in 0..rows {
                 for x in 0..FRAME_COLS {
-                    if !self.frames[fi].get(x, y).is_comb() {
-                        continue;
-                    }
+                    let c = self.frames[fi].get(x, y);
                     let d = self.nest_dist(fi, x, y);
-                    if fallback.map(|(_, _, _, bd)| d < bd).unwrap_or(true) {
-                        fallback = Some((fi, x, y, d));
-                    }
-                    if d + 1e-3 >= r && best.map(|(_, _, _, bd)| d < bd).unwrap_or(true) {
-                        best = Some((fi, x, y, d));
+                    if c.is_pollen() && c.amount() < CELL_UNITS {
+                        if any_partial.map(|(_, _, _, bd)| d < bd).unwrap_or(true) {
+                            any_partial = Some((fi, x, y, d));
+                        }
+                        if d + 1e-3 >= r && band_partial.map(|(_, _, _, bd)| d < bd).unwrap_or(true) {
+                            band_partial = Some((fi, x, y, d));
+                        }
+                    } else if c.is_comb() {
+                        if any_comb.map(|(_, _, _, bd)| d < bd).unwrap_or(true) {
+                            any_comb = Some((fi, x, y, d));
+                        }
+                        if d + 1e-3 >= r && band_comb.map(|(_, _, _, bd)| d < bd).unwrap_or(true) {
+                            band_comb = Some((fi, x, y, d));
+                        }
                     }
                 }
             }
         }
-        if let Some((fi, x, y, _)) = best.or(fallback) {
-            self.frames[fi].set(x, y, Cell::Pollen);
-            self.counts.pollen += 1;
-            self.counts.comb = self.counts.comb.saturating_sub(1);
+        if let Some((fi, x, y, _)) = band_partial.or(band_comb).or(any_partial).or(any_comb) {
+            self.deposit_cell(fi, x, y, Resource::Pollen);
             return true;
         }
         false
+    }
+
+    /// The cell in frame `fi` to drop the next nectar unit into: the part-full
+    /// nectar cell furthest from the frame centre (topped up so cells complete),
+    /// else the outermost empty comb.
+    fn fillable_nectar_cell(&self, fi: usize) -> Option<(usize, usize)> {
+        let rows = self.frames[fi].rows;
+        let (cx, cy) = self.frame_center(fi);
+        let mut best_partial: Option<((usize, usize), f32)> = None;
+        let mut best_comb: Option<((usize, usize), f32)> = None;
+        for y in 0..rows {
+            for x in 0..FRAME_COLS {
+                let c = self.frames[fi].get(x, y);
+                let dx = x as f32 - cx;
+                let dy = (y as f32 - cy) * 2.0;
+                let d = dx * dx + dy * dy;
+                if c.is_nectar() && c.amount() < CELL_UNITS {
+                    if best_partial.map(|(_, bd)| d > bd).unwrap_or(true) {
+                        best_partial = Some(((x, y), d));
+                    }
+                } else if c.is_comb() && best_comb.map(|(_, bd)| d > bd).unwrap_or(true) {
+                    best_comb = Some(((x, y), d));
+                }
+            }
+        }
+        best_partial.or(best_comb).map(|(p, _)| p)
     }
 
     /// Store one unit of nectar, packing the honey frames from the outside in
     /// and only spilling into any spare comb once they are full.
     fn store_food_unit(&mut self) -> bool {
         for fi in self.honey_store_order() {
-            if let Some((x, y)) = self.outermost_comb(fi) {
-                self.frames[fi].set(x, y, Cell::Nectar);
-                self.counts.nectar += 1;
-                self.counts.comb = self.counts.comb.saturating_sub(1);
+            if let Some((x, y)) = self.fillable_nectar_cell(fi) {
+                self.deposit_cell(fi, x, y, Resource::Nectar);
                 return true;
             }
         }
         // Overflow: the honey frames are full, so spill nectar into any spare
         // drawn comb anywhere in the hive (brood/pollen fringes), filling from
-        // the outside in. Only empty comb is used, so brood and existing stores
-        // are never disturbed.
+        // the outside in. Only empty comb / part-full nectar is used, so brood
+        // and existing stores are never disturbed.
         for fi in 0..self.frames.len() {
-            if let Some((x, y)) = self.outermost_comb(fi) {
-                self.frames[fi].set(x, y, Cell::Nectar);
-                self.counts.nectar += 1;
-                self.counts.comb = self.counts.comb.saturating_sub(1);
+            if let Some((x, y)) = self.fillable_nectar_cell(fi) {
+                self.deposit_cell(fi, x, y, Resource::Nectar);
                 return true;
             }
         }
@@ -1521,10 +1593,8 @@ impl Hive {
             let rows = self.frames[fi].rows;
             for y in 0..rows {
                 for x in 0..FRAME_COLS {
-                    if self.frames[fi].get(x, y) == Cell::Nectar {
-                        self.frames[fi].set(x, y, Cell::Comb);
-                        self.counts.nectar = self.counts.nectar.saturating_sub(1);
-                        self.counts.comb += 1;
+                    if self.frames[fi].get(x, y).is_nectar() {
+                        self.withdraw_cell(fi, x, y);
                         return true;
                     }
                 }
@@ -1535,10 +1605,8 @@ impl Hive {
             let rows = self.frames[fi].rows;
             for y in 0..rows {
                 for x in 0..FRAME_COLS {
-                    if self.frames[fi].get(x, y) == Cell::Honey {
-                        self.frames[fi].set(x, y, Cell::Comb);
-                        self.counts.honey = self.counts.honey.saturating_sub(1);
-                        self.counts.comb += 1;
+                    if self.frames[fi].get(x, y).is_honey() {
+                        self.withdraw_cell(fi, x, y);
                         return true;
                     }
                 }
@@ -1554,7 +1622,7 @@ impl Hive {
     /// centre-out order). Fresh nectar is nudged ahead of capped honey.
     fn take_food_centre(&mut self) -> bool {
         let qf = self.queen_frame as f32;
-        let mut best: Option<(usize, usize, usize, Cell, f32)> = None;
+        let mut best: Option<(usize, usize, usize, bool, f32)> = None;
         for fi in 0..self.frames.len() {
             let (cx, cy) = self.frame_center(fi);
             // Frames sit a comb-width apart, so weight cross-frame distance:
@@ -1564,27 +1632,22 @@ impl Hive {
             for y in 0..rows {
                 for x in 0..FRAME_COLS {
                     let c = self.frames[fi].get(x, y);
-                    if c != Cell::Nectar && c != Cell::Honey {
+                    let is_honey = c.is_honey();
+                    if !c.is_nectar() && !is_honey {
                         continue;
                     }
                     let dx = (x as f32 - cx) + fdx;
                     let dy = (y as f32 - cy) * 2.0;
-                    let bias = if c == Cell::Honey { 16.0 } else { 0.0 };
+                    let bias = if is_honey { 16.0 } else { 0.0 };
                     let d = dx * dx + dy * dy + bias;
                     if best.map(|(_, _, _, _, bd)| d < bd).unwrap_or(true) {
-                        best = Some((fi, x, y, c, d));
+                        best = Some((fi, x, y, is_honey, d));
                     }
                 }
             }
         }
-        if let Some((fi, x, y, c, _)) = best {
-            self.frames[fi].set(x, y, Cell::Comb);
-            if c == Cell::Nectar {
-                self.counts.nectar = self.counts.nectar.saturating_sub(1);
-            } else {
-                self.counts.honey = self.counts.honey.saturating_sub(1);
-            }
-            self.counts.comb += 1;
+        if let Some((fi, x, y, _, _)) = best {
+            self.withdraw_cell(fi, x, y);
             return true;
         }
         false
@@ -1596,10 +1659,8 @@ impl Hive {
             let rows = self.frames[fi].rows;
             for y in 0..rows {
                 for x in 0..FRAME_COLS {
-                    if self.frames[fi].get(x, y) == Cell::Pollen {
-                        self.frames[fi].set(x, y, Cell::Comb);
-                        self.counts.pollen = self.counts.pollen.saturating_sub(1);
-                        self.counts.comb += 1;
+                    if self.frames[fi].get(x, y).is_pollen() {
+                        self.withdraw_cell(fi, x, y);
                         return true;
                     }
                 }
@@ -1645,27 +1706,38 @@ impl Hive {
         false
     }
 
-    fn ripen(&mut self, count: u32) {
-        let mut left = count;
+    /// Cap full nectar cells into honey, spending a unit `budget`. A cell is
+    /// only ripened once it is filled to `CELL_UNITS` (bees dehydrate and cap a
+    /// cell as a whole), and capping it spends that many units of budget, so the
+    /// units-per-day ripening rate is unchanged by the cell payload. Returns the
+    /// budget actually spent so the caller can carry the remainder — otherwise a
+    /// per-step budget smaller than a full cell would be silently thrown away
+    /// and nectar would never cap.
+    fn ripen(&mut self, budget: f32) -> f32 {
+        let mut left = budget;
         for fi in 0..self.frames.len() {
-            if left == 0 {
+            if left < CELL_UNITS - 0.5 {
                 break;
             }
             let rows = self.frames[fi].rows;
             for y in 0..rows {
                 for x in 0..FRAME_COLS {
-                    if left == 0 {
+                    if left < CELL_UNITS - 0.5 {
                         break;
                     }
-                    if self.frames[fi].get(x, y) == Cell::Nectar {
-                        self.frames[fi].set(x, y, Cell::Honey);
-                        self.counts.nectar = self.counts.nectar.saturating_sub(1);
-                        self.counts.honey += 1;
-                        left -= 1;
+                    let c = self.frames[fi].get(x, y);
+                    if c.is_nectar() && c.amount() >= CELL_UNITS - 0.5 {
+                        let amt = c.amount();
+                        self.frames[fi].set(x, y, Cell::Honey(amt));
+                        let u = amt.round() as u32;
+                        self.counts.nectar = self.counts.nectar.saturating_sub(u);
+                        self.counts.honey += u;
+                        left -= amt;
                     }
                 }
             }
         }
+        budget - left
     }
 
     /// Fraction of box `box_i`'s cells that have comb drawn (empty or filled).
@@ -1930,12 +2002,14 @@ impl Hive {
             self.lay_debt = 0.0;
         }
 
-        // Ripen nectar into honey.
+        // Ripen nectar into honey. Only full nectar cells cap, so the budget is
+        // carried between steps (a full cell takes several units of budget) and
+        // clamped so a long nectar-poor spell can't bank unlimited ripening.
         self.ripen_acc += (1.0 + pop / 40.0) * dt_days * 10.0;
-        let ripen_now = self.ripen_acc.floor() as u32;
-        if ripen_now > 0 {
-            self.ripen_acc -= ripen_now as f32;
-            self.ripen(ripen_now);
+        self.ripen_acc = self.ripen_acc.min(CELL_UNITS * 64.0);
+        if self.ripen_acc >= CELL_UNITS - 0.5 {
+            let spent = self.ripen(self.ripen_acc);
+            self.ripen_acc -= spent;
         }
 
         // Draw new comb from house-bee effort (costs food). The indoor pool
@@ -2831,11 +2905,11 @@ impl Hive {
         matches!(
             (old, new),
             (Cell::Bare, Cell::Comb)
-                | (Cell::Comb, Cell::Honey)
-                | (Cell::Comb, Cell::Nectar)
-                | (Cell::Comb, Cell::Pollen)
+                | (Cell::Comb, Cell::Honey(_))
+                | (Cell::Comb, Cell::Nectar(_))
+                | (Cell::Comb, Cell::Pollen(_))
                 | (Cell::Comb, Cell::Egg { .. })
-                | (Cell::Nectar, Cell::Honey)
+                | (Cell::Nectar(_), Cell::Honey(_))
                 | (Cell::Egg { .. }, Cell::Larva { .. })
                 | (Cell::Larva { .. }, Cell::Capped { .. })
         )
@@ -3445,7 +3519,7 @@ mod tests {
         for fi in 0..hive.frames.len() {
             if is_honey_frame(fi) {
                 for c in &mut hive.frames[fi].cells {
-                    *c = Cell::Nectar;
+                    *c = Cell::Nectar(CELL_UNITS);
                 }
             }
         }
@@ -3453,14 +3527,14 @@ mod tests {
         assert!(
             hive.honey_store_order()
                 .iter()
-                .all(|&fi| hive.outermost_comb(fi).is_none()),
+                .all(|&fi| hive.fillable_nectar_cell(fi).is_none()),
             "the honey frames should be full for this test"
         );
 
         let non_honey_nectar = |h: &Hive| -> usize {
             (0..h.frames.len())
                 .filter(|&fi| !is_honey_frame(fi))
-                .map(|fi| h.frames[fi].count(|c| c == Cell::Nectar))
+                .map(|fi| h.frames[fi].count(|c| c.is_nectar()))
                 .sum()
         };
         let before = non_honey_nectar(&hive);
@@ -3485,7 +3559,7 @@ mod tests {
         // band-placement check below.
         for &fi in &[0usize, 7] {
             for c in &mut hive.frames[fi].cells {
-                *c = Cell::Pollen;
+                *c = Cell::Pollen(CELL_UNITS);
             }
         }
         hive.recount();
@@ -3524,7 +3598,7 @@ mod tests {
             let rows = hive.frames[fi].rows;
             for y in 0..rows {
                 for x in 0..FRAME_COLS {
-                    if hive.frames[fi].get(x, y) == Cell::Pollen {
+                    if hive.frames[fi].get(x, y).is_pollen() {
                         assert!(
                             hive.nest_dist(fi, x, y) >= r - 1.0,
                             "pollen at ({fi},{x},{y}) invaded the brood ball (r={r})"
@@ -3541,7 +3615,7 @@ mod tests {
         let mut hive = Hive::new((10, 10), 0, &mut rng);
         for f in &mut hive.frames {
             for c in &mut f.cells {
-                *c = Cell::Nectar;
+                *c = Cell::Nectar(CELL_UNITS);
             }
         }
         hive.recount();
@@ -3662,7 +3736,7 @@ mod tests {
         // with bees, all young enough to still be alive well past the cooldown.
         for f in &mut hive.frames {
             for c in &mut f.cells {
-                *c = Cell::Honey;
+                *c = Cell::Honey(CELL_UNITS);
             }
         }
         hive.recount();
@@ -3916,7 +3990,7 @@ mod tests {
             // feeding rate) is identical between the two runs.
             for f in &mut hive.frames {
                 for c in &mut f.cells {
-                    *c = Cell::Honey;
+                    *c = Cell::Honey(CELL_UNITS);
                 }
             }
             for b in &mut hive.bees {
@@ -3953,7 +4027,7 @@ mod tests {
             hive.lid = lid;
             for f in &mut hive.frames {
                 for c in &mut f.cells {
-                    *c = Cell::Honey;
+                    *c = Cell::Honey(CELL_UNITS);
                 }
             }
             for b in &mut hive.bees {
@@ -4335,7 +4409,7 @@ mod tests {
         let brood = BROOD_FRAMES[0];
         let super_f = HONEY_FRAMES[0];
         for c in &mut hive.frames[brood].cells {
-            *c = Cell::Honey;
+            *c = Cell::Honey(CELL_UNITS);
         }
         for c in &mut hive.frames[super_f].cells {
             *c = Cell::Comb;
@@ -4355,7 +4429,7 @@ mod tests {
             "the empty comb should now sit in the brood slot"
         );
         assert!(
-            hive.frames[super_f].cells.iter().all(|c| *c == Cell::Honey),
+            hive.frames[super_f].cells.iter().all(|c| c.is_honey()),
             "the honey should have moved up to the super slot"
         );
         // The queen followed her comb to the destination slot.
@@ -4406,7 +4480,7 @@ mod tests {
             let mut hive = Hive::new((10, 10), 0, &mut rng);
             for f in &mut hive.frames {
                 for c in &mut f.cells {
-                    *c = Cell::Honey;
+                    *c = Cell::Honey(CELL_UNITS);
                 }
             }
             hive.recount();
@@ -4569,7 +4643,7 @@ mod tests {
         let rows = hive.frames[fi].rows;
         for y in 0..rows {
             for x in 0..FRAME_COLS {
-                hive.frames[fi].set(x, y, Cell::Honey);
+                hive.frames[fi].set(x, y, Cell::Honey(CELL_UNITS));
             }
         }
         hive.recount();
@@ -4592,7 +4666,7 @@ mod tests {
                 let d = dx * dx + dy * dy;
                 match hive.frames[fi].get(x, y) {
                     Cell::Comb => max_eaten = max_eaten.max(d),
-                    Cell::Honey => min_left = min_left.min(d),
+                    Cell::Honey(_) => min_left = min_left.min(d),
                     _ => {}
                 }
             }
@@ -4635,7 +4709,7 @@ mod tests {
             let hrows = hive.frames[hf].rows;
             for y in 0..hrows {
                 for x in 0..FRAME_COLS {
-                    hive.frames[hf].set(x, y, Cell::Honey);
+                    hive.frames[hf].set(x, y, Cell::Honey(CELL_UNITS));
                 }
             }
             if with_pollen {
@@ -4643,7 +4717,7 @@ mod tests {
                 let prows = hive.frames[pf].rows;
                 for y in 0..prows {
                     for x in 0..FRAME_COLS {
-                        hive.frames[pf].set(x, y, Cell::Pollen);
+                        hive.frames[pf].set(x, y, Cell::Pollen(CELL_UNITS));
                     }
                 }
             }

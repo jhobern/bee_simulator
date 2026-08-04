@@ -43,18 +43,22 @@ pub const EXTRACTOR_COST: u64 = 200;
 pub const JAR_PACK: u32 = 10;
 /// Cost of one pack of empty jars.
 pub const JAR_PACK_COST: u64 = 15;
-/// How much bulk honey (counted in comb-cells' worth) fills a single jar.
-pub const HONEY_PER_JAR: u32 = 40;
+/// How much bulk honey (in honey units, i.e. `CELL_UNITS` per comb cell) fills a
+/// single jar. Sized so a jar still holds roughly one deep frame-row's worth of
+/// honey now that each cell carries several units rather than one.
+pub const HONEY_PER_JAR: u32 = 40 * crate::sim::interior::CELL_UNITS as u32;
 /// At most this many packed jars sell per day per apiary, so a big batch
 /// trickles out slowly rather than paying out all at once.
 pub const JAR_SALES_PER_DAY: u32 = 3;
 
 /// Base market prices, in dollars. Cut comb is the premium immediate sale but
-/// destroys the drawn comb; bulk (extracted) honey pays less per cell yet keeps
-/// the comb; jars pay the best per-cell rate of all but dribble in over days.
-/// (All placeholder values, to be balanced later.)
-pub const COMB_BASE: f32 = 0.30; // $ per honey cell sold as cut comb
-pub const BULK_BASE: f32 = 0.12; // $ per honey cell sold as liquid bulk
+/// destroys the drawn comb; bulk (extracted) honey pays less per unit yet keeps
+/// the comb; jars pay the best per-unit rate of all but dribble in over days.
+/// Comb/bulk are priced per honey *unit*; since a comb cell now holds
+/// `CELL_UNITS` units, the per-cell rates are divided down so a full frame is
+/// worth the same as before the cell-payload change. (Placeholder values.)
+pub const COMB_BASE: f32 = 0.30 / crate::sim::interior::CELL_UNITS; // $ per honey unit as cut comb
+pub const BULK_BASE: f32 = 0.12 / crate::sim::interior::CELL_UNITS; // $ per honey unit as liquid bulk
 pub const JAR_BASE: f32 = 10.0; // $ per packed jar sold
 
 /// How far each price may drift from its base, and the size of one day's step.

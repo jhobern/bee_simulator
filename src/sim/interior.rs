@@ -154,18 +154,28 @@ pub const LARVA_TICKS: u32 = 3200;
 pub const CAPPED_TICKS: u32 = 5000;
 
 /// The contents of a single comb cell. `Copy` so frames are cheap to mutate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// How many units of stores a single comb cell holds when full. Cells fill
+/// toward this cap one unit at a time and empty the same way, so a mature
+/// colony packs the same box far denser than one unit per cell — which lets the
+/// hive carry a much larger population's worth of honey without needing an
+/// impractical tower of boxes. A partly-worked cell also carries a fractional
+/// load the renderer can shade.
+pub const CELL_UNITS: f32 = 6.0;
+
+// `f32` payloads mean `Cell` can't be `Eq`/`Hash`; nothing keys a map on it, so
+// `PartialEq` (for the odd direct comparison and tests) is all we need.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Cell {
     /// No comb drawn here yet.
     Bare,
     /// Empty drawn comb, ready to receive stores or an egg.
     Comb,
-    /// Ripened, capped honey.
-    Honey,
-    /// Fresh, uncapped nectar.
-    Nectar,
-    /// Stored pollen ("bee bread").
-    Pollen,
+    /// Ripened, capped honey — the `f32` is how many units the cell holds.
+    Honey(f32),
+    /// Fresh, uncapped nectar — the `f32` is how many units the cell holds.
+    Nectar(f32),
+    /// Stored pollen ("bee bread") — the `f32` is how many units the cell holds.
+    Pollen(f32),
     Egg { age: u32 },
     Larva { age: u32 },
     Capped { age: u32 },
@@ -181,16 +191,42 @@ impl Cell {
     pub fn is_brood(self) -> bool {
         matches!(self, Cell::Egg { .. } | Cell::Larva { .. } | Cell::Capped { .. })
     }
-    /// A stable discriminant that ignores brood `age`, so cells can be compared
-    /// for a *category* change (e.g. Bare→Comb, Larva→Capped) without a mere
-    /// ageing tick counting as a change.
+    pub fn is_honey(self) -> bool {
+        matches!(self, Cell::Honey(_))
+    }
+    pub fn is_nectar(self) -> bool {
+        matches!(self, Cell::Nectar(_))
+    }
+    pub fn is_pollen(self) -> bool {
+        matches!(self, Cell::Pollen(_))
+    }
+    /// A store cell (honey / nectar / pollen), whatever its fill level.
+    pub fn is_store(self) -> bool {
+        matches!(self, Cell::Honey(_) | Cell::Nectar(_) | Cell::Pollen(_))
+    }
+    /// Units of stores this cell holds (0 for non-store cells).
+    pub fn amount(self) -> f32 {
+        match self {
+            Cell::Honey(a) | Cell::Nectar(a) | Cell::Pollen(a) => a,
+            _ => 0.0,
+        }
+    }
+    /// How full a store cell is, 0..=1 (0 for non-store cells). Drives the
+    /// renderer's fill shading.
+    pub fn fill_frac(self) -> f32 {
+        (self.amount() / CELL_UNITS).clamp(0.0, 1.0)
+    }
+    /// A stable discriminant that ignores brood `age` and store fill level, so
+    /// cells can be compared for a *category* change (e.g. Bare→Comb,
+    /// Larva→Capped, Comb→Nectar) without a mere ageing tick or a cell topping
+    /// up by a unit counting as a change.
     pub fn category(self) -> u8 {
         match self {
             Cell::Bare => 0,
             Cell::Comb => 1,
-            Cell::Honey => 2,
-            Cell::Nectar => 3,
-            Cell::Pollen => 4,
+            Cell::Honey(_) => 2,
+            Cell::Nectar(_) => 3,
+            Cell::Pollen(_) => 4,
             Cell::Egg { .. } => 5,
             Cell::Larva { .. } => 6,
             Cell::Capped { .. } => 7,
@@ -201,9 +237,9 @@ impl Cell {
         match self {
             Cell::Bare => "bare",
             Cell::Comb => "empty comb",
-            Cell::Honey => "capped honey",
-            Cell::Nectar => "open nectar",
-            Cell::Pollen => "pollen",
+            Cell::Honey(_) => "capped honey",
+            Cell::Nectar(_) => "open nectar",
+            Cell::Pollen(_) => "pollen",
             Cell::Egg { .. } => "egg",
             Cell::Larva { .. } => "larva",
             Cell::Capped { .. } => "capped brood",
@@ -263,9 +299,14 @@ impl Frame {
 pub struct CombCounts {
     pub bare: u32,
     pub comb: u32,
+    /// Honey / nectar / pollen are counted in **units** (a full cell holds
+    /// `CELL_UNITS`), so the economy can reason about stores directly.
     pub honey: u32,
     pub nectar: u32,
     pub pollen: u32,
+    /// Cells currently holding any store — the cell-count companion to the unit
+    /// totals above, used by the drawn/used geometry helpers.
+    pub store_cells: u32,
     pub eggs: u32,
     pub larvae: u32,
     pub capped: u32,
@@ -274,13 +315,13 @@ pub struct CombCounts {
 impl CombCounts {
     /// Total cells that have comb drawn (empty or filled).
     pub fn drawn(&self) -> u32 {
-        self.comb + self.honey + self.nectar + self.pollen + self.eggs + self.larvae + self.capped
+        self.comb + self.store_cells + self.eggs + self.larvae + self.capped
     }
     /// Cells currently holding something.
     pub fn used(&self) -> u32 {
-        self.honey + self.nectar + self.pollen + self.eggs + self.larvae + self.capped
+        self.store_cells + self.eggs + self.larvae + self.capped
     }
-    #[allow(dead_code)]
+    /// Food stores on hand, in units (nectar counts toward survival too).
     pub fn food(&self) -> u32 {
         self.honey + self.nectar
     }
