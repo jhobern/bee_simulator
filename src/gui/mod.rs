@@ -88,6 +88,18 @@ impl GuiApp {
         }
     }
 
+    /// How far (0..1) the wall clock has advanced from the last simulation tick
+    /// toward the next, so the renderer can interpolate motion smoothly between
+    /// ticks. Zero when paused (no next tick is scheduled).
+    fn sub_tick(&self) -> f32 {
+        match self.app.speed.tick_interval() {
+            Some(per) if !per.is_zero() => {
+                (self.acc.as_secs_f64() / per.as_secs_f64()).clamp(0.0, 1.0) as f32
+            }
+            _ => 0.0,
+        }
+    }
+
     /// Read keyboard shortcuts. GUI input drives the public `App` state directly
     /// rather than going through the crossterm-flavoured `App::on_key`.
     fn handle_input(&mut self, ctx: &egui::Context) {
@@ -244,7 +256,8 @@ impl eframe::App for GuiApp {
 
         egui::CentralPanel::default().show(ui, |ui| match self.view {
             GuiView::Overworld => {
-                let out = world::draw_overworld(ui, &self.app, self.cam, self.world_size);
+                let out =
+                    world::draw_overworld(ui, &self.app, self.cam, self.world_size, self.sub_tick());
                 let view = hex::HexView::new(out.center, self.cam, self.world_size);
 
                 // Drag to pan: shift the camera so the grabbed point follows.
