@@ -9,7 +9,8 @@ use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Stroke, pos2, ve
 
 use crate::App;
 use crate::sim::flora::GrowthForm;
-use crate::sim::world::FlowerPatch;
+use crate::sim::hive::SCENE_TRANSIT_TICKS;
+use crate::sim::world::{FlowerPatch, Terrain};
 
 use super::overlay;
 use super::palette::{lerp, terrain_color};
@@ -35,10 +36,13 @@ fn shade(c: Color32, light: f32) -> Color32 {
     lerp(Color32::from_rgb(14, 17, 30), c, light.clamp(0.28, 1.0))
 }
 
-/// Draw the forage scene for the currently selected resource tile.
-pub fn draw_forage(ui: &mut egui::Ui, app: &App) {
+/// Draw the forage scene for the currently selected resource tile. `sub_tick`
+/// (0..1) is how far the wall clock has advanced toward the next simulation
+/// tick, so foragers gliding into and out of the scene move smoothly rather
+/// than hopping once per tick.
+pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
     let (tx, ty) = app.resource_tile.unwrap_or(app.cursor);
-    let time = ui.input(|i| i.time);
+    let time = ui.input(|i| i.time) as f32;
     let avail = ui.available_size();
     let (resp, painter) = ui.allocate_painter(avail, Sense::hover());
     let rect = resp.rect;
@@ -59,18 +63,28 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App) {
 
     if !explored {
         centre_note(&painter, rect, "Unexplored — send a scout here first");
-    } else if let Some(patch) = patch {
-        let anchors = draw_plant(&painter, rect, horizon, &patch, seed, light);
-        let bees = super::bees_on_tile(app, (tx, ty));
-        draw_bees(&painter, &anchors, bees, seed, time);
     } else {
-        centre_note(&painter, rect, "No flowers on this tile");
+        // Pick the scene from the flora growing here; with no flowers fall back
+        // to the terrain so a forest still shows trees and open ground a meadow.
+        let anchors = draw_scene(&painter, rect, horizon, patch.as_ref(), terrain, seed, light);
+
+        // Bees only work a tile that is actually blooming; when it is, seat the
+        // residents on its blossoms and animate foragers gliding in and out.
+        if patch.is_some() {
+            let resting = super::bees_resting(app, (tx, ty));
+            let arriving = super::bees_arriving(app, (tx, ty));
+            let departing = super::bees_departing(app, (tx, ty));
+            draw_bees(
+                &painter, rect, horizon, &anchors, &resting, &arriving, &departing, time,
+                sub_tick,
+            );
+        }
     }
 
     // Title strip.
     let terrain_name = terrain.map(|t| t.name()).unwrap_or("?");
     let bees = super::bees_on_tile(app, (tx, ty));
-    let title = match patch {
+    let title = match &patch {
         Some(p) => format!(
             "Forage · ({tx}, {ty}) · {} · {} · {bees} bees",
             terrain_name,
@@ -94,7 +108,7 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App) {
     );
 
     // Weather drawn in front, matching the map.
-    overlay::precip(&painter, rect, app.weather().sky, time);
+    overlay::precip(&painter, rect, app.weather().sky, time as f64);
 }
 
 fn draw_sky(painter: &Painter, rect: Rect, horizon: f32, light: f32) {
@@ -135,18 +149,26 @@ fn centre_note(painter: &Painter, rect: Rect, text: &str) {
     );
 }
 
-/// Draw the plant for `patch` and return the blossom anchor points the bees
-/// should buzz around.
-fn draw_plant(
+/// Draw the scene for this tile and return the blossom anchor points the bees
+/// work. The scene is chosen from the flora in bloom here; with no flowers it
+/// falls back to the terrain, so a forest tile still shows trees and open ground
+/// a grassy meadow. `patch` is `None` when nothing is blooming, in which case
+/// the plants are drawn bare (no blossoms) and no anchors are returned.
+fn draw_scene(
     painter: &Painter,
     rect: Rect,
     horizon: f32,
-    patch: &FlowerPatch,
+    patch: Option<&FlowerPatch>,
+    terrain: Option<Terrain>,
     seed: u32,
     light: f32,
 ) -> Vec<Pos2> {
-    match patch.species.form() {
-        GrowthForm::Tree => draw_tree(painter, rect, horizon, patch, seed, light),
+    let form = patch.map(|p| p.species.form()).unwrap_or(match terrain {
+        Some(Terrain::Forest) => GrowthForm::Tree,
+        _ => GrowthForm::Meadow,
+    });
+    match form {
+        GrowthForm::Tree => draw_forest(painter, rect, horizon, patch, seed, light),
         GrowthForm::Bush => draw_bush(painter, rect, horizon, patch, seed, light),
         GrowthForm::Rows => draw_rows(painter, rect, horizon, patch, seed, light),
         GrowthForm::Meadow => draw_meadow(painter, rect, horizon, patch, seed, light),
@@ -158,65 +180,120 @@ fn bloom_color(patch: &FlowerPatch, light: f32) -> Color32 {
     shade(Color32::from_rgb(r, g, b), light)
 }
 
-/// A flowering tree: trunk, a blobby canopy tinted per species (golden wattle,
-/// blue-grey gum, rainforest leatherwood, fresh orchard green) and a scatter of
-/// blossoms in the species' colour.
-fn draw_tree(
+/// A little forest: a receding back row of small, dim trees, a mid row flanking
+/// the centre and one big main tree, so a wooded tile reads as a stand of trees
+/// rather than a lone specimen. Each tree wears the species' canopy tint and,
+/// when the tile is in bloom, a scatter of blossoms; the mid and main trees'
+/// blossoms are returned as the anchors the bees work.
+fn draw_forest(
     painter: &Painter,
     rect: Rect,
     horizon: f32,
-    patch: &FlowerPatch,
+    patch: Option<&FlowerPatch>,
     seed: u32,
     light: f32,
 ) -> Vec<Pos2> {
-    let cx = rect.center().x;
     let ground = horizon;
     let span = rect.width().min(rect.height());
-    let trunk_top = ground - rect.height() * 0.34;
-    let tw = (rect.width() * 0.018).max(6.0);
+    let tint = patch
+        .and_then(|p| p.species.canopy_tint())
+        .map(|(r, g, b)| Color32::from_rgb(r, g, b))
+        .unwrap_or(Color32::from_rgb(66, 132, 72));
+    let mut anchors = Vec::new();
+
+    // Distant back row, small and dim, just above the horizon.
+    let bg = 7;
+    for i in 0..bg {
+        let f = (i as f32 + 0.5) / bg as f32;
+        let x = rect.left() + rect.width() * (0.04 + 0.92 * f);
+        let h = rect.height() * (0.12 + 0.05 * rnd(seed, i + 410));
+        let cr = (span * 0.09).max(12.0) * (0.8 + 0.4 * rnd(seed, i + 420));
+        let bl = light * 0.7;
+        draw_one_tree(
+            painter, x, ground, h, cr, tint, patch, seed ^ i.wrapping_mul(1009), bl, false,
+            &mut anchors,
+        );
+    }
+
+    // Mid row flanking the centre, bearing blossoms the bees can work.
+    for (k, &fx) in [0.2f32, 0.8, 0.34, 0.66].iter().enumerate() {
+        let i = k as u32;
+        let x = rect.left() + rect.width() * fx;
+        let h = rect.height() * (0.22 + 0.05 * rnd(seed, i + 430));
+        let cr = (span * 0.14).max(20.0);
+        let bl = light * 0.9;
+        draw_one_tree(
+            painter, x, ground, h, cr, tint, patch, seed.wrapping_add(i.wrapping_mul(2003)), bl,
+            true, &mut anchors,
+        );
+    }
+
+    // The main tree, front and centre, heaviest with blossom.
+    let cx = rect.center().x;
+    let h = rect.height() * 0.34;
+    let cr = (span * 0.2).max(28.0);
+    draw_one_tree(painter, cx, ground, h, cr, tint, patch, seed, light, true, &mut anchors);
+
+    anchors
+}
+
+/// Draw a single tree — trunk, a blobby canopy in `tint` and, when `patch` is
+/// blooming, a scatter of its blossoms — appending blossom anchors when
+/// `bear_anchors` is set. `light` dims the whole tree, so callers can push
+/// background trees back with a lower value.
+#[allow(clippy::too_many_arguments)]
+fn draw_one_tree(
+    painter: &Painter,
+    cx: f32,
+    ground: f32,
+    height: f32,
+    canopy_r: f32,
+    tint: Color32,
+    patch: Option<&FlowerPatch>,
+    seed: u32,
+    light: f32,
+    bear_anchors: bool,
+    anchors: &mut Vec<Pos2>,
+) {
+    let tw = (canopy_r * 0.16).max(2.0);
+    let trunk_top = ground - height;
     painter.rect_filled(
         Rect::from_min_max(pos2(cx - tw, trunk_top), pos2(cx + tw, ground)),
         0.0,
         shade(Color32::from_rgb(96, 68, 44), light),
     );
 
-    let canopy = pos2(cx, trunk_top - span * 0.08);
-    let cr = (span * 0.2).max(28.0);
-    let green = patch
-        .species
-        .canopy_tint()
-        .map(|(r, g, b)| Color32::from_rgb(r, g, b))
-        .unwrap_or(Color32::from_rgb(66, 132, 72));
-    let green = shade(green, light);
+    let canopy = pos2(cx, trunk_top - canopy_r * 0.4);
+    let green = shade(tint, light);
     for i in 0..8 {
         let ang = rnd(seed, i) * TAU;
-        let d = rnd(seed, i + 50) * cr * 0.75;
+        let d = rnd(seed, i + 50) * canopy_r * 0.75;
         let c = canopy + vec2(ang.cos() * d, ang.sin() * d * 0.7);
-        painter.circle_filled(c, cr * (0.6 + 0.4 * rnd(seed, i + 90)), green);
+        painter.circle_filled(c, canopy_r * (0.55 + 0.4 * rnd(seed, i + 90)), green);
     }
 
-    let bloss = bloom_color(patch, light);
-    let count = (18.0 + patch.density * 60.0) as u32;
-    let mut anchors = Vec::new();
-    for i in 0..count {
-        let ang = rnd(seed, i + 200) * TAU;
-        let d = rnd(seed, i + 300).sqrt() * cr;
-        let p = canopy + vec2(ang.cos() * d, ang.sin() * d * 0.7);
-        painter.circle_filled(p, (cr * 0.05).max(2.0), bloss);
-        if i % 3 == 0 {
-            anchors.push(p);
+    if let Some(patch) = patch {
+        let bloss = bloom_color(patch, light);
+        let count = (10.0 + patch.density * 44.0) as u32;
+        for i in 0..count {
+            let ang = rnd(seed, i + 200) * TAU;
+            let d = rnd(seed, i + 300).sqrt() * canopy_r;
+            let p = canopy + vec2(ang.cos() * d, ang.sin() * d * 0.7);
+            painter.circle_filled(p, (canopy_r * 0.06).max(1.5), bloss);
+            if bear_anchors && i % 3 == 0 {
+                anchors.push(p);
+            }
         }
     }
-    anchors
 }
 
 /// A low, wide, thorny bramble: a tangled dark mound, arching canes with
-/// thorns, and pale mauve blossoms with the odd dark berry.
+/// thorns, and (when in bloom) pale mauve blossoms with the odd dark berry.
 fn draw_bush(
     painter: &Painter,
     rect: Rect,
     horizon: f32,
-    patch: &FlowerPatch,
+    patch: Option<&FlowerPatch>,
     seed: u32,
     light: f32,
 ) -> Vec<Pos2> {
@@ -244,35 +321,38 @@ fn draw_bush(
         painter.line_segment([mid, mid + vec2(-4.0, -4.0)], cane);
     }
 
-    let bloss = bloom_color(patch, light);
-    let berry = shade(Color32::from_rgb(40, 20, 50), light);
-    let count = (16.0 + patch.density * 40.0) as u32;
     let mut anchors = Vec::new();
-    for i in 0..count {
-        let a = rnd(seed, i + 120) * TAU;
-        let d = rnd(seed, i + 140);
-        let p = centre + vec2(a.cos() * bw * 0.5 * d, a.sin() * bh * 0.7 * d);
-        if i % 4 == 0 {
-            painter.circle_filled(p, (bh * 0.06).max(2.0), berry);
-        } else {
-            painter.circle_filled(p, (bh * 0.05).max(2.0), bloss);
-            anchors.push(p);
+    if let Some(patch) = patch {
+        let bloss = bloom_color(patch, light);
+        let berry = shade(Color32::from_rgb(40, 20, 50), light);
+        let count = (16.0 + patch.density * 40.0) as u32;
+        for i in 0..count {
+            let a = rnd(seed, i + 120) * TAU;
+            let d = rnd(seed, i + 140);
+            let p = centre + vec2(a.cos() * bw * 0.5 * d, a.sin() * bh * 0.7 * d);
+            if i % 4 == 0 {
+                painter.circle_filled(p, (bh * 0.06).max(2.0), berry);
+            } else {
+                painter.circle_filled(p, (bh * 0.05).max(2.0), bloss);
+                anchors.push(p);
+            }
         }
     }
     anchors
 }
 
 /// Neat cultivated rows of a crop (lavender, poppies, tulips) receding toward
-/// the horizon, nearer rows drawn larger.
+/// the horizon, nearer rows drawn larger. Blossom tops appear only when the
+/// tile is in bloom.
 fn draw_rows(
     painter: &Painter,
     rect: Rect,
     horizon: f32,
-    patch: &FlowerPatch,
+    patch: Option<&FlowerPatch>,
     _seed: u32,
     light: f32,
 ) -> Vec<Pos2> {
-    let bloss = bloom_color(patch, light);
+    let bloss = patch.map(|p| bloom_color(p, light));
     let stem = shade(Color32::from_rgb(60, 110, 60), light);
     let nrows = 6;
     let mut anchors = Vec::new();
@@ -290,28 +370,32 @@ fn draw_rows(
                 Stroke::new((1.5 * scale).max(1.0), stem),
             );
             let top = pos2(x, y - stem_h);
-            painter.circle_filled(top, (3.0 * scale).max(1.5), bloss);
-            if (r * 7 + c) % 3 == 0 {
-                anchors.push(top);
+            if let Some(bloss) = bloss {
+                painter.circle_filled(top, (3.0 * scale).max(1.5), bloss);
+                if (r * 7 + c) % 3 == 0 {
+                    anchors.push(top);
+                }
             }
         }
     }
     anchors
 }
 
-/// An open grassy meadow dotted with low flowers (clover, wildflowers),
-/// scattered across the ground with nearer flowers a little larger.
+/// An open grassy meadow: tufts of grass scattered across the ground, topped
+/// with low flowers (clover, wildflowers) when the tile is in bloom. This is
+/// also the fallback for any unwooded tile with no flowers, so bare grassland
+/// still reads as a field rather than an empty plain.
 fn draw_meadow(
     painter: &Painter,
     rect: Rect,
     horizon: f32,
-    patch: &FlowerPatch,
+    patch: Option<&FlowerPatch>,
     seed: u32,
     light: f32,
 ) -> Vec<Pos2> {
-    let bloss = bloom_color(patch, light);
+    let bloss = patch.map(|p| bloom_color(p, light));
     let stem = shade(Color32::from_rgb(70, 120, 64), light);
-    let count = (40.0 + patch.density * 80.0) as u32;
+    let count = (40.0 + patch.map(|p| p.density).unwrap_or(0.5) * 80.0) as u32;
     let mut anchors = Vec::new();
     for i in 0..count {
         let fx = rnd(seed, i);
@@ -324,34 +408,125 @@ fn draw_meadow(
             Stroke::new((1.2 * scale).max(0.8), stem),
         );
         let top = pos2(x, y - 8.0 * scale);
-        painter.circle_filled(top, (2.6 * scale).max(1.5), bloss);
-        if i % 3 == 0 {
-            anchors.push(top);
+        if let Some(bloss) = bloss {
+            painter.circle_filled(top, (2.6 * scale).max(1.5), bloss);
+            if i % 3 == 0 {
+                anchors.push(top);
+            }
         }
     }
     anchors
 }
 
-/// Draw up to a capped number of bees looping around the blossom anchors,
-/// animated by the wall clock so they buzz about continuously.
-fn draw_bees(painter: &Painter, anchors: &[Pos2], count: usize, seed: u32, time: f64) {
-    if anchors.is_empty() {
-        return;
+/// Draw the bees working this tile, matching the terminal's forage view: the
+/// residents tend a little cluster of nearby blossoms (dwelling on one, then
+/// gliding to the next, with a gentle buzz), foragers on their final approach
+/// glide down into the scene from off the top of the frame, and foragers that
+/// have just set off home lift from their flower and climb back out — so bees
+/// enter and leave the scene rather than popping in and out of existence.
+///
+/// `resting`, `arriving` and `departing` are the pooled bee sets from every
+/// hive; `time` (seconds) drives the continuous buzz and cluster wander, while
+/// `sub_tick` smooths the sim-derived arrival/departure progress between ticks.
+#[allow(clippy::too_many_arguments)]
+fn draw_bees(
+    painter: &Painter,
+    rect: Rect,
+    horizon: f32,
+    anchors: &[Pos2],
+    resting: &[u64],
+    arriving: &[(f32, u64)],
+    departing: &[(f32, u64)],
+    time: f32,
+    sub_tick: f32,
+) {
+    // Where bees land, rest and lift off; fall back to a spot just above the
+    // ground if the plant somehow bears no blossoms.
+    let landing: Vec<Pos2> = if anchors.is_empty() {
+        vec![pos2(rect.center().x, horizon - 12.0)]
+    } else {
+        anchors.to_vec()
+    };
+
+    // A resting bee's position: it tends its home blossom plus the two nearest,
+    // dwelling on one a while then gliding to the next, with a small buzz. All
+    // three roles key off this so a forager glides onto, works, and lifts off
+    // the very blossom it will settle on — no snapping to a fixed home flower.
+    let rest_anchor = |bseed: u64| -> Pos2 {
+        let home = (bseed as usize) % landing.len();
+        let route = nearby_blossoms(&landing, home);
+        const DWELL: f32 = 2.2; // seconds settled on one blossom
+        const GLIDE: f32 = 0.6; // seconds drifting to the next
+        let step = DWELL + GLIDE;
+        let cycle = step * route.len() as f32;
+        let phase = (bseed % 997) as f32 / 997.0 * cycle; // stagger the cluster
+        let t = (time + phase).rem_euclid(cycle);
+        let seg = (t / step).floor() as usize % route.len();
+        let into = t - seg as f32 * step;
+        let cur = landing[route[seg]];
+        let base = if into < DWELL {
+            cur
+        } else {
+            let nxt = landing[route[(seg + 1) % route.len()]];
+            cur + (nxt - cur) * ((into - DWELL) / GLIDE)
+        };
+        let ph = (bseed & 0xffff) as f32 * 0.11;
+        base + vec2((time * 3.1 + ph).sin() * 4.5, (time * 2.4 + ph * 1.7).cos() * 3.0)
+    };
+    // A point off the top of the frame where a bee enters or leaves.
+    let sky_pt = |bseed: u64| -> Pos2 {
+        let x = rect.left() + (bseed % rect.width().max(1.0) as u64) as f32;
+        pos2(x, rect.top() - 8.0)
+    };
+
+    // Residents working the patch.
+    for &bseed in resting.iter().take(90) {
+        draw_bee(painter, rest_anchor(bseed), time, bseed);
     }
-    let shown = count.min(80) as u32;
+    // Foragers gliding down onto the blossom they'll work.
+    let smooth = sub_tick / SCENE_TRANSIT_TICKS as f32;
+    for &(s, bseed) in arriving.iter().take(24) {
+        let s = (s + smooth).clamp(0.0, 1.0);
+        let a = sky_pt(bseed);
+        let b = rest_anchor(bseed);
+        draw_bee(painter, a + (b - a) * s, time, bseed);
+    }
+    // Foragers lifting off and climbing out of the scene toward home.
+    for &(s, bseed) in departing.iter().take(24) {
+        let s = (s + smooth).clamp(0.0, 1.0);
+        let a = rest_anchor(bseed);
+        let b = sky_pt(bseed ^ 0x5151_5151);
+        draw_bee(painter, a + (b - a) * s, time, bseed);
+    }
+}
+
+/// A single bee: a little striped body with a flickering wing.
+fn draw_bee(painter: &Painter, p: Pos2, time: f32, bseed: u64) {
     let body = Color32::from_rgb(24, 18, 8);
     let stripe = Color32::from_rgb(250, 210, 70);
     let wing = Color32::from_rgba_unmultiplied(230, 240, 255, 150);
-    for i in 0..shown {
-        let a = anchors[i as usize % anchors.len()];
-        let phase = rnd(seed, i + 900) * TAU;
-        let sp = 1.2 + rnd(seed, i + 700) * 1.8;
-        let radx = 10.0 + rnd(seed, i + 710) * 16.0;
-        let t = time as f32 * sp + phase;
-        let p = pos2(a.x + t.cos() * radx, a.y + (t * 1.3).sin() * radx * 0.55);
-        let flick = ((t * 22.0).sin() * 1.6).abs() + 1.4;
-        painter.circle_filled(pos2(p.x, p.y - 2.0), flick, wing);
-        painter.circle_filled(p, 3.0, body);
-        painter.circle_filled(p, 1.9, stripe);
+    let ph = (bseed & 0xff) as f32;
+    let flick = ((time * 22.0 + ph).sin() * 1.6).abs() + 1.4;
+    painter.circle_filled(pos2(p.x, p.y - 2.0), flick, wing);
+    painter.circle_filled(p, 3.0, body);
+    painter.circle_filled(p, 1.9, stripe);
+}
+
+/// A resting bee's little foraging round: its home blossom plus the two nearest
+/// others, so it wanders a tight cluster rather than zipping across the scene.
+/// Falls back to just the home blossom when the patch is too sparse.
+fn nearby_blossoms(landing: &[Pos2], home: usize) -> Vec<usize> {
+    let mut route = vec![home];
+    if landing.len() <= 1 {
+        return route;
     }
+    let h = landing[home];
+    let mut others: Vec<usize> = (0..landing.len()).filter(|&i| i != home).collect();
+    others.sort_by(|&a, &b| {
+        let da = (landing[a] - h).length_sq();
+        let db = (landing[b] - h).length_sq();
+        da.total_cmp(&db)
+    });
+    route.extend(others.into_iter().take(2));
+    route
 }
