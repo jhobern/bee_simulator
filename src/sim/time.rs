@@ -26,6 +26,12 @@ pub const DAYS_PER_SEASON: u64 = DAYS_PER_MONTH * 3; // 12
 /// Chosen so seasons align to whole `DAYS_PER_SEASON` blocks from day 0.
 pub const YEAR_START_MONTH: u64 = 8; // 0 = January … 8 = September
 
+/// A new game opens with this many game-days of guaranteed fair weather so a
+/// fresh colony can establish itself and the player can find their feet before
+/// the first foul spell. While within this window only benign, forageable skies
+/// (clear or cloudy) are rolled — never rain, snow, fog or storms.
+pub const FAIR_WEATHER_DAYS: u64 = 5;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Season {
     Spring,
@@ -457,33 +463,39 @@ impl Weather {
             return;
         }
         let season = clock.season();
-        // Each season draws from its own weighted menu of skies.
-        let menu: &[(Sky, f32)] = match season {
-            Season::Winter => &[
-                (Sky::Clear, 0.35),
-                (Sky::Cloudy, 0.20),
-                (Sky::Snow, 0.20),
-                (Sky::Fog, 0.15),
-                (Sky::Windy, 0.10),
-            ],
-            Season::Summer => &[
-                (Sky::Clear, 0.40),
-                (Sky::Cloudy, 0.15),
-                (Sky::Heatwave, 0.12),
-                (Sky::Drizzle, 0.12),
-                (Sky::Rain, 0.07),
-                (Sky::Thunderstorm, 0.09),
-                (Sky::Windy, 0.10),
-            ],
-            // Spring and autumn: mild and changeable, prone to fog.
-            _ => &[
-                (Sky::Clear, 0.36),
-                (Sky::Cloudy, 0.20),
-                (Sky::Drizzle, 0.16),
-                (Sky::Rain, 0.09),
-                (Sky::Fog, 0.14),
-                (Sky::Windy, 0.12),
-            ],
+        // Each season draws from its own weighted menu of skies — except during
+        // the opening fair-weather window, when only benign skies appear.
+        let fair_start = clock.tick < FAIR_WEATHER_DAYS * TICKS_PER_DAY;
+        let menu: &[(Sky, f32)] = if fair_start {
+            &[(Sky::Clear, 0.7), (Sky::Cloudy, 0.3)]
+        } else {
+            match season {
+                Season::Winter => &[
+                    (Sky::Clear, 0.35),
+                    (Sky::Cloudy, 0.20),
+                    (Sky::Snow, 0.20),
+                    (Sky::Fog, 0.15),
+                    (Sky::Windy, 0.10),
+                ],
+                Season::Summer => &[
+                    (Sky::Clear, 0.40),
+                    (Sky::Cloudy, 0.15),
+                    (Sky::Heatwave, 0.12),
+                    (Sky::Drizzle, 0.12),
+                    (Sky::Rain, 0.07),
+                    (Sky::Thunderstorm, 0.09),
+                    (Sky::Windy, 0.10),
+                ],
+                // Spring and autumn: mild and changeable, prone to fog.
+                _ => &[
+                    (Sky::Clear, 0.36),
+                    (Sky::Cloudy, 0.20),
+                    (Sky::Drizzle, 0.16),
+                    (Sky::Rain, 0.09),
+                    (Sky::Fog, 0.14),
+                    (Sky::Windy, 0.12),
+                ],
+            }
         };
         // Bend the season's menu toward the local region's character.
         let biased: Vec<(Sky, f32)> = menu
@@ -562,6 +574,41 @@ mod tests {
         assert!(w.temperature(&clock) > clear, "heatwave should be hotter");
         w.sky = Sky::Snow;
         assert!(w.temperature(&clock) < clear, "snow should be colder");
+    }
+
+    #[test]
+    fn opening_days_are_always_fair_then_can_turn_foul() {
+        use rand::rngs::StdRng;
+        use rand::SeedableRng;
+
+        let climate = Climate::default();
+        // Across the whole opening grace window and many seeds the sky must stay
+        // benign (clear or cloudy) so a fresh colony can forage from day one.
+        for seed in 0..64u64 {
+            let mut rng: StdRng = StdRng::seed_from_u64(seed);
+            let mut w = Weather::new();
+            for tick in 0..FAIR_WEATHER_DAYS * TICKS_PER_DAY {
+                w.update(&Clock { tick }, &climate, &mut rng);
+                assert!(
+                    matches!(w.sky, Sky::Clear | Sky::Cloudy),
+                    "grace-period sky must be benign, got {:?} at tick {tick} (seed {seed})",
+                    w.sky
+                );
+            }
+        }
+
+        // Once the grace window has passed, foul weather is possible again.
+        // Sample an autumn day (rain-prone, well past the grace window) many
+        // times; a fresh `Weather` re-rolls immediately (`next_change` == 0).
+        let autumn = Clock { tick: 26 * TICKS_PER_DAY };
+        assert_eq!(autumn.season(), Season::Autumn);
+        let mut rng: StdRng = StdRng::seed_from_u64(0);
+        let foul_seen = (0..1000).any(|_| {
+            let mut w = Weather::new();
+            w.update(&autumn, &climate, &mut rng);
+            !matches!(w.sky, Sky::Clear | Sky::Cloudy)
+        });
+        assert!(foul_seen, "foul weather should be possible after the grace window");
     }
 
     #[test]
