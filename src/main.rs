@@ -1639,6 +1639,57 @@ mod tests {
     }
 
     #[test]
+    fn split_view_carries_frames_across_the_two_boxes() {
+        use crate::sim::interior::Cell;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+        let mut app = App::new();
+        app.view = crate::app::ViewMode::Apiary;
+
+        // Stock the woodenware a nucleus needs and give the parent a full,
+        // splittable honey frame (frame 0 is neither brood nor the queen frame).
+        app.current_apiary_mut().stores.boxes[0] = 1;
+        app.current_apiary_mut().stores.lids[0] = 1;
+        app.current_apiary_mut().stores.floors[0] = 1;
+        for c in app.current_hive_mut().frames[0].cells.iter_mut() {
+            *c = Cell::Honey;
+        }
+        app.current_hive_mut().recount();
+        assert!(app.current_hive().splittable_frames().contains(&0));
+
+        // Open the split overlay: cursor starts on the parent side.
+        app.on_key(key(KeyCode::Char('x')));
+        assert!(app.split_mode);
+        assert!(!app.split_on_nuc);
+        assert!(app.split_take.is_empty());
+        app.current_hive_mut().selected_frame = 0;
+
+        // Pick up the parent frame, walk right across the box boundary onto the
+        // nucleus, and drop it there — the frame is staged for the split.
+        app.on_key(key(KeyCode::Char('m')));
+        assert_eq!(app.split_held, Some(crate::app::SplitHeld::Parent(0)));
+        for _ in 0..10 {
+            app.on_key(key(KeyCode::Right));
+        }
+        assert!(app.split_on_nuc, "walking right crosses onto the nucleus");
+        app.on_key(key(KeyCode::Char('m')));
+        assert_eq!(app.split_take, vec![0], "the frame is staged into the nucleus");
+        assert!(app.split_held.is_none());
+
+        // Pick the staged frame back up, walk left across to the parent, and drop
+        // it — it returns to the parent and the nucleus empties again.
+        app.on_key(key(KeyCode::Char('m')));
+        assert_eq!(app.split_held, Some(crate::app::SplitHeld::Nuc(0)));
+        for _ in 0..10 {
+            app.on_key(key(KeyCode::Left));
+        }
+        assert!(!app.split_on_nuc, "walking left crosses back to the parent");
+        app.on_key(key(KeyCode::Char('m')));
+        assert!(app.split_take.is_empty(), "the frame is returned to the parent");
+        assert!(app.split_held.is_none());
+    }
+
+    #[test]
     fn harvesting_wipes_leftover_uncapped_nectar() {
         use crate::sim::interior::Cell;
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};

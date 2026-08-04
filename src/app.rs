@@ -241,15 +241,35 @@ pub struct App {
     /// which frames to move into a new nucleus and whether to buy it a queen.
     /// Runtime-only, never persisted.
     pub split_mode: bool,
-    /// Highlighted row in the split overlay's eligible-frame list. Runtime-only.
-    pub split_cursor: usize,
-    /// Parent-frame indices the player has marked to move into the new nucleus
-    /// (capped at one deep box). Runtime-only.
+    /// Whether the split cursor is currently on the new-nucleus box (`true`) or
+    /// the parent hive (`false`). The two boxes navigate as one continuous grid,
+    /// left/right crossing between them. Runtime-only.
+    pub split_on_nuc: bool,
+    /// Cursor slot within the new nucleus box (0..`FRAMES_PER_BOX`), used when
+    /// `split_on_nuc`. The parent-side cursor reuses the hive's `selected_frame`.
+    /// Runtime-only.
+    pub split_nuc_cursor: usize,
+    /// A frame picked up for relocation in the split overlay, awaiting a drop
+    /// slot (the same pick-up/drop move as the hive view). Runtime-only.
+    pub split_held: Option<SplitHeld>,
+    /// Parent-frame indices the player has marked to move into the new nucleus,
+    /// in nucleus-slot order (capped at one deep box). Runtime-only.
     pub split_take: Vec<usize>,
     /// Whether the player has opted to buy the new nucleus a laying queen (so it
     /// isn't queenless). Runtime-only.
     pub split_buy_queen: bool,
     rng: StdRng,
+}
+
+/// A frame picked up in the split overlay, awaiting a drop slot. Mirrors the
+/// hive view's move-frame feature, but can carry a frame across the parent /
+/// nucleus boundary.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SplitHeld {
+    /// A parent-hive frame (by frame index) being carried toward the nucleus.
+    Parent(usize),
+    /// A nucleus slot (index into `split_take`) being repositioned or returned.
+    Nuc(usize),
 }
 
 /// The persistable slice of the game — everything needed to restore play,
@@ -336,7 +356,9 @@ impl App {
             shop_mode: false,
             shop_sel: 0,
             split_mode: false,
-            split_cursor: 0,
+            split_on_nuc: false,
+            split_nuc_cursor: 0,
+            split_held: None,
             split_take: Vec::new(),
             split_buy_queen: false,
             rng,
@@ -839,7 +861,9 @@ impl App {
             return;
         }
         self.split_mode = true;
-        self.split_cursor = 0;
+        self.split_on_nuc = false;
+        self.split_nuc_cursor = 0;
+        self.split_held = None;
         self.split_take.clear();
         self.split_buy_queen = false;
         // Point the inspection cursor at the first takeable frame so the split
@@ -849,34 +873,25 @@ impl App {
         }
     }
 
-    /// Handle input while the split-a-hive overlay is open.
+    /// Handle input while the split-a-hive overlay is open. The parent hive and
+    /// the new nucleus navigate as one continuous grid — the normal arrows move
+    /// the cursor within a box, and stepping off a box's inner edge crosses into
+    /// the other box. Frames move with the same pick-up/drop as the hive view
+    /// (`m`), carried across the parent/nucleus boundary to populate the nuc.
     fn on_key_split(&mut self, key: KeyEvent) {
-        let eligible = self.current_hive().splittable_frames();
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('x') => self.split_mode = false,
-            KeyCode::Up | KeyCode::Char('k') => {
-                if !eligible.is_empty() {
-                    self.split_cursor = (self.split_cursor + eligible.len() - 1) % eligible.len();
-                    self.current_hive_mut().selected_frame = eligible[self.split_cursor];
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('x') => {
+                if self.split_held.take().is_some() {
+                    self.set_toast("Put the frame down");
+                } else {
+                    self.split_mode = false;
                 }
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if !eligible.is_empty() {
-                    self.split_cursor = (self.split_cursor + 1) % eligible.len();
-                    self.current_hive_mut().selected_frame = eligible[self.split_cursor];
-                }
-            }
-            KeyCode::Char(' ') => {
-                if let Some(&fi) = eligible.get(self.split_cursor) {
-                    if let Some(pos) = self.split_take.iter().position(|&x| x == fi) {
-                        self.split_take.remove(pos);
-                    } else if self.split_take.len() < crate::sim::interior::NUM_FRAMES {
-                        self.split_take.push(fi);
-                    } else {
-                        self.set_toast("A nucleus holds one box \u{2014} 8 frames at most");
-                    }
-                }
-            }
+            KeyCode::Left | KeyCode::Char('h') => self.split_move(-1, 0),
+            KeyCode::Right | KeyCode::Char('l') => self.split_move(1, 0),
+            KeyCode::Up | KeyCode::Char('k') => self.split_move(0, 1),
+            KeyCode::Down | KeyCode::Char('j') => self.split_move(0, -1),
+            KeyCode::Char('m') | KeyCode::Char(' ') => self.split_pick_or_drop(),
             KeyCode::Char('Q') => {
                 if self.wallet >= QUEEN_COST {
                     self.split_buy_queen = !self.split_buy_queen;
@@ -886,6 +901,114 @@ impl App {
             }
             KeyCode::Enter => self.do_split(),
             _ => {}
+        }
+    }
+
+    /// The highest nucleus slot the cursor may rest on: the last filled slot, or
+    /// the first empty slot when there's still room (so a carried frame has a
+    /// landing spot), capped at one boxful.
+    fn split_nuc_max(&self) -> usize {
+        let fpb = crate::sim::interior::FRAMES_PER_BOX;
+        self.split_take.len().min(fpb - 1)
+    }
+
+    /// Move the split cursor by one step, crossing between the parent hive and
+    /// the nucleus at their shared inner edge.
+    fn split_move(&mut self, dx: i32, dy: i32) {
+        let fpb = crate::sim::interior::FRAMES_PER_BOX;
+        if self.split_on_nuc {
+            match (dx, dy) {
+                (-1, 0) => {
+                    if self.split_nuc_cursor > 0 {
+                        self.split_nuc_cursor -= 1;
+                    } else {
+                        // Off the nucleus' left edge → back onto the parent's
+                        // rightmost frame in its current box.
+                        self.split_on_nuc = false;
+                        let box_i = self.current_hive().selected_frame / fpb;
+                        let last = self.current_hive().frames.len().saturating_sub(1);
+                        self.current_hive_mut().selected_frame = (box_i * fpb + fpb - 1).min(last);
+                    }
+                }
+                (1, 0) => self.split_nuc_cursor = (self.split_nuc_cursor + 1).min(self.split_nuc_max()),
+                _ => {}
+            }
+        } else {
+            let pos = self.current_hive().selected_frame % fpb;
+            if dx > 0 && pos == fpb - 1 {
+                // Off the parent's right edge → onto the nucleus.
+                self.split_on_nuc = true;
+                self.split_nuc_cursor = self.split_nuc_cursor.min(self.split_nuc_max());
+            } else {
+                self.current_hive_mut().select_frame_dir(dx, dy);
+            }
+        }
+    }
+
+    /// Pick up the frame under the split cursor, or — if one is already held —
+    /// drop it here: parent→nucleus stages a frame for the split, nucleus→parent
+    /// returns it, and nucleus→nucleus reorders. Same feel as the hive view's
+    /// move-frame, but it carries frames across the two boxes.
+    fn split_pick_or_drop(&mut self) {
+        let fpb = crate::sim::interior::FRAMES_PER_BOX;
+        match self.split_held {
+            None => {
+                if self.split_on_nuc {
+                    if self.split_nuc_cursor < self.split_take.len() {
+                        self.split_held = Some(SplitHeld::Nuc(self.split_nuc_cursor));
+                        self.set_toast("Frame picked up \u{2014} drop on the parent to return it");
+                    } else {
+                        self.set_toast("Empty slot \u{2014} nothing to pick up");
+                    }
+                } else {
+                    let fi = self.current_hive().selected_frame;
+                    if self.split_take.contains(&fi) {
+                        self.set_toast("That frame is already staged in the nucleus");
+                    } else if self.current_hive().splittable_frames().contains(&fi) {
+                        self.split_held = Some(SplitHeld::Parent(fi));
+                        self.set_toast("Frame picked up \u{2014} carry it to the nucleus, press m");
+                    } else {
+                        self.set_toast("That frame can't be moved (brood, queen or bare)");
+                    }
+                }
+            }
+            Some(SplitHeld::Parent(src)) => {
+                if self.split_on_nuc {
+                    if self.split_take.len() >= fpb {
+                        self.set_toast("A nucleus holds one box \u{2014} 8 frames at most");
+                    } else {
+                        let at = self.split_nuc_cursor.min(self.split_take.len());
+                        self.split_take.insert(at, src);
+                        self.split_nuc_cursor = at;
+                        self.split_held = None;
+                        self.set_toast("Frame moved into the nucleus");
+                    }
+                } else {
+                    // Dropped back on the parent: cancel the pickup.
+                    self.split_held = None;
+                    self.set_toast("Frame move cancelled");
+                }
+            }
+            Some(SplitHeld::Nuc(src_slot)) => {
+                if self.split_on_nuc {
+                    // Reorder within the nucleus.
+                    if src_slot < self.split_take.len() {
+                        let frame = self.split_take.remove(src_slot);
+                        let at = self.split_nuc_cursor.min(self.split_take.len());
+                        self.split_take.insert(at, frame);
+                        self.split_nuc_cursor = at;
+                    }
+                    self.split_held = None;
+                } else {
+                    // Returned to the parent: drop it from the split.
+                    if src_slot < self.split_take.len() {
+                        self.split_take.remove(src_slot);
+                    }
+                    self.split_held = None;
+                    self.split_nuc_cursor = self.split_nuc_cursor.min(self.split_nuc_max());
+                    self.set_toast("Frame returned to the parent");
+                }
+            }
         }
     }
 
