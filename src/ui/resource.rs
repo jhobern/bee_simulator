@@ -225,6 +225,41 @@ fn draw_line(buf: &mut Buffer, x0: i32, y0: i32, x1: i32, y1: i32, color: Color)
     }
 }
 
+/// Per-species tree silhouette for the forage view, so each tree reads as
+/// itself: a tall white-flowered leatherwood, a low bushy gold-smothered wattle,
+/// a tall lightly-flecked blue gum, a rounded blossom-heavy orchard tree.
+struct TreeProfile {
+    /// Canopy centre height as a fraction of the frame (smaller = taller trunk).
+    cy_frac: f32,
+    /// Canopy radii as fractions of frame width/height.
+    rx_frac: f32,
+    ry_frac: f32,
+    /// Share of canopy cells that carry a blossom (0..1).
+    blossom: f32,
+}
+
+fn tree_profile(sp: Option<Species>) -> TreeProfile {
+    match sp {
+        // Tall, full, densely creamy-white.
+        Some(Species::Leatherwood) => {
+            TreeProfile { cy_frac: 0.32, rx_frac: 0.34, ry_frac: 0.35, blossom: 0.55 }
+        }
+        // Tall and open; only lightly flecked with blossom.
+        Some(Species::BlueGum) => {
+            TreeProfile { cy_frac: 0.30, rx_frac: 0.33, ry_frac: 0.33, blossom: 0.16 }
+        }
+        // Low, wide and bushy, smothered in golden bloom.
+        Some(Species::Wattle) => {
+            TreeProfile { cy_frac: 0.47, rx_frac: 0.47, ry_frac: 0.34, blossom: 0.62 }
+        }
+        // Rounded orchard tree heavy with spring blossom.
+        Some(Species::AppleBlossom) | Some(Species::CherryBlossom) => {
+            TreeProfile { cy_frac: 0.42, rx_frac: 0.40, ry_frac: 0.30, blossom: 0.5 }
+        }
+        _ => TreeProfile { cy_frac: 0.38, rx_frac: 0.40, ry_frac: 0.30, blossom: 0.28 },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_tree(
     buf: &mut Buffer,
@@ -247,11 +282,13 @@ fn draw_tree(
     let cx = inner.x + inner.width / 2;
     let trunk_w: u16 = if inner.width >= 20 { 2 } else { 1 };
 
-    let tint = flowers.and_then(|f| f.species.canopy_tint());
+    let species = flowers.map(|f| f.species);
+    let prof = tree_profile(species);
+    let tint = species.and_then(|s| s.canopy_tint());
     match tree_foliage(season, light, tint) {
         // Leafy seasons: trunk into a filled canopy, sprinkled with blossoms.
         Some((foliage, foliage_dark)) => {
-            let canopy_cy = inner.y as f32 + inner.height as f32 * 0.38;
+            let canopy_cy = inner.y as f32 + inner.height as f32 * prof.cy_frac;
             let trunk_top = canopy_cy as u16;
             for tx in 0..trunk_w {
                 let x = cx.saturating_sub(trunk_w / 2) + tx;
@@ -261,8 +298,8 @@ fn draw_tree(
             }
 
             let cxf = cx as f32;
-            let rx = (inner.width as f32) * 0.40;
-            let ry = (inner.height as f32) * 0.30;
+            let rx = (inner.width as f32) * prof.rx_frac;
+            let ry = (inner.height as f32) * prof.ry_frac;
             let mut blossoms: Vec<(u16, u16)> = Vec::new();
             let mut foliage_cells: Vec<(u16, u16)> = Vec::new();
             for y in inner.y..gtop {
@@ -274,7 +311,10 @@ fn draw_tree(
                         set(buf, x, y, ' ', Color::Reset, leaf);
                         foliage_cells.push((x, y));
                         if let Some(f) = flowers {
-                            if rng.random::<f32>() < f.density {
+                            // Scene blossom coverage is species-led (a wattle is
+                            // smothered in gold, a blue gum only lightly flecked)
+                            // rather than tied to the tile's forage density.
+                            if rng.random::<f32>() < prof.blossom {
                                 set(buf, x, y, f.species.glyph(), flower_color(f, light), leaf);
                                 blossoms.push((x, y));
                             }
@@ -366,8 +406,9 @@ fn draw_meadow(
     );
 }
 
-/// A low, wide bramble mound (blackberry): a half-ellipse of dark tangled
-/// foliage sitting on the ground, sprinkled with pale blossoms the bees work.
+/// A blackberry bramble: a tangle of thorny canes arching up out of the ground
+/// and flopping back over, strung with leaves, pale blossom and dark berries —
+/// a spiky thicket rather than a tidy mound.
 #[allow(clippy::too_many_arguments)]
 fn draw_bush(
     buf: &mut Buffer,
@@ -384,31 +425,78 @@ fn draw_bush(
     let mut rng = StdRng::seed_from_u64(seed);
     let flowers = tile.flowers.as_ref();
     let gtop = ground_top(inner);
-    let dark = night_shade(Color::Rgb(46, 84, 44), light);
-    let mid = night_shade(Color::Rgb(66, 106, 54), light);
+    let cane = night_shade(Color::Rgb(96, 74, 58), light); // woody, thorny
+    let leaf_a = night_shade(Color::Rgb(52, 96, 46), light);
+    let leaf_b = night_shade(Color::Rgb(72, 116, 56), light);
+    let berry = night_shade(Color::Rgb(40, 24, 52), light); // near-black ripe fruit
 
+    let base_y = gtop.saturating_sub(1) as i32;
+    let sky_top = inner.y as i32 + 1;
+    let max_arch = (base_y - sky_top).max(2);
     let cxf = inner.x as f32 + inner.width as f32 / 2.0;
-    let rx = (inner.width as f32) * 0.46;
-    let ry = (inner.height as f32 * 0.55).min((gtop.saturating_sub(inner.y)) as f32);
-    let mound_top = (gtop as f32 - ry).max(inner.y as f32) as u16;
+
     let mut blossoms: Vec<(u16, u16)> = Vec::new();
     let mut leaf_cells: Vec<(u16, u16)> = Vec::new();
-    for y in mound_top..gtop {
-        for x in inner.x..inner.x + inner.width {
-            let dx = (x as f32 - cxf) / rx.max(1.0);
-            let dy = (y as f32 - gtop as f32) / ry.max(1.0); // 0 at ground, -1 at crown
-            if dx * dx + dy * dy <= 1.0 {
-                let leaf = if rng.random::<f32>() < 0.5 { dark } else { mid };
-                set(buf, x, y, ' ', Color::Reset, leaf);
-                leaf_cells.push((x, y));
-                if let Some(f) = flowers {
-                    if rng.random::<f32>() < f.density {
-                        set(buf, x, y, f.species.glyph(), flower_color(f, light), leaf);
-                        blossoms.push((x, y));
-                    }
+    let mut place = |buf: &mut Buffer, x: i32, y: i32, ch: char, fg: Color, is_blossom: bool| {
+        if x < inner.x as i32 || x >= (inner.x + inner.width) as i32 {
+            return;
+        }
+        if y < inner.y as i32 || y > base_y {
+            return;
+        }
+        set(buf, x as u16, y as u16, ch, fg, Color::Reset);
+        if is_blossom {
+            blossoms.push((x as u16, y as u16));
+        } else {
+            leaf_cells.push((x as u16, y as u16));
+        }
+    };
+
+    // A spread of arching canes: each roots near the base, rises to a peak, then
+    // droops back down and outward, so they overlap into a thorny tangle.
+    let n_canes = (inner.width / 3).clamp(5, 14);
+    for _ in 0..n_canes {
+        let root_x = cxf + rng.random_range(-0.42..0.42) * inner.width as f32;
+        let dir = if rng.random::<bool>() { 1.0 } else { -1.0 };
+        let reach = rng.random_range(0.16..0.42) * inner.width as f32;
+        let peak = rng.random_range(0.45..1.0) * max_arch as f32;
+        let steps = (reach.max(peak) as i32 + 4).clamp(6, 40);
+        let mut prev = (root_x.round() as i32, base_y);
+        for s in 0..=steps {
+            let p = s as f32 / steps as f32; // 0 root .. 1 tip
+            // Rise fast, arch over, droop back to near the ground at the tip.
+            let arch = (p * std::f32::consts::PI).sin(); // 0 -> 1 -> 0
+            let x = (root_x + dir * reach * p).round() as i32;
+            let y = (base_y as f32 - arch * peak).round() as i32;
+            // Cane glyph follows the local slope for a spiky, twiggy look.
+            let glyph = if y < prev.1 {
+                if dir > 0.0 { '\u{2571}' } else { '\u{2572}' } // ╱ ╲ rising
+            } else if y > prev.1 {
+                if dir > 0.0 { '\u{2572}' } else { '\u{2571}' } // falling
+            } else {
+                '\u{007e}' // ~ near the crest
+            };
+            place(buf, x, y, glyph, cane, false);
+            // Leaves either side of the cane.
+            if rng.random::<f32>() < 0.6 {
+                let leaf = if rng.random::<f32>() < 0.5 { leaf_a } else { leaf_b };
+                place(buf, x + if dir > 0.0 { -1 } else { 1 }, y, '\u{2740}', leaf, false);
+            }
+            // Blossom or a dark berry hung on the cane.
+            if let Some(f) = flowers {
+                let r = rng.random::<f32>();
+                if r < 0.22 {
+                    place(buf, x, y - 1, f.species.glyph(), flower_color(f, light), true);
+                } else if r < 0.30 {
+                    place(buf, x, y - 1, '\u{25cf}', berry, false);
                 }
             }
+            prev = (x, y);
         }
+    }
+
+    if blossoms.is_empty() && leaf_cells.is_empty() {
+        leaf_cells.push((cxf as u16, base_y as u16));
     }
     place_bees(
         buf, inner, resting, &blossoms, &leaf_cells, arriving, departing, tick, light,

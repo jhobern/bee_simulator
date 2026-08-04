@@ -2,8 +2,8 @@ use noise::{Fbm, NoiseFn, Perlin};
 use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
 
-use super::flora::{pick_species, procedural_flora, region_flora, Species, LANDMARKS};
-use super::tasmania::{region_of, tile_of_lonlat};
+use super::flora::{pick_species_form, procedural_flora, region_flora, Species, LANDMARKS};
+use super::tasmania::{region_of, tile_of_lonlat, TAS_SCALE};
 use super::time::{Clock, Season};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,7 +211,10 @@ impl World {
                 .iter()
                 .map(|&(lon, lat, sp, r)| {
                     let (lx, ly) = tile_of_lonlat(lon, lat);
-                    (lx, ly, sp, r)
+                    // Landmark radii are authored in native-mask tiles; scale
+                    // them up so a locality keeps its real-world footprint on
+                    // the upsampled world grid.
+                    (lx, ly, sp, r * TAS_SCALE)
                 })
                 .collect()
         } else {
@@ -221,6 +224,20 @@ impl World {
         for y in 0..h {
             for x in 0..w {
                 let is_land = land.map(|m| m[(y * w + x) as usize]);
+                // Fast path: ocean tiles off the land mask are always open water
+                // with no forage, so skip the three per-tile noise lookups
+                // entirely. On the real Tasmania map most of the grid is sea, so
+                // this keeps world-gen (and startup, and the test suite) quick
+                // even as the island grid grows.
+                if is_land == Some(false) {
+                    tiles.push(Tile {
+                        terrain: Terrain::Water,
+                        elevation: 0.0,
+                        explored: false,
+                        flowers: None,
+                    });
+                    continue;
+                }
                 let e_raw = elev_fbm.get([x as f64 * escale, y as f64 * escale]);
                 let m_raw = moist_fbm.get([x as f64 * mscale, y as f64 * mscale]);
                 let b_raw = bloom_fbm.get([x as f64 * bscale, y as f64 * bscale]);
@@ -274,11 +291,11 @@ impl World {
                     match terrain {
                         Terrain::Meadow if bloom > 0.50 => {
                             let strength = ((bloom - 0.50) / 0.50).clamp(0.0, 1.0);
-                            let sp = pick_species(menu, rng.random::<f32>());
+                            let sp = pick_species_form(menu, rng.random::<f32>(), false);
                             Some(make_patch(rng, sp, 0.25 + 0.25 * strength, 0.4 + 0.5 * strength))
                         }
                         Terrain::Forest if bloom > 0.58 && rng.random::<f32>() < 0.6 => {
-                            let sp = pick_species(menu, rng.random::<f32>());
+                            let sp = pick_species_form(menu, rng.random::<f32>(), true);
                             Some(make_patch(rng, sp, 0.1, 0.4))
                         }
                         _ => None,

@@ -11,10 +11,23 @@ use serde::{Deserialize, Serialize};
 
 use super::time::Climate;
 
-/// Columns/rows of the baked grid. These MUST match the header written into
-/// `tasmania_mask.bin`; [`land_mask`] asserts it at load.
-pub const TAS_COLS: i32 = 287;
-pub const TAS_ROWS: i32 = 170;
+/// How many world tiles each baked-mask cell expands into, per axis. The mask
+/// is stored at its native `MASK_COLS × MASK_ROWS` resolution and upsampled at
+/// load time, so the playable island is `TAS_SCALE`× larger in each direction
+/// (here 2× → 4× the tiles). A bigger grid keeps a colony's foragers to a
+/// smaller, more realistic slice of the island — bees on one coast no longer
+/// reach the other — without needing a finer (heavier) baked mask.
+pub const TAS_SCALE: i32 = 2;
+
+/// Native columns/rows of the baked mask grid. These MUST match the header
+/// written into `tasmania_mask.bin`; [`land_mask`] asserts it at load.
+const MASK_COLS: i32 = 287;
+const MASK_ROWS: i32 = 170;
+
+/// Columns/rows of the playable world grid, after upsampling the baked mask by
+/// [`TAS_SCALE`].
+pub const TAS_COLS: i32 = MASK_COLS * TAS_SCALE;
+pub const TAS_ROWS: i32 = MASK_ROWS * TAS_SCALE;
 
 /// Geographic bounding box the grid spans (degrees). Column 0 is the western
 /// edge, row 0 the northern edge. Used to map real lat/lon landmark coordinates
@@ -26,18 +39,31 @@ pub const TAS_E: f32 = 148.5;
 
 static MASK_BYTES: &[u8] = include_bytes!("tasmania_mask.bin");
 
-/// Unpack the embedded, bit-packed land mask into a row-major `bool` grid of
-/// `TAS_COLS * TAS_ROWS` tiles (`true` = land).
+/// Unpack the embedded, bit-packed land mask and upsample it to the playable
+/// world grid: a row-major `bool` grid of `TAS_COLS * TAS_ROWS` tiles (`true` =
+/// land). The baked bits are at native `MASK_COLS × MASK_ROWS`; each cell is
+/// expanded [`TAS_SCALE`]× per axis by nearest-neighbour so the coastline keeps
+/// its shape on the larger grid.
 pub fn land_mask() -> Vec<bool> {
     debug_assert_eq!(&MASK_BYTES[0..4], b"TASM", "bad Tasmania mask magic");
     let cols = u16::from_le_bytes([MASK_BYTES[4], MASK_BYTES[5]]) as i32;
     let rows = u16::from_le_bytes([MASK_BYTES[6], MASK_BYTES[7]]) as i32;
-    debug_assert_eq!((cols, rows), (TAS_COLS, TAS_ROWS), "mask grid size drifted");
+    debug_assert_eq!((cols, rows), (MASK_COLS, MASK_ROWS), "mask grid size drifted");
     let bits = &MASK_BYTES[8..];
-    let n = (cols * rows) as usize;
-    let mut out = vec![false; n];
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = (bits[i >> 3] >> (7 - (i & 7))) & 1 == 1;
+    let native_len = (cols * rows) as usize;
+    let native: Vec<bool> = (0..native_len)
+        .map(|i| (bits[i >> 3] >> (7 - (i & 7))) & 1 == 1)
+        .collect();
+    if TAS_SCALE == 1 {
+        return native;
+    }
+    let mut out = vec![false; (TAS_COLS * TAS_ROWS) as usize];
+    for y in 0..TAS_ROWS {
+        let sy = y / TAS_SCALE;
+        for x in 0..TAS_COLS {
+            let sx = x / TAS_SCALE;
+            out[(y * TAS_COLS + x) as usize] = native[(sy * MASK_COLS + sx) as usize];
+        }
     }
     out
 }

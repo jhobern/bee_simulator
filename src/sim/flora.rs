@@ -263,6 +263,23 @@ pub fn pick_species(menu: &[(Species, f32)], roll: f32) -> Species {
     menu.last().map(|(s, _)| *s).unwrap_or(Species::Wildflower)
 }
 
+/// Pick a species from `menu` restricted to trees (`want_tree = true`) or to
+/// ground plants (`false`). Forest tiles grow trees (wattle, leatherwood, blue
+/// gum); meadow/grass tiles grow low flowers (clover, blackberry, wildflower),
+/// so a tree species never turns up sitting in open pasture. Falls back to the
+/// unrestricted pick if the region menu has none of the requested form.
+pub fn pick_species_form(menu: &[(Species, f32)], roll: f32, want_tree: bool) -> Species {
+    let filtered: Vec<(Species, f32)> = menu
+        .iter()
+        .copied()
+        .filter(|(s, _)| matches!(s.form(), GrowthForm::Tree) == want_tree)
+        .collect();
+    if filtered.is_empty() {
+        return pick_species(menu, roll);
+    }
+    pick_species(&filtered, roll)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
