@@ -1,10 +1,13 @@
-//! The baked Tasmania land mask.
+//! The baked Tasmania land + water masks.
 //!
-//! `tasmania_mask.bin` is generated offline from Natural Earth's public-domain
-//! `ne_10m_land` polygons (see the design doc §11.5). It frames the whole state
-//! — the main island plus Bruny in the south and King & Flinders out in Bass
-//! Strait — as a bit-packed land/ocean grid. The bytes are `include_bytes!`'d
-//! straight into the binary; the grid is turned into real terrain at world-gen
+//! `tasmania_mask.bin` (land/ocean) and `tasmania_water.bin` (inland rivers +
+//! lakes) are generated offline by `tools/bake_tasmania.py` from Natural Earth's
+//! public-domain vectors — `ne_10m_land` for the coastline, plus
+//! `ne_10m_rivers_lake_centerlines`, `ne_10m_rivers_australia` and
+//! `ne_10m_lakes` for the waterways (see the design doc §11.5). They frame the
+//! whole state — the main island plus Bruny in the south and King & Flinders
+//! out in Bass Strait — as bit-packed grids. The bytes are `include_bytes!`'d
+//! straight into the binary; the grids are turned into real terrain at world-gen
 //! time (see [`super::world::World::tasmania`]), so nothing here bloats a save.
 
 use serde::{Deserialize, Serialize};
@@ -13,16 +16,19 @@ use super::time::Climate;
 
 /// How many world tiles each baked-mask cell expands into, per axis. The mask
 /// is stored at its native `MASK_COLS × MASK_ROWS` resolution and upsampled at
-/// load time, so the playable island is `TAS_SCALE`× larger in each direction
-/// (here 2× → 4× the tiles). A bigger grid keeps a colony's foragers to a
-/// smaller, more realistic slice of the island — bees on one coast no longer
-/// reach the other — without needing a finer (heavier) baked mask.
-pub const TAS_SCALE: i32 = 2;
+/// load time. It is currently `1` (the baked mask is already at playable
+/// resolution, so the coastline and rivers are crisp), but the upsample path is
+/// kept so a future, larger island is a one-line bump here plus a re-bake of
+/// the masks at a matching native resolution (see `tools/bake_tasmania.py`). A
+/// bigger grid keeps a colony's foragers to a smaller, more realistic slice of
+/// the island — bees on one coast no longer reach the other.
+pub const TAS_SCALE: i32 = 1;
 
-/// Native columns/rows of the baked mask grid. These MUST match the header
-/// written into `tasmania_mask.bin`; [`land_mask`] asserts it at load.
-const MASK_COLS: i32 = 287;
-const MASK_ROWS: i32 = 170;
+/// Native columns/rows of the baked mask grids. These MUST match the header
+/// written into `tasmania_mask.bin` / `tasmania_water.bin`; the loaders assert
+/// it at load.
+const MASK_COLS: i32 = 574;
+const MASK_ROWS: i32 = 340;
 
 /// Columns/rows of the playable world grid, after upsampling the baked mask by
 /// [`TAS_SCALE`].
@@ -38,18 +44,18 @@ pub const TAS_W: f32 = 143.7;
 pub const TAS_E: f32 = 148.5;
 
 static MASK_BYTES: &[u8] = include_bytes!("tasmania_mask.bin");
+static WATER_BYTES: &[u8] = include_bytes!("tasmania_water.bin");
 
-/// Unpack the embedded, bit-packed land mask and upsample it to the playable
-/// world grid: a row-major `bool` grid of `TAS_COLS * TAS_ROWS` tiles (`true` =
-/// land). The baked bits are at native `MASK_COLS × MASK_ROWS`; each cell is
-/// expanded [`TAS_SCALE`]× per axis by nearest-neighbour so the coastline keeps
-/// its shape on the larger grid.
-pub fn land_mask() -> Vec<bool> {
-    debug_assert_eq!(&MASK_BYTES[0..4], b"TASM", "bad Tasmania mask magic");
-    let cols = u16::from_le_bytes([MASK_BYTES[4], MASK_BYTES[5]]) as i32;
-    let rows = u16::from_le_bytes([MASK_BYTES[6], MASK_BYTES[7]]) as i32;
+/// Unpack a bit-packed mask asset (shared `MAGIC` + `u16 cols` + `u16 rows`
+/// header, then row-major bits, MSB first) and upsample it to the playable
+/// world grid by [`TAS_SCALE`]× per axis (nearest-neighbour, so shapes keep
+/// their form). Returns a row-major `bool` grid of `TAS_COLS * TAS_ROWS` tiles.
+fn unpack_mask(bytes: &[u8], magic: &[u8; 4]) -> Vec<bool> {
+    debug_assert_eq!(&bytes[0..4], magic, "bad Tasmania mask magic");
+    let cols = u16::from_le_bytes([bytes[4], bytes[5]]) as i32;
+    let rows = u16::from_le_bytes([bytes[6], bytes[7]]) as i32;
     debug_assert_eq!((cols, rows), (MASK_COLS, MASK_ROWS), "mask grid size drifted");
-    let bits = &MASK_BYTES[8..];
+    let bits = &bytes[8..];
     let native_len = (cols * rows) as usize;
     let native: Vec<bool> = (0..native_len)
         .map(|i| (bits[i >> 3] >> (7 - (i & 7))) & 1 == 1)
@@ -66,6 +72,20 @@ pub fn land_mask() -> Vec<bool> {
         }
     }
     out
+}
+
+/// The baked land mask: a row-major `bool` grid of `TAS_COLS * TAS_ROWS` tiles
+/// (`true` = land, `false` = open sea).
+pub fn land_mask() -> Vec<bool> {
+    unpack_mask(MASK_BYTES, b"TASM")
+}
+
+/// The baked inland-water mask (rivers + lakes): a row-major `bool` grid of
+/// `TAS_COLS * TAS_ROWS` tiles (`true` = fresh water). These sit *on* land in
+/// [`land_mask`] but world-gen paints them as [`super::world::Terrain::Water`]
+/// so the Tamar, Derwent and the western lakes read on the map.
+pub fn water_mask() -> Vec<bool> {
+    unpack_mask(WATER_BYTES, b"TASW")
 }
 
 /// Map a geographic coordinate to its tile on the Tasmania grid, clamped to the
@@ -173,8 +193,32 @@ mod tests {
         let land = mask.iter().filter(|&&l| l).count();
         // Tasmania fills a decent chunk of the framed grid, but is far from the
         // whole thing (Bass Strait, Southern Ocean).
-        assert!(land > 10_000, "too little land: {land}");
+        assert!(land > 30_000, "too little land: {land}");
         assert!(land < (TAS_COLS * TAS_ROWS) as usize / 2, "too much land: {land}");
+    }
+
+    #[test]
+    fn water_mask_carries_rivers_on_land() {
+        let water = water_mask();
+        let land = land_mask();
+        assert_eq!(water.len(), (TAS_COLS * TAS_ROWS) as usize);
+        // The rivers + lakes layer is a slim tracery, far smaller than the land.
+        let wet = water.iter().filter(|&&w| w).count();
+        assert!(wet > 300, "too little inland water: {wet}");
+        assert!(wet < 20_000, "inland water swamped the map: {wet}");
+        // The Derwent runs inland from Hobart; this lower-estuary tile is baked
+        // as fresh water sitting on the island (not open sea).
+        let (dx, dy) = tile_of_lonlat(147.08, -42.79); // lower Derwent
+        let near_water = (-3..=3).any(|oy| {
+            (-3..=3).any(|ox| {
+                let (x, y) = (dx + ox, dy + oy);
+                (0..TAS_COLS).contains(&x)
+                    && (0..TAS_ROWS).contains(&y)
+                    && water[(y * TAS_COLS + x) as usize]
+            })
+        });
+        assert!(near_water, "Derwent not found in the water mask");
+        assert!(land[(dy * TAS_COLS + dx) as usize], "river tile should be on land");
     }
 
     #[test]
@@ -199,6 +243,18 @@ mod tests {
         assert!(world.tiles.iter().any(|t| t.terrain == Terrain::Water), "no sea");
         assert!(world.tiles.iter().any(|t| t.terrain != Terrain::Water), "no land");
         assert!(world.tiles.iter().any(|t| t.flowers.is_some()), "no forage");
+        // Rivers/lakes are stamped as water *inland*: find a water tile whose
+        // four neighbours are all dry land (open sea never is), proving the
+        // baked waterways survived into terrain.
+        let interior_water = (1..world.h - 1).any(|y| {
+            (1..world.w - 1).any(|x| {
+                world.get(x, y).unwrap().terrain == Terrain::Water
+                    && [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().all(|(dx, dy)| {
+                        world.get(x + dx, y + dy).unwrap().terrain != Terrain::Water
+                    })
+            })
+        });
+        assert!(interior_water, "no inland river/lake water in the terrain");
     }
 
     #[test]
