@@ -15,10 +15,11 @@ use super::theme::{
 /// side > 1: zooming out (`step` > 1) downsamples a `step`×`step` block of tiles
 /// into one cell so far more of the island fits on screen; zooming in (`span` >
 /// 1) blows a single tile up across a `span`×`span` block of cells for detail.
-const ZOOM_LADDER: &[(i32, i32)] = &[(8, 1), (4, 1), (2, 1), (1, 1), (1, 2), (1, 3), (1, 4)];
+const ZOOM_LADDER: &[(i32, i32)] =
+    &[(32, 1), (16, 1), (8, 1), (4, 1), (2, 1), (1, 1), (1, 2), (1, 3), (1, 4)];
 
 /// Highest valid zoom index (most zoomed in). Kept in step with [`ZOOM_LADDER`].
-pub const ZOOM_MAX: u16 = 6;
+pub const ZOOM_MAX: u16 = 8;
 
 fn zoom_scale(zoom: u16) -> (i32, i32) {
     ZOOM_LADDER[(zoom as usize).min(ZOOM_LADDER.len() - 1)]
@@ -283,12 +284,19 @@ fn cell_tile(world: &World, x: i32, y: i32, step: i32) -> Option<Tile> {
     if step <= 1 {
         return world.get(x, y).cloned();
     }
+    // Downsampling a step×step block per screen cell every frame gets expensive
+    // once the island is huge and you zoom right out (step up to 128 → 16k tiles
+    // a cell). Cap the work by sampling on a stride so no cell inspects more than
+    // ~8×8 tiles; at step ≤ 8 the stride is 1, i.e. the full block as before.
+    let stride = (step / 8).max(1);
     let mut land: Option<Tile> = None;
     let mut water: Option<Tile> = None;
     let mut explored = false;
     let mut flowers: Option<FlowerPatch> = None;
-    for dy in 0..step {
-        for dx in 0..step {
+    let mut dy = 0;
+    while dy < step {
+        let mut dx = 0;
+        while dx < step {
             match world.get(x + dx, y + dy) {
                 None => {}
                 Some(t) if t.terrain == Terrain::Water => {
@@ -308,7 +316,9 @@ fn cell_tile(world: &World, x: i32, y: i32, step: i32) -> Option<Tile> {
                     }
                 }
             }
+            dx += stride;
         }
+        dy += stride;
     }
     land.map(|mut t| {
         t.explored = explored;
