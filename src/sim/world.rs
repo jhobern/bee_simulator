@@ -1,5 +1,6 @@
 use noise::{Fbm, NoiseFn, Perlin};
 use rand::{rngs::StdRng, Rng, RngExt, SeedableRng};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::flora::{pick_species_form, procedural_flora, region_flora, Species, LANDMARKS};
@@ -249,95 +250,100 @@ impl World {
             Vec::new()
         };
 
-        for y in 0..h {
-            for x in 0..w {
-                let is_land = land.map(|m| m[(y * w + x) as usize]);
-                let is_water = water.map(|m| m[(y * w + x) as usize]).unwrap_or(false);
-                // Fast path: ocean tiles off the land mask are always open water
-                // with no forage, so skip the three per-tile noise lookups
-                // entirely. On the real Tasmania map most of the grid is sea, so
-                // this keeps world-gen (and startup, and the test suite) quick
-                // even as the island grid grows.
+        // Pass 1 (parallel, positional): everything that is a pure function of a
+        // tile's coordinates — the three FBM noise fields, terrain, and which
+        // named-landmark crop (if any) covers the tile. This is the bulk of
+        // world-gen (≈9 Perlin evals per land tile) and it holds no RNG state,
+        // so rayon fans it across cores. Ocean tiles off the land mask keep the
+        // fast path (no noise lookups at all). The collected order is preserved.
+        let (elev, moist, bloomf, lms) = (&elev_fbm, &moist_fbm, &bloom_fbm, &landmarks);
+        let plans: Vec<TilePlan> = (0..(w * h))
+            .into_par_iter()
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let idx = i as usize;
+                let is_land = land.map(|m| m[idx]);
                 if is_land == Some(false) {
-                    tiles.push(Tile {
+                    return TilePlan {
                         terrain: Terrain::Water,
                         elevation: 0.0,
-                        explored: false,
-                        flowers: None,
-                    });
-                    continue;
+                        bloom: 0.0,
+                        landmark: None,
+                    };
                 }
-                let e_raw = elev_fbm.get([x as f64 * escale, y as f64 * escale]);
-                let m_raw = moist_fbm.get([x as f64 * mscale, y as f64 * mscale]);
-                let b_raw = bloom_fbm.get([x as f64 * bscale, y as f64 * bscale]);
+                let is_water = water.map(|m| m[idx]).unwrap_or(false);
+                let e_raw = elev.get([x as f64 * escale, y as f64 * escale]);
+                let m_raw = moist.get([x as f64 * mscale, y as f64 * mscale]);
+                let b_raw = bloomf.get([x as f64 * bscale, y as f64 * bscale]);
                 // Map noise from ~[-1,1] to [0,1].
                 let e = ((e_raw + 1.0) * 0.5).clamp(0.0, 1.0) as f32;
                 let m = ((m_raw + 1.0) * 0.5).clamp(0.0, 1.0) as f32;
                 let bloom = ((b_raw + 1.0) * 0.5).clamp(0.0, 1.0) as f32;
-
-                let terrain = match is_land {
-                    // Off the Tasmania mask: open sea.
-                    Some(false) => Terrain::Water,
-                    // On the mask (or procedural, where low ground floods).
-                    _ => {
-                        if is_land.is_none() && e < 0.30 {
-                            Terrain::Water
-                        } else if e > 0.80 {
-                            Terrain::Hill
-                        } else if m > 0.62 {
-                            Terrain::Forest
-                        } else if m > 0.42 {
-                            Terrain::Meadow
-                        } else {
-                            Terrain::Grass
-                        }
-                    }
+                let terrain = if is_land.is_none() && e < 0.30 {
+                    // Procedural island only: low ground floods into lakes/rivers.
+                    Terrain::Water
+                } else if e > 0.80 {
+                    Terrain::Hill
+                } else if m > 0.62 {
+                    Terrain::Forest
+                } else if m > 0.42 {
+                    Terrain::Meadow
+                } else {
+                    Terrain::Grass
                 };
                 // Baked inland fresh water (river/lake mask) sits on land tiles;
                 // paint it open water so the Tamar, Derwent and the western
-                // lakes read on the map. The `flowers` block below leaves water
-                // tiles bare, so no forage grows on a river.
+                // lakes read on the map.
                 let terrain = if is_water { Terrain::Water } else { terrain };
+                let landmark = lms
+                    .iter()
+                    .find(|(lx, ly, _, r)| {
+                        let (dx, dy) = (x - lx, y - ly);
+                        dx * dx + dy * dy <= r * r
+                    })
+                    .map(|&(_, _, sp, _)| sp);
+                TilePlan { terrain, elevation: e, bloom, landmark }
+            })
+            .collect();
 
-                // Flower density is driven by how strongly this spot is in a
-                // bloom field; below the threshold the ground is bare. The
-                // species is a named landmark crop if this tile lies in one of
-                // the signature localities, otherwise it's drawn from the
-                // region's floral mix (or the procedural island's default mix).
-                let landmark = landmarks.iter().find(|(lx, ly, _, r)| {
-                    let (dx, dy) = (x - lx, y - ly);
-                    dx * dx + dy * dy <= r * r
-                });
-                let flowers = if let Some(&(_, _, sp, _)) = landmark {
-                    // Signature crop: dense and reliable, and allowed to bloom
-                    // even on plain grass so the locality reads clearly.
-                    if !matches!(terrain, Terrain::Water) && rng.random::<f32>() < 0.85 {
-                        Some(make_patch(rng, sp, 0.45, 0.9))
-                    } else {
-                        None
-                    }
+        // Pass 2 (sequential): dress each tile with forage, drawing from `rng`.
+        // Walking the tiles in order reproduces exactly the RNG draw sequence of
+        // the old single loop, so the generated map is byte-for-byte identical
+        // (and existing saves/tests keep working) — only the expensive noise
+        // work above was parallelised. Water tiles never bloom and draw nothing.
+        for (i, plan) in plans.iter().enumerate() {
+            let terrain = plan.terrain;
+            let flowers = if matches!(terrain, Terrain::Water) {
+                None
+            } else if let Some(sp) = plan.landmark {
+                // Signature crop: dense and reliable, and allowed to bloom even
+                // on plain grass so the locality reads clearly.
+                if rng.random::<f32>() < 0.85 {
+                    Some(make_patch(rng, sp, 0.45, 0.9))
                 } else {
-                    let menu = if on_tasmania {
-                        region_flora(region_of(x, y))
-                    } else {
-                        procedural_flora()
-                    };
-                    match terrain {
-                        Terrain::Meadow if bloom > 0.50 => {
-                            let strength = ((bloom - 0.50) / 0.50).clamp(0.0, 1.0);
-                            let sp = pick_species_form(menu, rng.random::<f32>(), false);
-                            Some(make_patch(rng, sp, 0.25 + 0.25 * strength, 0.4 + 0.5 * strength))
-                        }
-                        Terrain::Forest if bloom > 0.58 && rng.random::<f32>() < 0.6 => {
-                            let sp = pick_species_form(menu, rng.random::<f32>(), true);
-                            Some(make_patch(rng, sp, 0.1, 0.4))
-                        }
-                        _ => None,
-                    }
+                    None
+                }
+            } else {
+                let (x, y) = (i as i32 % w, i as i32 / w);
+                let menu = if on_tasmania {
+                    region_flora(region_of(x, y))
+                } else {
+                    procedural_flora()
                 };
-
-                tiles.push(Tile { terrain, elevation: e, explored: false, flowers });
-            }
+                match terrain {
+                    Terrain::Meadow if plan.bloom > 0.50 => {
+                        let strength = ((plan.bloom - 0.50) / 0.50).clamp(0.0, 1.0);
+                        let sp = pick_species_form(menu, rng.random::<f32>(), false);
+                        Some(make_patch(rng, sp, 0.25 + 0.25 * strength, 0.4 + 0.5 * strength))
+                    }
+                    Terrain::Forest if plan.bloom > 0.58 && rng.random::<f32>() < 0.6 => {
+                        let sp = pick_species_form(menu, rng.random::<f32>(), true);
+                        Some(make_patch(rng, sp, 0.1, 0.4))
+                    }
+                    _ => None,
+                }
+            };
+            tiles.push(Tile { terrain, elevation: plan.elevation, explored: false, flowers });
         }
 
         let mut world = World { w, h, tiles, hive_pos: (w / 2, h / 2) };
@@ -452,6 +458,17 @@ fn approach(cur: f32, target: f32, rate: f32) -> f32 {
     } else {
         (cur - rate).max(target)
     }
+}
+
+/// Positional (RNG-free) result of world-gen's parallel pass 1 for one tile:
+/// its terrain, elevation, bloom-field strength and any named-landmark crop.
+/// Pass 2 walks these in order to add forage, keeping RNG draws deterministic.
+#[derive(Clone, Copy)]
+struct TilePlan {
+    terrain: Terrain,
+    elevation: f32,
+    bloom: f32,
+    landmark: Option<Species>,
 }
 
 fn make_patch(rng: &mut impl Rng, species: Species, min_d: f32, max_d: f32) -> FlowerPatch {
