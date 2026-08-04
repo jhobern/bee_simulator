@@ -1,5 +1,5 @@
 use noise::{Fbm, NoiseFn, Perlin};
-use rand::{Rng, RngExt};
+use rand::{rngs::StdRng, Rng, RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 
 use super::flora::{pick_species_form, procedural_flora, region_flora, Species, LANDMARKS};
@@ -70,6 +70,18 @@ pub struct World {
     pub h: i32,
     pub tiles: Vec<Tile>,
     pub hive_pos: (i32, i32),
+}
+
+/// Which map a game is playing, and everything world-gen needs to rebuild it
+/// from a seed. Saves store this (plus the seed and the fog-of-war overlay)
+/// instead of the whole tile grid — the terrain and forage are regenerated
+/// deterministically on load (see [`World::from_seed`] and `App::apply_snapshot`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum MapKind {
+    /// The baked real map of Tasmania (the default).
+    Tasmania,
+    /// The old procedural noise island, at the given grid size.
+    Procedural { w: i32, h: i32 },
 }
 
 /// Global scale on every patch's pollen capacity. Flowers offer far more nectar
@@ -157,6 +169,19 @@ impl World {
 
     pub fn generate(w: i32, h: i32, seed: u32, rng: &mut impl Rng) -> World {
         Self::build(w, h, seed, rng, None, None, (w / 2, h / 2))
+    }
+
+    /// Rebuild a world purely from its seed + [`MapKind`], reproducing exactly
+    /// the terrain and forage that `App::with_seed` first generated (world-gen
+    /// is the first consumer of a `seed`-seeded RNG, so a fresh one replays the
+    /// same draws). This is how a save restores the map without storing the tile
+    /// grid — only the seed, the map kind and the fog-of-war overlay are saved.
+    pub fn from_seed(seed: u32, map: MapKind) -> World {
+        let mut rng = StdRng::seed_from_u64(seed as u64);
+        match map {
+            MapKind::Tasmania => World::tasmania(seed, &mut rng),
+            MapKind::Procedural { w, h } => World::generate(w, h, seed, &mut rng),
+        }
     }
 
     /// Build the real map of Tasmania: the baked land mask decides sea vs land,
