@@ -1628,6 +1628,55 @@ mod tests {
     }
 
     #[test]
+    fn harvesting_wipes_leftover_uncapped_nectar() {
+        use crate::sim::interior::Cell;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+        let mut app = App::new();
+        app.view = crate::app::ViewMode::Hive;
+        let fi = app.current_hive().selected_frame;
+        // Start from a clean drawn-comb frame so only our seeded cells count.
+        for c in app.current_hive_mut().frames[fi].cells.iter_mut() {
+            *c = Cell::Comb;
+        }
+        // A half-ripe frame: 60 capped honey cells and 40 uncapped nectar cells.
+        for i in 0..60 {
+            app.current_hive_mut().frames[fi].cells[i] = Cell::Honey;
+        }
+        for i in 60..100 {
+            app.current_hive_mut().frames[fi].cells[i] = Cell::Nectar;
+        }
+        app.current_hive_mut().recount();
+        assert_eq!(app.current_hive().frame_honey(fi), 60);
+        assert_eq!(app.current_hive().frame_nectar(fi), 40);
+
+        // Extract: only the capped honey pays out; the uncapped nectar is spun
+        // off and lost, and every one of those cells ends up empty drawn comb.
+        app.current_apiary_mut().stores.extractor = true;
+        app.on_key(key(KeyCode::Char('X')));
+        assert_eq!(app.current_apiary().stores.honey, 60, "only capped honey is collected");
+        assert_eq!(app.current_hive().frame_nectar(fi), 0, "leftover nectar is wiped");
+        let comb = (0..100)
+            .filter(|&i| app.current_hive().frames[fi].cells[i].is_comb())
+            .count();
+        assert_eq!(comb, 100, "the whole harvested face is left as drawn comb");
+
+        // A frame with only uncapped nectar is left untouched (nothing to
+        // harvest), so an accidental keystroke can't destroy a ripening frame.
+        let fj = (fi + 1) % app.current_hive().frames.len();
+        for c in app.current_hive_mut().frames[fj].cells.iter_mut() {
+            *c = Cell::Comb;
+        }
+        for i in 0..30 {
+            app.current_hive_mut().frames[fj].cells[i] = Cell::Nectar;
+        }
+        app.current_hive_mut().recount();
+        app.current_hive_mut().selected_frame = fj;
+        app.on_key(key(KeyCode::Char('X')));
+        assert_eq!(app.current_hive().frame_nectar(fj), 30, "a honeyless frame keeps its nectar");
+    }
+
+    #[test]
     fn packing_bulk_selling_and_jar_trickle() {
         use crate::sim::{HONEY_PER_JAR, TICKS_PER_DAY};
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
