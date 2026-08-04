@@ -8,8 +8,9 @@
 //! Everything here lives in one coordinate space — the simulation's continuous
 //! tile-space — so bees, revealed tiles and the cursor all line up:
 //! * tile `(x, y)` is drawn centred on its cell centre `(x + 0.5, y + 0.5)`;
-//! * a bee is drawn on the centre of the tile it currently occupies
-//!   (`floor(pos)`), which is exactly the tile the sim reveals as it flies;
+//! * a bee is drawn at its continuous position in that same centre-space
+//!   (`pos + 0.5`), so it flies a smooth straight line through the centres of
+//!   the hexes it reveals and lands on the flower/hive hex when it stops;
 //! * picking floors a screen point back to its tile, matching the sim's
 //!   `pos as i32` reveal.
 
@@ -81,11 +82,10 @@ pub fn draw_overworld(ui: &mut egui::Ui, app: &App, cam: Vec2, size: f32) -> Ove
 
         for hive in &ap.hives {
             for bee in &hive.bees {
-                // Snap the bee to the centre of the tile it occupies, so it
-                // always sits on the hex the sim has just revealed.
-                let bx = bee.pos.x.floor() + 0.5;
-                let by = bee.pos.y.floor() + 0.5;
-                let bc = center(bx, by);
+                // Draw the bee at its continuous position in tile-centre space,
+                // so it flies a smooth straight line through the centres of the
+                // hexes it reveals (and lands on a hex centre when it stops).
+                let bc = center(bee.pos.x + 0.5, bee.pos.y + 0.5);
                 if cull.contains(bc) {
                     painter.circle_filled(bc, (size * 0.14).max(0.8), Color32::from_rgb(20, 16, 8));
                     painter.circle_filled(bc, (size * 0.09).max(0.5), Color32::from_rgb(250, 226, 90));
