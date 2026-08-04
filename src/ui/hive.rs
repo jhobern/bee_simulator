@@ -99,7 +99,7 @@ pub(super) fn draw_split(frame: &mut Frame, area: Rect, app: &App) {
     let mut parent_prev = hive.clone();
     let nuc = parent_prev.split_into((0, 0), 0, take);
 
-    let title = " Split hive \u{2500} \u{2191}\u{2193} pick  Space take/return  Q queen  Enter split  Esc cancel ";
+    let title = " Split hive \u{2500} \u{2190}\u{2191}\u{2193}\u{2192} move  m pick/drop  Q queen  Enter split  Esc cancel ";
     let block = Block::bordered()
         .title(title)
         .border_style(Style::default().fg(Color::Rgb(235, 190, 90)))
@@ -146,19 +146,42 @@ pub(super) fn draw_split(frame: &mut Frame, area: Rect, app: &App) {
     centered(buf, detail_area, "Selected frame");
     centered(buf, nuc_area, "New nucleus");
 
-    // Parent stack: the interactive look, chosen frames now bare, the cursor
-    // frame highlighted (its `selected_frame` is kept in step with the cursor).
-    let popts = StackOpts::full(app);
+    // Parent stack: the interactive look, chosen frames now bare. The cursor
+    // frame is capped yellow only while the cursor is on this side; a frame
+    // picked up to carry across gets the cyan "held" cap regardless of side.
+    let held_parent = match app.split_held {
+        Some(crate::app::SplitHeld::Parent(fi)) => Some(fi),
+        _ => None,
+    };
+    let mut popts = StackOpts::full(app);
+    popts.sel_frame = if app.split_on_nuc {
+        usize::MAX
+    } else {
+        parent_prev.selected_frame
+    };
+    popts.held_frame = held_parent;
     draw_hive_stack(buf, parent_area, &parent_prev, &popts);
 
     // Big detail of the frame under the cursor (the real, not-yet-moved comb).
     draw_frame_detail(buf, detail_area, app, true);
 
-    // The nucleus, filling up with the chosen frames.
+    // The nucleus, filling up with the chosen frames. Its cursor caps only while
+    // the cursor is on this side; a nucleus frame lifted for reordering/return
+    // shows the cyan "held" cap.
+    let held_nuc = match app.split_held {
+        Some(crate::app::SplitHeld::Nuc(slot)) => Some(slot),
+        _ => None,
+    };
     let mut nopts = StackOpts::full(app);
-    nopts.show_selection = false;
+    nopts.show_selection = true;
     nopts.show_queen = false;
     nopts.scroll_to_sel = false;
+    nopts.sel_frame = if app.split_on_nuc {
+        app.split_nuc_cursor
+    } else {
+        usize::MAX
+    };
+    nopts.held_frame = held_nuc;
     draw_hive_stack(buf, nuc_area, &nuc, &nopts);
 
     // --- footer summary ---
@@ -219,7 +242,6 @@ const STACK_LABEL_W: u16 = 4;
 
 const WOOD: Color = Color::Rgb(120, 85, 50);
 const WOOD_DK: Color = Color::Rgb(74, 52, 30);
-const ROOF: Color = Color::Rgb(98, 68, 42);
 
 /// Box-fill colour for a woodenware material, so the apiary yard shows at a
 /// glance what a hive is made of: plain pine brown, a redder oiled cedar, or a
@@ -238,6 +260,27 @@ fn mat_dark(m: Material) -> Color {
         Material::Pine => WOOD_DK,
         Material::Cedar => Color::Rgb(96, 46, 28),
         Material::Poly => Color::Rgb(176, 178, 170),
+    }
+}
+
+/// The colour of a box's thin woodenware lines (side walls and dividers) in the
+/// detailed in-hive view, so a box reads as the material it's built from. Pine
+/// keeps the classic timber tone; cedar is redder and poly a pale cream.
+fn mat_wall(m: Material) -> Color {
+    match m {
+        Material::Pine => WOOD,
+        Material::Cedar => Color::Rgb(150, 74, 44),
+        Material::Poly => Color::Rgb(206, 208, 200),
+    }
+}
+
+/// The colour of the wooden separators between frames inside a box, tinted a
+/// touch darker than the walls so the frames still read as hanging in a cage.
+fn mat_seam(m: Material) -> Color {
+    match m {
+        Material::Pine => Color::Rgb(90, 65, 40),
+        Material::Cedar => Color::Rgb(110, 54, 34),
+        Material::Poly => Color::Rgb(150, 152, 145),
     }
 }
 /// The dark opening of a hive's entrance, and the seam between stacked boxes in
@@ -554,17 +597,13 @@ pub(super) fn draw_hive_stack(buf: &mut Buffer, area: Rect, hive: &Hive, o: &Sta
     // Top screen row of a virtual segment whose bottom row is `vb`, height `h`.
     let top_row = |vb: i32, h: i32| sb - (vb + h) + off;
 
-    // Base / stand at the very bottom.
+    // Base / stand at the very bottom, in the floor's woodenware colour.
     let base_top = top_row(0, base_h);
-    let (base_fill, base_edge) = if o.solid {
-        (mat_fill(hive.floor), mat_dark(hive.floor))
-    } else {
-        (WOOD, WOOD_DK)
-    };
+    let (base_fill, base_edge) = (mat_fill(hive.floor), mat_dark(hive.floor));
     hfill(buf, area, wall_l, wall_r + 1, base_top, ' ', base_edge, base_fill);
     if base_h >= 2 {
-        vset(buf, area, wall_l + 1, base_top + 1, '\u{2588}', WOOD_DK, Color::Reset);
-        vset(buf, area, wall_r - 1, base_top + 1, '\u{2588}', WOOD_DK, Color::Reset);
+        vset(buf, area, wall_l + 1, base_top + 1, '\u{2588}', mat_dark(hive.floor), Color::Reset);
+        vset(buf, area, wall_r - 1, base_top + 1, '\u{2588}', mat_dark(hive.floor), Color::Reset);
     }
 
     for box_i in 0..boxes {
@@ -589,9 +628,11 @@ pub(super) fn draw_hive_stack(buf: &mut Buffer, area: Rect, hive: &Hive, o: &Sta
                 hfill(buf, area, ex0, ex0 + ew, ey, '\u{2584}', ENTRANCE, fill);
             }
         } else {
-            // Side wall of the box (the right edge is the last frame's separator).
+            // Side wall of the box, in its own woodenware colour (the right edge
+            // is the last frame's separator).
+            let wall = mat_wall(hive.box_material(box_i));
             for r in 0..bh {
-                vset(buf, area, wall_l, band_top + r, '\u{2502}', WOOD, Color::Reset);
+                vset(buf, area, wall_l, band_top + r, '\u{2502}', wall, Color::Reset);
             }
 
             // Box label to the left.
@@ -645,21 +686,17 @@ pub(super) fn draw_hive_stack(buf: &mut Buffer, area: Rect, hive: &Hive, o: &Sta
                 let (ch, fg) = if is_excluder {
                     ('\u{2550}', Color::Rgb(160, 170, 185)) // steel grate
                 } else {
-                    ('\u{2500}', WOOD) // wooden rim
+                    ('\u{2500}', mat_wall(hive.box_material(box_i))) // wooden rim
                 };
                 hfill(buf, area, wall_l, wall_r + 1, div_y, ch, fg, Color::Reset);
             }
         }
     }
 
-    // Lid / roof on top of the highest box.
+    // Lid / roof on top of the highest box, in the lid's woodenware colour.
     let lid_vb = box_vb[boxes - 1] + heights[boxes - 1];
     let lid_top = top_row(lid_vb, lid_h);
-    let (roof_c, lid_fill) = if o.solid {
-        (mat_dark(hive.lid), mat_fill(hive.lid))
-    } else {
-        (ROOF, WOOD)
-    };
+    let (roof_c, lid_fill) = (mat_dark(hive.lid), mat_fill(hive.lid));
     hfill(buf, area, wall_l - 1, wall_r + 2, lid_top, ' ', Color::Reset, roof_c);
     if lid_h >= 2 {
         hfill(buf, area, wall_l, wall_r + 1, lid_top + 1, ' ', Color::Reset, lid_fill);
@@ -723,10 +760,12 @@ fn draw_frame_strip(
         }
     }
 
-    // Wooden separator column on the right edge of the strip.
+    // Wooden separator column on the right edge of the strip, in the box's own
+    // woodenware colour so the whole cage reads as the material it's built from.
     if strip_w > 1 {
+        let seam = mat_seam(hive.box_material(fi / FRAMES_PER_BOX));
         for ry in band_top..bottom {
-            vset(buf, area, sx + bar_w, ry, '\u{2502}', Color::Rgb(90, 65, 40), Color::Reset);
+            vset(buf, area, sx + bar_w, ry, '\u{2502}', seam, Color::Reset);
         }
     }
 
