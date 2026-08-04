@@ -101,9 +101,9 @@ fn draw_log(frame: &mut Frame, app: &App) {
             let c = Clock { tick: entry.tick };
             let (hh, mm) = c.hhmm();
             let stamp = format!(
-                "{} D{} {:02}:{:02}",
-                c.season().name(),
-                c.day_of_season() + 1,
+                "{} {} {:02}:{:02}",
+                c.month().short(),
+                c.day_of_month() + 1,
                 hh,
                 mm
             );

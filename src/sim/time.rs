@@ -12,7 +12,19 @@ use rand::RngExt;
 /// All the tick-based biology (lifespans, brood stages) is sized against this,
 /// so colony life per game-day is independent of the exact value.
 pub const TICKS_PER_DAY: u64 = 2000;
-pub const DAYS_PER_SEASON: u64 = 10;
+/// Calendar granularity: a 12-month year at 4 days per month (a 48-day year).
+/// Bloom windows are month-scoped, so regional flora can key off the real
+/// month. One in-game day is roughly a real week, so a month ≈ four weeks.
+pub const DAYS_PER_MONTH: u64 = 4;
+pub const MONTHS_PER_YEAR: u64 = 12;
+pub const DAYS_PER_YEAR: u64 = DAYS_PER_MONTH * MONTHS_PER_YEAR; // 48
+/// A season is three months. Kept so existing per-season callers (role
+/// settings, the drone-rearing curve, day-of-season display) keep working.
+pub const DAYS_PER_SEASON: u64 = DAYS_PER_MONTH * 3; // 12
+/// Calendar month the year (tick 0) begins on — September, the start of spring
+/// in the southern hemisphere, so a new game opens on the spring build-up.
+/// Chosen so seasons align to whole `DAYS_PER_SEASON` blocks from day 0.
+pub const YEAR_START_MONTH: u64 = 8; // 0 = January … 8 = September
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Season {
@@ -23,31 +35,12 @@ pub enum Season {
 }
 
 impl Season {
-    pub fn from_index(i: u64) -> Season {
-        match i % 4 {
-            0 => Season::Spring,
-            1 => Season::Summer,
-            2 => Season::Autumn,
-            _ => Season::Winter,
-        }
-    }
-
     pub fn name(self) -> &'static str {
         match self {
             Season::Spring => "Spring",
             Season::Summer => "Summer",
             Season::Autumn => "Autumn",
             Season::Winter => "Winter",
-        }
-    }
-
-    /// Baseline mid-point temperature for the season (°C).
-    pub fn base_temp(self) -> f32 {
-        match self {
-            Season::Spring => 15.0,
-            Season::Summer => 27.0,
-            Season::Autumn => 13.0,
-            Season::Winter => 2.0,
         }
     }
 
@@ -60,17 +53,115 @@ impl Season {
             Season::Winter => 0.05,
         }
     }
+}
 
-    /// Photoperiod: the fraction of the day that is daylight this season. Short
-    /// winter days give foragers much less time (and therefore range) than the
-    /// long days of summer. Spring and summer run generously long so foragers
-    /// can fit ~5 round trips into a day (fitting Tasmania's long summer light).
+/// A calendar month (January–December). Layered on top of the four seasons so
+/// bloom windows and the annual temperature/day-length curves can be
+/// month-scoped. `Season` is derived from the month.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Month {
+    January,
+    February,
+    March,
+    April,
+    May,
+    June,
+    July,
+    August,
+    September,
+    October,
+    November,
+    December,
+}
+
+impl Month {
+    pub fn from_index(i: u64) -> Month {
+        match i % 12 {
+            0 => Month::January,
+            1 => Month::February,
+            2 => Month::March,
+            3 => Month::April,
+            4 => Month::May,
+            5 => Month::June,
+            6 => Month::July,
+            7 => Month::August,
+            8 => Month::September,
+            9 => Month::October,
+            10 => Month::November,
+            _ => Month::December,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Month::January => "January",
+            Month::February => "February",
+            Month::March => "March",
+            Month::April => "April",
+            Month::May => "May",
+            Month::June => "June",
+            Month::July => "July",
+            Month::August => "August",
+            Month::September => "September",
+            Month::October => "October",
+            Month::November => "November",
+            Month::December => "December",
+        }
+    }
+
+    /// Three-letter abbreviation for compact displays (log stamps, HUD).
+    pub fn short(self) -> &'static str {
+        &self.name()[..3]
+    }
+
+    /// The season this month falls in (southern hemisphere).
+    pub fn season(self) -> Season {
+        match self {
+            Month::December | Month::January | Month::February => Season::Summer,
+            Month::March | Month::April | Month::May => Season::Autumn,
+            Month::June | Month::July | Month::August => Season::Winter,
+            Month::September | Month::October | Month::November => Season::Spring,
+        }
+    }
+
+    /// Baseline mid-point temperature for the month (°C), reached at the middle
+    /// of the month and interpolated smoothly between months across the year.
+    /// A Tasmanian-lowland annual curve: warm Dec–Feb, cold Jun–Aug.
+    pub fn base_temp(self) -> f32 {
+        match self {
+            Month::January => 27.0,
+            Month::February => 26.0,
+            Month::March => 22.0,
+            Month::April => 16.0,
+            Month::May => 11.0,
+            Month::June => 5.0,
+            Month::July => 2.0,
+            Month::August => 4.0,
+            Month::September => 9.0,
+            Month::October => 14.0,
+            Month::November => 19.0,
+            Month::December => 24.0,
+        }
+    }
+
+    /// Photoperiod: the fraction of the day that is daylight this month. Short
+    /// winter days give foragers much less time (and range) than long summer
+    /// days; peaks around the December/January solstice. Generous through the
+    /// warm months so foragers can fit several round trips into a day.
     pub fn day_length(self) -> f32 {
         match self {
-            Season::Spring => 0.66,
-            Season::Summer => 0.80,
-            Season::Autumn => 0.46,
-            Season::Winter => 0.34,
+            Month::January => 0.80,
+            Month::February => 0.74,
+            Month::March => 0.62,
+            Month::April => 0.52,
+            Month::May => 0.42,
+            Month::June => 0.35,
+            Month::July => 0.34,
+            Month::August => 0.40,
+            Month::September => 0.50,
+            Month::October => 0.62,
+            Month::November => 0.72,
+            Month::December => 0.80,
         }
     }
 }
@@ -101,37 +192,49 @@ impl Clock {
     }
 
     pub fn season(&self) -> Season {
-        Season::from_index(self.total_days() / DAYS_PER_SEASON)
+        self.month().season()
     }
 
-    /// The season's baseline temperature, but eased smoothly across season
-    /// boundaries instead of snapping. Over the final day of a season the base
-    /// slides a quarter of the way toward the next season's baseline; over the
-    /// first day of the new season it keeps easing in from that same midpoint.
-    /// The two halves meet exactly at the boundary (each at the midpoint), so
-    /// the curve is continuous and there's a gentle two-day handover — e.g. a
-    /// 27 °C summer into a 13 °C autumn reads ~23 °C on summer's last day and
-    /// ~17 °C on autumn's first, rather than jumping 27 → 13 overnight.
+    /// Day within the current year, 0..`DAYS_PER_YEAR`-1 (0 = the first day of
+    /// the year-start month).
+    pub fn day_of_year(&self) -> u64 {
+        self.total_days() % DAYS_PER_YEAR
+    }
+
+    /// The calendar month. The year starts on `YEAR_START_MONTH`, so the
+    /// month-of-year offset is added onto that start.
+    pub fn month(&self) -> Month {
+        let moy = self.day_of_year() / DAYS_PER_MONTH; // 0..11 from the year start
+        Month::from_index((YEAR_START_MONTH + moy) % MONTHS_PER_YEAR)
+    }
+
+    /// Day within the current month, 0..`DAYS_PER_MONTH`-1.
+    pub fn day_of_month(&self) -> u64 {
+        self.day_of_year() % DAYS_PER_MONTH
+    }
+
+    /// Interpolate a per-month value smoothly across the year. Each month's
+    /// value is anchored at the *middle* of that month and lerped to its
+    /// neighbours, wrapping continuously across the December→January boundary,
+    /// so temperature and day length glide rather than snapping each month.
+    fn year_interp(&self, f: impl Fn(Month) -> f32) -> f32 {
+        let doy = (self.tick as f32 / TICKS_PER_DAY as f32) % DAYS_PER_YEAR as f32;
+        // Continuous calendar-month coordinate; subtract half a month so a
+        // month's value is reached at its midpoint.
+        let cmc = YEAR_START_MONTH as f32 + doy / DAYS_PER_MONTH as f32 - 0.5;
+        let m0 = cmc.floor();
+        let frac = cmc - m0;
+        let a = f(Month::from_index((m0 as i64).rem_euclid(12) as u64));
+        let b = f(Month::from_index((m0 as i64 + 1).rem_euclid(12) as u64));
+        a + (b - a) * frac
+    }
+
+    /// The baseline outside temperature, interpolated smoothly through the
+    /// year's monthly midpoints (see `year_interp`). Continuous across every
+    /// month and the year wrap, so there's no overnight snap between months or
+    /// seasons.
     pub fn blended_base_temp(&self) -> f32 {
-        let season_f = self.tick as f32 / (DAYS_PER_SEASON * TICKS_PER_DAY) as f32;
-        let s = season_f.floor();
-        let frac = season_f - s; // 0..1 through the current season
-        let s_idx = s as i64;
-        let cur = Season::from_index(s_idx.max(0) as u64).base_temp();
-        let edge = 1.0 / DAYS_PER_SEASON as f32; // one day, as a fraction of a season
-        if frac >= 1.0 - edge {
-            // Final day: ease out toward the season that's about to begin.
-            let local = (frac - (1.0 - edge)) / edge; // 0..1 across the last day
-            let next = Season::from_index((s_idx + 1) as u64).base_temp();
-            cur + (next - cur) * (local * 0.5)
-        } else if frac < edge {
-            // First day: keep easing in from the season that just ended.
-            let local = frac / edge; // 0..1 across the first day
-            let prev = Season::from_index((s_idx + 3) as u64).base_temp(); // (s - 1) mod 4
-            cur + (prev - cur) * ((1.0 - local) * 0.5)
-        } else {
-            cur
-        }
+        self.year_interp(Month::base_temp)
     }
 
     /// Fraction through the current day, 0.0 = midnight .. 1.0 = next midnight.
@@ -139,12 +242,13 @@ impl Clock {
         (self.tick % TICKS_PER_DAY) as f32 / TICKS_PER_DAY as f32
     }
 
-    /// The daylight fraction (photoperiod) of the current day, from the season.
+    /// The daylight fraction (photoperiod) of the current day, interpolated
+    /// smoothly through the year so days lengthen and shorten gradually.
     fn photoperiod(&self) -> f32 {
-        self.season().day_length()
+        self.year_interp(Month::day_length)
     }
 
-    /// Fraction of the day-of-day at which the sun rises / sets for this season.
+    /// Fraction of the day-of-day at which the sun rises / sets right now.
     fn sun_times(&self) -> (f32, f32) {
         let half = self.photoperiod() * 0.5;
         (0.5 - half, 0.5 + half)
@@ -414,41 +518,67 @@ mod tests {
     }
 
     #[test]
-    fn season_base_temperature_eases_across_the_boundary() {
-        let summer = Season::Summer.base_temp();
-        let autumn = Season::Autumn.base_temp();
-        let boundary = 2 * DAYS_PER_SEASON * TICKS_PER_DAY; // start of autumn
-
-        // Deep inside a season we sit on its plain baseline.
-        let deep_summer = Clock { tick: 15 * TICKS_PER_DAY };
+    fn monthly_base_temperature_is_smooth_and_anchored() {
+        // A month's base temperature is reached at its midpoint; September (the
+        // year-start month) sits at day-of-year 2.0.
+        let sep_mid = Clock { tick: 2 * TICKS_PER_DAY };
+        assert_eq!(sep_mid.month(), Month::September);
         assert!(
-            (deep_summer.blended_base_temp() - summer).abs() < 0.01,
-            "mid-season should read the plain baseline"
+            (sep_mid.blended_base_temp() - Month::September.base_temp()).abs() < 0.01,
+            "mid-month should read the month's own baseline"
         );
 
-        // The last day of summer has already cooled toward autumn, but isn't
-        // there yet.
-        let last_summer_day = Clock { tick: boundary - TICKS_PER_DAY / 2 };
-        let lb = last_summer_day.blended_base_temp();
-        assert!(
-            lb < summer && lb > autumn,
-            "the last summer day should ease toward autumn: {lb}"
-        );
-
-        // No snap at the boundary: a tick either side is almost identical...
-        let before = Clock { tick: boundary - 1 }.blended_base_temp();
-        let after = Clock { tick: boundary + 1 }.blended_base_temp();
+        // No overnight snap at a month boundary (September→October, day 4)...
+        let before = Clock { tick: 4 * TICKS_PER_DAY - 1 }.blended_base_temp();
+        let after = Clock { tick: 4 * TICKS_PER_DAY + 1 }.blended_base_temp();
         assert!(
             (before - after).abs() < 0.1,
-            "temperature must not jump at the boundary ({before} vs {after})"
+            "temperature must not jump at a month boundary ({before} vs {after})"
         );
 
-        // ...and the handover sits near the midpoint of the two seasons.
-        let mid = (summer + autumn) / 2.0;
+        // ...nor across the year wrap (August→September, day 47→0).
+        let wrap = DAYS_PER_YEAR * TICKS_PER_DAY;
+        let pre = Clock { tick: wrap - 1 }.blended_base_temp();
+        let post = Clock { tick: wrap + 1 }.blended_base_temp();
         assert!(
-            (after - mid).abs() < 1.0,
-            "the boundary should read near the season midpoint ({after})"
+            (pre - post).abs() < 0.1,
+            "temperature must not jump at the year wrap ({pre} vs {post})"
         );
+
+        // The curve tracks the seasons: deep summer (January) is far warmer
+        // than deep winter (July).
+        let jan = Clock { tick: 18 * TICKS_PER_DAY };
+        let jul = Clock { tick: 42 * TICKS_PER_DAY };
+        assert_eq!(jan.month(), Month::January);
+        assert_eq!(jul.month(), Month::July);
+        assert!(
+            jan.blended_base_temp() > jul.blended_base_temp() + 15.0,
+            "January should be far warmer than July"
+        );
+    }
+
+    #[test]
+    fn calendar_maps_days_to_months_and_seasons() {
+        // A fresh game opens on the spring build-up: September, day 1.
+        let start = Clock::new();
+        assert_eq!(start.month(), Month::September);
+        assert_eq!(start.season(), Season::Spring);
+        assert_eq!(start.day_of_month(), 0);
+
+        // Each month is DAYS_PER_MONTH days; the year rolls Sep→…→Aug and the
+        // derived season always agrees with the month's own season.
+        for d in 0..DAYS_PER_YEAR {
+            let c = Clock { tick: d * TICKS_PER_DAY + TICKS_PER_DAY / 2 };
+            assert_eq!(
+                c.season(),
+                c.month().season(),
+                "season() must agree with month().season() on day {d}"
+            );
+        }
+        // Three months in (Sep+3) we reach December / summer.
+        let dec = Clock { tick: 12 * TICKS_PER_DAY };
+        assert_eq!(dec.month(), Month::December);
+        assert_eq!(dec.season(), Season::Summer);
     }
 
     #[test]
