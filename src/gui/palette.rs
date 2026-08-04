@@ -1,0 +1,51 @@
+//! Cartoony colour palettes for the graphical front-end.
+//!
+//! These are purpose-built for the GUI rather than reused from the terminal
+//! theme, which is tuned for character cells. Store cells (honey/nectar/pollen)
+//! are shaded by how full they are.
+
+use egui::Color32;
+
+use crate::sim::interior::{CELL_UNITS, Cell};
+use crate::sim::world::Terrain;
+
+/// Colour of an unexplored overworld tile (fog of war).
+pub const FOG: Color32 = Color32::from_rgb(24, 26, 34);
+/// Empty (undrawn) comb cell — the dark wax of a bare frame.
+pub const BARE: Color32 = Color32::from_rgb(58, 48, 34);
+/// Drawn but empty comb.
+pub const COMB: Color32 = Color32::from_rgb(226, 202, 138);
+
+/// Linear blend between two colours (`t` in 0..=1).
+pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
+}
+
+/// The fill colour for a comb cell, given its state. Store cells fade from the
+/// empty-comb colour up to their full-strength hue as they fill.
+pub fn cell_color(cell: Cell) -> Color32 {
+    let fill = (cell.amount() / CELL_UNITS).clamp(0.0, 1.0);
+    match cell {
+        Cell::Bare => BARE,
+        Cell::Comb => COMB,
+        Cell::Honey(_) => lerp(COMB, Color32::from_rgb(240, 176, 36), 0.35 + 0.65 * fill),
+        Cell::Nectar(_) => lerp(COMB, Color32::from_rgb(248, 214, 92), 0.3 + 0.7 * fill),
+        Cell::Pollen(_) => lerp(COMB, Color32::from_rgb(232, 146, 40), 0.4 + 0.6 * fill),
+        Cell::Egg { .. } => Color32::from_rgb(232, 232, 214),
+        Cell::Larva { .. } => Color32::from_rgb(246, 240, 198),
+        Cell::Capped { .. } => Color32::from_rgb(172, 122, 70),
+    }
+}
+
+/// The fill colour for an overworld terrain tile.
+pub fn terrain_color(t: Terrain) -> Color32 {
+    match t {
+        Terrain::Grass => Color32::from_rgb(112, 176, 82),
+        Terrain::Meadow => Color32::from_rgb(154, 198, 92),
+        Terrain::Forest => Color32::from_rgb(52, 112, 62),
+        Terrain::Water => Color32::from_rgb(72, 132, 190),
+        Terrain::Hill => Color32::from_rgb(150, 128, 100),
+    }
+}

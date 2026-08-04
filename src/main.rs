@@ -1,15 +1,11 @@
-mod app;
-mod geometry;
-mod sim;
-mod ui;
-
 use std::io;
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{self, Event};
 use ratatui::DefaultTerminal;
 
-use app::App;
+use bee_simulator::app::App;
+use bee_simulator::ui;
 
 fn main() -> io::Result<()> {
     let mut terminal = ratatui::init();
@@ -57,6 +53,3 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
 
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

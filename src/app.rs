@@ -305,6 +305,12 @@ fn default_wallet() -> u64 {
     STARTING_WALLET
 }
 
+impl Default for App {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl App {
     pub fn new() -> Self {
         Self::with_seed(rand::random())
