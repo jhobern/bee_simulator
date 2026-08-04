@@ -7,15 +7,15 @@
 //! [`HexView`], which uses an offset ("brick-wall") layout so the map looks
 //! rectangular rather than skewed.
 //!
-//! Everything here lives in one coordinate space — the simulation's continuous
+//! Everything shares one coordinate space — the simulation's continuous
 //! tile-space, in which tile `(x, y)` is centred at `(x + 0.5, y + 0.5)` (see
-//! `Vec2::from((i32, i32))`). So bees, revealed tiles and the cursor all line
-//! up:
-//! * tile `(x, y)` is drawn centred on its cell centre `(x + 0.5, y + 0.5)`;
-//! * a bee is drawn at its raw continuous position, which already lives in that
-//!   same centre-space, so it flies a near-straight line through the hexes it
-//!   reveals (weaving gently by up to half a hex as it crosses columns, the
-//!   cost of an un-skewed map) and lands on the flower/hive hex when it stops;
+//! `Vec2::from((i32, i32))`):
+//! * fixed grid features (tiles, the cursor, apiary markers) are placed with
+//!   [`HexView::tile_center`], which applies the half-hex column stagger that
+//!   un-skews the map;
+//! * a bee is placed with the plain linear [`HexView::to_screen`] — no stagger
+//!   — so it flies a perfectly straight, smooth line through the hexes it
+//!   reveals;
 //! * picking floors a screen point back to its tile, matching the sim's
 //!   `pos as i32` reveal.
 
@@ -49,7 +49,6 @@ pub fn draw_overworld(ui: &mut egui::Ui, app: &App, cam: Vec2, size: f32) -> Ove
 
     // The flat-top, offset hex transform for this frame; `cam` is shown centred.
     let view = HexView::new(rect.center(), cam, size);
-    let center = |x: f32, y: f32| view.to_screen(vec2(x, y));
 
     let world = &app.world;
     let cull = rect.expand(size * 2.0);
@@ -57,7 +56,7 @@ pub fn draw_overworld(ui: &mut egui::Ui, app: &App, cam: Vec2, size: f32) -> Ove
     for y in 0..world.h {
         for x in 0..world.w {
             let Some(tile) = world.get(x, y) else { continue };
-            let c = center(x as f32 + 0.5, y as f32 + 0.5);
+            let c = view.tile_center(x, y);
             if !cull.contains(c) {
                 continue;
             }
@@ -74,7 +73,7 @@ pub fn draw_overworld(ui: &mut egui::Ui, app: &App, cam: Vec2, size: f32) -> Ove
 
     // Apiary markers (the selected one highlighted) and their bees.
     for (i, ap) in app.apiaries.iter().enumerate() {
-        let c = center(ap.pos.0 as f32 + 0.5, ap.pos.1 as f32 + 0.5);
+        let c = view.tile_center(ap.pos.0, ap.pos.1);
         if cull.contains(c) {
             let col = if i == app.sel_apiary {
                 Color32::from_rgb(255, 214, 64)
@@ -87,11 +86,11 @@ pub fn draw_overworld(ui: &mut egui::Ui, app: &App, cam: Vec2, size: f32) -> Ove
 
         for hive in &ap.hives {
             for bee in &hive.bees {
-                // The sim already centres tile (x, y) at (x + 0.5, y + 0.5)
-                // (see `Vec2::from`), so a bee's raw position is already in
-                // tile-centre space — draw it as-is for a smooth straight line
-                // through the hexes it reveals, landing on a hex centre at rest.
-                let bc = center(bee.pos.x, bee.pos.y);
+                // Bees use the plain linear map (no brick-wall stagger), so they
+                // fly a perfectly straight, smooth line through the hexes they
+                // reveal. The sim already centres tile (x, y) at (x + 0.5,
+                // y + 0.5), so a bee's raw position is drawn as-is.
+                let bc = view.to_screen(vec2(bee.pos.x, bee.pos.y));
                 if cull.contains(bc) {
                     painter.circle_filled(bc, (size * 0.16).max(2.0), Color32::from_rgb(20, 16, 8));
                     painter.circle_filled(bc, (size * 0.1).max(1.2), Color32::from_rgb(250, 226, 90));
@@ -101,7 +100,7 @@ pub fn draw_overworld(ui: &mut egui::Ui, app: &App, cam: Vec2, size: f32) -> Ove
     }
 
     // The player's cursor.
-    let cur = center(app.cursor.0 as f32 + 0.5, app.cursor.1 as f32 + 0.5);
+    let cur = view.tile_center(app.cursor.0, app.cursor.1);
     if cull.contains(cur) {
         draw_hex_flat(
             &painter,

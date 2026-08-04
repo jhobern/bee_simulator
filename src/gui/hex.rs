@@ -59,22 +59,19 @@ pub fn offset_center(origin: Pos2, size: f32, col: usize, row: usize) -> Pos2 {
 /// layout, panned so tile-space point `cam` sits at screen point `center` and
 /// scaled so each hex has centre-to-corner radius `size` pixels.
 ///
+/// The camera is a *pure linear* pan/zoom, so straight lines stay straight and
+/// nothing wobbles as you pan. The brick-wall stagger that un-skews the map is
+/// applied *only* to fixed grid features (tiles, cursor, markers) via
+/// [`HexView::tile_center`]; bees are placed with the plain linear
+/// [`HexView::to_screen`], so they fly perfectly straight and smooth.
+///
 /// The simulation centres tile `(x, y)` at `(x + 0.5, y + 0.5)` (see
 /// `Vec2::from`), so feeding a tile's centre — or a bee's raw position — through
-/// [`HexView::to_screen`] places it correctly. Odd columns are nudged half a hex
-/// downward, which makes the map non-linear; hence a straight tile-space flight
-/// weaves gently on screen.
+/// these maps places it correctly.
 pub struct HexView {
     center: Pos2,
     cam: Vec2,
     size: f32,
-}
-
-/// Smooth, period-2 column offset: `0` at even tile-centre columns and `1` at
-/// odd ones, ramping continuously between so bees don't jump as they cross a
-/// column boundary. At a tile centre (`px = x + 0.5`) it equals `x`'s parity.
-fn col_offset(px: f32) -> f32 {
-    (1.0 - (std::f32::consts::PI * (px - 0.5)).cos()) * 0.5
 }
 
 impl HexView {
@@ -82,53 +79,57 @@ impl HexView {
         Self { center, cam, size }
     }
 
-    /// Raw (origin-free) map of a tile-space point to a pixel vector: a linear
-    /// scaling plus the per-column vertical "brick-wall" nudge.
-    fn raw(size: f32, p: Vec2) -> Vec2 {
-        vec2(
-            p.x * 1.5 * size,
-            p.y * SQRT3 * size + col_offset(p.x) * SQRT3 * size * 0.5,
-        )
+    /// Linear (un-staggered) map of a tile-space vector to a pixel vector.
+    fn lin(size: f32, p: Vec2) -> Vec2 {
+        vec2(p.x * 1.5 * size, p.y * SQRT3 * size)
     }
 
-    /// Inverse of [`HexView::raw`]. The vertical nudge depends only on the
-    /// horizontal coordinate, so the inverse is exact.
-    fn inv_raw(size: f32, v: Vec2) -> Vec2 {
-        let px = v.x / (1.5 * size);
-        let py = (v.y - col_offset(px) * SQRT3 * size * 0.5) / (SQRT3 * size);
-        vec2(px, py)
+    /// Inverse of [`HexView::lin`].
+    fn inv_lin(size: f32, v: Vec2) -> Vec2 {
+        vec2(v.x / (1.5 * size), v.y / (SQRT3 * size))
     }
 
-    /// Tile-space point → screen pixel.
+    /// Vertical "brick-wall" nudge in pixels for integer column `col`: odd
+    /// columns sit half a hex lower. Applied to fixed grid features so the map
+    /// reads as a rectangular hex grid — never to bees, so their flight is
+    /// perfectly straight.
+    fn col_shift(&self, col: i32) -> f32 {
+        col.rem_euclid(2) as f32 * SQRT3 * self.size * 0.5
+    }
+
+    /// Screen pixel for a continuous tile-space point on the *un-staggered*
+    /// grid. Used for bees, so they fly a straight, smooth line.
     pub fn to_screen(&self, p: Vec2) -> Pos2 {
-        self.center + (Self::raw(self.size, p) - Self::raw(self.size, self.cam))
+        self.center + (Self::lin(self.size, p) - Self::lin(self.size, self.cam))
     }
 
-    /// Screen pixel → continuous tile-space point.
-    pub fn to_tile(&self, s: Pos2) -> Vec2 {
-        Self::inv_raw(self.size, Self::raw(self.size, self.cam) + (s - self.center))
+    /// Screen centre of integer tile `(x, y)` in the staggered brick-wall
+    /// layout. Used for tiles, the cursor and apiary markers.
+    pub fn tile_center(&self, x: i32, y: i32) -> Pos2 {
+        self.to_screen(vec2(x as f32 + 0.5, y as f32 + 0.5)) + vec2(0.0, self.col_shift(x))
     }
 
-    /// The integer tile whose square cell contains screen point `s`, using
-    /// *floor* semantics to match the simulation's `pos as i32` reveal
-    /// (tile `(x, y)` owns `[x, x+1) × [y, y+1)`).
+    /// The integer tile whose cell contains screen point `s`, using *floor*
+    /// semantics to match the simulation's `pos as i32` reveal (tile `(x, y)`
+    /// owns `[x, x+1) × [y, y+1)`). The column stagger only shifts `y`, so the
+    /// column is resolved first and then undone before resolving the row.
     pub fn pick(&self, s: Pos2) -> (i32, i32) {
-        let t = self.to_tile(s);
-        (t.x.floor() as i32, t.y.floor() as i32)
+        let tx = (s.x - self.center.x) / (1.5 * self.size) + self.cam.x;
+        let col = tx.floor() as i32;
+        let ty = (s.y - self.center.y - self.col_shift(col)) / (SQRT3 * self.size) + self.cam.y;
+        (col, ty.floor() as i32)
     }
 
-    /// New camera after dragging the map by `drag_px` pixels, so the grabbed
-    /// point tracks the pointer. Horizontal panning is exact; the vertical
-    /// nudge's sub-pixel curvature is ignored (imperceptible per frame).
+    /// New camera after dragging the map by `drag_px` pixels.
     pub fn panned(&self, drag_px: Vec2) -> Vec2 {
-        self.cam - vec2(drag_px.x / (1.5 * self.size), drag_px.y / (SQRT3 * self.size))
+        self.cam - Self::inv_lin(self.size, drag_px)
     }
 
     /// New `(cam, size)` after zooming to `new_size` about screen point
-    /// `pointer`, keeping the tile under the pointer fixed.
+    /// `pointer`, keeping the point under the pointer fixed.
     pub fn zoomed(&self, pointer: Pos2, new_size: f32) -> (Vec2, f32) {
-        let p0 = self.to_tile(pointer);
-        let target = Self::raw(new_size, p0) - (pointer - self.center);
-        (Self::inv_raw(new_size, target), new_size)
+        let p0 = Self::inv_lin(self.size, pointer - self.center) + self.cam;
+        let cam = Self::inv_lin(new_size, Self::lin(new_size, p0) - (pointer - self.center));
+        (cam, new_size)
     }
 }
