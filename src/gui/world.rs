@@ -197,7 +197,7 @@ fn tile_info(app: &App, x: i32, y: i32) -> Vec<String> {
             } else {
                 out.push("No forage here".into());
             }
-            let n = app.current_hive().bees_on_tile((x, y));
+            let n = super::bees_on_tile(app, (x, y));
             if n > 0 {
                 out.push(format!("{n} bee(s) foraging"));
             }

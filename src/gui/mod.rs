@@ -19,6 +19,17 @@ use egui::{Color32, Key, RichText, Vec2, vec2};
 use crate::App;
 use crate::app::{Speed, ViewMode};
 
+/// Total bees currently on `tile`, summed across every hive in every apiary, so
+/// the map hover and forage scene reflect the whole operation rather than just
+/// the selected hive.
+pub(super) fn bees_on_tile(app: &App, tile: (i32, i32)) -> usize {
+    app.apiaries
+        .iter()
+        .flat_map(|ap| ap.hives.iter())
+        .map(|h| h.bees_on_tile(tile))
+        .sum()
+}
+
 /// Which hex view the GUI is currently showing.
 #[derive(Clone, Copy, PartialEq)]
 enum GuiView {
@@ -176,7 +187,7 @@ impl GuiApp {
             if i.key_pressed(Key::A) {
                 hex_move = Some(HexDir::Nw);
             }
-            if i.key_pressed(Key::S) {
+            if i.key_pressed(Key::S) || i.key_pressed(Key::Enter) {
                 toggle_forage = true;
             }
             if i.key_pressed(Key::Escape) {
@@ -217,12 +228,19 @@ impl GuiApp {
                 GuiView::Comb => GuiView::Overworld,
             };
         }
-        // `s` opens the forage scene for the cursor tile and closes it again;
-        // Esc only closes it.
+        // `s` / Enter act on the cursor tile: select the apiary if the cursor
+        // sits on one, otherwise open its forage scene. In the forage scene the
+        // same keys (or Esc) return to the map.
         match self.view {
             GuiView::Overworld if toggle_forage => {
-                self.app.resource_tile = Some(self.app.cursor);
-                self.view = GuiView::Forage;
+                if let Some(ai) = self.app.apiaries.iter().position(|a| a.pos == self.app.cursor) {
+                    self.app.sel_apiary = ai;
+                    let hives = self.app.apiaries[ai].hives.len();
+                    self.app.sel_hive = self.app.sel_hive.min(hives.saturating_sub(1));
+                } else {
+                    self.app.resource_tile = Some(self.app.cursor);
+                    self.view = GuiView::Forage;
+                }
             }
             GuiView::Forage if toggle_forage || close_forage => {
                 self.view = GuiView::Overworld;
@@ -315,7 +333,8 @@ impl GuiApp {
         ui.label("1–5 — speed 1×/2×/4×/8×/16×");
         ui.label("Arrows — move cursor / frame");
         ui.label("a/w/e/d/x/z — move over hexes");
-        ui.label("s — forage scene (Esc back)");
+        ui.label("s / Enter — forage / select apiary");
+        ui.label("Esc — back from forage");
         ui.label("Scroll / + − — zoom overworld");
         ui.label("Drag — pan the map");
         ui.label("Click a tile — move cursor");

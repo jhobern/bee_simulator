@@ -61,7 +61,7 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App) {
         centre_note(&painter, rect, "Unexplored — send a scout here first");
     } else if let Some(patch) = patch {
         let anchors = draw_plant(&painter, rect, horizon, &patch, seed, light);
-        let bees = app.current_hive().bees_on_tile((tx, ty));
+        let bees = super::bees_on_tile(app, (tx, ty));
         draw_bees(&painter, &anchors, bees, seed, time);
     } else {
         centre_note(&painter, rect, "No flowers on this tile");
@@ -69,7 +69,7 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App) {
 
     // Title strip.
     let terrain_name = terrain.map(|t| t.name()).unwrap_or("?");
-    let bees = app.current_hive().bees_on_tile((tx, ty));
+    let bees = super::bees_on_tile(app, (tx, ty));
     let title = match patch {
         Some(p) => format!(
             "Forage · ({tx}, {ty}) · {} · {} · {bees} bees",
