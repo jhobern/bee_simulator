@@ -351,18 +351,52 @@ impl World {
     /// fresh colony isn't stranded in a barren stretch.
     fn place_hive(&mut self, center: (i32, i32)) {
         let (cx, cy) = center;
-        let flowers_within = |world: &World, x: i32, y: i32, r: i32| -> usize {
-            let mut n = 0;
-            for dy in -r..=r {
-                for dx in -r..=r {
-                    if dx * dx + dy * dy <= r * r
-                        && world.get(x + dx, y + dy).map(|t| t.flowers.is_some()).unwrap_or(false)
-                    {
-                        n += 1;
-                    }
-                }
+        let (w, h) = (self.w, self.h);
+        // Row-wise prefix sums of "does this tile have flowers?", so a circular
+        // forage count becomes O(radius) (one span per row) instead of O(r^2)
+        // per candidate. On the real Tasmania coast the hive search can probe
+        // many barren tiles, and this is what dominated world-gen there.
+        let stride = (w + 1) as usize;
+        let mut psum = vec![0i32; stride * h as usize];
+        for y in 0..h {
+            let base = y as usize * stride;
+            let row = y as usize * w as usize;
+            for x in 0..w {
+                psum[base + x as usize + 1] =
+                    psum[base + x as usize] + self.tiles[row + x as usize].flowers.is_some() as i32;
             }
-            n
+        }
+        // Count flowering tiles within a circle of radius `r` around (x, y),
+        // matching the old `dx*dx + dy*dy <= r*r` disc exactly (off-grid tiles
+        // count as empty).
+        let flowers_within = |x: i32, y: i32, r: i32| -> usize {
+            let mut n = 0i32;
+            for dy in -r..=r {
+                let yy = y + dy;
+                if yy < 0 || yy >= h {
+                    continue;
+                }
+                let lim = r * r - dy * dy;
+                // Largest integer dx with dx*dx <= lim, corrected for any fp
+                // rounding so the disc matches the old integer test exactly.
+                let mut dxmax = (lim as f64).sqrt() as i32;
+                while (dxmax + 1) * (dxmax + 1) <= lim {
+                    dxmax += 1;
+                }
+                while dxmax * dxmax > lim {
+                    dxmax -= 1;
+                }
+                let xa = x - dxmax;
+                let xb = x + dxmax;
+                if xb < 0 || xa >= w {
+                    continue;
+                }
+                let xa = xa.max(0);
+                let xb = xb.min(w - 1);
+                let base = yy as usize * stride;
+                n += psum[base + xb as usize + 1] - psum[base + xa as usize];
+            }
+            n as usize
         };
 
         let mut best = (cx, cy);
@@ -378,11 +412,11 @@ impl World {
                                 fallback = Some((x, y));
                             }
                             // Prefer a home with forage in range...
-                            if flowers_within(self, x, y, 30) >= 12 {
+                            if flowers_within(x, y, 30) >= 12 {
                                 // ...but not right on the doorstep: a barren
                                 // buffer around the hive means bees must fly out
                                 // to reach the blossom fields.
-                                if flowers_within(self, x, y, 9) == 0 {
+                                if flowers_within(x, y, 9) == 0 {
                                     best = (x, y);
                                     break 'search;
                                 }
