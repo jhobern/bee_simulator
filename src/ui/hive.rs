@@ -59,7 +59,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     let want_detail = FRAME_COLS as u16 * 2 + 2;
     let legend_w: u16 = 16;
     let buf = frame.buffer_mut();
-    if main.width >= stack_w + want_detail + legend_w + 1 {
+    if main.width > stack_w + want_detail + legend_w {
         let cols = Layout::horizontal([
             Constraint::Length(stack_w),
             Constraint::Min(want_detail),
@@ -335,6 +335,7 @@ fn vprint(buf: &mut Buffer, area: Rect, x: u16, y: i32, s: &str, style: Style) {
     print(buf, x, y as u16, s, style);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hfill(buf: &mut Buffer, area: Rect, x0: u16, x1: u16, y: i32, ch: char, fg: Color, bg: Color) {
     for x in x0..x1 {
         vset(buf, area, x, y, ch, fg, bg);
@@ -418,13 +419,11 @@ fn draw_box(buf: &mut Buffer, x: u16, y: u16, w: u16, h: u16, color: Color) {
 }
 
 fn print(buf: &mut Buffer, x: u16, y: u16, s: &str, style: Style) {
-    let mut cx = x;
-    for ch in s.chars() {
+    for (cx, ch) in (x..).zip(s.chars()) {
         if let Some(cell) = buf.cell_mut((cx, y)) {
             cell.set_char(ch);
             cell.set_style(style);
         }
-        cx += 1;
     }
 }
 
@@ -551,7 +550,7 @@ pub(super) fn draw_hive_stack(buf: &mut Buffer, area: Rect, hive: &Hive, o: &Sta
     // strips whose separators form the right edge.
     let (wall_l, wall_r, bars_x, strip_w) = if o.solid {
         let w = MINI_BOX_COLS.min(area.width.max(1));
-        let bl = area.x + (area.width - w) / 2;
+        let bl = area.x + area.width.saturating_sub(w) / 2;
         (bl, bl + w.saturating_sub(1), bl, 1u16)
     } else {
         let label_w = o.label_w;
@@ -562,7 +561,7 @@ pub(super) fn draw_hive_stack(buf: &mut Buffer, area: Rect, hive: &Hive, o: &Sta
         let bars_w = area.width - label_w;
         let strip_w = (bars_w / FRAMES_PER_BOX as u16).clamp(1, o.strip_w.max(1));
         let box_w = FRAMES_PER_BOX as u16 * strip_w;
-        (bars_x - 1, bars_x + box_w, bars_x, strip_w)
+        (bars_x.saturating_sub(1), bars_x + box_w, bars_x, strip_w)
     };
 
     let base_h = o.base_h;
@@ -603,7 +602,7 @@ pub(super) fn draw_hive_stack(buf: &mut Buffer, area: Rect, hive: &Hive, o: &Sta
     hfill(buf, area, wall_l, wall_r + 1, base_top, ' ', base_edge, base_fill);
     if base_h >= 2 {
         vset(buf, area, wall_l + 1, base_top + 1, '\u{2588}', mat_dark(hive.floor), Color::Reset);
-        vset(buf, area, wall_r - 1, base_top + 1, '\u{2588}', mat_dark(hive.floor), Color::Reset);
+        vset(buf, area, wall_r.saturating_sub(1), base_top + 1, '\u{2588}', mat_dark(hive.floor), Color::Reset);
     }
 
     for box_i in 0..boxes {
@@ -697,7 +696,7 @@ pub(super) fn draw_hive_stack(buf: &mut Buffer, area: Rect, hive: &Hive, o: &Sta
     let lid_vb = box_vb[boxes - 1] + heights[boxes - 1];
     let lid_top = top_row(lid_vb, lid_h);
     let (roof_c, lid_fill) = (mat_dark(hive.lid), mat_fill(hive.lid));
-    hfill(buf, area, wall_l - 1, wall_r + 2, lid_top, ' ', Color::Reset, roof_c);
+    hfill(buf, area, wall_l.saturating_sub(1), wall_r + 2, lid_top, ' ', Color::Reset, roof_c);
     if lid_h >= 2 {
         hfill(buf, area, wall_l, wall_r + 1, lid_top + 1, ' ', Color::Reset, lid_fill);
     }
@@ -1086,7 +1085,7 @@ fn draw_landing(buf: &mut Buffer, area: Rect, app: &App) {
             heat = heat.max(0.6); // an overheating nest always sends some out
         }
         let n = (BEARD_MAX as f32 * heat * day).round() as u32;
-        let cluster_rows = row_span.min(4).max(1);
+        let cluster_rows = row_span.clamp(1, 4);
         for i in 0..n {
             let h = (i as u64).wrapping_mul(0x9E37_79B1).wrapping_add(0xABCD);
             let r = (h % cluster_rows as u64) as u16; // which hanging row
