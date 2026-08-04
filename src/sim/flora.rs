@@ -229,13 +229,13 @@ pub fn region_flora(region: Region) -> &'static [(Species, f32)] {
 /// are in baked-mask tiles; the mask is currently 574×340 (≈0.7 km/tile), so
 /// e.g. 12 ≈ an 8 km-wide bloom.
 pub const LANDMARKS: &[(f32, f32, Species, i32)] = &[
-    (146.32, -41.25, Species::AppleBlossom, 12), // Spreyton
-    (147.05, -43.03, Species::AppleBlossom, 12), // Huon Valley (apples + cherries)
-    (147.05, -43.03, Species::CherryBlossom, 8), // Huon Valley
-    (145.72, -40.94, Species::Tulip, 6),         // Table Cape
-    (147.42, -41.19, Species::Lavender, 8),      // Bridestowe / Nabowla
-    (147.05, -42.03, Species::Poppy, 12),        // Midlands poppy country
-    (147.31, -43.38, Species::BlueGum, 12),      // Bruny Island
+    (146.32, -41.25, Species::AppleBlossom, 24), // Spreyton
+    (147.05, -43.03, Species::AppleBlossom, 24), // Huon Valley (apples + cherries)
+    (147.05, -43.03, Species::CherryBlossom, 16), // Huon Valley
+    (145.72, -40.94, Species::Tulip, 12),        // Table Cape
+    (147.42, -41.19, Species::Lavender, 16),     // Bridestowe / Nabowla
+    (147.05, -42.03, Species::Poppy, 24),        // Midlands poppy country
+    (147.31, -43.38, Species::BlueGum, 24),      // Bruny Island
 ];
 
 /// The default species mix for the procedural (non-Tasmania) island, which has

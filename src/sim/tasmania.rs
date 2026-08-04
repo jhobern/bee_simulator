@@ -27,8 +27,8 @@ pub const TAS_SCALE: i32 = 1;
 /// Native columns/rows of the baked mask grids. These MUST match the header
 /// written into `tasmania_mask.bin` / `tasmania_water.bin`; the loaders assert
 /// it at load.
-const MASK_COLS: i32 = 574;
-const MASK_ROWS: i32 = 340;
+const MASK_COLS: i32 = 1148;
+const MASK_ROWS: i32 = 680;
 
 /// Columns/rows of the playable world grid, after upsampling the baked mask by
 /// [`TAS_SCALE`].
