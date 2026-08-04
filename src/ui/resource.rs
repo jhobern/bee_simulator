@@ -7,6 +7,8 @@ use ratatui::widgets::Block;
 use ratatui::Frame;
 
 use crate::app::App;
+use crate::sim::flora::GrowthForm;
+use crate::sim::flora::Species;
 use crate::sim::world::{FlowerPatch, Tile};
 use crate::sim::{Season, Terrain};
 
@@ -82,13 +84,30 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
 
     draw_sky_and_ground(buf, inner, light);
 
-    match tile.terrain {
-        Terrain::Forest => draw_tree(
+    // Choose the scene from the plant growing here: a flowering tree, a
+    // bramble bush, cultivated crop rows, or an open meadow. With no known
+    // patch we fall back to the terrain (forest tiles get a tree).
+    match tile.flowers.as_ref().map(|f| f.species.form()) {
+        Some(GrowthForm::Tree) => draw_tree(
             buf, inner, &tile, season, &resting, &arriving, &departing, seed, tick, light,
         ),
-        _ => draw_meadow(
+        Some(GrowthForm::Bush) => draw_bush(
             buf, inner, &tile, season, &resting, &arriving, &departing, seed, tick, light,
         ),
+        Some(GrowthForm::Rows) => draw_rows(
+            buf, inner, &tile, season, &resting, &arriving, &departing, seed, tick, light,
+        ),
+        Some(GrowthForm::Meadow) => draw_meadow(
+            buf, inner, &tile, season, &resting, &arriving, &departing, seed, tick, light,
+        ),
+        None => match tile.terrain {
+            Terrain::Forest => draw_tree(
+                buf, inner, &tile, season, &resting, &arriving, &departing, seed, tick, light,
+            ),
+            _ => draw_meadow(
+                buf, inner, &tile, season, &resting, &arriving, &departing, seed, tick, light,
+            ),
+        },
     }
 
     super::weather::draw(buf, inner, app.weather().sky, light);
@@ -123,9 +142,16 @@ fn flower_color(f: &FlowerPatch, light: f32) -> Color {
     night_shade(Color::Rgb(f.color.0, f.color.1, f.color.2), light)
 }
 
+/// Linearly blend two RGB triples (`t` = 0 keeps `a`, 1 keeps `b`).
+fn mix(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    (f(a.0, b.0), f(a.1, b.1), f(a.2, b.2))
+}
+
 /// The two leaf shades a tree wears this season, or `None` in winter when the
-/// tree is bare.
-fn tree_foliage(season: Season, light: f32) -> Option<(Color, Color)> {
+/// tree is bare. An optional species `tint` is blended in so a wattle canopy
+/// reads golden, a blue gum blue-grey, a leatherwood dark rainforest green.
+fn tree_foliage(season: Season, light: f32, tint: Option<(u8, u8, u8)>) -> Option<(Color, Color)> {
     let shades = match season {
         Season::Spring => Some(((96, 176, 72), (64, 138, 54))),
         Season::Summer => Some(((76, 140, 60), (54, 110, 46))),
@@ -133,6 +159,10 @@ fn tree_foliage(season: Season, light: f32) -> Option<(Color, Color)> {
         Season::Winter => None,
     };
     shades.map(|(a, b)| {
+        let (a, b) = match tint {
+            Some(t) => (mix(a, t, 0.35), mix(b, t, 0.35)),
+            None => (a, b),
+        };
         (
             night_shade(Color::Rgb(a.0, a.1, a.2), light),
             night_shade(Color::Rgb(b.0, b.1, b.2), light),
@@ -217,7 +247,8 @@ fn draw_tree(
     let cx = inner.x + inner.width / 2;
     let trunk_w: u16 = if inner.width >= 20 { 2 } else { 1 };
 
-    match tree_foliage(season, light) {
+    let tint = flowers.and_then(|f| f.species.canopy_tint());
+    match tree_foliage(season, light, tint) {
         // Leafy seasons: trunk into a filled canopy, sprinkled with blossoms.
         Some((foliage, foliage_dark)) => {
             let canopy_cy = inner.y as f32 + inner.height as f32 * 0.38;
@@ -332,6 +363,108 @@ fn draw_meadow(
 
     place_bees(
         buf, inner, resting, &blossoms, &tuft_tops, arriving, departing, tick, light,
+    );
+}
+
+/// A low, wide bramble mound (blackberry): a half-ellipse of dark tangled
+/// foliage sitting on the ground, sprinkled with pale blossoms the bees work.
+#[allow(clippy::too_many_arguments)]
+fn draw_bush(
+    buf: &mut Buffer,
+    inner: Rect,
+    tile: &Tile,
+    _season: Season,
+    resting: &[u64],
+    arriving: &[(f32, u64)],
+    departing: &[(f32, u64)],
+    seed: u64,
+    tick: u64,
+    light: f32,
+) {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let flowers = tile.flowers.as_ref();
+    let gtop = ground_top(inner);
+    let dark = night_shade(Color::Rgb(46, 84, 44), light);
+    let mid = night_shade(Color::Rgb(66, 106, 54), light);
+
+    let cxf = inner.x as f32 + inner.width as f32 / 2.0;
+    let rx = (inner.width as f32) * 0.46;
+    let ry = (inner.height as f32 * 0.55).min((gtop.saturating_sub(inner.y)) as f32);
+    let mound_top = (gtop as f32 - ry).max(inner.y as f32) as u16;
+    let mut blossoms: Vec<(u16, u16)> = Vec::new();
+    let mut leaf_cells: Vec<(u16, u16)> = Vec::new();
+    for y in mound_top..gtop {
+        for x in inner.x..inner.x + inner.width {
+            let dx = (x as f32 - cxf) / rx.max(1.0);
+            let dy = (y as f32 - gtop as f32) / ry.max(1.0); // 0 at ground, -1 at crown
+            if dx * dx + dy * dy <= 1.0 {
+                let leaf = if rng.random::<f32>() < 0.5 { dark } else { mid };
+                set(buf, x, y, ' ', Color::Reset, leaf);
+                leaf_cells.push((x, y));
+                if let Some(f) = flowers {
+                    if rng.random::<f32>() < f.density {
+                        set(buf, x, y, f.species.glyph(), flower_color(f, light), leaf);
+                        blossoms.push((x, y));
+                    }
+                }
+            }
+        }
+    }
+    place_bees(
+        buf, inner, resting, &blossoms, &leaf_cells, arriving, departing, tick, light,
+    );
+}
+
+/// A cultivated field of a crop in neat rows (lavender, poppies, tulips): evenly
+/// spaced flowering stalks — lavender standing tall in spikes, poppies and
+/// tulips lower on cupped stems — with the bees working the blooms.
+#[allow(clippy::too_many_arguments)]
+fn draw_rows(
+    buf: &mut Buffer,
+    inner: Rect,
+    tile: &Tile,
+    _season: Season,
+    resting: &[u64],
+    arriving: &[(f32, u64)],
+    departing: &[(f32, u64)],
+    seed: u64,
+    tick: u64,
+    light: f32,
+) {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let flowers = tile.flowers.as_ref();
+    let gtop = ground_top(inner);
+    let stem_color = night_shade(Color::Rgb(72, 118, 52), light);
+    let sky_top = inner.y + 1;
+    let span = gtop.saturating_sub(sky_top).max(1);
+
+    // Lavender stands tall in spikes; poppies and tulips sit lower.
+    let tall_crop = matches!(flowers.map(|f| f.species), Some(Species::Lavender));
+    let base = if tall_crop { 0.55 } else { 0.38 };
+    let plant_h = ((span as f32) * base).round().max(1.0) as u16;
+
+    let mut blossoms: Vec<(u16, u16)> = Vec::new();
+    let mut tops: Vec<(u16, u16)> = Vec::new();
+    // Regular rows: a flowering stalk every other column.
+    let mut x = inner.x + 1;
+    while x < inner.x + inner.width {
+        let jitter = (rng.random::<f32>() * 2.0 - 1.0).round() as i32; // -1..=1
+        let h = (plant_h as i32 + jitter).clamp(1, span as i32) as u16;
+        let top = gtop.saturating_sub(h);
+        for y in (top + 1)..gtop {
+            set(buf, x, y, '\u{2502}', stem_color, Color::Reset);
+        }
+        if let Some(f) = flowers {
+            set(buf, x, top, f.species.glyph(), flower_color(f, light), Color::Reset);
+            blossoms.push((x, top));
+        } else {
+            set(buf, x, top, '\u{2502}', stem_color, Color::Reset);
+        }
+        tops.push((x, top));
+        x += 2;
+    }
+    place_bees(
+        buf, inner, resting, &blossoms, &tops, arriving, departing, tick, light,
     );
 }
 

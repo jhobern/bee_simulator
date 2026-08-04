@@ -37,6 +37,21 @@ pub enum Species {
     Tulip,
 }
 
+/// The rough shape a patch takes on the ground, which drives how the forage
+/// view portrays it: a single flowering tree, a low tangled bush, cultivated
+/// crop rows, or an open wildflower meadow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrowthForm {
+    /// A flowering tree — eucalypts, orchard trees, leatherwood, wattle.
+    Tree,
+    /// A low, wide tangled bush — the blackberry bramble.
+    Bush,
+    /// Neat cultivated rows of a crop — lavender, poppies, tulips.
+    Rows,
+    /// An open meadow of grass dotted with low flowers — clover, wildflowers.
+    Meadow,
+}
+
 impl Species {
     pub fn name(self) -> &'static str {
         match self {
@@ -84,6 +99,34 @@ impl Species {
             Species::AppleBlossom | Species::CherryBlossom => '\u{273c}', // ✼
             // Everything else: a simple five-petal flower.
             _ => '\u{2740}', // ❀
+        }
+    }
+
+    /// The shape this plant takes on the ground, driving how the forage view
+    /// draws the scene (a tree, a bramble bush, cultivated rows, or a meadow).
+    pub fn form(self) -> GrowthForm {
+        match self {
+            Species::Leatherwood
+            | Species::BlueGum
+            | Species::Wattle
+            | Species::AppleBlossom
+            | Species::CherryBlossom => GrowthForm::Tree,
+            Species::Blackberry => GrowthForm::Bush,
+            Species::Lavender | Species::Poppy | Species::Tulip => GrowthForm::Rows,
+            Species::WhiteClover | Species::Wildflower => GrowthForm::Meadow,
+        }
+    }
+
+    /// A subtle canopy tint for tree species, blended into the seasonal foliage
+    /// so a wattle reads golden, a blue gum blue-grey, a leatherwood dark
+    /// rainforest green, an orchard fresh spring green. `None` = plain green.
+    pub fn canopy_tint(self) -> Option<(u8, u8, u8)> {
+        match self {
+            Species::Wattle => Some((156, 168, 66)),
+            Species::BlueGum => Some((122, 152, 132)),
+            Species::Leatherwood => Some((40, 92, 60)),
+            Species::AppleBlossom | Species::CherryBlossom => Some((120, 168, 96)),
+            _ => None,
         }
     }
 
@@ -242,6 +285,19 @@ mod tests {
         assert_eq!(Species::Poppy.yield_shares().0, 0.0, "poppy gives no nectar");
         assert!(Species::Wattle.yield_shares().0 < 0.1, "wattle nectar is negligible");
         assert!(Species::Poppy.yield_shares().1 > 0.5, "poppy is rich in pollen");
+    }
+
+    #[test]
+    fn growth_form_matches_the_plant() {
+        assert_eq!(Species::AppleBlossom.form(), GrowthForm::Tree);
+        assert_eq!(Species::Leatherwood.form(), GrowthForm::Tree);
+        assert_eq!(Species::Blackberry.form(), GrowthForm::Bush);
+        assert_eq!(Species::Lavender.form(), GrowthForm::Rows);
+        assert_eq!(Species::Poppy.form(), GrowthForm::Rows);
+        assert_eq!(Species::WhiteClover.form(), GrowthForm::Meadow);
+        // Tree species carry a canopy tint; ground plants don't.
+        assert!(Species::Wattle.canopy_tint().is_some());
+        assert!(Species::WhiteClover.canopy_tint().is_none());
     }
 
     #[test]
