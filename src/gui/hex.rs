@@ -12,7 +12,7 @@
 //!
 //! All hexes are pointy-top.
 
-use egui::{Color32, Painter, Pos2, Shape, Stroke, pos2};
+use egui::{Color32, Painter, Pos2, Shape, Stroke, Vec2, pos2, vec2};
 
 /// √3, precomputed for the pointy-top hex maths.
 pub const SQRT3: f32 = 1.732_050_8;
@@ -43,35 +43,27 @@ pub fn offset_center(origin: Pos2, size: f32, col: usize, row: usize) -> Pos2 {
     pos2(x, y)
 }
 
-/// Linear axial centre for an overworld tile at (fractional) tile coordinate
-/// `(q, r)`. Being linear, straight lines in tile-space stay straight on screen.
+/// Linear (origin-free) part of the axial transform: a tile-space vector `(q, r)`
+/// expressed in pixels. Being linear, straight lines in tile-space stay straight.
+pub fn axial_vec(size: f32, q: f32, r: f32) -> Vec2 {
+    vec2(size * SQRT3 * (q + r * 0.5), size * 1.5 * r)
+}
+
+/// Screen position of axial tile-space coordinate `(q, r)`.
 pub fn axial_center(origin: Pos2, size: f32, q: f32, r: f32) -> Pos2 {
-    pos2(
-        origin.x + size * SQRT3 * (q + r * 0.5),
-        origin.y + size * 1.5 * r,
-    )
+    origin + axial_vec(size, q, r)
 }
 
-/// Inverse of [`axial_center`]: the tile whose hex contains screen point `p`.
-/// Used for mouse picking (moving the cursor / selecting an apiary).
+/// Inverse of [`axial_vec`]: a pixel vector back to a tile-space vector.
+pub fn inv_axial(size: f32, v: Vec2) -> Vec2 {
+    let r = v.y / (1.5 * size);
+    let q = v.x / (size * SQRT3) - r * 0.5;
+    vec2(q, r)
+}
+
+/// The tile whose cell contains screen point `p`, using *floor* semantics to
+/// match the simulation's `pos as i32` reveal (tile `(x, y)` owns `[x, x+1)`).
 pub fn axial_pick(origin: Pos2, size: f32, p: Pos2) -> (i32, i32) {
-    let px = (p.x - origin.x) / size;
-    let py = (p.y - origin.y) / size;
-    let r = py / 1.5;
-    let q = px / SQRT3 - r / 2.0;
-    axial_round(q, r)
-}
-
-/// Round fractional axial coordinates to the nearest hex, via cube rounding.
-fn axial_round(q: f32, r: f32) -> (i32, i32) {
-    let (x, z) = (q, r);
-    let y = -x - z;
-    let (mut rx, ry, mut rz) = (x.round(), y.round(), z.round());
-    let (dx, dy, dz) = ((rx - x).abs(), (ry - y).abs(), (rz - z).abs());
-    if dx > dy && dx > dz {
-        rx = -ry - rz;
-    } else if dy <= dz {
-        rz = -rx - ry;
-    }
-    (rx as i32, rz as i32)
+    let c = inv_axial(size, p - origin);
+    (c.x.floor() as i32, c.y.floor() as i32)
 }

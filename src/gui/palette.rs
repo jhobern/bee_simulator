@@ -9,8 +9,9 @@ use egui::Color32;
 use crate::sim::interior::{CELL_UNITS, Cell};
 use crate::sim::world::Terrain;
 
-/// Colour of an unexplored overworld tile (fog of war).
-pub const FOG: Color32 = Color32::from_rgb(24, 26, 34);
+/// Colour an unexplored tile is dimmed toward, so the map still reads faintly
+/// through the fog instead of being solid black.
+pub const SHADOW: Color32 = Color32::from_rgb(14, 16, 22);
 /// Empty (undrawn) comb cell — the dark wax of a bare frame.
 pub const BARE: Color32 = Color32::from_rgb(58, 48, 34);
 /// Drawn but empty comb.
@@ -21,6 +22,12 @@ pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
     Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
+}
+
+/// Dim a colour toward [`SHADOW`] — used to draw unexplored terrain as a faint
+/// shadow rather than opaque fog.
+pub fn shadowed(c: Color32) -> Color32 {
+    lerp(c, SHADOW, 0.82)
 }
 
 /// The fill colour for a comb cell, given its state. Store cells fade from the

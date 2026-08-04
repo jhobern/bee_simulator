@@ -3,89 +3,99 @@
 //!
 //! The simulation itself still works on the square tile grid (foraging,
 //! distances and straight-line flight are unchanged); this view is a purely
-//! cosmetic *linear* remap of those square tiles onto hexagons, so a bee flying
-//! a straight line in tile-space still looks straight here.
+//! cosmetic *linear* remap of those square tiles onto hexagons.
+//!
+//! Everything here lives in one coordinate space — the simulation's continuous
+//! tile-space — so bees, revealed tiles and the cursor all line up:
+//! * tile `(x, y)` is drawn centred on its cell centre `(x + 0.5, y + 0.5)`;
+//! * a bee is drawn on the centre of the tile it currently occupies
+//!   (`floor(pos)`), which is exactly the tile the sim reveals as it flies;
+//! * picking floors a screen point back to its tile, matching the sim's
+//!   `pos as i32` reveal.
 
-use egui::{Align2, Color32, FontId, Sense, Stroke, pos2, vec2};
+use egui::{Align2, Color32, FontId, Pos2, Sense, Stroke, Vec2, vec2};
 
 use crate::App;
 
-use super::hex::{axial_center, axial_pick, draw_hex};
-use super::palette::{FOG, terrain_color};
+use super::hex::{axial_center, axial_pick, axial_vec, draw_hex};
+use super::palette::{shadowed, terrain_color};
 
-/// Draw the overworld. `size` is the hex radius in pixels (the zoom level).
-/// Returns the tile the user clicked this frame, if any (for cursor moves).
-pub fn draw_overworld(ui: &mut egui::Ui, app: &App, size: f32) -> Option<(i32, i32)> {
+/// What the user did to the overworld this frame, handed back to the caller so
+/// it can pan/zoom/move the cursor.
+pub struct Overworld {
+    /// Tile the user clicked (to move the cursor), if any.
+    pub clicked_tile: Option<(i32, i32)>,
+    /// Pixels dragged this frame (for panning).
+    pub drag_delta: Vec2,
+    /// Pointer position while over the map (for zoom-to-cursor), if any.
+    pub hover_pos: Option<Pos2>,
+    /// Screen centre of the map, so the caller can do zoom maths.
+    pub center: Pos2,
+}
+
+/// Draw the overworld. `cam` is the tile-space point shown at screen centre and
+/// `size` is the hex radius in pixels (the zoom level).
+pub fn draw_overworld(ui: &mut egui::Ui, app: &App, cam: Vec2, size: f32) -> Overworld {
     let avail = ui.available_size();
-    let (resp, painter) = ui.allocate_painter(avail, Sense::click());
+    let (resp, painter) = ui.allocate_painter(avail, Sense::click_and_drag());
     let rect = resp.rect;
-    painter.rect_filled(rect, 0.0, Color32::from_rgb(16, 18, 24));
+    painter.rect_filled(rect, 0.0, Color32::from_rgb(10, 12, 16));
 
-    // Centre the view on the currently-selected apiary (fall back to the hive).
-    let (cx, cy) = app
-        .apiaries
-        .get(app.sel_apiary)
-        .map(|a| a.pos)
-        .unwrap_or(app.world.hive_pos);
-    let focus = axial_center(pos2(0.0, 0.0), size, cx as f32, cy as f32);
-    let origin = pos2(
-        rect.center().x - focus.x + rect.left(),
-        rect.center().y - focus.y + rect.top(),
-    );
+    // Origin such that tile-space point `cam` lands at the screen centre.
+    let origin = rect.center() - axial_vec(size, cam.x, cam.y);
+    let center = |q: f32, r: f32| axial_center(origin, size, q, r);
 
     let world = &app.world;
     let cull = rect.expand(size * 2.0);
+    let edge = Stroke::new((size * 0.05).max(0.25), Color32::from_rgb(8, 10, 14));
     for y in 0..world.h {
         for x in 0..world.w {
             let Some(tile) = world.get(x, y) else { continue };
-            let center = axial_center(origin, size, x as f32, y as f32);
-            if !cull.contains(center) {
+            let c = center(x as f32 + 0.5, y as f32 + 0.5);
+            if !cull.contains(c) {
                 continue;
             }
-            let fill = if tile.explored {
-                terrain_color(tile.terrain)
-            } else {
-                FOG
-            };
-            let stroke = Stroke::new((size * 0.06).max(0.3), Color32::from_rgb(12, 14, 20));
-            draw_hex(&painter, center, size * 0.98, fill, stroke);
+            let base = terrain_color(tile.terrain);
+            let fill = if tile.explored { base } else { shadowed(base) };
+            draw_hex(&painter, c, size * 0.98, fill, edge);
 
             // A tiny bloom dot marks explored tiles that currently hold flowers.
             if tile.explored && tile.flowers.is_some() {
-                painter.circle_filled(center, (size * 0.18).max(1.0), Color32::from_rgb(236, 96, 160));
+                painter.circle_filled(c, (size * 0.18).max(1.0), Color32::from_rgb(236, 96, 160));
             }
         }
     }
 
-    // Apiary markers (the selected one highlighted).
+    // Apiary markers (the selected one highlighted) and their bees.
     for (i, ap) in app.apiaries.iter().enumerate() {
-        let c = axial_center(origin, size, ap.pos.0 as f32, ap.pos.1 as f32);
-        if !cull.contains(c) {
-            continue;
+        let c = center(ap.pos.0 as f32 + 0.5, ap.pos.1 as f32 + 0.5);
+        if cull.contains(c) {
+            let col = if i == app.sel_apiary {
+                Color32::from_rgb(255, 214, 64)
+            } else {
+                Color32::from_rgb(210, 170, 60)
+            };
+            painter.circle_filled(c, (size * 0.42).max(2.0), col);
+            painter.circle_filled(c, (size * 0.2).max(1.0), Color32::from_rgb(60, 40, 12));
         }
-        let selected = i == app.sel_apiary;
-        let col = if selected {
-            Color32::from_rgb(255, 214, 64)
-        } else {
-            Color32::from_rgb(210, 170, 60)
-        };
-        painter.circle_filled(c, (size * 0.42).max(2.0), col);
-        painter.circle_filled(c, (size * 0.2).max(1.0), Color32::from_rgb(60, 40, 12));
 
-        // Foraging bees belonging to this apiary's hives.
         for hive in &ap.hives {
             for bee in &hive.bees {
-                let bc = axial_center(origin, size, bee.pos.x, bee.pos.y);
+                // Snap the bee to the centre of the tile it occupies, so it
+                // always sits on the hex the sim has just revealed.
+                let bx = bee.pos.x.floor() + 0.5;
+                let by = bee.pos.y.floor() + 0.5;
+                let bc = center(bx, by);
                 if cull.contains(bc) {
-                    painter.circle_filled(bc, (size * 0.12).max(0.8), Color32::from_rgb(20, 16, 8));
-                    painter.circle_filled(bc, (size * 0.08).max(0.5), Color32::from_rgb(250, 226, 90));
+                    painter.circle_filled(bc, (size * 0.14).max(0.8), Color32::from_rgb(20, 16, 8));
+                    painter.circle_filled(bc, (size * 0.09).max(0.5), Color32::from_rgb(250, 226, 90));
                 }
             }
         }
     }
 
     // The player's cursor.
-    let cur = axial_center(origin, size, app.cursor.0 as f32, app.cursor.1 as f32);
+    let cur = center(app.cursor.0 as f32 + 0.5, app.cursor.1 as f32 + 0.5);
     if cull.contains(cur) {
         draw_hex(
             &painter,
@@ -109,11 +119,15 @@ pub fn draw_overworld(ui: &mut egui::Ui, app: &App, size: f32) -> Option<(i32, i
         Color32::from_rgb(220, 224, 235),
     );
 
-    // Mouse picking: a click moves the cursor to that tile.
-    if resp.clicked()
-        && let Some(p) = resp.interact_pointer_pos()
-    {
-        return Some(axial_pick(origin, size, p));
+    // A plain click (not the tail of a drag) moves the cursor to that tile.
+    let clicked_tile = (resp.clicked() && resp.drag_delta() == Vec2::ZERO)
+        .then(|| resp.interact_pointer_pos().map(|p| axial_pick(origin, size, p)))
+        .flatten();
+
+    Overworld {
+        clicked_tile,
+        drag_delta: resp.drag_delta(),
+        hover_pos: resp.hover_pos(),
+        center: rect.center(),
     }
-    None
 }

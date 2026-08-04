@@ -12,7 +12,7 @@ mod world;
 
 use std::time::{Duration, Instant};
 
-use egui::{Color32, Key, RichText};
+use egui::{Color32, Key, RichText, Vec2, vec2};
 
 use crate::App;
 use crate::app::{Speed, ViewMode};
@@ -30,6 +30,8 @@ struct GuiApp {
     view: GuiView,
     /// Overworld hex radius in pixels (zoom).
     world_size: f32,
+    /// Tile-space point shown at the centre of the overworld (pan position).
+    cam: Vec2,
     last: Instant,
     acc: Duration,
 }
@@ -39,10 +41,17 @@ impl GuiApp {
         let mut app = App::new();
         app.running = true;
         app.speed = Speed::X1;
+        // Start the camera centred on the first apiary (fall back to the hive).
+        let (fx, fy) = app
+            .apiaries
+            .first()
+            .map(|a| a.pos)
+            .unwrap_or(app.world.hive_pos);
         Self {
             app,
             view: GuiView::Overworld,
             world_size: 12.0,
+            cam: vec2(fx as f32 + 0.5, fy as f32 + 0.5),
             last: Instant::now(),
             acc: Duration::ZERO,
         }
@@ -122,10 +131,10 @@ impl GuiApp {
                 speed_pick = Some(Speed::X16);
             }
             if i.key_pressed(Key::Equals) || i.key_pressed(Key::Plus) {
-                self.world_size = (self.world_size * 1.15).min(48.0);
+                self.world_size = (self.world_size * 1.15).clamp(4.0, 60.0);
             }
             if i.key_pressed(Key::Minus) {
-                self.world_size = (self.world_size / 1.15).max(4.0);
+                self.world_size = (self.world_size / 1.15).clamp(4.0, 60.0);
             }
         });
 
@@ -211,7 +220,8 @@ impl GuiApp {
         ui.label("Space — pause/resume");
         ui.label("1–5 — speed 1×/2×/4×/8×/16×");
         ui.label("Arrows — move cursor / frame");
-        ui.label("+ / − — zoom overworld");
+        ui.label("Scroll / + − — zoom overworld");
+        ui.label("Drag — pan the map");
         ui.label("Click a tile — move cursor");
     }
 }
@@ -234,7 +244,25 @@ impl eframe::App for GuiApp {
 
         egui::CentralPanel::default().show(ui, |ui| match self.view {
             GuiView::Overworld => {
-                if let Some(pick) = world::draw_overworld(ui, &self.app, self.world_size) {
+                let out = world::draw_overworld(ui, &self.app, self.cam, self.world_size);
+
+                // Drag to pan: convert the pixel drag into a tile-space shift.
+                if out.drag_delta != Vec2::ZERO {
+                    self.cam -= hex::inv_axial(self.world_size, out.drag_delta);
+                }
+
+                // Scroll to zoom, keeping the tile under the pointer fixed.
+                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                if scroll != 0.0 && let Some(pivot) = out.hover_pos {
+                    let new = (self.world_size * (scroll * 0.004).exp()).clamp(4.0, 60.0);
+                    let rel = pivot - out.center;
+                    let world_pt = self.cam + hex::inv_axial(self.world_size, rel);
+                    self.cam = world_pt - hex::inv_axial(new, rel);
+                    self.world_size = new;
+                }
+
+                // A plain click moves the cursor.
+                if let Some(pick) = out.clicked_tile {
                     let nx = pick.0.clamp(0, self.app.world.w - 1);
                     let ny = pick.1.clamp(0, self.app.world.h - 1);
                     self.app.cursor = (nx, ny);
