@@ -161,6 +161,35 @@ impl World {
     }
 
     pub fn generate(w: i32, h: i32, seed: u32, rng: &mut impl Rng) -> World {
+        Self::build(w, h, seed, rng, None, (w / 2, h / 2))
+    }
+
+    /// Build the real map of Tasmania: the baked land mask decides sea vs land,
+    /// and the usual elevation/moisture/bloom noise dresses the land tiles with
+    /// terrain and blossom. Ocean tiles are always [`Terrain::Water`], so the
+    /// island sits in a real sea the coastal foragers can draw water from. The
+    /// starter colony is seeded in the apple country around Spreyton on the
+    /// north coast (design §11.3).
+    pub fn tasmania(seed: u32, rng: &mut impl Rng) -> World {
+        use super::tasmania::{land_mask, tile_of_lonlat, TAS_COLS, TAS_ROWS};
+        let land = land_mask();
+        let start = tile_of_lonlat(146.32, -41.25); // Spreyton
+        Self::build(TAS_COLS, TAS_ROWS, seed, rng, Some(&land), start)
+    }
+
+    /// Shared world builder. With `land = None` the whole grid is terrain
+    /// (procedural island: low elevation carves lakes/rivers). With a land mask
+    /// supplied, off-mask tiles are forced to open water and on-mask tiles are
+    /// always dry land, giving the baked Tasmania coastline. `start` is the tile
+    /// the hive-placement search fans out from.
+    fn build(
+        w: i32,
+        h: i32,
+        seed: u32,
+        rng: &mut impl Rng,
+        land: Option<&[bool]>,
+        start: (i32, i32),
+    ) -> World {
         let mut elev_fbm = Fbm::<Perlin>::new(seed);
         elev_fbm.octaves = 4;
         elev_fbm.frequency = 1.0;
@@ -180,6 +209,7 @@ impl World {
 
         for y in 0..h {
             for x in 0..w {
+                let is_land = land.map(|m| m[(y * w + x) as usize]);
                 let e_raw = elev_fbm.get([x as f64 * escale, y as f64 * escale]);
                 let m_raw = moist_fbm.get([x as f64 * mscale, y as f64 * mscale]);
                 let b_raw = bloom_fbm.get([x as f64 * bscale, y as f64 * bscale]);
@@ -188,16 +218,23 @@ impl World {
                 let m = ((m_raw + 1.0) * 0.5).clamp(0.0, 1.0) as f32;
                 let bloom = ((b_raw + 1.0) * 0.5).clamp(0.0, 1.0) as f32;
 
-                let terrain = if e < 0.30 {
-                    Terrain::Water
-                } else if e > 0.80 {
-                    Terrain::Hill
-                } else if m > 0.62 {
-                    Terrain::Forest
-                } else if m > 0.42 {
-                    Terrain::Meadow
-                } else {
-                    Terrain::Grass
+                let terrain = match is_land {
+                    // Off the Tasmania mask: open sea.
+                    Some(false) => Terrain::Water,
+                    // On the mask (or procedural, where low ground floods).
+                    _ => {
+                        if is_land.is_none() && e < 0.30 {
+                            Terrain::Water
+                        } else if e > 0.80 {
+                            Terrain::Hill
+                        } else if m > 0.62 {
+                            Terrain::Forest
+                        } else if m > 0.42 {
+                            Terrain::Meadow
+                        } else {
+                            Terrain::Grass
+                        }
+                    }
                 };
 
                 // Flower density is driven by how strongly this spot is in a
@@ -218,16 +255,16 @@ impl World {
         }
 
         let mut world = World { w, h, tiles, hive_pos: (w / 2, h / 2) };
-        world.place_hive();
+        world.place_hive(start);
         world
     }
 
-    /// Find a pleasant spot near the centre for the hive and clear the fog
+    /// Find a pleasant spot near `center` for the hive and clear the fog
     /// around it so the player starts with a small known area. The spot is
     /// chosen to have at least some flowering fields within foraging reach so a
     /// fresh colony isn't stranded in a barren stretch.
-    fn place_hive(&mut self) {
-        let (cx, cy) = (self.w / 2, self.h / 2);
+    fn place_hive(&mut self, center: (i32, i32)) {
+        let (cx, cy) = center;
         let flowers_within = |world: &World, x: i32, y: i32, r: i32| -> usize {
             let mut n = 0;
             for dy in -r..=r {

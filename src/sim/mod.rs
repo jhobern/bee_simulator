@@ -1,6 +1,7 @@
 pub mod apiary;
 pub mod hive;
 pub mod interior;
+pub mod tasmania;
 pub mod time;
 pub mod world;
 

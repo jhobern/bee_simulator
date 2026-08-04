@@ -296,7 +296,14 @@ impl App {
     /// tests use a fixed seed so their assertions are deterministic.
     pub fn with_seed(seed: u32) -> Self {
         let mut rng = StdRng::seed_from_u64(seed as u64);
-        let world = World::generate(260, 170, seed, &mut rng);
+        // The map is Tasmania by default; set BEE_MAP=procedural for the old
+        // noise-generated island instead (design §11.6: procedural as an
+        // alternative to the baked coastline).
+        let world = if std::env::var("BEE_MAP").as_deref() == Ok("procedural") {
+            World::generate(287, 170, seed, &mut rng)
+        } else {
+            World::tasmania(seed, &mut rng)
+        };
         let clock = Clock::new();
         let mut hive = Hive::new(world.hive_pos, clock.tick, &mut rng);
         hive.water_source = world.nearest_water(world.hive_pos);
