@@ -884,36 +884,51 @@ impl Hive {
             .map_or(0, |f| f.count(|c| c == Cell::Honey) as u32)
     }
 
+    /// Uncapped nectar cells on frame `fi` — not sellable, and lost if the frame
+    /// is harvested before it caps, so the panel can warn against harvesting a
+    /// half-ripe frame.
+    pub fn frame_nectar(&self, fi: usize) -> u32 {
+        self.frames
+            .get(fi)
+            .map_or(0, |f| f.count(|c| c == Cell::Nectar) as u32)
+    }
+
     /// Cut the honey out of frame `fi` as comb: every capped-honey cell drops
-    /// back to bare foundation (the drawn comb leaves with the sale). Returns
-    /// how many honey cells were sold, so the caller can pay proportionally.
+    /// back to bare foundation (the drawn comb leaves with the sale) and any
+    /// leftover uncapped nectar goes with it. Returns how many honey cells were
+    /// sold, so the caller can pay proportionally.
     pub fn sell_comb_frame(&mut self, fi: usize) -> u32 {
         self.convert_frame_honey(fi, Cell::Bare)
     }
 
     /// Spin the honey out of frame `fi` with an extractor: every capped-honey
-    /// cell empties to drawn comb (kept for the bees to refill). Returns how
-    /// many honey cells were extracted.
+    /// cell empties to drawn comb (kept for the bees to refill) and any leftover
+    /// uncapped nectar is spun out and lost with it. Returns how many honey
+    /// cells were extracted.
     pub fn extract_frame(&mut self, fi: usize) -> u32 {
         self.convert_frame_honey(fi, Cell::Comb)
     }
 
-    /// Turn every capped-honey cell on frame `fi` into `to`, returning the count
-    /// converted and refreshing the aggregate tallies when anything changed.
+    /// Harvest frame `fi`: turn every capped-honey cell into `to` and return the
+    /// count (the payout basis). Harvesting takes the whole face, so any leftover
+    /// uncapped nectar is cleared to `to` as well but never counted — it pays to
+    /// wait for a frame to cap fully before harvesting. A frame with no capped
+    /// honey is left untouched (returns 0), so an accidental harvest can't wipe a
+    /// half-filled frame's nectar for nothing.
     fn convert_frame_honey(&mut self, fi: usize, to: Cell) -> u32 {
         let Some(frame) = self.frames.get_mut(fi) else {
             return 0;
         };
-        let mut n = 0u32;
+        let n = frame.cells.iter().filter(|c| **c == Cell::Honey).count() as u32;
+        if n == 0 {
+            return 0;
+        }
         for cell in frame.cells.iter_mut() {
-            if *cell == Cell::Honey {
+            if *cell == Cell::Honey || *cell == Cell::Nectar {
                 *cell = to;
-                n += 1;
             }
         }
-        if n > 0 {
-            self.recount();
-        }
+        self.recount();
         n
     }
     /// changed), so loading such a save can't panic on out-of-range cell

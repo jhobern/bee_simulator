@@ -310,6 +310,13 @@ fn selected_frame_section(lines: &mut Vec<Line>, app: &App) {
                 Style::default().fg(Color::Rgb(120, 120, 130)),
             ),
         ]));
+        let nectar = app.current_hive().frame_nectar(fi);
+        if nectar > 0 {
+            lines.push(Line::from(Span::styled(
+                format!("  \u{26a0} {nectar} uncapped nectar lost if harvested now"),
+                Style::default().fg(Color::Rgb(210, 150, 90)),
+            )));
+        }
     }
     if let Some(rem) = app.current_hive().queenless_remaining(app.clock.tick) {
         let days = (rem as f32 / TICKS_PER_DAY as f32).ceil() as u64;
