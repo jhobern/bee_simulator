@@ -6,7 +6,9 @@
 //! No simulation logic lives here.
 
 mod comb;
+mod forage;
 mod hex;
+mod overlay;
 mod palette;
 mod world;
 
@@ -22,6 +24,36 @@ use crate::app::{Speed, ViewMode};
 enum GuiView {
     Overworld,
     Comb,
+    /// The forage scene for the selected resource tile (reached with `s` from
+    /// the overworld).
+    Forage,
+}
+
+/// The six flat-top hex directions, laid out to match the a/w/e/d/x/z key
+/// cluster (with `s` in the centre) rotated to fit the flat-top overworld.
+#[derive(Clone, Copy)]
+enum HexDir {
+    N,
+    Ne,
+    Se,
+    S,
+    Sw,
+    Nw,
+}
+
+/// The `(dx, dy)` tile step for moving one flat-top hex in `dir` from column
+/// `x`. The two "diagonal" pairs depend on the column's parity because odd
+/// columns sit half a hex lower in the brick-wall layout.
+fn hex_step(x: i32, dir: HexDir) -> (i32, i32) {
+    let odd = x.rem_euclid(2) == 1;
+    match dir {
+        HexDir::N => (0, -1),
+        HexDir::S => (0, 1),
+        HexDir::Ne => if odd { (1, 0) } else { (1, -1) },
+        HexDir::Se => if odd { (1, 1) } else { (1, 0) },
+        HexDir::Nw => if odd { (-1, 0) } else { (-1, -1) },
+        HexDir::Sw => if odd { (-1, 1) } else { (-1, 0) },
+    }
 }
 
 /// The eframe application: the simulation plus GUI-only view state.
@@ -69,7 +101,7 @@ impl GuiApp {
         // comb is on screen (matches the TUI's gating).
         self.app.view = match self.view {
             GuiView::Comb => ViewMode::Hive,
-            GuiView::Overworld => ViewMode::Overworld,
+            GuiView::Overworld | GuiView::Forage => ViewMode::Overworld,
         };
 
         let Some(per) = self.app.speed.tick_interval() else {
@@ -107,6 +139,9 @@ impl GuiApp {
         let mut toggle_pause = false;
         let mut switch_view = false;
         let mut speed_pick: Option<Speed> = None;
+        let mut hex_move: Option<HexDir> = None;
+        let mut toggle_forage = false;
+        let mut close_forage = false;
 
         ctx.input(|i| {
             if i.key_pressed(Key::ArrowLeft) {
@@ -120,6 +155,32 @@ impl GuiApp {
             }
             if i.key_pressed(Key::ArrowDown) {
                 dy += 1;
+            }
+            // Hex-shaped movement cluster (s in the centre), rotated to fit the
+            // flat-top overworld: w=N, e=NE, d=SE, x=S, z=SW, a=NW.
+            if i.key_pressed(Key::W) {
+                hex_move = Some(HexDir::N);
+            }
+            if i.key_pressed(Key::E) {
+                hex_move = Some(HexDir::Ne);
+            }
+            if i.key_pressed(Key::D) {
+                hex_move = Some(HexDir::Se);
+            }
+            if i.key_pressed(Key::X) {
+                hex_move = Some(HexDir::S);
+            }
+            if i.key_pressed(Key::Z) {
+                hex_move = Some(HexDir::Sw);
+            }
+            if i.key_pressed(Key::A) {
+                hex_move = Some(HexDir::Nw);
+            }
+            if i.key_pressed(Key::S) {
+                toggle_forage = true;
+            }
+            if i.key_pressed(Key::Escape) {
+                close_forage = true;
             }
             if i.key_pressed(Key::Space) {
                 toggle_pause = true;
@@ -152,9 +213,21 @@ impl GuiApp {
 
         if switch_view {
             self.view = match self.view {
-                GuiView::Overworld => GuiView::Comb,
+                GuiView::Overworld | GuiView::Forage => GuiView::Comb,
                 GuiView::Comb => GuiView::Overworld,
             };
+        }
+        // `s` opens the forage scene for the cursor tile and closes it again;
+        // Esc only closes it.
+        match self.view {
+            GuiView::Overworld if toggle_forage => {
+                self.app.resource_tile = Some(self.app.cursor);
+                self.view = GuiView::Forage;
+            }
+            GuiView::Forage if toggle_forage || close_forage => {
+                self.view = GuiView::Overworld;
+            }
+            _ => {}
         }
         if toggle_pause {
             self.app.speed = if self.app.speed == Speed::Paused {
@@ -167,6 +240,13 @@ impl GuiApp {
             self.app.speed = s;
         }
 
+        if self.view == GuiView::Overworld && let Some(dir) = hex_move {
+            let (sx, sy) = hex_step(self.app.cursor.0, dir);
+            let nx = (self.app.cursor.0 + sx).clamp(0, self.app.world.w - 1);
+            let ny = (self.app.cursor.1 + sy).clamp(0, self.app.world.h - 1);
+            self.app.cursor = (nx, ny);
+        }
+
         if dx != 0 || dy != 0 {
             match self.view {
                 GuiView::Comb => self.app.current_hive_mut().select_frame_dir(dx, dy),
@@ -175,6 +255,7 @@ impl GuiApp {
                     let ny = (self.app.cursor.1 + dy).clamp(0, self.app.world.h - 1);
                     self.app.cursor = (nx, ny);
                 }
+                GuiView::Forage => {}
             }
         }
     }
@@ -226,15 +307,19 @@ impl GuiApp {
         let view = match self.view {
             GuiView::Overworld => "Overworld",
             GuiView::Comb => "Hive comb",
+            GuiView::Forage => "Forage scene",
         };
         hdr(ui, &format!("View: {view}"));
         ui.label("Tab — switch view");
         ui.label("Space — pause/resume");
         ui.label("1–5 — speed 1×/2×/4×/8×/16×");
         ui.label("Arrows — move cursor / frame");
+        ui.label("a/w/e/d/x/z — move over hexes");
+        ui.label("s — forage scene (Esc back)");
         ui.label("Scroll / + − — zoom overworld");
         ui.label("Drag — pan the map");
         ui.label("Click a tile — move cursor");
+        ui.label("Click an apiary — select it");
     }
 }
 
@@ -272,14 +357,20 @@ impl eframe::App for GuiApp {
                     (self.cam, self.world_size) = view.zoomed(pivot, new);
                 }
 
-                // A plain click moves the cursor.
-                if let Some(pick) = out.clicked_tile {
+                // A marker click selects that apiary; a plain tile click just
+                // moves the cursor.
+                if let Some(ai) = out.clicked_apiary {
+                    self.app.sel_apiary = ai.min(self.app.apiaries.len().saturating_sub(1));
+                    let hives = self.app.apiaries[self.app.sel_apiary].hives.len();
+                    self.app.sel_hive = self.app.sel_hive.min(hives.saturating_sub(1));
+                } else if let Some(pick) = out.clicked_tile {
                     let nx = pick.0.clamp(0, self.app.world.w - 1);
                     let ny = pick.1.clamp(0, self.app.world.h - 1);
                     self.app.cursor = (nx, ny);
                 }
             }
             GuiView::Comb => comb::draw_comb(ui, &self.app),
+            GuiView::Forage => forage::draw_forage(ui, &self.app),
         });
     }
 }

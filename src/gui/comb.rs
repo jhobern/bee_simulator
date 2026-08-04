@@ -4,9 +4,10 @@
 use egui::{Align2, Color32, FontId, Sense, Stroke, vec2};
 
 use crate::App;
-use crate::sim::interior::{Cell, FRAME_COLS};
+use crate::sim::interior::{CELL_UNITS, Cell, FRAME_COLS};
 
 use super::hex::{SQRT3, draw_hex, offset_center};
+use super::overlay;
 use super::palette::{BARE, cell_color};
 
 /// Draw the currently-selected frame of the current hive as a honeycomb of
@@ -82,4 +83,32 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App) {
         FontId::proportional(14.0),
         Color32::from_rgb(235, 220, 180),
     );
+
+    // Hovering a cell shows its contents in a panel that follows the pointer.
+    if let Some(p) = resp.hover_pos() {
+        let w = SQRT3 * size;
+        let row = (((p.y - origin.y - size) / (1.5 * size)).round() as i32)
+            .clamp(0, rows as i32 - 1) as usize;
+        let col = (((p.x - origin.x - (row % 2) as f32 * (w * 0.5) - w * 0.5) / w).round() as i32)
+            .clamp(0, cols as i32 - 1) as usize;
+        if offset_center(origin, size, col, row).distance(p) <= size * 1.1 {
+            overlay::info_box(&painter, p, rect, &cell_info(col, row, frame.get(col, row)));
+        }
+    }
+}
+
+/// The lines shown in the hover inspection panel for comb cell `(x, y)`.
+fn cell_info(x: usize, y: usize, cell: Cell) -> Vec<String> {
+    let pct = |a: f32| (a / CELL_UNITS * 100.0).clamp(0.0, 100.0);
+    let line = match cell {
+        Cell::Bare => "Bare wax".to_string(),
+        Cell::Comb => "Drawn comb".to_string(),
+        Cell::Honey(a) => format!("Honey · {:.0}% full", pct(a)),
+        Cell::Nectar(a) => format!("Nectar · {:.0}% full", pct(a)),
+        Cell::Pollen(a) => format!("Pollen · {:.0}% full", pct(a)),
+        Cell::Egg { age } => format!("Egg · age {age}"),
+        Cell::Larva { age } => format!("Larva · age {age}"),
+        Cell::Capped { age } => format!("Capped brood · age {age}"),
+    };
+    vec![format!("Cell ({x}, {y})"), line]
 }
