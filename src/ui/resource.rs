@@ -80,7 +80,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
         ),
     }
 
-    super::weather::draw(buf, inner, app.weather.sky, light);
+    super::weather::draw(buf, inner, app.weather().sky, light);
 }
 
 fn ground_top(inner: Rect) -> u16 {

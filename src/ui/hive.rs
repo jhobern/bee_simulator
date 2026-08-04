@@ -1036,7 +1036,7 @@ fn draw_landing(buf: &mut Buffer, area: Rect, app: &App) {
     // hive. Only the base box has a real front door, so only it beards, and it
     // thickens with the day's heat. Purely cosmetic.
     if frame_box(sel) == 0 {
-        let temp = app.weather.temperature(&app.clock);
+        let temp = app.weather().temperature(&app.clock);
         let day = app.clock.sun_elevation().max(0.0); // 0 at night .. 1 at noon
         let mut heat = ((temp - BEARD_TEMP_LO) / (BEARD_TEMP_HI - BEARD_TEMP_LO)).clamp(0.0, 1.0);
         if app.current_hive().nest_overheating() {

@@ -8,5 +8,6 @@ pub mod world;
 pub use apiary::*;
 pub use hive::*;
 pub use interior::{BoxKind, Material};
+pub use tasmania::*;
 pub use time::*;
 pub use world::*;

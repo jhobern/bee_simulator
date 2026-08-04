@@ -406,20 +406,51 @@ impl Sky {
     }
 }
 
+/// A region's climate character, applied on top of the seasonal baseline. The
+/// multipliers scale a season's weather-menu weights (so the wet west coast
+/// rains more, the highlands see more snow, the east is sunnier), and
+/// `temp_delta` shifts the local temperature. A [`Climate::default`] is the
+/// neutral, temperate baseline. Kept as plain numbers so `time` need not know
+/// about the island's regions (those live in `sim::tasmania`).
+#[derive(Clone, Copy, Debug)]
+pub struct Climate {
+    /// °C added to the seasonal baseline temperature here.
+    pub temp_delta: f32,
+    /// Multiplier on rain/drizzle likelihood.
+    pub wet: f32,
+    /// Multiplier on windy likelihood.
+    pub wind: f32,
+    /// Multiplier on snow likelihood (cold uplands).
+    pub snow: f32,
+    /// Multiplier on clear-sky likelihood (sunny, dry regions).
+    pub sun: f32,
+}
+
+impl Default for Climate {
+    fn default() -> Self {
+        Climate { temp_delta: 0.0, wet: 1.0, wind: 1.0, snow: 1.0, sun: 1.0 }
+    }
+}
+
 /// Slowly-changing weather layered on top of the seasonal baseline.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Weather {
     pub sky: Sky,
     pub temp_offset: f32,
+    /// The local region's steady temperature shift (from its [`Climate`]),
+    /// folded into every temperature reading here.
+    #[serde(default)]
+    pub temp_delta: f32,
     next_change: u64,
 }
 
 impl Weather {
     pub fn new() -> Self {
-        Weather { sky: Sky::Clear, temp_offset: 0.0, next_change: 0 }
+        Weather { sky: Sky::Clear, temp_offset: 0.0, temp_delta: 0.0, next_change: 0 }
     }
 
-    pub fn update(&mut self, clock: &Clock, rng: &mut impl rand::Rng) {
+    pub fn update(&mut self, clock: &Clock, climate: &Climate, rng: &mut impl rand::Rng) {
+        self.temp_delta = climate.temp_delta;
         if clock.tick < self.next_change {
             return;
         }
@@ -452,7 +483,21 @@ impl Weather {
                 (Sky::Windy, 0.12),
             ],
         };
-        self.sky = weighted_pick(menu, rng.random());
+        // Bend the season's menu toward the local region's character.
+        let biased: Vec<(Sky, f32)> = menu
+            .iter()
+            .map(|&(sky, w)| {
+                let f = match sky {
+                    Sky::Rain | Sky::Drizzle | Sky::Thunderstorm => climate.wet,
+                    Sky::Snow => climate.snow,
+                    Sky::Windy => climate.wind,
+                    Sky::Clear | Sky::Heatwave => climate.sun,
+                    _ => 1.0,
+                };
+                (sky, w * f)
+            })
+            .collect();
+        self.sky = weighted_pick(&biased, rng.random());
         self.temp_offset = rng.random_range(-3.0..3.0);
         self.next_change = clock.tick + rng.random_range(600..1800);
     }
@@ -460,7 +505,7 @@ impl Weather {
     pub fn temperature(&self, clock: &Clock) -> f32 {
         let base = clock.blended_base_temp();
         let daily = clock.sun_elevation() * 6.0;
-        base + daily + self.sky.temp_offset() + self.temp_offset
+        base + daily + self.temp_delta + self.sky.temp_offset() + self.temp_offset
     }
 }
 

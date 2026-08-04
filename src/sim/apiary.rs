@@ -1,7 +1,7 @@
 use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
 
-use crate::sim::Hive;
+use crate::sim::{region_of, Hive, Region, Weather};
 
 /// The most hives a single apiary can hold (design §2 / §6.4).
 pub const MAX_HIVES_PER_APIARY: usize = 8;
@@ -153,6 +153,11 @@ pub struct Apiary {
     /// Spare boxes/lids/floors bought into this apiary, ready to build with.
     #[serde(default)]
     pub stores: Stores,
+    /// This apiary's local weather. Each yard sits in a climate region (from its
+    /// map tile) and rolls its own sky, so a west-coast apiary can be rained on
+    /// while a Midlands one basks (design §11.4).
+    #[serde(default = "Weather::new")]
+    pub weather: Weather,
 }
 
 impl Apiary {
@@ -163,7 +168,13 @@ impl Apiary {
             pos: hive.pos,
             hives: vec![hive],
             stores: Stores::default(),
+            weather: Weather::new(),
         }
+    }
+
+    /// The climate region this apiary's tile falls in.
+    pub fn region(&self) -> Region {
+        region_of(self.pos.0, self.pos.1)
     }
 
     /// Whether the apiary has reached its hive capacity.

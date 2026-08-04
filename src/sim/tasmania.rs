@@ -7,6 +7,10 @@
 //! straight into the binary; the grid is turned into real terrain at world-gen
 //! time (see [`super::world::World::tasmania`]), so nothing here bloats a save.
 
+use serde::{Deserialize, Serialize};
+
+use super::time::Climate;
+
 /// Columns/rows of the baked grid. These MUST match the header written into
 /// `tasmania_mask.bin`; [`land_mask`] asserts it at load.
 pub const TAS_COLS: i32 = 287;
@@ -45,6 +49,89 @@ pub fn tile_of_lonlat(lon: f32, lat: f32) -> (i32, i32) {
     let c = ((lon - TAS_W) / (TAS_E - TAS_W) * TAS_COLS as f32).floor() as i32;
     let r = ((lat - TAS_N) / (TAS_S - TAS_N) * TAS_ROWS as f32).floor() as i32;
     (c.clamp(0, TAS_COLS - 1), r.clamp(0, TAS_ROWS - 1))
+}
+
+/// The (lon, lat) at the centre of tile `(x, y)` — the inverse of
+/// [`tile_of_lonlat`]. Used to look up which climate region a tile falls in.
+pub fn lonlat_of_tile(x: i32, y: i32) -> (f32, f32) {
+    let lon = TAS_W + (TAS_E - TAS_W) * (x as f32 + 0.5) / TAS_COLS as f32;
+    let lat = TAS_N + (TAS_S - TAS_N) * (y as f32 + 0.5) / TAS_ROWS as f32;
+    (lon, lat)
+}
+
+/// Broad climate regions of Tasmania (design §11.2 / §11.4). Boundaries are
+/// stylised lon/lat bands rather than real shire lines — enough to give the
+/// island distinct local weather without a full climate model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Region {
+    /// Wet, cool, cloudy — the west coast and its rainforest.
+    WestCoast,
+    /// Cold, snowy uplands of the central plateau.
+    Highlands,
+    /// Dry, sunny interior — the Midlands and northern farmland.
+    Midlands,
+    /// Mild and sunny with low rainfall — the east coast.
+    EastCoast,
+    /// Mild, moderate rainfall — the Derwent, Huon and Bruny in the south.
+    South,
+    /// Breezy, mild and maritime — King & Flinders out in Bass Strait.
+    BassStrait,
+}
+
+impl Region {
+    pub fn name(self) -> &'static str {
+        match self {
+            Region::WestCoast => "West Coast",
+            Region::Highlands => "Central Highlands",
+            Region::Midlands => "Midlands",
+            Region::EastCoast => "East Coast",
+            Region::South => "South",
+            Region::BassStrait => "Bass Strait",
+        }
+    }
+
+    /// This region's steady climate character, layered on the seasonal baseline
+    /// by [`crate::sim::Weather`].
+    pub fn climate(self) -> Climate {
+        match self {
+            // Cool and very wet; rarely clear.
+            Region::WestCoast => Climate { temp_delta: -1.5, wet: 2.4, wind: 1.4, snow: 1.2, sun: 0.6 },
+            // Cold uplands: frequent snow, below-average warmth.
+            Region::Highlands => Climate { temp_delta: -4.5, wet: 1.5, wind: 1.3, snow: 3.0, sun: 0.8 },
+            // Dry, sunny interior.
+            Region::Midlands => Climate { temp_delta: 1.0, wet: 0.6, wind: 0.9, snow: 0.7, sun: 1.4 },
+            // Mild and sunny, the driest coast.
+            Region::EastCoast => Climate { temp_delta: 1.5, wet: 0.55, wind: 1.0, snow: 0.4, sun: 1.5 },
+            // Temperate and changeable.
+            Region::South => Climate { temp_delta: 0.0, wet: 1.1, wind: 1.0, snow: 0.8, sun: 1.0 },
+            // Maritime: breezy and mild, seldom frosty or snowy.
+            Region::BassStrait => Climate { temp_delta: 0.5, wet: 1.2, wind: 2.0, snow: 0.3, sun: 1.0 },
+        }
+    }
+}
+
+/// Which climate region a map tile belongs to, from its geographic position.
+/// Stylised lon/lat bands (with the Bass Strait islands split off to the north).
+pub fn region_of(x: i32, y: i32) -> Region {
+    let (lon, lat) = lonlat_of_tile(x, y);
+    // King & Flinders sit north of the main island's coast.
+    if lat > -40.4 {
+        return Region::BassStrait;
+    }
+    // Cold central plateau: a lon/lat box over the highlands.
+    if (145.4..=146.8).contains(&lon) && (-42.4..=-41.4).contains(&lat) {
+        return Region::Highlands;
+    }
+    if lon < 145.6 {
+        return Region::WestCoast;
+    }
+    if lat < -42.6 {
+        return Region::South;
+    }
+    if lon > 147.8 {
+        return Region::EastCoast;
+    }
+    Region::Midlands
 }
 
 #[cfg(test)]
@@ -86,5 +173,30 @@ mod tests {
         assert!(world.tiles.iter().any(|t| t.terrain == Terrain::Water), "no sea");
         assert!(world.tiles.iter().any(|t| t.terrain != Terrain::Water), "no land");
         assert!(world.tiles.iter().any(|t| t.flowers.is_some()), "no forage");
+    }
+
+    #[test]
+    fn regions_match_known_localities() {
+        let reg = |lon, lat| {
+            let (x, y) = tile_of_lonlat(lon, lat);
+            region_of(x, y)
+        };
+        assert_eq!(reg(145.33, -42.15), Region::WestCoast, "Strahan");
+        assert_eq!(reg(148.24, -41.32), Region::EastCoast, "St Helens");
+        assert_eq!(reg(146.7, -41.9), Region::Highlands, "Great Lake");
+        assert_eq!(reg(147.33, -42.88), Region::South, "Hobart");
+        assert_eq!(reg(143.98, -39.88), Region::BassStrait, "King Island");
+        assert_eq!(reg(148.05, -40.0), Region::BassStrait, "Flinders Island");
+    }
+
+    #[test]
+    fn regional_climate_has_the_expected_character() {
+        // The west coast is far wetter than the dry Midlands.
+        assert!(Region::WestCoast.climate().wet > Region::Midlands.climate().wet);
+        // The highlands run cold; the east coast runs warm.
+        assert!(Region::Highlands.climate().temp_delta < 0.0);
+        assert!(Region::EastCoast.climate().temp_delta > 0.0);
+        // The east coast is sunnier than the cloudy west.
+        assert!(Region::EastCoast.climate().sun > Region::WestCoast.climate().sun);
     }
 }
