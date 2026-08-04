@@ -2,6 +2,8 @@ use noise::{Fbm, NoiseFn, Perlin};
 use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
 
+use super::flora::{pick_species, procedural_flora, region_flora, Species, LANDMARKS};
+use super::tasmania::{region_of, tile_of_lonlat};
 use super::time::{Clock, Season};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +32,9 @@ impl Terrain {
 /// time toward their maxima depending on season and daylight.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct FlowerPatch {
+    /// Which plant this patch is — sets its bloom window, forage character and
+    /// look (see [`super::flora::Species`]).
+    pub species: Species,
     /// Fraction of the tile covered in flowers (0..=1).
     pub density: f32,
     /// Of the flowers, the share oriented toward pollen vs nectar (0..=1).
@@ -67,21 +72,6 @@ pub struct World {
     pub hive_pos: (i32, i32),
 }
 
-const FLOWER_PALETTE: [(u8, u8, u8); 6] = [
-    (235, 64, 52),   // red
-    (240, 150, 40),  // orange
-    (240, 220, 90),  // yellow
-    (230, 120, 200), // pink
-    (170, 110, 230), // purple
-    (245, 245, 245), // white
-];
-
-/// Roughly this share of flower patches are pollen-heavy, nectar-poor "wattle"
-/// type sources (think of wattle/acacia, which yields abundant pollen but
-/// almost no nectar). The rest are nectar-forward. Keeping wattles a minority
-/// makes nectar the landscape's staple and pollen the scarcer resource, as in a
-/// real one.
-const WATTLE_FRACTION: f32 = 0.18;
 /// Global scale on every patch's pollen capacity. Flowers offer far more nectar
 /// than pollen, so pollen is the tighter forage bottleneck (matching how a
 /// colony is usually nectar-rich but has to work for its protein).
@@ -145,17 +135,22 @@ impl World {
     }
 
     /// Regenerate flower resources. Called every tick but only does real work on
-    /// a coarse schedule to stay cheap on large worlds.
+    /// a coarse schedule to stay cheap on large worlds. Each patch grows toward
+    /// (or, out of season, decays back to) the fraction of its capacity that its
+    /// species is currently in bloom, so the forage landscape rises and falls
+    /// with the real Tasmanian floral calendar month by month.
     pub fn regenerate(&mut self, clock: &Clock) {
         if clock.tick % 25 != 0 {
             return;
         }
-        let factor = (0.3 + 0.7 * clock.light()) * clock.season().flower_factor();
-        let regen_frac = REGEN_FRAC * factor;
+        let daylight = 0.3 + 0.7 * clock.light();
+        let month = clock.month();
+        let step = REGEN_FRAC * daylight;
         for tile in &mut self.tiles {
             if let Some(f) = &mut tile.flowers {
-                f.nectar = (f.nectar + f.max_nectar * regen_frac).min(f.max_nectar);
-                f.pollen = (f.pollen + f.max_pollen * regen_frac).min(f.max_pollen);
+                let bloom = f.species.bloom(month);
+                f.nectar = approach(f.nectar, f.max_nectar * bloom, f.max_nectar * step);
+                f.pollen = approach(f.pollen, f.max_pollen * bloom, f.max_pollen * step);
             }
         }
     }
@@ -207,6 +202,22 @@ impl World {
         let bscale = 0.018_f64;
         let mut tiles = Vec::with_capacity((w * h) as usize);
 
+        // On the real Tasmania map, resolve each named locality's signature crop
+        // to a tile + radius so world-gen can paint Spreyton with apple blossom,
+        // Bridestowe with lavender, and so on. Empty on the procedural island.
+        let on_tasmania = land.is_some();
+        let landmarks: Vec<(i32, i32, Species, i32)> = if on_tasmania {
+            LANDMARKS
+                .iter()
+                .map(|&(lon, lat, sp, r)| {
+                    let (lx, ly) = tile_of_lonlat(lon, lat);
+                    (lx, ly, sp, r)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         for y in 0..h {
             for x in 0..w {
                 let is_land = land.map(|m| m[(y * w + x) as usize]);
@@ -238,16 +249,40 @@ impl World {
                 };
 
                 // Flower density is driven by how strongly this spot is in a
-                // bloom field; below the threshold the ground is bare.
-                let flowers = match terrain {
-                    Terrain::Meadow if bloom > 0.50 => {
-                        let strength = ((bloom - 0.50) / 0.50).clamp(0.0, 1.0);
-                        Some(make_patch(rng, 0.25 + 0.25 * strength, 0.4 + 0.5 * strength))
+                // bloom field; below the threshold the ground is bare. The
+                // species is a named landmark crop if this tile lies in one of
+                // the signature localities, otherwise it's drawn from the
+                // region's floral mix (or the procedural island's default mix).
+                let landmark = landmarks.iter().find(|(lx, ly, _, r)| {
+                    let (dx, dy) = (x - lx, y - ly);
+                    dx * dx + dy * dy <= r * r
+                });
+                let flowers = if let Some(&(_, _, sp, _)) = landmark {
+                    // Signature crop: dense and reliable, and allowed to bloom
+                    // even on plain grass so the locality reads clearly.
+                    if !matches!(terrain, Terrain::Water) && rng.random::<f32>() < 0.85 {
+                        Some(make_patch(rng, sp, 0.45, 0.9))
+                    } else {
+                        None
                     }
-                    Terrain::Forest if bloom > 0.58 && rng.random::<f32>() < 0.6 => {
-                        Some(make_patch(rng, 0.1, 0.4))
+                } else {
+                    let menu = if on_tasmania {
+                        region_flora(region_of(x, y))
+                    } else {
+                        procedural_flora()
+                    };
+                    match terrain {
+                        Terrain::Meadow if bloom > 0.50 => {
+                            let strength = ((bloom - 0.50) / 0.50).clamp(0.0, 1.0);
+                            let sp = pick_species(menu, rng.random::<f32>());
+                            Some(make_patch(rng, sp, 0.25 + 0.25 * strength, 0.4 + 0.5 * strength))
+                        }
+                        Terrain::Forest if bloom > 0.58 && rng.random::<f32>() < 0.6 => {
+                            let sp = pick_species(menu, rng.random::<f32>());
+                            Some(make_patch(rng, sp, 0.1, 0.4))
+                        }
+                        _ => None,
                     }
-                    _ => None,
                 };
 
                 tiles.push(Tile { terrain, elevation: e, explored: false, flowers });
@@ -324,31 +359,42 @@ impl World {
     }
 }
 
-fn make_patch(rng: &mut impl Rng, min_d: f32, max_d: f32) -> FlowerPatch {
+/// Move `cur` toward `target` by at most `rate`, without overshooting. Used to
+/// grow a patch's forage up to its current bloom cap, or decay it back down when
+/// the species falls out of season.
+fn approach(cur: f32, target: f32, rate: f32) -> f32 {
+    if cur < target {
+        (cur + rate).min(target)
+    } else {
+        (cur - rate).max(target)
+    }
+}
+
+fn make_patch(rng: &mut impl Rng, species: Species, min_d: f32, max_d: f32) -> FlowerPatch {
     let density = rng.random_range(min_d..max_d);
     // Overall floral yield of the patch, before the nectar/pollen split.
     let cap = 20.0 + density * 60.0;
-    // Most patches are nectar-forward; a minority are pollen-heavy, nectar-poor
-    // wattle-type sources. This makes nectar the staple and pollen the scarcer
-    // forage across the map.
-    let wattle = rng.random::<f32>() < WATTLE_FRACTION;
-    let (nectar_yield, pollen_yield) = if wattle {
-        (rng.random_range(0.03..0.15), rng.random_range(0.55..1.0))
-    } else {
-        (rng.random_range(0.70..1.0), rng.random_range(0.08..0.30))
-    };
-    let max_nectar = cap * nectar_yield;
-    let max_pollen = cap * pollen_yield * POLLEN_YIELD_SCALE;
+    // The species decides how the patch's yield splits between nectar and
+    // pollen, so leatherwood is a nectar flow, wattle is a pollen source, and so
+    // on. A little jitter keeps individual patches from being identical.
+    let (nectar_share, pollen_share) = species.yield_shares();
+    let n_jit = 0.85 + 0.30 * rng.random::<f32>();
+    let p_jit = 0.85 + 0.30 * rng.random::<f32>();
+    let max_nectar = cap * nectar_share * n_jit;
+    let max_pollen = cap * pollen_share * p_jit * POLLEN_YIELD_SCALE;
     // Displayed "share of the blossom oriented to pollen", derived from the
     // actual capacities so the tile panel's N/P figures stay truthful.
     let pollen_ratio = max_pollen / (max_nectar + max_pollen).max(1e-3);
-    let color = FLOWER_PALETTE[rng.random_range(0..FLOWER_PALETTE.len())];
+    let color = species.color();
+    // Start partway to the species' full bloom; regenerate() then settles each
+    // patch to wherever its bloom window currently sits.
     FlowerPatch {
+        species,
         density,
         pollen_ratio,
-        nectar: max_nectar * rng.random_range(0.4..1.0),
+        nectar: max_nectar * rng.random_range(0.3..0.8),
         max_nectar,
-        pollen: max_pollen * rng.random_range(0.4..1.0),
+        pollen: max_pollen * rng.random_range(0.3..0.8),
         max_pollen,
         color,
     }
@@ -363,3 +409,68 @@ pub fn season_flower_desc(season: Season) -> &'static str {
         Season::Winter => "few flowers",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::tasmania::tile_of_lonlat;
+    use crate::sim::time::Clock;
+    use rand::{rngs::StdRng, SeedableRng};
+
+    #[test]
+    fn spreyton_is_apple_country() {
+        let mut rng = StdRng::seed_from_u64(3);
+        let world = World::tasmania(3, &mut rng);
+        let (sx, sy) = tile_of_lonlat(146.32, -41.25); // Spreyton
+        // The landmark seeding should paint the locality with apple blossom.
+        let mut apples = 0;
+        for dy in -6..=6 {
+            for dx in -6..=6 {
+                let sp = world.get(sx + dx, sy + dy).and_then(|t| t.flowers.as_ref()).map(|f| f.species);
+                if sp == Some(Species::AppleBlossom) {
+                    apples += 1;
+                }
+            }
+        }
+        assert!(apples > 10, "Spreyton should be dense apple blossom, got {apples}");
+    }
+
+    #[test]
+    fn bloom_windows_drive_seasonal_forage() {
+        // A single apple-blossom patch offers forage in spring and none in the
+        // depth of winter, because regeneration tracks the species' bloom curve.
+        let make_world = || {
+            let mut r = StdRng::seed_from_u64(1);
+            let patch = make_patch(&mut r, Species::AppleBlossom, 0.85, 0.86);
+            World {
+                w: 1,
+                h: 1,
+                tiles: vec![Tile {
+                    terrain: Terrain::Meadow,
+                    elevation: 0.5,
+                    explored: true,
+                    flowers: Some(patch),
+                }],
+                hive_pos: (0, 0),
+            }
+        };
+        let mut spring = make_world();
+        let mut winter = make_world();
+
+        // Midday in September (day 1) vs midday in deep winter/July (day 40).
+        use super::super::time::{Month, TICKS_PER_DAY};
+        let spring_clock = Clock { tick: TICKS_PER_DAY + 1000 };
+        let winter_clock = Clock { tick: 40 * TICKS_PER_DAY + 1000 };
+        assert_eq!(spring_clock.month(), Month::September);
+        assert_eq!(winter_clock.month(), Month::July);
+        for _ in 0..400 {
+            spring.regenerate(&spring_clock);
+            winter.regenerate(&winter_clock);
+        }
+        let s = spring.tiles[0].flowers.unwrap();
+        let w = winter.tiles[0].flowers.unwrap();
+        assert!(s.nectar > w.nectar + 1.0, "spring nectar {} should beat winter {}", s.nectar, w.nectar);
+        assert!(w.nectar < 1.0, "apple blossom should be dormant in winter, got {}", w.nectar);
+    }
+}
+

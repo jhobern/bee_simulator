@@ -3793,6 +3793,7 @@ mod tests {
         // distance either side of the forager's start, so the only thing that
         // can tilt the choice is the waggle-dance advertising.
         let nectar_patch = || FlowerPatch {
+            species: crate::sim::flora::Species::WhiteClover,
             density: 1.0,
             pollen_ratio: 0.0,
             nectar: 100.0,
@@ -4137,6 +4138,7 @@ mod tests {
             let flowers = if (x, y) == empty || (x, y) == full {
                 let nectar = if (x, y) == full { 5.0 } else { 0.0 };
                 Some(FlowerPatch {
+                    species: crate::sim::flora::Species::WhiteClover,
                     density: 1.0,
                     pollen_ratio: 0.0,
                     nectar,
@@ -4204,6 +4206,7 @@ mod tests {
             let y = i / 11;
             let flowers = if (x, y) == empty {
                 Some(FlowerPatch {
+                    species: crate::sim::flora::Species::WhiteClover,
                     density: 1.0,
                     pollen_ratio: 0.0,
                     nectar: 0.0,
