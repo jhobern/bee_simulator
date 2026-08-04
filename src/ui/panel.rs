@@ -33,7 +33,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     let (hh, mm) = clock.hhmm();
     let season = clock.season();
     let daynight = if clock.is_day() { "\u{2600} day" } else { "\u{263e} night" };
-    let temp = app.weather.temperature(clock);
+    let temp = app.weather().temperature(clock);
 
     let mut lines: Vec<Line> = Vec::new();
 
@@ -51,10 +51,14 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     ]));
     lines.push(Line::from(vec![
         label("Weather "),
-        value(app.weather.sky.name().to_string()),
+        value(app.weather().sky.name().to_string()),
         Span::raw("  "),
         label("Temp "),
         value(format!("{:.0}\u{00b0}C", temp)),
+    ]));
+    lines.push(Line::from(vec![
+        label("Region "),
+        value(app.apiaries[app.sel_apiary].region().name().to_string()),
     ]));
     lines.push(Line::from(label(season_flower_desc(season))));
     lines.push(Line::from(""));

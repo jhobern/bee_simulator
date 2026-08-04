@@ -192,7 +192,6 @@ pub struct App {
     /// The global honey market: current comb/bulk/jar prices, drifting daily.
     pub market: Market,
     pub clock: Clock,
-    pub weather: Weather,
     pub cursor: (i32, i32),
     pub zoom: u16,
     pub view: ViewMode,
@@ -268,7 +267,6 @@ pub struct SaveGame {
     #[serde(default)]
     market: Market,
     clock: Clock,
-    weather: Weather,
     cursor: (i32, i32),
     zoom: u16,
     view: ViewMode,
@@ -316,7 +314,6 @@ impl App {
             wallet: STARTING_WALLET,
             market: Market::default(),
             clock,
-            weather: Weather::new(),
             cursor,
             zoom: 2,
             view: ViewMode::Overworld,
@@ -411,7 +408,6 @@ impl App {
             wallet: self.wallet,
             market: self.market,
             clock: self.clock,
-            weather: self.weather,
             cursor: self.cursor,
             zoom: self.zoom,
             view: self.view,
@@ -441,7 +437,6 @@ impl App {
             }
         }
         self.clock = save.clock;
-        self.weather = save.weather;
         self.cursor = save.cursor;
         self.zoom = save.zoom;
         self.view = save.view;
@@ -544,13 +539,20 @@ impl App {
         }
     }
     /// when it is warm enough, further scaled by the weather. At night (no
-    /// light) or in the cold the colony stays home.
-    fn forage_factor(&self) -> f32 {
-        let light = self.clock.light();
-        let temp = self.weather.temperature(&self.clock);
+    /// light) or in the cold the colony stays home. Computed per apiary from
+    /// that yard's own local weather.
+    fn forage_factor(clock: &Clock, weather: &Weather) -> f32 {
+        let light = clock.light();
+        let temp = weather.temperature(clock);
         let warmth = ((temp - FORAGE_COLD_CUTOFF) / (FORAGE_WARM_ENOUGH - FORAGE_COLD_CUTOFF))
             .clamp(0.0, 1.0);
-        self.weather.sky.forage_factor() * light * warmth
+        weather.sky.forage_factor() * light * warmth
+    }
+
+    /// The weather the UI should show: that of the apiary the player is
+    /// currently viewing. There is always at least one apiary.
+    pub fn weather(&self) -> &Weather {
+        &self.apiaries[self.sel_apiary].weather
     }
 
     pub fn tick(&mut self) {
@@ -560,10 +562,7 @@ impl App {
             self.market.drift(&mut self.rng);
             self.sell_packed_jars();
         }
-        self.weather.update(&self.clock, &mut self.rng);
         self.world.regenerate(&self.clock);
-        let ff = self.forage_factor();
-        let temp = self.weather.temperature(&self.clock);
         // The colony economy and the foraging simulation both run every tick
         // for *every* hive in *every* apiary, regardless of which view the
         // player is watching, so the whole world stays alive in the background.
@@ -572,18 +571,22 @@ impl App {
         // competition falls straight out of the shared `self.world`). Only the
         // extra hive-interior animation is view-gated to the one open hive.
         //
-        // Sky-derived factors are captured up front as plain values so the loop
-        // below can borrow `self.apiaries` mutably while these are in hand, and
-        // each hive is indexed directly (rather than via `current_hive_mut`) so
-        // the hive and `self.world` / `self.clock` / `self.rng` are borrowed as
-        // disjoint fields.
-        let flight = self.weather.sky.flight_speed_factor();
-        let scout = self.weather.sky.scout_range_factor();
-        let rain = self.weather.sky.rain_kind();
+        // Each apiary rolls its *own* local weather from its climate region, so
+        // its sky-derived forage factors are computed inside the loop. Fields
+        // are indexed directly (rather than via `current_hive_mut`) so a hive
+        // and `self.world` / `self.clock` / `self.rng` borrow as disjoint
+        // fields alongside the apiary's own weather.
         let (sa, sh) = (self.sel_apiary, self.sel_hive);
         let interior_open = self.view == ViewMode::Hive;
         let mut sel_banner = None;
         for (ai, ap) in self.apiaries.iter_mut().enumerate() {
+            let climate = ap.region().climate();
+            ap.weather.update(&self.clock, &climate, &mut self.rng);
+            let ff = Self::forage_factor(&self.clock, &ap.weather);
+            let temp = ap.weather.temperature(&self.clock);
+            let flight = ap.weather.sky.flight_speed_factor();
+            let scout = ap.weather.sky.scout_range_factor();
+            let rain = ap.weather.sky.rain_kind();
             for (hi, hive) in ap.hives.iter_mut().enumerate() {
                 hive.economy_step(&self.clock, temp, &mut self.rng);
                 hive.forage_step(

@@ -30,7 +30,7 @@ pub fn render(frame: &mut Frame, app: &App) {
             let inner = block.inner(world_area);
             frame.render_widget(block, world_area);
             overworld::draw(frame.buffer_mut(), inner, app);
-            weather::draw(frame.buffer_mut(), inner, app.weather.sky, app.clock.light());
+            weather::draw(frame.buffer_mut(), inner, app.weather().sky, app.clock.light());
             overworld::draw_apiary_marker(frame.buffer_mut(), inner, app);
         }
         ViewMode::Apiary => {
@@ -38,7 +38,7 @@ pub fn render(frame: &mut Frame, app: &App) {
             let inner = block.inner(world_area);
             frame.render_widget(block, world_area);
             apiary::draw(frame.buffer_mut(), inner, app);
-            weather::draw(frame.buffer_mut(), inner, app.weather.sky, app.clock.light());
+            weather::draw(frame.buffer_mut(), inner, app.weather().sky, app.clock.light());
         }
         ViewMode::Hive => {
             hive::draw(frame, world_area, app);

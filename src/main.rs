@@ -1221,7 +1221,7 @@ mod tests {
         }
         // These assertions count bee glyphs; keep the sky clear so a random
         // rain shower's streaks can't overdraw the bees on the blossoms.
-        app.weather.sky = crate::sim::Sky::Clear;
+        app.apiaries[app.sel_apiary].weather.sky = crate::sim::Sky::Clear;
         let w = app.world.w;
 
         // Render a resource view for both a forest tile and a non-forest
@@ -1284,7 +1284,7 @@ mod tests {
         // This test counts branch glyphs (\u{2571}/\u{2572}); a rain shower draws
         // its streaks with the very same \u{2572}, so force a clear sky to
         // isolate the foliage from the weather overlay.
-        app.weather.sky = crate::sim::Sky::Clear;
+        app.apiaries[app.sel_apiary].weather.sky = crate::sim::Sky::Clear;
         let w = app.world.w;
         let pos = app
             .world
@@ -1361,7 +1361,7 @@ mod tests {
 
         // Rain draws slanting streaks ('╲') that don't otherwise appear on the
         // overworld map.
-        app.weather.sky = Sky::Rain;
+        app.apiaries[app.sel_apiary].weather.sky = Sky::Rain;
         terminal.draw(|f| ui::render(f, &app)).unwrap();
         let streaks = terminal
             .backend()
@@ -1373,7 +1373,7 @@ mod tests {
         assert!(streaks > 0, "rain should draw slanting streaks over the world");
 
         // Clear skies add no precipitation glyphs.
-        app.weather.sky = Sky::Clear;
+        app.apiaries[app.sel_apiary].weather.sky = Sky::Clear;
         terminal.draw(|f| ui::render(f, &app)).unwrap();
         let clear_streaks = terminal
             .backend()
