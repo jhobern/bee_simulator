@@ -186,7 +186,7 @@ impl Default for HiveSettings {
             scout_frac: 0.1,
             egg_rate: 0.5,
             target_empty: 0.10,
-            scout_range: 28.0,
+            scout_range: 24.0,
         }
     }
 }
@@ -425,7 +425,7 @@ const FORAGE_SPREAD: f32 = 6.0;
 /// How far a forager will hop when the blossom it was working runs dry: rather
 /// than trailing home half-loaded it drifts to a nearby patch that still has
 /// forage on offer, but only within this radius of where it is standing.
-const HOP_RADIUS: f32 = 10.0;
+const HOP_RADIUS: f32 = 8.0;
 /// Waggle-dance recruitment tuning. Advertising is added to a patch each time a
 /// forager fills a full load there (`WAGGLE_BOOST`), capped (`WAGGLE_MAX`) so a
 /// single bonanza can't monopolise the whole workforce, and decays a little
