@@ -3,14 +3,19 @@
 //!
 //! The simulation itself still works on the square tile grid (foraging,
 //! distances and straight-line flight are unchanged); this view is a purely
-//! cosmetic *linear* remap of those square tiles onto hexagons.
+//! cosmetic remap of those square tiles onto flat-top hexagons via
+//! [`HexView`], which uses an offset ("brick-wall") layout so the map looks
+//! rectangular rather than skewed.
 //!
 //! Everything here lives in one coordinate space — the simulation's continuous
-//! tile-space — so bees, revealed tiles and the cursor all line up:
+//! tile-space, in which tile `(x, y)` is centred at `(x + 0.5, y + 0.5)` (see
+//! `Vec2::from((i32, i32))`). So bees, revealed tiles and the cursor all line
+//! up:
 //! * tile `(x, y)` is drawn centred on its cell centre `(x + 0.5, y + 0.5)`;
-//! * a bee is drawn at its continuous position in that same centre-space
-//!   (`pos + 0.5`), so it flies a smooth straight line through the centres of
-//!   the hexes it reveals and lands on the flower/hive hex when it stops;
+//! * a bee is drawn at its raw continuous position, which already lives in that
+//!   same centre-space, so it flies a near-straight line through the hexes it
+//!   reveals (weaving gently by up to half a hex as it crosses columns, the
+//!   cost of an un-skewed map) and lands on the flower/hive hex when it stops;
 //! * picking floors a screen point back to its tile, matching the sim's
 //!   `pos as i32` reveal.
 
@@ -18,7 +23,7 @@ use egui::{Align2, Color32, FontId, Pos2, Sense, Stroke, Vec2, vec2};
 
 use crate::App;
 
-use super::hex::{axial_center, axial_pick, axial_vec, draw_hex};
+use super::hex::{HexView, draw_hex_flat};
 use super::palette::{shadowed, terrain_color};
 
 /// What the user did to the overworld this frame, handed back to the caller so
@@ -42,9 +47,9 @@ pub fn draw_overworld(ui: &mut egui::Ui, app: &App, cam: Vec2, size: f32) -> Ove
     let rect = resp.rect;
     painter.rect_filled(rect, 0.0, Color32::from_rgb(10, 12, 16));
 
-    // Origin such that tile-space point `cam` lands at the screen centre.
-    let origin = rect.center() - axial_vec(size, cam.x, cam.y);
-    let center = |q: f32, r: f32| axial_center(origin, size, q, r);
+    // The flat-top, offset hex transform for this frame; `cam` is shown centred.
+    let view = HexView::new(rect.center(), cam, size);
+    let center = |x: f32, y: f32| view.to_screen(vec2(x, y));
 
     let world = &app.world;
     let cull = rect.expand(size * 2.0);
@@ -58,7 +63,7 @@ pub fn draw_overworld(ui: &mut egui::Ui, app: &App, cam: Vec2, size: f32) -> Ove
             }
             let base = terrain_color(tile.terrain);
             let fill = if tile.explored { base } else { shadowed(base) };
-            draw_hex(&painter, c, size * 0.98, fill, edge);
+            draw_hex_flat(&painter, c, size * 0.98, fill, edge);
 
             // A tiny bloom dot marks explored tiles that currently hold flowers.
             if tile.explored && tile.flowers.is_some() {
@@ -82,13 +87,14 @@ pub fn draw_overworld(ui: &mut egui::Ui, app: &App, cam: Vec2, size: f32) -> Ove
 
         for hive in &ap.hives {
             for bee in &hive.bees {
-                // Draw the bee at its continuous position in tile-centre space,
-                // so it flies a smooth straight line through the centres of the
-                // hexes it reveals (and lands on a hex centre when it stops).
-                let bc = center(bee.pos.x + 0.5, bee.pos.y + 0.5);
+                // The sim already centres tile (x, y) at (x + 0.5, y + 0.5)
+                // (see `Vec2::from`), so a bee's raw position is already in
+                // tile-centre space — draw it as-is for a smooth straight line
+                // through the hexes it reveals, landing on a hex centre at rest.
+                let bc = center(bee.pos.x, bee.pos.y);
                 if cull.contains(bc) {
-                    painter.circle_filled(bc, (size * 0.14).max(0.8), Color32::from_rgb(20, 16, 8));
-                    painter.circle_filled(bc, (size * 0.09).max(0.5), Color32::from_rgb(250, 226, 90));
+                    painter.circle_filled(bc, (size * 0.16).max(2.0), Color32::from_rgb(20, 16, 8));
+                    painter.circle_filled(bc, (size * 0.1).max(1.2), Color32::from_rgb(250, 226, 90));
                 }
             }
         }
@@ -97,7 +103,7 @@ pub fn draw_overworld(ui: &mut egui::Ui, app: &App, cam: Vec2, size: f32) -> Ove
     // The player's cursor.
     let cur = center(app.cursor.0 as f32 + 0.5, app.cursor.1 as f32 + 0.5);
     if cull.contains(cur) {
-        draw_hex(
+        draw_hex_flat(
             &painter,
             cur,
             size * 0.98,
@@ -121,7 +127,7 @@ pub fn draw_overworld(ui: &mut egui::Ui, app: &App, cam: Vec2, size: f32) -> Ove
 
     // A plain click (not the tail of a drag) moves the cursor to that tile.
     let clicked_tile = (resp.clicked() && resp.drag_delta() == Vec2::ZERO)
-        .then(|| resp.interact_pointer_pos().map(|p| axial_pick(origin, size, p)))
+        .then(|| resp.interact_pointer_pos().map(|p| view.pick(p)))
         .flatten();
 
     Overworld {

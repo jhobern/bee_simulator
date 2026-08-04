@@ -245,20 +245,18 @@ impl eframe::App for GuiApp {
         egui::CentralPanel::default().show(ui, |ui| match self.view {
             GuiView::Overworld => {
                 let out = world::draw_overworld(ui, &self.app, self.cam, self.world_size);
+                let view = hex::HexView::new(out.center, self.cam, self.world_size);
 
-                // Drag to pan: convert the pixel drag into a tile-space shift.
+                // Drag to pan: shift the camera so the grabbed point follows.
                 if out.drag_delta != Vec2::ZERO {
-                    self.cam -= hex::inv_axial(self.world_size, out.drag_delta);
+                    self.cam = view.panned(out.drag_delta);
                 }
 
                 // Scroll to zoom, keeping the tile under the pointer fixed.
                 let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                 if scroll != 0.0 && let Some(pivot) = out.hover_pos {
                     let new = (self.world_size * (scroll * 0.004).exp()).clamp(4.0, 60.0);
-                    let rel = pivot - out.center;
-                    let world_pt = self.cam + hex::inv_axial(self.world_size, rel);
-                    self.cam = world_pt - hex::inv_axial(new, rel);
-                    self.world_size = new;
+                    (self.cam, self.world_size) = view.zoomed(pivot, new);
                 }
 
                 // A plain click moves the cursor.
