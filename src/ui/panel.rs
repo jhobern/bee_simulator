@@ -121,6 +121,15 @@ fn selected_tile_section(lines: &mut Vec<Line>, app: &App) {
                 )));
             } else if let Some(f) = &t.flowers {
                 lines.push(Line::from(vec![
+                    label("Flora "),
+                    Span::styled(
+                        f.species.name().to_string(),
+                        Style::default()
+                            .fg(Color::Rgb(f.color.0, f.color.1, f.color.2))
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                lines.push(Line::from(vec![
                     label("Flowers "),
                     value(format!("{:.0}% cover", f.density * 100.0)),
                 ]));
