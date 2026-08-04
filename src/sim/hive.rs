@@ -461,6 +461,11 @@ const COMFORT_TEMP: f32 = 18.0;
 /// Degrees below comfort that double the colony's food consumption.
 const COLD_FEED_SCALE: f32 = 14.0;
 const MAX_EGGS_DAY: f32 = 56.0;
+/// How far apart, in comb-cell widths, adjacent frames sit when measuring the
+/// brood ball's spread across the frame stack (see `nest_dist`). Small enough
+/// that a strong nest bulges across four or more frames, large enough that she
+/// still fills the central frames' cores before the flanking ones.
+const FRAME_GAP: f32 = 5.0;
 const BUILD_PER_BUILDER_DAY: f32 = 9.0;
 /// Nurse rations fed to each open larva per day. Pollen is the protein source
 /// and honey the carbohydrate, so a spell of larvae puts a real, ongoing draw
@@ -1316,43 +1321,38 @@ impl Hive {
     /// Pollen is stored right against the brood so nurse bees can reach it: the
     /// pollen band beside the nest first, then the fringes of the brood frames,
     /// then anywhere else with spare comb.
-    fn pollen_store_order(&self) -> Vec<usize> {
-        let mut order: Vec<usize> = Vec::new();
-        for &fi in POLLEN_FRAMES.iter().chain(BROOD_FRAMES.iter()) {
-            if fi < self.frames.len() {
-                order.push(fi);
-            }
-        }
-        for fi in 0..self.frames.len() {
-            if !order.contains(&fi) {
-                order.push(fi);
-            }
-        }
-        order
+    /// Weighted distance of a cell from the brood-nest centre, measured *across*
+    /// frames so the queen's brood grows as one rounded ball spanning several
+    /// frames rather than packing one frame solid before spilling to the next.
+    /// Adjacent frames sit `FRAME_GAP` cell-widths apart in the stack, and rows
+    /// count double because comb cells are about twice as tall as they are wide.
+    /// Boxes above the brood box (higher `fi`) fall naturally further out, so
+    /// she fills the brood box before climbing.
+    fn nest_dist(&self, fi: usize, x: usize, y: usize) -> f32 {
+        let center_frame = BROOD_FRAMES.iter().sum::<usize>() as f32 / BROOD_FRAMES.len() as f32;
+        let (cx, cy) = self.frame_center(fi);
+        let df = (fi as f32 - center_frame) * FRAME_GAP;
+        let dx = x as f32 - cx;
+        let dy = (y as f32 - cy) * 2.0;
+        (df * df + dx * dx + dy * dy).sqrt()
     }
 
-    /// Brood frames the queen may lay in, ordered from the one she is on
-    /// outward (never crossing an excluder). She fills the frame she is on from
-    /// the centre out, only spilling onto the next frame once it is full.
-    fn lay_order(&self) -> Vec<usize> {
-        let hi = self.queen_frame_limit();
-        // The brood nest is centred on the middle frames of the bottom box and
-        // expands outward as it fills: first the flanking pollen frames, then
-        // the honey frames, and finally up into a second brood box below any
-        // excluder. Ranking every reachable frame by distance from its box's
-        // centre (lower boxes first) means she keeps finding fresh comb instead
-        // of stalling once the two central frames are packed.
-        let center = BROOD_FRAMES.iter().sum::<usize>() as f32 / BROOD_FRAMES.len() as f32;
-        let mut order: Vec<usize> = (0..hi).collect();
-        order.sort_by(|&a, &b| {
-            let key = |fi: usize| {
-                let box_i = fi / FRAMES_PER_BOX;
-                let box_center = box_i as f32 * FRAMES_PER_BOX as f32 + center;
-                box_i as f32 * 100.0 + (fi as f32 - box_center).abs()
-            };
-            key(a).total_cmp(&key(b))
-        });
-        order
+    /// The brood ball's outer radius: the greatest `nest_dist` of any brood
+    /// cell. Pollen is stored just beyond this so it wraps the ball as a band
+    /// rather than invading the central cells the queen needs to lay in.
+    fn brood_radius(&self) -> f32 {
+        let mut r = 0.0f32;
+        for fi in 0..self.frames.len() {
+            let rows = self.frames[fi].rows;
+            for y in 0..rows {
+                for x in 0..FRAME_COLS {
+                    if self.frames[fi].get(x, y).is_brood() {
+                        r = r.max(self.nest_dist(fi, x, y));
+                    }
+                }
+            }
+        }
+        r
     }
 
     /// Nearest empty drawn-comb cell in `fi` to a point, if any.
@@ -1399,49 +1399,88 @@ impl Hive {
     /// Returns whether a cell was available.
     fn store_unit(&mut self, kind: Resource) -> bool {
         match kind {
-            Resource::Pollen => {
-                for fi in self.pollen_store_order() {
-                    let near = self.frame_center(fi);
-                    if let Some((x, y)) = self.nearest_comb(fi, near) {
-                        self.frames[fi].set(x, y, Cell::Pollen);
-                        self.counts.pollen += 1;
-                        self.counts.comb = self.counts.comb.saturating_sub(1);
-                        return true;
-                    }
-                }
-                false
-            }
-            _ => {
-                for fi in self.honey_store_order() {
-                    if let Some((x, y)) = self.outermost_comb(fi) {
-                        self.frames[fi].set(x, y, Cell::Nectar);
-                        self.counts.nectar += 1;
-                        self.counts.comb = self.counts.comb.saturating_sub(1);
-                        return true;
-                    }
-                }
-                // Overflow: the honey frames are full, so spill nectar into any
-                // spare drawn comb anywhere in the hive (brood/pollen fringes),
-                // filling from the outside in. Only empty comb is used, so brood
-                // and existing stores are never disturbed.
-                for fi in 0..self.frames.len() {
-                    if let Some((x, y)) = self.outermost_comb(fi) {
-                        self.frames[fi].set(x, y, Cell::Nectar);
-                        self.counts.nectar += 1;
-                        self.counts.comb = self.counts.comb.saturating_sub(1);
-                        return true;
-                    }
-                }
-                false
-            }
+            Resource::Pollen => self.store_pollen_unit(self.brood_radius()),
+            _ => self.store_food_unit(),
         }
     }
 
-    /// Store `n` units, returning how many were actually placed.
+    /// Store one unit of pollen as a band wrapping the brood ball: the empty
+    /// drawn comb with the smallest `nest_dist` that still sits at or beyond the
+    /// brood's outer radius `r`. That hugs the outside of the nest without ever
+    /// claiming the central cells the queen lays in. If every spare cell lies
+    /// *inside* the ball (only interior gaps left), it falls back to the
+    /// innermost of those.
+    fn store_pollen_unit(&mut self, r: f32) -> bool {
+        let mut best: Option<(usize, usize, usize, f32)> = None;
+        let mut fallback: Option<(usize, usize, usize, f32)> = None;
+        for fi in 0..self.frames.len() {
+            let rows = self.frames[fi].rows;
+            for y in 0..rows {
+                for x in 0..FRAME_COLS {
+                    if !self.frames[fi].get(x, y).is_comb() {
+                        continue;
+                    }
+                    let d = self.nest_dist(fi, x, y);
+                    if fallback.map(|(_, _, _, bd)| d < bd).unwrap_or(true) {
+                        fallback = Some((fi, x, y, d));
+                    }
+                    if d + 1e-3 >= r && best.map(|(_, _, _, bd)| d < bd).unwrap_or(true) {
+                        best = Some((fi, x, y, d));
+                    }
+                }
+            }
+        }
+        if let Some((fi, x, y, _)) = best.or(fallback) {
+            self.frames[fi].set(x, y, Cell::Pollen);
+            self.counts.pollen += 1;
+            self.counts.comb = self.counts.comb.saturating_sub(1);
+            return true;
+        }
+        false
+    }
+
+    /// Store one unit of nectar, packing the honey frames from the outside in
+    /// and only spilling into any spare comb once they are full.
+    fn store_food_unit(&mut self) -> bool {
+        for fi in self.honey_store_order() {
+            if let Some((x, y)) = self.outermost_comb(fi) {
+                self.frames[fi].set(x, y, Cell::Nectar);
+                self.counts.nectar += 1;
+                self.counts.comb = self.counts.comb.saturating_sub(1);
+                return true;
+            }
+        }
+        // Overflow: the honey frames are full, so spill nectar into any spare
+        // drawn comb anywhere in the hive (brood/pollen fringes), filling from
+        // the outside in. Only empty comb is used, so brood and existing stores
+        // are never disturbed.
+        for fi in 0..self.frames.len() {
+            if let Some((x, y)) = self.outermost_comb(fi) {
+                self.frames[fi].set(x, y, Cell::Nectar);
+                self.counts.nectar += 1;
+                self.counts.comb = self.counts.comb.saturating_sub(1);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Store `n` units, returning how many were actually placed. For pollen the
+    /// brood radius is computed once up front (adding pollen never grows it), so
+    /// a whole delivery bands the nest without rescanning per cell.
     fn store(&mut self, kind: Resource, n: u32) -> u32 {
         let mut placed = 0;
+        let pollen_r = if matches!(kind, Resource::Pollen) {
+            self.brood_radius()
+        } else {
+            0.0
+        };
         for _ in 0..n {
-            if self.store_unit(kind) {
+            let ok = match kind {
+                Resource::Pollen => self.store_pollen_unit(pollen_r),
+                _ => self.store_unit(kind),
+            };
+            if ok {
                 placed += 1;
             } else {
                 break;
@@ -1544,25 +1583,39 @@ impl Hive {
         false
     }
 
-    /// The queen lays an egg. She works from the centre of the nest outward:
-    /// the empty comb nearest her frame's centre is filled first, so as the
-    /// middle fills she is pushed outward in a spiral. Cells freed by emerging
-    /// brood sit nearest the centre again and get re-used. Needs pollen on hand
-    /// to feed the coming larva.
+    /// The queen lays an egg in the innermost empty comb of the whole reachable
+    /// nest — the empty cell with the smallest `nest_dist`, measured across
+    /// frames — so the brood grows as one rounded ball spreading outward (and
+    /// up, below any excluder) instead of filling one frame before the next. If
+    /// the centre is packed she keeps moving out until she finds room, so she is
+    /// never truly space-bound while any comb is free. Needs pollen on hand to
+    /// feed the coming larva.
     fn lay_egg(&mut self) -> bool {
-        for fi in self.lay_order() {
-            let near = self.frame_center(fi);
-            if let Some((x, y)) = self.nearest_comb(fi, near) {
-                if self.counts.pollen == 0 || !self.take_pollen() {
-                    return false; // no nurse food
+        let hi = self.queen_frame_limit();
+        let mut best: Option<(usize, usize, usize, f32)> = None;
+        for fi in 0..hi {
+            let rows = self.frames[fi].rows;
+            for y in 0..rows {
+                for x in 0..FRAME_COLS {
+                    if self.frames[fi].get(x, y).is_comb() {
+                        let d = self.nest_dist(fi, x, y);
+                        if best.map(|(_, _, _, bd)| d < bd).unwrap_or(true) {
+                            best = Some((fi, x, y, d));
+                        }
+                    }
                 }
-                self.frames[fi].set(x, y, Cell::Egg { age: 0 });
-                self.counts.comb = self.counts.comb.saturating_sub(1);
-                self.counts.eggs += 1;
-                self.queen_frame = fi;
-                self.queen_cell = (x, y);
-                return true;
             }
+        }
+        if let Some((fi, x, y, _)) = best {
+            if self.counts.pollen == 0 || !self.take_pollen() {
+                return false; // no nurse food
+            }
+            self.frames[fi].set(x, y, Cell::Egg { age: 0 });
+            self.counts.comb = self.counts.comb.saturating_sub(1);
+            self.counts.eggs += 1;
+            self.queen_frame = fi;
+            self.queen_cell = (x, y);
+            return true;
         }
         false
     }
@@ -3321,6 +3374,66 @@ mod tests {
             before + 1,
             "overflow nectar should land in a non-honey frame"
         );
+    }
+
+    #[test]
+    fn strong_queen_spreads_brood_across_frames_with_pollen_around_it() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut hive = Hive::new((10, 10), 0, &mut rng);
+        draw_all_comb(&mut hive);
+        // A deep pollen reserve on the outermost frames feeds the nurses while
+        // she lays; it sits well outside the brood so it never confuses the
+        // band-placement check below.
+        for &fi in &[0usize, 7] {
+            for c in &mut hive.frames[fi].cells {
+                *c = Cell::Pollen;
+            }
+        }
+        hive.recount();
+
+        // Lay a strong season's worth of brood, one egg at a time.
+        let mut laid = 0;
+        for _ in 0..500 {
+            if hive.lay_egg() {
+                laid += 1;
+            }
+        }
+        assert!(laid > 300, "the queen should keep laying, not stall: {laid}");
+
+        // The brood ball must bulge across four or more frames — including the
+        // frames that flank the middle pair — instead of packing only the two
+        // central frames.
+        let brood_frames: Vec<usize> = (0..hive.frames.len())
+            .filter(|&fi| hive.frames[fi].count(|c| c.is_brood()) > 0)
+            .collect();
+        assert!(
+            brood_frames.len() >= 4,
+            "brood should span 4+ frames, got {brood_frames:?}"
+        );
+        for fi in [2usize, 3, 4, 5] {
+            assert!(
+                hive.frames[fi].count(|c| c.is_brood()) > 0,
+                "frame {fi} should hold brood, got {brood_frames:?}"
+            );
+        }
+
+        // Pollen deliveries must wrap the ball: every stored pollen cell sits at
+        // or beyond the brood's outer radius, never inside the laying core.
+        let r = hive.brood_radius();
+        hive.store(Resource::Pollen, 120);
+        for fi in 0..hive.frames.len() {
+            let rows = hive.frames[fi].rows;
+            for y in 0..rows {
+                for x in 0..FRAME_COLS {
+                    if hive.frames[fi].get(x, y) == Cell::Pollen {
+                        assert!(
+                            hive.nest_dist(fi, x, y) >= r - 1.0,
+                            "pollen at ({fi},{x},{y}) invaded the brood ball (r={r})"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
