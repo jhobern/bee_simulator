@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use egui::{Color32, Key, RichText, Vec2, vec2};
 
 use crate::App;
-use crate::app::{Speed, ViewMode};
+use crate::app::{ShopRow, Speed, ViewMode};
 use crate::sim::time::TICKS_PER_DAY;
 
 /// Overworld zoom limits: the hex centre-to-corner radius in pixels. The floor
@@ -142,6 +142,16 @@ struct GuiApp {
     cam: Vec2,
     /// Cached whole-map raster, blitted instead of hexes when zoomed right out.
     overview: overview::MapOverview,
+    /// Whether the market / supplies window is open (buy woodenware, sell honey
+    /// into the selected apiary). GUI-only; the sim's own `shop_mode` is for the
+    /// TUI overlay.
+    shop_open: bool,
+    /// Whether the split-a-hive window is open, and its staged state: which of
+    /// the selected hive's frames to carry into the new nucleus, and whether to
+    /// buy it a laying queen.
+    split_open: bool,
+    split_take: Vec<usize>,
+    split_buy_queen: bool,
     last: Instant,
     acc: Duration,
 }
@@ -164,6 +174,10 @@ impl GuiApp {
             min_zoom: MIN_ZOOM,
             cam: vec2(fx as f32 + 0.5, fy as f32 + 0.5),
             overview: overview::MapOverview::new(),
+            shop_open: false,
+            split_open: false,
+            split_take: Vec::new(),
+            split_buy_queen: false,
             last: Instant::now(),
             acc: Duration::ZERO,
         }
@@ -291,6 +305,27 @@ impl GuiApp {
                 self.world_size = (self.world_size / 1.15).clamp(self.min_zoom, MAX_ZOOM);
             }
         });
+
+        // While a modal window (shop or split) is open, swallow map/view
+        // navigation so keys and clicks belong to the window; Escape closes it,
+        // and pause/speed stay live so the sim can be held while shopping.
+        if self.shop_open || self.split_open {
+            if close_forage {
+                self.shop_open = false;
+                self.split_open = false;
+            }
+            if toggle_pause {
+                self.app.speed = if self.app.speed == Speed::Paused {
+                    Speed::X1
+                } else {
+                    Speed::Paused
+                };
+            }
+            if let Some(s) = speed_pick {
+                self.app.speed = s;
+            }
+            return;
+        }
 
         if switch_view {
             // Tab drills toward the comb and back out to the map.
@@ -424,7 +459,12 @@ impl GuiApp {
     /// selected apiary, and a full readout for the selected hive — population
     /// and foragers out, queen state, brood, stores and nest temperature — so
     /// the player can read the colony's health at a glance.
-    fn status_panel(&self, ui: &mut egui::Ui) {
+    fn status_panel(&mut self, ui: &mut egui::Ui) {
+        // Buttons here only stage intent; the window flags are flipped after the
+        // read-only borrow of `self.app` below is done with.
+        let mut open_shop = false;
+        let mut open_split = false;
+        let split_ready = self.app.split_precheck();
         let a = &self.app;
         let hdr = |ui: &mut egui::Ui, s: &str| {
             ui.label(RichText::new(s).strong().color(Color32::from_rgb(240, 210, 120)));
@@ -469,6 +509,9 @@ impl GuiApp {
             ))
             .weak(),
         );
+        if ui.button("🛒 Shop — buy & sell").clicked() {
+            open_shop = true;
+        }
         ui.separator();
 
         // --- Selected apiary ------------------------------------------------
@@ -552,6 +595,337 @@ impl GuiApp {
             RichText::new(format!("Nest {:.0}°C · steady", hive.hive_temp)).weak()
         };
         ui.label(nest);
+
+        // Splitting spins the selected hive off into a new nucleus. Gate it on
+        // the same preconditions the sim checks and explain when it's not ready.
+        ui.separator();
+        let split_btn = ui.add_enabled(split_ready.is_ok(), egui::Button::new("🪵 Split this hive"));
+        if split_btn.clicked() {
+            open_split = true;
+        }
+        if let Err(reason) = split_ready {
+            ui.label(RichText::new(reason).weak().color(Color32::from_rgb(200, 160, 120)));
+        }
+
+        // Release the read borrow above by flipping the window flags last.
+        if open_shop {
+            self.shop_open = true;
+        }
+        if open_split {
+            self.split_take.clear();
+            self.split_buy_queen = false;
+            self.split_open = true;
+        }
+    }
+
+    /// The market / supplies window: buy woodenware, jars and an extractor into
+    /// the selected apiary, and sell or pack its honey. Driven by the same
+    /// [`App::shop_rows`] / [`App::shop_do`] the TUI overlay uses, so the two
+    /// stay in lock-step.
+    fn shop_window(&mut self, ctx: &egui::Context) {
+        if !self.shop_open {
+            return;
+        }
+        use crate::sim::{
+            BOX_COST, EXTRACTOR_COST, FLOOR_COST, HALF_BOX_COST, HONEY_PER_JAR, JAR_PACK,
+            JAR_PACK_COST, LID_COST, Material,
+        };
+        let mut open = self.shop_open;
+        let rows = self.app.shop_rows();
+        let wallet = self.app.wallet;
+        let (mc, mb, mj) = (self.app.market.comb, self.app.market.bulk, self.app.market.jar);
+        let stores = self.app.current_apiary().stores.clone();
+        let region = self.app.current_apiary().region().name().to_string();
+        let mut action: Option<ShopRow> = None;
+
+        egui::Window::new("🛒 Market & supplies")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Apiary · {region}")).strong());
+                    ui.separator();
+                    ui.label("Wallet");
+                    ui.label(
+                        RichText::new(format!("${wallet}"))
+                            .strong()
+                            .color(Color32::from_rgb(120, 210, 120)),
+                    );
+                });
+                ui.label(
+                    RichText::new(format!("Market  comb ${mc:.2} · bulk ${mb:.2} · jar ${mj:.2}"))
+                        .color(Color32::from_rgb(220, 200, 120)),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Bulk honey {} · empty jars {} · packed {}{}",
+                        stores.honey,
+                        stores.jars,
+                        stores.packed_jars,
+                        if stores.extractor { " · ✓ extractor" } else { "" }
+                    ))
+                    .weak(),
+                );
+                ui.separator();
+
+                egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                    egui::Grid::new("shop_grid")
+                        .num_columns(3)
+                        .spacing([10.0, 6.0])
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for row in &rows {
+                                // Per row: display name, a right-hand detail, the
+                                // button label, whether it's a sell action, and
+                                // whether it can be done right now.
+                                let (name, detail, btn, sell, enabled): (
+                                    String,
+                                    String,
+                                    String,
+                                    bool,
+                                    bool,
+                                ) = match *row {
+                                    ShopRow::SellBulk => {
+                                        let n = stores.honey;
+                                        let value = (n as f32 * mb).round() as u64;
+                                        (
+                                            "Sell bulk honey".into(),
+                                            format!("{n} → ${value}"),
+                                            "Sell".into(),
+                                            true,
+                                            n > 0,
+                                        )
+                                    }
+                                    ShopRow::PackJars => {
+                                        let can = (stores.honey / HONEY_PER_JAR).min(stores.jars);
+                                        (
+                                            "Pack jars".into(),
+                                            format!("fill {can} ({HONEY_PER_JAR}/jar)"),
+                                            "Pack".into(),
+                                            true,
+                                            can > 0,
+                                        )
+                                    }
+                                    ShopRow::BuyExtractor => (
+                                        "Honey extractor".into(),
+                                        "keeps comb on extract".into(),
+                                        format!("${EXTRACTOR_COST}"),
+                                        false,
+                                        wallet >= EXTRACTOR_COST,
+                                    ),
+                                    ShopRow::BuyJars => (
+                                        format!("Empty jars ×{JAR_PACK}"),
+                                        format!("have {}", stores.jars),
+                                        format!("${JAR_PACK_COST}"),
+                                        false,
+                                        wallet >= JAR_PACK_COST,
+                                    ),
+                                    ShopRow::Box(t) => (
+                                        format!("{} box", Material::from_tier(t).name()),
+                                        format!("have {}", stores.boxes[t]),
+                                        format!("${}", BOX_COST[t]),
+                                        false,
+                                        wallet >= BOX_COST[t],
+                                    ),
+                                    ShopRow::HalfBox(t) => (
+                                        format!("{} half box", Material::from_tier(t).name()),
+                                        format!("have {}", stores.half_boxes[t]),
+                                        format!("${}", HALF_BOX_COST[t]),
+                                        false,
+                                        wallet >= HALF_BOX_COST[t],
+                                    ),
+                                    ShopRow::Lid(t) => (
+                                        format!("{} lid", Material::from_tier(t).name()),
+                                        format!("have {}", stores.lids[t]),
+                                        format!("${}", LID_COST[t]),
+                                        false,
+                                        wallet >= LID_COST[t],
+                                    ),
+                                    ShopRow::Floor(t) => (
+                                        format!("{} floor", Material::from_tier(t).name()),
+                                        format!("have {}", stores.floors[t]),
+                                        format!("${}", FLOOR_COST[t]),
+                                        false,
+                                        wallet >= FLOOR_COST[t],
+                                    ),
+                                };
+                                let name_col = if sell {
+                                    Color32::from_rgb(150, 210, 150)
+                                } else {
+                                    Color32::from_rgb(220, 220, 225)
+                                };
+                                ui.label(RichText::new(name).color(name_col));
+                                ui.label(RichText::new(detail).weak());
+                                if ui.add_enabled(enabled, egui::Button::new(btn)).clicked() {
+                                    action = Some(*row);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+            });
+
+        if let Some(row) = action {
+            self.app.shop_do(row);
+        }
+        self.shop_open = open;
+    }
+
+    /// The split-a-hive window: pick which of the selected hive's spare frames
+    /// to carry into a new nucleus, optionally buy it a laying queen, and split.
+    /// Drives [`App::perform_split`].
+    fn split_window(&mut self, ctx: &egui::Context) {
+        if !self.split_open {
+            return;
+        }
+        use crate::sim::{QUEEN_COST, interior::FRAMES_PER_BOX};
+        let mut open = self.split_open;
+        let wallet = self.app.wallet;
+        let hive = self.app.current_hive();
+        let eligible = hive.splittable_frames();
+        // Drop any staged frames that are no longer eligible (e.g. brood moved
+        // in) so the confirm can't carry a stale index.
+        self.split_take.retain(|fi| eligible.contains(fi));
+        let frame_lines: Vec<(usize, String)> = eligible
+            .iter()
+            .map(|&fi| {
+                let honey = hive.frame_honey(fi);
+                let nectar = hive.frame_nectar(fi);
+                (fi, format!("Frame {} · {honey} honey · {nectar} nectar", fi + 1))
+            })
+            .collect();
+        let ready = self.app.split_precheck();
+        let hive_no = self.app.sel_hive + 1;
+        let mut do_split = false;
+
+        egui::Window::new("🪵 Split hive")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(340.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!("Splitting hive {hive_no}"))
+                        .strong()
+                        .color(Color32::from_rgb(240, 210, 120)),
+                );
+                ui.label(
+                    RichText::new(
+                        "Half the bees leave with the nucleus. Pick spare honey / \
+                         pollen frames to move across (brood and the queen stay).",
+                    )
+                    .weak(),
+                );
+                ui.separator();
+
+                if frame_lines.is_empty() {
+                    ui.label(
+                        RichText::new("No spare frames to move — the nucleus starts on bare comb.")
+                            .color(Color32::from_rgb(200, 160, 120)),
+                    );
+                } else {
+                    let room = self.split_take.len() < FRAMES_PER_BOX;
+                    for (fi, line) in &frame_lines {
+                        let mut staged = self.split_take.contains(fi);
+                        // A full nucleus box locks further ticks but still lets
+                        // you untick a staged frame.
+                        let can_toggle = staged || room;
+                        if ui
+                            .add_enabled(can_toggle, egui::Checkbox::new(&mut staged, line))
+                            .changed()
+                        {
+                            if staged {
+                                if self.split_take.len() < FRAMES_PER_BOX {
+                                    self.split_take.push(*fi);
+                                }
+                            } else {
+                                self.split_take.retain(|f| f != fi);
+                            }
+                        }
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "{}/{} frames staged",
+                            self.split_take.len(),
+                            FRAMES_PER_BOX
+                        ))
+                        .weak(),
+                    );
+                }
+                ui.separator();
+
+                let afford_queen = wallet >= QUEEN_COST;
+                ui.add_enabled(
+                    afford_queen,
+                    egui::Checkbox::new(
+                        &mut self.split_buy_queen,
+                        format!("Buy a laying queen (${QUEEN_COST})"),
+                    ),
+                );
+                ui.label(
+                    RichText::new(if self.split_buy_queen && afford_queen {
+                        "The nucleus starts with a laying queen."
+                    } else {
+                        "Queenless — it rears its own queen in ~half a season."
+                    })
+                    .weak(),
+                );
+                ui.separator();
+
+                match &ready {
+                    Ok(()) => {
+                        if ui.button("Split off the nucleus").clicked() {
+                            do_split = true;
+                        }
+                    }
+                    Err(reason) => {
+                        ui.add_enabled(false, egui::Button::new("Split off the nucleus"));
+                        ui.label(
+                            RichText::new(*reason).color(Color32::from_rgb(220, 130, 110)),
+                        );
+                    }
+                }
+            });
+
+        if do_split {
+            let take = std::mem::take(&mut self.split_take);
+            let buy = self.split_buy_queen;
+            match self.app.perform_split(&take, buy) {
+                Ok(true) => self.app.set_toast("Split off a new hive with a bought laying queen"),
+                Ok(false) => self
+                    .app
+                    .set_toast("Split off a queenless nucleus — a queen comes in ~half a season"),
+                Err(e) => self.app.set_toast(e),
+            }
+            open = false;
+            self.split_buy_queen = false;
+        }
+        self.split_open = open;
+    }
+
+    /// A transient status line (the sim's toast) drawn along the bottom, so the
+    /// GUI shows the same buy/sell/split feedback the TUI does.
+    fn toast_overlay(&self, ui: &egui::Ui) {
+        let Some(msg) = self.app.toast() else {
+            return;
+        };
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("gui_toast"),
+        ));
+        let rect = ui.max_rect();
+        let anchor = egui::pos2(rect.center().x, rect.bottom() - 28.0);
+        let galley = painter.layout_no_wrap(
+            msg.to_string(),
+            egui::FontId::proportional(16.0),
+            Color32::from_rgb(240, 235, 220),
+        );
+        let pad = vec2(12.0, 6.0);
+        let bg = egui::Rect::from_center_size(anchor, galley.size() + pad * 2.0);
+        painter.rect_filled(bg, 6.0, Color32::from_rgba_unmultiplied(20, 22, 30, 220));
+        painter.galley(bg.min + pad, galley, Color32::WHITE);
     }
 }
 
@@ -608,13 +982,17 @@ impl eframe::App for GuiApp {
                     (self.cam, self.world_size) = view.zoomed(pivot, new);
                 }
 
-                // A marker click selects that apiary; a plain tile click moves
-                // the cursor there, and clicking the tile that's already
-                // selected opens its forage scene (the same as `s`/Enter).
+                // A marker click jumps to that apiary and opens its yard (the
+                // same as moving the cursor onto it and pressing `s`); a plain
+                // tile click moves the cursor there, and clicking the tile
+                // that's already selected opens its forage scene.
                 if let Some(ai) = out.clicked_apiary {
                     self.app.sel_apiary = ai.min(self.app.apiaries.len().saturating_sub(1));
-                    let hives = self.app.apiaries[self.app.sel_apiary].hives.len();
+                    let ap = &self.app.apiaries[self.app.sel_apiary];
+                    self.app.cursor = ap.pos;
+                    let hives = ap.hives.len();
                     self.app.sel_hive = self.app.sel_hive.min(hives.saturating_sub(1));
+                    self.view = GuiView::Yard;
                 } else if let Some(pick) = out.clicked_tile {
                     let nx = pick.0.clamp(0, self.app.world.w - 1);
                     let ny = pick.1.clamp(0, self.app.world.h - 1);
@@ -638,6 +1016,12 @@ impl eframe::App for GuiApp {
             GuiView::Comb => comb::draw_comb(ui, &self.app, self.sub_tick()),
             GuiView::Forage => forage::draw_forage(ui, &self.app, self.sub_tick()),
         });
+
+        // Floating windows and the transient toast, drawn over every view.
+        let ctx = ui.ctx().clone();
+        self.shop_window(&ctx);
+        self.split_window(&ctx);
+        self.toast_overlay(ui);
     }
 }
 
