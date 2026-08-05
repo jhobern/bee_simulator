@@ -69,9 +69,13 @@ fn adding_hives_grows_the_apiary_and_all_forage() {
     app.on_key(key(KeyCode::Char('n')));
     assert_eq!(app.apiaries[0].hives.len(), 2);
     assert_eq!(app.sel_hive, 1, "the new hive becomes selected");
-    assert_ne!(
+    assert_eq!(
+        app.apiaries[0].hives[1].pos, app.apiaries[0].pos,
+        "a new hive joins the apiary on its tile so all its bees cluster there"
+    );
+    assert_eq!(
         app.apiaries[0].hives[0].pos, app.apiaries[0].hives[1].pos,
-        "hives take distinct yard slots"
+        "hives in an apiary share its tile (the yard view spreads them by slot)"
     );
 
     // Tab cycles the selection round-robin (two hives: 1 -> 0).
