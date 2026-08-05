@@ -75,37 +75,71 @@ HIGHLAND_LAKES = [
 ]
 
 
-def _lake_ellipse(clon, clat, a_km, b_km, rot_deg, n=48):
-    """Build a stylised, natural-looking lake polygon from a centre, km
-    semi-axes and bearing. The base ellipse radius is perturbed by a few
-    low-frequency harmonics (with per-lake phases derived deterministically
-    from the centre) so each lake gets irregular bays and headlands rather
-    than a perfect oval, while staying reproducible and roughly the same size."""
+def _hash01(x):
+    """Deterministic pseudo-random value in [0, 1) (classic sin-hash)."""
+    return (math.sin(x) * 43758.5453) % 1.0
+
+
+def _blob(clon, clat, off_x_km, off_y_km, a_km, b_km, rot_deg, seed, harmonics, n):
+    """One wobbly ellipse in the lake's local km frame, offset by
+    (off_x_km, off_y_km) from the centre, mapped to lon/lat. The radius is
+    perturbed by `harmonics` [(freq, amp), ...] with per-blob phases."""
     latr = math.radians(clat)
     km_per_deg_lat = 111.0
     km_per_deg_lon = 111.0 * math.cos(latr)
     rot = math.radians(rot_deg)
-    # Deterministic pseudo-random phase per lake (classic sin-hash).
-    seed = clon * 12.9898 + clat * 78.233
-
-    def phase(freq):
-        return (math.sin(seed * freq) * 43758.5453) % (2.0 * math.pi)
-
-    harmonics = [(2, 0.12), (3, 0.08), (5, 0.05)]  # (frequency, amplitude)
+    phases = [2.0 * math.pi * _hash01(seed * (freq + 1.7)) for freq, _ in harmonics]
     pts = []
     for i in range(n):
         th = 2.0 * math.pi * i / n
-        wobble = 1.0 + sum(amp * math.sin(freq * th + phase(freq)) for freq, amp in harmonics)
+        wobble = 1.0 + sum(amp * math.sin(freq * th + ph) for (freq, amp), ph in zip(harmonics, phases))
         ex, ey = a_km * math.cos(th) * wobble, b_km * math.sin(th) * wobble
-        rx = ex * math.cos(rot) - ey * math.sin(rot)
-        ry = ex * math.sin(rot) + ey * math.cos(rot)
+        rx = off_x_km + ex * math.cos(rot) - ey * math.sin(rot)
+        ry = off_y_km + ex * math.sin(rot) + ey * math.cos(rot)
         pts.append((clon + rx / km_per_deg_lon, clat + ry / km_per_deg_lat))
     return Polygon(pts)
 
 
+def _lake_shape(clon, clat, a_km, b_km, rot_deg):
+    """Build a stylised, natural-looking lake: a heavily-wobbled main body
+    unioned with a handful of smaller blobs pinned around its rim, so the
+    coastline grows peninsulas and bays instead of reading as an oval. Fully
+    deterministic (phases/positions/sizes derive from the centre), so re-bakes
+    are reproducible."""
+    seed = clon * 12.9898 + clat * 78.233
+    rot = math.radians(rot_deg)
+    avg = 0.5 * (a_km + b_km)
+
+    body = _blob(
+        clon, clat, 0.0, 0.0, a_km, b_km, rot_deg, seed,
+        [(2, 0.16), (3, 0.12), (5, 0.08), (7, 0.05), (11, 0.03)], n=72,
+    )
+    parts = [body]
+
+    n_lobes = 3 + int(_hash01(seed * 1.11) * 4.0)  # 3..6
+    for j in range(n_lobes):
+        # Spread lobes around the rim with a little jitter.
+        ang = 2.0 * math.pi * (j + 0.5 * _hash01(seed + j * 2.3)) / n_lobes
+        # Rim direction of the (unrotated) ellipse, rotated into world km.
+        ex, ey = a_km * math.cos(ang), b_km * math.sin(ang)
+        dx = ex * math.cos(rot) - ey * math.sin(rot)
+        dy = ex * math.sin(rot) + ey * math.cos(rot)
+        frac = 0.72 + 0.28 * _hash01(seed + j * 3.7)  # sit near/just past the rim
+        la = (0.28 + 0.34 * _hash01(seed + j * 5.1)) * avg
+        lb = la * (0.55 + 0.35 * _hash01(seed + j * 7.9))
+        lrot = 360.0 * _hash01(seed + j * 9.3)
+        parts.append(
+            _blob(
+                clon, clat, dx * frac, dy * frac, la, lb, lrot, seed + j * 13.0,
+                [(2, 0.22), (3, 0.14)], n=32,
+            )
+        )
+    return unary_union(parts)
+
+
 def highland_lakes_geom():
     """Union of the hand-digitised Central Plateau lakes."""
-    return unary_union([_lake_ellipse(*lake[1:]) for lake in HIGHLAND_LAKES])
+    return unary_union([_lake_shape(*lake[1:]) for lake in HIGHLAND_LAKES])
 
 
 def _bbox_overlaps(shp_bbox, W, S, E, N):
