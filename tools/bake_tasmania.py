@@ -13,11 +13,14 @@ game upsamples them ``TAS_SCALE``x at load, so re-baking at a higher ``--cols``/
 ``--rows`` is the one-command way to add coastline/river detail for a bigger
 playable grid (see design doc 11.5).
 
-Data (all public domain, Natural Earth 1:10m physical):
-  * ne_10m_land                       -- land polygons
-  * ne_10m_lakes                      -- lake polygons (Gordon, Pedder, ...)
-  * ne_10m_rivers_lake_centerlines    -- major rivers incl. Tamar + Derwent
-  * ne_10m_rivers_australia           -- finer AU rivers (Gordon, Arthur, ...)
+Data:
+  * ne_10m_land                       -- land polygons (public domain)
+  * ne_10m_lakes                      -- lake polygons: Gordon, Pedder (PD)
+  * ne_10m_rivers_lake_centerlines    -- major rivers incl. Tamar + Derwent (PD)
+  * ne_10m_rivers_australia           -- finer AU rivers: Gordon, Arthur (PD)
+  * tools/data/tas_highland_lakes.geojson -- Central Plateau lake outlines
+        fetched from OpenStreetMap (ODbL, (C) OpenStreetMap contributors), see
+        tools/fetch_highland_lakes.sh. Attribution required.
 
 Requires: pyshp, shapely.
 
@@ -34,112 +37,34 @@ Example (matches the checked-in assets):
 """
 
 import argparse
-import math
+import json
+import os
 import struct
 
 import shapefile  # pyshp
-from shapely.geometry import Point, Polygon, shape
+from shapely.geometry import Point, shape
 from shapely.ops import unary_union
 from shapely.prepared import prep
 
 
-# Tasmania's Central Plateau lake district is absent from Natural Earth 1:10m
-# (that source only carries Lake Gordon + Lake Pedder in the frame), which left
-# the highlands with no reachable water for the bees' nest cooling. These are
-# hand-digitised approximate outlines (centre lon/lat, semi-major & semi-minor
-# axes in km, and the major-axis bearing in degrees CCW from east) for the major
-# highland lakes so the plateau has water within foraging range. Shapes are
-# stylised ellipses -- good enough at the ~0.35 km/tile grid resolution.
-HIGHLAND_LAKES = [
-    # name              clon     clat     a_km  b_km  rot
-    ("Great Lake",      146.72, -41.87,  11.0,  6.0, 100.0),
-    ("Arthurs Lake",    146.90, -41.97,   5.0,  4.0, 110.0),
-    ("Woods Lake",      147.00, -42.03,   3.0,  2.0,  90.0),
-    ("Lake Sorell",     147.17, -42.10,   4.5,  3.5,   0.0),
-    ("Lake Crescent",   147.13, -42.16,   3.5,  2.0,  20.0),
-    ("Lake Echo",       146.62, -42.20,   5.5,  1.5, 110.0),
-    ("Lake St Clair",   146.18, -42.11,   8.0,  1.3, 125.0),
-    ("Lake King Wm",    146.14, -42.23,   5.0,  1.5, 100.0),
-    ("Lake Augusta",    146.55, -41.83,   3.5,  2.0,  30.0),
-    ("Western Lakes",   146.46, -41.75,   2.5,  1.8,   0.0),
-    ("Bronte Lagoon",   146.50, -42.08,   2.5,  1.5,  90.0),
-    ("Dee Lagoon",      146.62, -42.30,   2.0,  1.5,   0.0),
-    # North-west highlands: Mersey/Forth hydro lakes + Cradle Mountain tarns.
-    ("Lake Rowallan",   146.25, -41.73,   4.0,  1.0, 100.0),
-    ("Lake Mackenzie",  146.35, -41.68,   2.5,  2.0,   0.0),
-    ("Lake Cethana",    146.08, -41.52,   3.0,  1.0,  95.0),
-    ("Lake Barrington", 146.15, -41.44,   4.0,  1.0, 110.0),
-    ("Cradle tarns",    145.96, -41.66,   2.0,  1.5,   0.0),
-    # Launceston: Lake Trevallyn, the South Esk reservoir feeding Cataract Gorge.
-    ("Lake Trevallyn",  147.09, -41.46,   1.6,  0.5,  60.0),
-]
+# Tasmania's Central Plateau lake district (Great Lake, Arthurs, St Clair,
+# Sorell/Crescent, the Mersey/Forth hydro lakes, Lake Trevallyn, ...) is absent
+# from Natural Earth 1:10m -- that source only carries Lake Gordon + Lake Pedder
+# in the frame -- which left the highlands with no reachable water for the bees'
+# nest cooling. Rather than fake the shorelines procedurally (which always reads
+# as smooth "dough"), we bake real vector outlines fetched once from
+# OpenStreetMap (ODbL, see tools/fetch_highland_lakes.sh) and simplified to just
+# under grid resolution. The committed GeoJSON keeps the bake reproducible and
+# offline.
+HIGHLAND_LAKES_GEOJSON = os.path.join(os.path.dirname(__file__), "data", "tas_highland_lakes.geojson")
 
 
-def _hash01(x):
-    """Deterministic pseudo-random value in [0, 1) (classic sin-hash)."""
-    return (math.sin(x) * 43758.5453) % 1.0
-
-
-def _blob(clon, clat, off_x_km, off_y_km, a_km, b_km, rot_deg, seed, harmonics, n):
-    """One wobbly ellipse in the lake's local km frame, offset by
-    (off_x_km, off_y_km) from the centre, mapped to lon/lat. The radius is
-    perturbed by `harmonics` [(freq, amp), ...] with per-blob phases."""
-    latr = math.radians(clat)
-    km_per_deg_lat = 111.0
-    km_per_deg_lon = 111.0 * math.cos(latr)
-    rot = math.radians(rot_deg)
-    phases = [2.0 * math.pi * _hash01(seed * (freq + 1.7)) for freq, _ in harmonics]
-    pts = []
-    for i in range(n):
-        th = 2.0 * math.pi * i / n
-        wobble = 1.0 + sum(amp * math.sin(freq * th + ph) for (freq, amp), ph in zip(harmonics, phases))
-        ex, ey = a_km * math.cos(th) * wobble, b_km * math.sin(th) * wobble
-        rx = off_x_km + ex * math.cos(rot) - ey * math.sin(rot)
-        ry = off_y_km + ex * math.sin(rot) + ey * math.cos(rot)
-        pts.append((clon + rx / km_per_deg_lon, clat + ry / km_per_deg_lat))
-    return Polygon(pts)
-
-
-def _lake_shape(clon, clat, a_km, b_km, rot_deg):
-    """Build a stylised, natural-looking lake: a heavily-wobbled main body
-    unioned with a handful of smaller blobs pinned around its rim, so the
-    coastline grows peninsulas and bays instead of reading as an oval. Fully
-    deterministic (phases/positions/sizes derive from the centre), so re-bakes
-    are reproducible."""
-    seed = clon * 12.9898 + clat * 78.233
-    rot = math.radians(rot_deg)
-    avg = 0.5 * (a_km + b_km)
-
-    body = _blob(
-        clon, clat, 0.0, 0.0, a_km, b_km, rot_deg, seed,
-        [(2, 0.16), (3, 0.12), (5, 0.08), (7, 0.05), (11, 0.03)], n=72,
-    )
-    parts = [body]
-
-    n_lobes = 3 + int(_hash01(seed * 1.11) * 4.0)  # 3..6
-    for j in range(n_lobes):
-        # Spread lobes around the rim with a little jitter.
-        ang = 2.0 * math.pi * (j + 0.5 * _hash01(seed + j * 2.3)) / n_lobes
-        # Rim direction of the (unrotated) ellipse, rotated into world km.
-        ex, ey = a_km * math.cos(ang), b_km * math.sin(ang)
-        dx = ex * math.cos(rot) - ey * math.sin(rot)
-        dy = ex * math.sin(rot) + ey * math.cos(rot)
-        frac = 0.72 + 0.28 * _hash01(seed + j * 3.7)  # sit near/just past the rim
-        la = (0.28 + 0.34 * _hash01(seed + j * 5.1)) * avg
-        lb = la * (0.55 + 0.35 * _hash01(seed + j * 7.9))
-        lrot = 360.0 * _hash01(seed + j * 9.3)
-        parts.append(
-            _blob(
-                clon, clat, dx * frac, dy * frac, la, lb, lrot, seed + j * 13.0,
-                [(2, 0.22), (3, 0.14)], n=32,
-            )
-        )
-    return unary_union(parts)
-
-
-def highland_lakes_geom():
-    """Union of the hand-digitised Central Plateau lakes."""
-    return unary_union([_lake_shape(*lake[1:]) for lake in HIGHLAND_LAKES])
+def highland_lakes_geom(path=HIGHLAND_LAKES_GEOJSON):
+    """Union of the real Central Plateau lake outlines (OpenStreetMap, ODbL)."""
+    with open(path) as f:
+        fc = json.load(f)
+    geoms = [shape(feat["geometry"]).buffer(0) for feat in fc["features"]]
+    return unary_union(geoms) if geoms else None
 
 
 def _bbox_overlaps(shp_bbox, W, S, E, N):
@@ -251,7 +176,7 @@ def main():
         "--no-highland-lakes",
         dest="highland_lakes",
         action="store_false",
-        help="omit the hand-digitised Central Plateau lakes (Great Lake, ...)",
+        help="omit the OpenStreetMap Central Plateau lakes (Great Lake, ...)",
     )
     args = ap.parse_args()
 
