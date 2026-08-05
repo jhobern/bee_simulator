@@ -744,17 +744,16 @@ impl Hive {
         }
     }
 
-    /// Frame indices that may be moved to a nucleus in a split: deep frames
-    /// (the nuc is a single deep box) that hold at least one drawn cell, carry
-    /// no brood, and aren't the queen's own frame. Honey/pollen/comb only —
-    /// brood transfer is intentionally excluded for now.
+    /// Frame indices that may be moved to a nucleus in a split: any deep frame
+    /// (the nuc is a single deep box) that holds at least one drawn cell. Brood
+    /// and the queen's own frame are eligible — moving the queen's frame carries
+    /// only its comb and brood across; the queen herself is position state on
+    /// the parent and stays behind, ending up on the now-bare frame.
     pub fn splittable_frames(&self) -> Vec<usize> {
         (0..self.frames.len())
             .filter(|&fi| {
-                fi != self.queen_frame
-                    && self.frames[fi].rows == FRAME_ROWS
+                self.frames[fi].rows == FRAME_ROWS
                     && self.frames[fi].cells.iter().any(|c| !c.is_bare())
-                    && !self.frames[fi].cells.iter().any(|c| c.is_brood())
             })
             .collect()
     }

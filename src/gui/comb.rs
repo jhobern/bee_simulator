@@ -29,16 +29,15 @@ const DRONE_MAX: u32 = 5;
 /// (residents milling about plus foragers climbing in from the entrance to
 /// stash a load) and the queen — animated over the comb. `sub_tick` (0..1)
 /// interpolates that traffic between simulation ticks so it glides smoothly
-/// even at low speeds. Fills the available space in `ui`.
-pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
+/// even at low speeds. Fills the given `rect`.
+pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) {
     let hive = app.current_hive();
     let frame = &hive.frames[hive.selected_frame];
     let cols = FRAME_COLS;
     let rows = frame.rows;
 
-    let avail = ui.available_size();
-    let (resp, painter) = ui.allocate_painter(avail, Sense::hover());
-    let rect = resp.rect;
+    let resp = ui.allocate_rect(rect, Sense::hover());
+    let painter = ui.painter_at(rect);
 
     // Choose a hex size so the whole frame fits, with a small margin.
     let margin = 12.0;
