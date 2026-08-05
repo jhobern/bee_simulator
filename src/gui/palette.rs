@@ -12,6 +12,13 @@ use crate::sim::world::Terrain;
 /// Colour an unexplored tile is dimmed toward, so the map still reads faintly
 /// through the fog instead of being solid black.
 pub const SHADOW: Color32 = Color32::from_rgb(14, 16, 22);
+/// Deep open sea. Shown for unexplored / off-map ground in the zoomed-out
+/// overview (and as the map's backdrop) so the surrounds read as ocean rather
+/// than a black void — the island appears to rise out of the water.
+pub const OCEAN: Color32 = Color32::from_rgb(38, 68, 104);
+/// The bloom marker tint for a tile carrying forage, used both as the little
+/// dot up close and as a fill tint when hexes are too small to dot cleanly.
+pub const BLOOM: Color32 = Color32::from_rgb(236, 96, 160);
 /// Empty (undrawn) comb cell — the dark wax of a bare frame.
 pub const BARE: Color32 = Color32::from_rgb(58, 48, 34);
 /// Drawn but empty comb.
