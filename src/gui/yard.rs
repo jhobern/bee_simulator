@@ -38,7 +38,7 @@ fn dim(c: Color32, light: f32) -> Color32 {
 }
 
 /// Box units for one box of the given kind.
-fn box_units(kind: BoxKind) -> f32 {
+pub(super) fn box_units(kind: BoxKind) -> f32 {
     match kind {
         BoxKind::Deep => DEEP_UNITS,
         BoxKind::Shallow => SHALLOW_UNITS,
@@ -46,7 +46,7 @@ fn box_units(kind: BoxKind) -> f32 {
 }
 
 /// Timber fill and its darker edge shade for a box built of `m`.
-fn wood_colors(m: Material) -> (Color32, Color32) {
+pub(super) fn wood_colors(m: Material) -> (Color32, Color32) {
     match m {
         Material::Pine => (Color32::from_rgb(150, 110, 66), Color32::from_rgb(96, 68, 38)),
         Material::Cedar => (Color32::from_rgb(160, 84, 52), Color32::from_rgb(104, 50, 30)),
