@@ -27,10 +27,16 @@ const ENTRANCE: Color32 = Color32::from_rgb(24, 17, 10);
 const PANEL: Color32 = Color32::from_rgb(30, 26, 20);
 const LABEL: Color32 = Color32::from_rgb(185, 155, 115);
 
-/// Stand and lid heights, in the same "box units" the yard uses (a deep box is
-/// two units, a shallow super one).
-const BASE_U: f32 = 0.8;
-const LID_U: f32 = 0.6;
+/// Fixed stand and lid heights, in pixels — the woodenware base and roof stay
+/// the same size regardless of how many boxes the hive has.
+const BASE_H: f32 = 16.0;
+const LID_H: f32 = 12.0;
+
+/// The stack is scaled so at least this many deep boxes would fit above the
+/// stand; a shorter hive is drawn bottom-anchored with that head-room left
+/// empty (room to grow) so the frames read like short hive frames rather than
+/// stretching to fill the whole panel.
+const MIN_DEEP_BOXES: f32 = 4.0;
 
 /// Draw `hive` as a side-on Langstroth stack filling `rect`, and return the
 /// frame index the player clicked, if any. `staged` marks frames picked for a
@@ -52,12 +58,21 @@ pub fn draw_stack(ui: &mut egui::Ui, rect: Rect, hive: &Hive, staged: Option<&[u
     let box_w = (box_right - box_left).max(8.0);
     let strip_w = box_w / FRAMES_PER_BOX as f32;
 
-    // Vertical scale: fit the whole stack (stand + boxes + lid) into the height.
+    // Vertical layout: a fixed-height stand and lid, with the boxes scaled so
+    // at least MIN_DEEP_BOXES deep boxes would fit above the stand. The actual
+    // stack is drawn bottom-anchored, so a short hive leaves that head-room
+    // empty rather than stretching its frames to fill the panel. The per-unit
+    // height is also capped against the box width so a deep box stays wider
+    // than it is tall (a hive shape) on very tall panels.
+    let deep_u = box_units(BoxKind::Deep);
     let units: Vec<f32> = (0..boxes).map(|bi| box_units(hive.box_kind(bi))).collect();
-    let total_u = BASE_U + LID_U + units.iter().sum::<f32>();
-    let uh = ((rect.height() - 2.0 * margin) / total_u).max(3.0);
-    let base_h = BASE_U * uh;
-    let lid_h = LID_U * uh;
+    let box_units_sum: f32 = units.iter().sum();
+    let base_h = BASE_H.min(rect.height() * 0.2);
+    let lid_h = LID_H.min(rect.height() * 0.15);
+    let box_area_h = (rect.height() - 2.0 * margin - base_h - lid_h).max(16.0);
+    let capacity_units = box_units_sum.max(MIN_DEEP_BOXES * deep_u);
+    let uh_cap = (box_w * 0.6 / deep_u).max(6.0);
+    let uh = (box_area_h / capacity_units).clamp(3.0, uh_cap);
     let bottom = rect.bottom() - margin;
 
     // Stand / floor at the very bottom, in the floor's woodenware colour.
