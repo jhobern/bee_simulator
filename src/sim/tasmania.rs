@@ -4,7 +4,11 @@
 //! lakes) are generated offline by `tools/bake_tasmania.py` from Natural Earth's
 //! public-domain vectors — `ne_10m_land` for the coastline, plus
 //! `ne_10m_rivers_lake_centerlines`, `ne_10m_rivers_australia` and
-//! `ne_10m_lakes` for the waterways (see the design doc §11.5). They frame the
+//! `ne_10m_lakes` for the waterways (see the design doc §11.5). The Central
+//! Plateau lake district (Great Lake, Arthurs, St Clair, ...) is missing from
+//! Natural Earth 1:10m, so those outlines come from OpenStreetMap
+//! (© OpenStreetMap contributors, ODbL — `tools/data/tas_highland_lakes.geojson`,
+//! refreshed by `tools/fetch_highland_lakes.sh`). They frame the
 //! whole state — the main island plus Bruny in the south and King & Flinders
 //! out in Bass Strait — as bit-packed grids. The bytes are `include_bytes!`'d
 //! straight into the binary; the grids are turned into real terrain at world-gen
