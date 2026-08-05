@@ -155,6 +155,9 @@ struct GuiApp {
     /// whether to buy it a laying queen.
     split_take: Vec<usize>,
     split_buy_queen: bool,
+    /// The queen's attendant bees in the comb view (pure cosmetics; see
+    /// [`comb::Retinue`]).
+    retinue: comb::Retinue,
     last: Instant,
     acc: Duration,
 }
@@ -180,6 +183,7 @@ impl GuiApp {
             shop_open: false,
             split_take: Vec::new(),
             split_buy_queen: false,
+            retinue: comb::Retinue::default(),
             last: Instant::now(),
             acc: Duration::ZERO,
         }
@@ -831,7 +835,7 @@ impl GuiApp {
         if let Some(fi) = stack::draw_stack(ui, stack_rect, self.app.current_hive(), Some(&staged)) {
             self.app.current_hive_mut().selected_frame = fi;
         }
-        comb::draw_comb(ui, &self.app, sub, comb_rect);
+        comb::draw_comb(ui, &self.app, sub, comb_rect, &mut self.retinue);
 
         // Read-only bits for the controls, gathered before the child UI borrows.
         let ready = self.app.split_precheck();
@@ -1091,7 +1095,7 @@ impl eframe::App for GuiApp {
                 if let Some(fi) = stack::draw_stack(ui, stack_rect, self.app.current_hive(), None) {
                     self.app.current_hive_mut().selected_frame = fi;
                 }
-                comb::draw_comb(ui, &self.app, sub, comb_rect);
+                comb::draw_comb(ui, &self.app, sub, comb_rect, &mut self.retinue);
             }
             GuiView::Split => self.draw_split_view(ui),
             GuiView::Forage => forage::draw_forage(ui, &self.app, self.sub_tick()),

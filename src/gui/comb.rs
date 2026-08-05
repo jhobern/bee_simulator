@@ -4,7 +4,9 @@
 use egui::{Align2, Color32, FontId, Pos2, Sense, Stroke, vec2};
 
 use crate::App;
-use crate::sim::interior::{CAPPED_TICKS, CELL_UNITS, Cell, EGG_TICKS, FRAME_COLS, LARVA_TICKS};
+use crate::sim::interior::{
+    CAPPED_TICKS, CELL_UNITS, Cell, EGG_TICKS, ENTRANCE_DEPTH, FRAME_COLS, LARVA_TICKS,
+};
 use crate::sim::time::{DAYS_PER_SEASON, TICKS_PER_DAY};
 use crate::sim::{HallJob, Resource, Season};
 
@@ -24,13 +26,35 @@ const RING: Color32 = Color32::from_rgb(24, 18, 8);
 /// Most drones ever loafing on one frame, at the high-summer peak.
 const DRONE_MAX: u32 = 5;
 
+/// How many attendant workers form the queen's court in the comb view.
+const ATTENDANTS: usize = 5;
+
+/// Persistent state for the queen's attendant bees. They hold their own
+/// positions and ease toward the queen every frame so they trail her as she
+/// walks (instead of teleporting when she changes direction) and string out
+/// behind her (instead of moving as one blob). Lives in the GUI wrapper, not
+/// the sim, since it is pure cosmetics.
+#[derive(Default)]
+pub struct Retinue {
+    /// The (hive x, hive y, viewed frame) the current positions belong to; when
+    /// it changes the court is re-seeded on the queen rather than streaking in.
+    key: (i32, i32, usize),
+    /// Frame-space position of each attendant.
+    pos: Vec<(f32, f32)>,
+    /// The queen's position last frame, to estimate her velocity.
+    last_q: (f32, f32),
+    /// Her velocity (frame-space per second), smoothed, so the court fans out
+    /// behind her heading rather than snapping around on every direction change.
+    vel: (f32, f32),
+}
+
 /// Draw the currently-selected frame of the current hive as a honeycomb of
 /// hexagonal cells, with its living crowd — loafing drones, crawling hall bees
 /// (residents milling about plus foragers climbing in from the entrance to
 /// stash a load) and the queen — animated over the comb. `sub_tick` (0..1)
 /// interpolates that traffic between simulation ticks so it glides smoothly
 /// even at low speeds. Fills the given `rect`.
-pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) {
+pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect, retinue: &mut Retinue) {
     let hive = app.current_hive();
     let frame = &hive.frames[hive.selected_frame];
     let cols = FRAME_COLS;
@@ -163,25 +187,58 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
     if hive.queen_anim.ready && hive.queen_anim.frame == sel {
         let (qx, qy) = hive.queen_anim.pos(time);
 
-        // A small retinue of attendant workers trails the queen as she moves,
-        // like a real court following her across the brood nest. Purely
-        // cosmetic and stateless: each samples her animated position at a
-        // slightly different delay (`pos` clamps to the start of her current
-        // leg, so this is the path she just walked), so they string out behind
-        // her and only move once she does — rather than orbiting her. A small,
-        // mostly-static personal offset with a gentle sway keeps them from
-        // stacking single-file on the same past point. Drawn under the queen so
-        // she stays on top.
-        const ATTENDANTS: usize = 5;
+        // A small retinue of attendant workers follows the queen around the
+        // brood nest like a real court. Each holds a persistent position that
+        // eases toward a target near her every frame, so they trail her when she
+        // walks (no teleporting when she changes direction) and string out
+        // behind her heading (no moving as one blob). The court is re-seeded on
+        // her whenever the viewed hive/frame changes so it never streaks in from
+        // a stale spot. Drawn under the queen so she stays on top.
+        let key = (hive.pos.0, hive.pos.1, sel);
+        if retinue.key != key || retinue.pos.len() != ATTENDANTS {
+            retinue.key = key;
+            retinue.pos = vec![(qx, qy); ATTENDANTS];
+            retinue.last_q = (qx, qy);
+            retinue.vel = (0.0, 0.0);
+        }
+        let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.1);
+
+        // Track the queen's velocity (frame-space per second), smoothed so a
+        // direction change eases the tail around rather than flicking it.
+        let raw = ((qx - retinue.last_q.0) / dt, (qy - retinue.last_q.1) / dt);
+        retinue.last_q = (qx, qy);
+        let vs = 1.0 - (-6.0 * dt).exp();
+        retinue.vel.0 += (raw.0 - retinue.vel.0) * vs;
+        retinue.vel.1 += (raw.1 - retinue.vel.1) * vs;
+        let (vx, vy) = retinue.vel;
+        let speed = (vx * vx + vy * vy).sqrt();
+        let moving = speed > 0.6;
+        let (dirx, diry) = if moving { (vx / speed, vy / speed) } else { (0.0, 0.0) };
+
         for i in 0..ATTENDANTS {
             let fi = i as f32;
-            let lag = 1.4 * (fi + 1.0);
-            let (lx, ly) = hive.queen_anim.pos(time - lag);
-            let ph = fi * 1.9;
-            let ang = ph + (time * 0.04 + ph).sin() * 0.4;
-            let r = 0.3 + (time * 0.07 + ph * 1.3).sin() * 0.05;
-            let ax = (lx + ang.cos() * r).clamp(0.0, cols as f32 - 1.0);
-            let ay = (ly + ang.sin() * r).clamp(0.0, rows as f32 - 1.0);
+            // While she walks, the court fans out behind her heading (each bee a
+            // little further back, spread across the tail); at rest it settles
+            // into a loose ring around her.
+            let (ox, oy) = if moving {
+                let back = 0.3 * (fi + 1.0);
+                let side = (fi - (ATTENDANTS as f32 - 1.0) * 0.5) * 0.3;
+                (-dirx * back - diry * side, -diry * back + dirx * side)
+            } else {
+                let ang = fi * (std::f32::consts::TAU / ATTENDANTS as f32) + 0.6;
+                let ro = 0.42 + 0.12 * (fi * 1.7).sin();
+                (ang.cos() * ro, ang.sin() * ro)
+            };
+            let (tx, ty) = (qx + ox, qy + oy);
+            // Bees further back in the tail ease a touch slower, so the group
+            // stretches out along her path rather than moving rigidly.
+            let k = 4.5 - 0.45 * fi;
+            let a = 1.0 - (-k * dt).exp();
+            let p = &mut retinue.pos[i];
+            p.0 += (tx - p.0) * a;
+            p.1 += (ty - p.1) * a;
+            let ax = p.0.clamp(0.0, cols as f32 - 1.0);
+            let ay = p.1.clamp(-ENTRANCE_DEPTH, rows as f32 - 1.0);
             let ac = comb_point(origin, size, ax, ay);
             creature(&painter, ac, size * 0.3, size * 0.19, RING, BEE);
         }
@@ -189,6 +246,10 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
         let c = comb_point(origin, size, qx, qy);
         creature(&painter, c, size * 0.52, size * 0.4, RING, QUEEN);
         painter.circle_filled(c, (size * 0.14).max(1.0), Color32::from_rgb(255, 236, 170));
+    } else {
+        // She is off this frame; forget the court so it re-seeds on her when she
+        // returns rather than streaking across the comb.
+        retinue.pos.clear();
     }
 
     // Title / frame indicator.
