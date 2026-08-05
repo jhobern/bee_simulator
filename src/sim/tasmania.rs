@@ -202,10 +202,11 @@ mod tests {
         let water = water_mask();
         let land = land_mask();
         assert_eq!(water.len(), (TAS_COLS * TAS_ROWS) as usize);
-        // The rivers + lakes layer is a slim tracery, far smaller than the land.
+        // The rivers + lakes layer (incl. the hand-added Central Plateau lakes)
+        // is still a slim tracery, far smaller than the land.
         let wet = water.iter().filter(|&&w| w).count();
         assert!(wet > 300, "too little inland water: {wet}");
-        assert!(wet < 20_000, "inland water swamped the map: {wet}");
+        assert!(wet < 40_000, "inland water swamped the map: {wet}");
         // The Derwent runs inland from Hobart; this lower-estuary tile is baked
         // as fresh water sitting on the island (not open sea).
         let (dx, dy) = tile_of_lonlat(147.08, -42.79); // lower Derwent
