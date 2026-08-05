@@ -1,11 +1,12 @@
 //! The forage scene: a cartoony side-on portrait of a single overworld tile —
-//! the plant in bloom there, drawn differently for each kind of flora — with
-//! the colony's bees buzzing around its flowers. It is purely something nice to
-//! look at; it reads the simulation and changes nothing.
+//! the plant in bloom there, drawn differently for each kind of flora, or a
+//! watering hole for a water tile — with the colony's bees buzzing around its
+//! flowers (or alighting on its rocks and lily pads to drink). It is purely
+//! something nice to look at; it reads the simulation and changes nothing.
 
 use std::f32::consts::TAU;
 
-use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Stroke, pos2, vec2};
+use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
 
 use crate::App;
 use crate::sim::flora::GrowthForm;
@@ -74,7 +75,9 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
 
         // Bees only work a tile that is actually blooming; when it is, seat the
         // residents on its blossoms and animate foragers gliding in and out.
-        if blooming {
+        // Water tiles are worked whenever explored — foragers collect water to
+        // cool the nest and dilute stores — so they too get their busy crowd.
+        if blooming || terrain == Some(Terrain::Water) {
             let resting = super::bees_resting(app, (tx, ty));
             let arriving = super::bees_arriving(app, (tx, ty), sub_tick);
             let departing = super::bees_departing(app, (tx, ty), sub_tick);
@@ -175,6 +178,11 @@ fn draw_scene(
     seed: u32,
     light: f32,
 ) -> Vec<Pos2> {
+    // Water isn't foraged for nectar — bees collect water here — so it gets its
+    // own watering-hole scene rather than a plant, whatever (if anything) grows.
+    if terrain == Some(Terrain::Water) {
+        return draw_water(painter, rect, horizon, seed, light);
+    }
     let form = patch.map(|p| p.species.form()).unwrap_or(match terrain {
         Some(Terrain::Forest) => GrowthForm::Tree,
         _ => GrowthForm::Meadow,
@@ -437,13 +445,125 @@ fn draw_meadow(
     anchors
 }
 
-/// Draw the bees working this tile, matching the terminal's forage view: the
-/// residents tend a little cluster of nearby blossoms (dwelling on one, then
-/// gliding to the next, with a gentle buzz), foragers on their final approach
-/// glide down into the scene from off the top of the frame, and foragers that
-/// have just set off home lift from their flower and climb back out — so bees
-/// enter and leave the scene rather than popping in and out of existence.
-///
+/// A filled ellipse (egui has no primitive for one), used for the flatter
+/// shapes of the watering hole — rock domes and lily pads read wrong as circles.
+fn fill_ellipse(painter: &Painter, center: Pos2, rx: f32, ry: f32, fill: Color32) {
+    let n = 20;
+    let pts: Vec<Pos2> = (0..n)
+        .map(|i| {
+            let a = i as f32 / n as f32 * TAU;
+            pos2(center.x + a.cos() * rx, center.y + a.sin() * ry)
+        })
+        .collect();
+    painter.add(Shape::convex_polygon(pts, fill, Stroke::NONE));
+}
+
+/// A watering hole: still water beneath the sky, with a reedy far bank, a few
+/// surface ripples, and rocks and lily pads breaking the surface. Bees gather
+/// water here (to cool the nest and thin their stores) rather than nectar, so
+/// the perches — the rock tops and pads they alight on to drink — are what the
+/// bees work; those points are returned as the anchors.
+fn draw_water(painter: &Painter, rect: Rect, horizon: f32, seed: u32, light: f32) -> Vec<Pos2> {
+    let deep = shade(Color32::from_rgb(38, 92, 146), light);
+    let shallow = shade(Color32::from_rgb(92, 156, 198), light);
+    // Brighter, sky-catching water at the far shore fading to deeper foreground.
+    let bands = 16;
+    for b in 0..bands {
+        let f = b as f32 / (bands as f32 - 1.0);
+        let col = lerp(shallow, deep, f);
+        let y0 = horizon + (rect.bottom() - horizon) * (b as f32 / bands as f32);
+        let y1 = horizon + (rect.bottom() - horizon) * ((b + 1) as f32 / bands as f32);
+        painter.rect_filled(
+            Rect::from_min_max(pos2(rect.left(), y0), pos2(rect.right(), y1)),
+            0.0,
+            col,
+        );
+    }
+
+    // A reedy far bank standing along the waterline.
+    let reed = shade(Color32::from_rgb(74, 122, 66), light);
+    for i in 0..44u32 {
+        let x = rect.left() + rect.width() * rnd(seed, i + 900);
+        let h = 5.0 + 12.0 * rnd(seed, i + 940);
+        let lean = (rnd(seed, i + 960) - 0.5) * 3.0;
+        painter.line_segment(
+            [pos2(x, horizon + 1.0), pos2(x + lean, horizon - h)],
+            Stroke::new(1.4, reed),
+        );
+    }
+
+    // Gentle ripple lines catching the light across the surface.
+    let ripple = shade(Color32::from_rgb(158, 200, 226), light);
+    for i in 0..28u32 {
+        let fy = rnd(seed, i + 1000);
+        let y = horizon + (rect.bottom() - horizon) * (0.12 + 0.84 * fy);
+        let w = rect.width() * (0.05 + 0.13 * rnd(seed, i + 1020));
+        let x = rect.left() + rect.width() * rnd(seed, i + 1040);
+        painter.line_segment([pos2(x, y), pos2(x + w, y)], Stroke::new(1.0, ripple));
+    }
+
+    // Rocks and lily pads breaking the surface — the bees' perches. Nearer ones
+    // (lower in the frame) are drawn larger for a little depth.
+    let mut anchors = Vec::new();
+    let perches = 7u32;
+    for i in 0..perches {
+        let slot = (i as f32 + 0.5) / perches as f32;
+        let x = rect.left() + rect.width() * (slot + (rnd(seed, i + 1100) - 0.5) * 0.1).clamp(0.05, 0.95);
+        let depth = 0.18 + 0.72 * rnd(seed, i + 1120);
+        let y = horizon + (rect.bottom() - horizon) * depth;
+        let s = 0.7 + 1.0 * depth;
+        if rnd(seed, i + 1140) < 0.5 {
+            // A rounded rock with a wet base shadow; the bee perches on its crown.
+            let rw = 15.0 * s;
+            let rh = 9.0 * s;
+            let base = shade(Color32::from_rgb(70, 104, 130), light);
+            let rock = shade(Color32::from_rgb(122, 122, 130), light);
+            let rock_hi = shade(Color32::from_rgb(158, 158, 166), light);
+            fill_ellipse(painter, pos2(x, y + rh * 0.35), rw * 1.05, rh * 0.5, base);
+            fill_ellipse(painter, pos2(x, y), rw, rh, rock);
+            fill_ellipse(painter, pos2(x - rw * 0.25, y - rh * 0.25), rw * 0.4, rh * 0.35, rock_hi);
+            anchors.push(pos2(x, y - rh * 0.6));
+        } else {
+            // A flat lily pad, sometimes bearing a little bloom to alight beside.
+            let pw = 16.0 * s;
+            let ph = pw * 0.42;
+            let pad = shade(Color32::from_rgb(66, 148, 84), light);
+            let pad_dk = shade(Color32::from_rgb(44, 112, 66), light);
+            fill_ellipse(painter, pos2(x, y), pw, ph, pad);
+            // A wedge notch, drawn in the water colour, gives the classic pad cut.
+            let notch = shade(Color32::from_rgb(92, 156, 198), light);
+            painter.add(Shape::convex_polygon(
+                vec![
+                    pos2(x, y),
+                    pos2(x + pw * 0.95, y - ph * 0.45),
+                    pos2(x + pw * 0.95, y + ph * 0.45),
+                ],
+                notch,
+                Stroke::NONE,
+            ));
+            painter.add(Shape::closed_line(
+                {
+                    let n = 18;
+                    (0..n)
+                        .map(|k| {
+                            let a = k as f32 / n as f32 * TAU;
+                            pos2(x + a.cos() * pw, y + a.sin() * ph)
+                        })
+                        .collect::<Vec<_>>()
+                },
+                Stroke::new(1.0, pad_dk),
+            ));
+            if rnd(seed, i + 1160) < 0.5 {
+                let bloom = shade(Color32::from_rgb(240, 236, 246), light);
+                painter.circle_filled(pos2(x - pw * 0.35, y - ph * 0.2), (2.4 * s).max(1.6), bloom);
+            }
+            anchors.push(pos2(x, y - ph * 0.7));
+        }
+    }
+    anchors
+}
+
+
 /// `resting`, `arriving` and `departing` are the pooled bee sets from every
 /// hive; `time` (seconds) drives the continuous buzz and cluster wander, while
 /// `sub_tick` smooths the sim-derived arrival/departure progress between ticks.
