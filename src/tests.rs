@@ -1868,6 +1868,47 @@ fn split_view_carries_frames_across_the_two_boxes() {
 }
 
 #[test]
+fn perform_split_moves_a_frame_and_can_buy_a_queen() {
+    use crate::sim::interior::Cell;
+    let mut app = App::new();
+
+    // Stock the woodenware a nucleus needs and give the parent a full,
+    // splittable honey frame (frame 0 is neither brood nor the queen frame).
+    app.current_apiary_mut().stores.boxes[0] = 1;
+    app.current_apiary_mut().stores.lids[0] = 1;
+    app.current_apiary_mut().stores.floors[0] = 1;
+    for c in app.current_hive_mut().frames[0].cells.iter_mut() {
+        *c = Cell::Honey(crate::sim::interior::CELL_UNITS);
+    }
+    app.current_hive_mut().recount();
+    assert!(app.split_precheck().is_ok(), "the apiary is ready to split");
+
+    let hives_before = app.current_apiary().hives.len();
+    let parent_bees = app.current_hive().bees.len();
+    app.wallet = crate::sim::QUEEN_COST + 5;
+
+    // The GUI path: hand the staged frame and a queen order straight to the
+    // public API. A queen is bought (wallet can afford it), so the nucleus is
+    // not queenless, and the woodenware is consumed.
+    let bought = app.perform_split(&[0], true).expect("the split succeeds");
+    assert!(bought, "a queen was bought");
+    assert_eq!(app.wallet, 5, "the queen's cost left the wallet");
+    assert_eq!(
+        app.current_apiary().hives.len(),
+        hives_before + 1,
+        "a new nucleus hive is added"
+    );
+    // The new hive is selected; it holds half the parent's bees and is queenright.
+    let child = app.current_hive();
+    assert!(!child.is_queenless(), "the bought queen makes it queenright");
+    assert!(child.bees.len() >= parent_bees / 2, "roughly half the bees moved");
+    let stores = &app.current_apiary().stores;
+    assert_eq!(stores.boxes[0], 0, "the box was consumed");
+    assert_eq!(stores.lids[0], 0, "the lid was consumed");
+    assert_eq!(stores.floors[0], 0, "the floor was consumed");
+}
+
+#[test]
 fn apiary_can_be_placed_on_unscouted_land() {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);

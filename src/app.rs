@@ -442,7 +442,7 @@ impl App {
     }
 
     /// Show a short-lived status message in the UI.
-    fn set_toast(&mut self, msg: impl Into<String>) {
+    pub fn set_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now() + Duration::from_secs(4)));
     }
 
@@ -1081,11 +1081,53 @@ impl App {
     /// then move half the parent's bees and the chosen frames into a fresh
     /// nucleus placed in the next free yard slot and select it.
     fn do_split(&mut self) {
+        let take = std::mem::take(&mut self.split_take);
+        self.split_mode = false;
+        match self.perform_split(&take, self.split_buy_queen) {
+            Ok(true) => self.set_toast("Split off a new hive with a bought laying queen"),
+            Ok(false) => {
+                self.set_toast("Split off a queenless nucleus \u{2014} a queen comes in ~half a season")
+            }
+            Err(e) => self.set_toast(e),
+        }
+    }
+
+    /// Whether the selected apiary can currently split off a nucleus: it has a
+    /// hive to split, room for another, and a spare box, lid and floor in
+    /// stores. Returns a player-facing reason when it can't, so both the split
+    /// overlay and the GUI can gate the action and explain why.
+    pub fn split_precheck(&self) -> Result<(), &'static str> {
+        let a = self.sel_apiary;
+        if self.apiaries[a].hives.is_empty() {
+            return Err("No hive here to split");
+        }
+        if self.apiaries[a].is_full() {
+            return Err("Apiary is full \u{2014} no room to split");
+        }
+        let s = &self.apiaries[a].stores;
+        let have_all = s.boxes.iter().any(|&n| n > 0)
+            && s.lids.iter().any(|&n| n > 0)
+            && s.floors.iter().any(|&n| n > 0);
+        if !have_all {
+            return Err("Split needs a spare box, lid and floor \u{2014} buy them at the shop");
+        }
+        Ok(())
+    }
+
+    /// Split the selected hive into a fresh nucleus in the next free yard slot:
+    /// consume the cheapest spare box, lid and floor from the apiary, optionally
+    /// buy the nucleus a laying queen, move half the parent's bees and the
+    /// chosen `take` frames across, and select the new hive. Returns whether a
+    /// queen was actually bought, or a player-facing error when the split can't
+    /// proceed. Shared by the TUI split overlay and the GUI split window.
+    pub fn perform_split(
+        &mut self,
+        take: &[usize],
+        buy_queen_requested: bool,
+    ) -> Result<bool, &'static str> {
         let a = self.sel_apiary;
         let Some((dx, dy)) = self.apiaries[a].next_slot_offset() else {
-            self.set_toast("Apiary is full \u{2014} no room to split");
-            self.split_mode = false;
-            return;
+            return Err("Apiary is full \u{2014} no room to split");
         };
         let stores = &self.apiaries[a].stores;
         let (box_t, lid_t, floor_t) = (
@@ -1094,11 +1136,9 @@ impl App {
             Self::lowest_tier(&stores.floors),
         );
         let (Some(bt), Some(lt), Some(ft)) = (box_t, lid_t, floor_t) else {
-            self.set_toast("Split needs a spare box, lid and floor");
-            self.split_mode = false;
-            return;
+            return Err("Split needs a spare box, lid and floor");
         };
-        let buy_queen = self.split_buy_queen && self.wallet >= QUEEN_COST;
+        let buy_queen = buy_queen_requested && self.wallet >= QUEEN_COST;
 
         self.apiaries[a].stores.boxes[bt] -= 1;
         self.apiaries[a].stores.lids[lt] -= 1;
@@ -1113,9 +1153,8 @@ impl App {
             (base.1 + dy).clamp(0, self.world.h - 1),
         );
         let now = self.clock.tick;
-        let take = std::mem::take(&mut self.split_take);
         let parent = self.sel_hive;
-        let mut child = self.apiaries[a].hives[parent].split_into(pos, now, &take);
+        let mut child = self.apiaries[a].hives[parent].split_into(pos, now, take);
         child.water_source = self.world.nearest_water(pos);
         child.set_box_material(0, Material::from_tier(bt));
         child.lid = Material::from_tier(lt);
@@ -1125,13 +1164,7 @@ impl App {
         }
         self.apiaries[a].hives.push(child);
         self.sel_hive = self.apiaries[a].hives.len() - 1;
-        self.split_mode = false;
-
-        if buy_queen {
-            self.set_toast("Split off a new hive with a bought laying queen");
-        } else {
-            self.set_toast("Split off a queenless nucleus \u{2014} a queen comes in ~half a season");
-        }
+        Ok(buy_queen)
     }
 
     /// The lowest material tier with at least one piece in stock, or `None` when
@@ -1360,6 +1393,13 @@ impl App {
         let Some(&row) = rows.get(self.shop_sel) else {
             return;
         };
+        self.shop_do(row);
+    }
+
+    /// Carry out a single shop row's action (sell, pack, or buy) into the
+    /// selected apiary, drawing on the wallet. Public so the GUI's market window
+    /// can drive the same buy/sell logic as the TUI overlay.
+    pub fn shop_do(&mut self, row: ShopRow) {
         match row {
             ShopRow::SellBulk => self.sell_bulk_honey(),
             ShopRow::PackJars => self.pack_jars(),
