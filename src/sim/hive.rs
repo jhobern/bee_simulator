@@ -1124,11 +1124,17 @@ impl Hive {
             if let BeeState::Traveling {
                 depart,
                 arrive,
-                purpose: Purpose::ToFlower { tile: t, .. },
+                purpose,
                 ..
             } = b.state
             {
-                if t != tile {
+                // The final approach to either a blossom or a watering spot on
+                // this tile (water carriers land here just like nectar foragers).
+                let dest = match purpose {
+                    Purpose::ToFlower { tile: t, .. } | Purpose::ToWater { tile: t } => Some(t),
+                    _ => None,
+                };
+                if dest != Some(tile) {
                     continue;
                 }
                 let window = SCENE_TRANSIT_TICKS.min(arrive.saturating_sub(depart).max(1)) as f64;
