@@ -79,10 +79,16 @@ impl Hive {
                 } => {
                     let denom = (arrive.saturating_sub(depart)).max(1) as f32;
                     let t = (tick.saturating_sub(depart)) as f32 / denom;
+                    // Reveal every tile the bee crosses since last tick, not just
+                    // the one under its current position: a near-45\u{b0} leg can
+                    // step over both an x- and a y-boundary in a single tick and
+                    // would otherwise skip the two corner tiles, leaving holes in
+                    // the fog-of-war trail (glaring on the hex map, where such a
+                    // diagonal jump spans a two-hex gap).
+                    let prev_t = tick.saturating_sub(1).saturating_sub(depart) as f32 / denom;
+                    let prev = from.lerp(to, prev_t);
                     bee.pos = from.lerp(to, t);
-                    if let Some(fk) = world.reveal(bee.pos.x as i32, bee.pos.y as i32) {
-                        discoveries.push(fk);
-                    }
+                    reveal_segment(world, prev, bee.pos, &mut discoveries);
                     if tick >= arrive {
                         bee.pos = to;
                         match purpose {
@@ -519,6 +525,72 @@ impl Hive {
     }
 }
 
+/// Reveal every tile the segment `a`\u{2192}`b` (tile-space, tile `(x, y)` owning
+/// `[x, x+1) \u{d7} [y, y+1)`) passes through, pushing any newly-discovered
+/// flowering tiles into `out`. Walking the whole segment each tick \u{2014} rather
+/// than sampling only the bee's integer position \u{2014} keeps the fog-of-war trail
+/// continuous even when a near-45\u{b0} flight crosses an x- and a y-boundary within
+/// one tick (which would otherwise jump diagonally and skip the two corner
+/// tiles). A standard grid DDA; on an exact corner crossing both corner-adjacent
+/// cells are revealed (supercover) so the path never pinches to a point.
+/// Deterministic: tiles are visited in a fixed order along the segment.
+fn reveal_segment(world: &mut World, a: Vec2, b: Vec2, out: &mut Vec<(i32, i32)>) {
+    let mut x = a.x.floor() as i32;
+    let mut y = a.y.floor() as i32;
+    let xe = b.x.floor() as i32;
+    let ye = b.y.floor() as i32;
+    if let Some(fk) = world.reveal(x, y) {
+        out.push(fk);
+    }
+    if x == xe && y == ye {
+        return;
+    }
+
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let step_x = if dx >= 0.0 { 1 } else { -1 };
+    let step_y = if dy >= 0.0 { 1 } else { -1 };
+    // Parametric distance (0..=1 along a\u{2192}b) to the next grid line in each axis,
+    // and the increment of one whole cell.
+    let dt_x = if dx != 0.0 { 1.0 / dx.abs() } else { f32::INFINITY };
+    let dt_y = if dy != 0.0 { 1.0 / dy.abs() } else { f32::INFINITY };
+    let next_vx = if dx > 0.0 { (x + 1) as f32 } else { x as f32 };
+    let next_vy = if dy > 0.0 { (y + 1) as f32 } else { y as f32 };
+    let mut t_x = if dx != 0.0 { (next_vx - a.x) / dx } else { f32::INFINITY };
+    let mut t_y = if dy != 0.0 { (next_vy - a.y) / dy } else { f32::INFINITY };
+
+    // A segment can't cross more cells than the Manhattan span of its endpoints.
+    let max_steps = (xe - x).abs() + (ye - y).abs() + 2;
+    for _ in 0..max_steps {
+        if x == xe && y == ye {
+            break;
+        }
+        if (t_x - t_y).abs() < 1e-6 {
+            // Exact corner: reveal both corner-adjacent cells before stepping
+            // diagonally so the trail stays a connected band, not a dotted line.
+            if let Some(fk) = world.reveal(x + step_x, y) {
+                out.push(fk);
+            }
+            if let Some(fk) = world.reveal(x, y + step_y) {
+                out.push(fk);
+            }
+            x += step_x;
+            y += step_y;
+            t_x += dt_x;
+            t_y += dt_y;
+        } else if t_x < t_y {
+            x += step_x;
+            t_x += dt_x;
+        } else {
+            y += step_y;
+            t_y += dt_y;
+        }
+        if let Some(fk) = world.reveal(x, y) {
+            out.push(fk);
+        }
+    }
+}
+
 fn travel(from: Vec2, to: Vec2, tick: u64, speed: f32, purpose: Purpose) -> BeeState {
     let dist = from.dist(to);
     let ticks = ((dist / speed).ceil() as u64).max(1);
@@ -619,4 +691,80 @@ fn best_flower_near(
         }
     }
     best.map(|(p, k, _)| (p, k))
+}
+
+#[cfg(test)]
+mod reveal_tests {
+    use super::*;
+    use crate::sim::world::Tile;
+
+    fn blank_world(n: i32) -> World {
+        let mut tiles = Vec::with_capacity((n * n) as usize);
+        for _ in 0..(n * n) {
+            tiles.push(Tile {
+                terrain: Terrain::Grass,
+                elevation: 0.5,
+                explored: false,
+                flowers: None,
+            });
+        }
+        World {
+            w: n,
+            h: n,
+            tiles,
+            hive_pos: (0, 0),
+            seed: 0,
+            on_tasmania: false,
+            flora_sites: Vec::new(),
+            flora_month: None,
+        }
+    }
+
+    fn explored(world: &World) -> Vec<(i32, i32)> {
+        let mut v = Vec::new();
+        for y in 0..world.h {
+            for x in 0..world.w {
+                if world.get(x, y).map(|t| t.explored).unwrap_or(false) {
+                    v.push((x, y));
+                }
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn diagonal_flight_reveals_a_connected_band_without_gaps() {
+        let mut world = blank_world(8);
+        let mut out = Vec::new();
+        // A perfect 45\u{b0} leg: sampling only the integer position each tick would
+        // jump (0,0)->(1,1)->(2,2)... and skip every corner tile.
+        reveal_segment(&mut world, Vec2::new(0.5, 0.5), Vec2::new(4.5, 4.5), &mut out);
+        let seen = explored(&world);
+        for d in 0..=4 {
+            assert!(seen.contains(&(d, d)), "missing diagonal tile ({d},{d})");
+        }
+        // Each diagonal step has its corner filled, so the band is edge-connected.
+        for d in 0..4 {
+            assert!(
+                seen.contains(&(d + 1, d)) && seen.contains(&(d, d + 1)),
+                "diagonal step from ({d},{d}) left an unfilled corner",
+            );
+        }
+    }
+
+    #[test]
+    fn a_sub_tile_hop_reveals_only_its_own_tile() {
+        let mut world = blank_world(4);
+        let mut out = Vec::new();
+        reveal_segment(&mut world, Vec2::new(0.5, 0.5), Vec2::new(0.7, 0.6), &mut out);
+        assert_eq!(explored(&world), vec![(0, 0)]);
+    }
+
+    #[test]
+    fn an_axis_aligned_leg_reveals_each_tile_in_order() {
+        let mut world = blank_world(6);
+        let mut out = Vec::new();
+        reveal_segment(&mut world, Vec2::new(0.5, 2.5), Vec2::new(4.5, 2.5), &mut out);
+        assert_eq!(explored(&world), vec![(0, 2), (1, 2), (2, 2), (3, 2), (4, 2)]);
+    }
 }
