@@ -881,18 +881,14 @@ impl App {
     /// be watched competing immediately; the purchase economy lands in Phase 2.
     fn add_hive_to_current_apiary(&mut self) {
         let a = self.sel_apiary;
-        let Some((dx, dy)) = self.apiaries[a].next_slot_offset() else {
+        if self.apiaries[a].next_slot_offset().is_none() {
             self.set_toast(format!(
                 "Apiary is full ({} hives max)",
                 crate::sim::MAX_HIVES_PER_APIARY
             ));
             return;
-        };
-        let base = self.apiaries[a].pos;
-        let pos = (
-            (base.0 + dx).clamp(0, self.world.w - 1),
-            (base.1 + dy).clamp(0, self.world.h - 1),
-        );
+        }
+        let pos = self.apiaries[a].pos;
         let mut hive = Hive::new(pos, self.clock.tick, &mut self.rng);
         hive.water_source = self.world.nearest_water(pos);
         self.apiaries[a].hives.push(hive);
@@ -1126,9 +1122,9 @@ impl App {
         buy_queen_requested: bool,
     ) -> Result<bool, &'static str> {
         let a = self.sel_apiary;
-        let Some((dx, dy)) = self.apiaries[a].next_slot_offset() else {
+        if self.apiaries[a].next_slot_offset().is_none() {
             return Err("Apiary is full \u{2014} no room to split");
-        };
+        }
         let stores = &self.apiaries[a].stores;
         let (box_t, lid_t, floor_t) = (
             Self::lowest_tier(&stores.boxes),
@@ -1147,11 +1143,10 @@ impl App {
             self.wallet -= QUEEN_COST;
         }
 
-        let base = self.apiaries[a].pos;
-        let pos = (
-            (base.0 + dx).clamp(0, self.world.w - 1),
-            (base.1 + dy).clamp(0, self.world.h - 1),
-        );
+        // The split's bees rejoin the apiary on its own tile so the whole yard
+        // clusters in one place on the overworld; the yard view still lays the
+        // hives out side by side by their slot index, not their map position.
+        let pos = self.apiaries[a].pos;
         let now = self.clock.tick;
         let parent = self.sel_hive;
         let mut child = self.apiaries[a].hives[parent].split_into(pos, now, take);

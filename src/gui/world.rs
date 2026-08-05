@@ -159,6 +159,16 @@ pub fn draw_overworld(
         }
 
         for hive in &ap.hives {
+            // A hive that ends up on a tile of its own (rather than sharing the
+            // apiary's) gets a little woodenware glyph so it reads as a hive and
+            // not a stray cluster of bees.
+            if hive.pos != ap.pos {
+                let hc = view.tile_center(hive.pos.0, hive.pos.1);
+                if cull.contains(hc) {
+                    draw_hive_marker(&painter, hc, size, i == app.sel_apiary);
+                }
+            }
+
             for bee in &hive.bees {
                 // A bee sits on the staggered cell it occupies (via
                 // [`HexView::bee_point`]) so a resting forager lands right on its
@@ -246,6 +256,46 @@ pub fn draw_overworld(
         hover_pos: resp.hover_pos(),
         center: rect.center(),
     }
+}
+
+/// Draws a small side-on hive glyph (a stacked box with a lid and an entrance)
+/// centred on `c`, sized to the current hex `size`. Used to mark a hive that
+/// sits on its own overworld tile so it reads as woodenware rather than a loose
+/// cluster of bees. `selected` brightens the timber when it belongs to the
+/// currently selected apiary.
+fn draw_hive_marker(painter: &egui::Painter, c: Pos2, size: f32, selected: bool) {
+    let w = (size * 0.7).max(5.0);
+    let h = (size * 0.6).max(4.0);
+    let (body, lid) = if selected {
+        (Color32::from_rgb(196, 146, 82), Color32::from_rgb(150, 108, 58))
+    } else {
+        (Color32::from_rgb(158, 118, 68), Color32::from_rgb(120, 88, 48))
+    };
+    let edge = Stroke::new((size * 0.05).max(0.8), Color32::from_rgb(72, 50, 26));
+
+    // The box body sits a touch below centre so the lid can cap it.
+    let body_top = c.y - h * 0.28;
+    let box_rect = Rect::from_min_max(
+        pos2(c.x - w * 0.5, body_top),
+        pos2(c.x + w * 0.5, c.y + h * 0.5),
+    );
+    painter.rect_filled(box_rect, 1.0, body);
+    painter.rect_stroke(box_rect, 1.0, edge, egui::StrokeKind::Middle);
+
+    // A slightly overhanging lid.
+    let lid_rect = Rect::from_min_max(
+        pos2(c.x - w * 0.58, c.y - h * 0.5),
+        pos2(c.x + w * 0.58, body_top),
+    );
+    painter.rect_filled(lid_rect, 1.0, lid);
+    painter.rect_stroke(lid_rect, 1.0, edge, egui::StrokeKind::Middle);
+
+    // The entrance slot along the bottom.
+    let ent = Rect::from_min_max(
+        pos2(c.x - w * 0.22, c.y + h * 0.5 - (h * 0.14).max(1.0)),
+        pos2(c.x + w * 0.22, c.y + h * 0.5),
+    );
+    painter.rect_filled(ent, 0.0, Color32::from_rgb(40, 28, 16));
 }
 
 /// The lines shown in the hover inspection panel for tile `(x, y)`.
