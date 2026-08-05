@@ -2,7 +2,7 @@
 //! day/night dimming and animated precipitation. These are purely cosmetic and
 //! read the simulation without changing it.
 
-use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, pos2, vec2};
+use egui::{Color32, FontId, Painter, Pos2, Rect, Stroke, pos2, vec2};
 
 use crate::sim::time::{RainKind, Sky};
 
@@ -17,19 +17,32 @@ fn hash01(n: u32) -> f32 {
 }
 
 /// Draw a small floating information panel near `pointer`, clamped to stay
-/// inside `bounds`. The first line is styled as a heading. Uses a monospace
-/// font so the box can be sized without measuring proportional glyphs.
+/// inside `bounds`. The first line is styled as a heading. The text is laid out
+/// for real and the backing box sized to the measured galleys, so it always
+/// fits (a fixed per-character width estimate used to come up a little short).
 pub fn info_box(painter: &Painter, pointer: Pos2, bounds: Rect, lines: &[String]) {
     if lines.is_empty() {
         return;
     }
     let font = FontId::monospace(13.0);
-    let char_w = 7.4;
-    let line_h = 17.0;
     let pad = 6.0;
-    let cols = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as f32;
-    let w = cols * char_w + pad * 2.0;
-    let h = lines.len() as f32 * line_h + pad * 2.0;
+    // Lay each line out so we know its true pixel size rather than guessing.
+    let galleys: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let color = if i == 0 {
+                Color32::from_rgb(240, 210, 120)
+            } else {
+                Color32::from_rgb(220, 224, 235)
+            };
+            painter.layout_no_wrap(l.clone(), font.clone(), color)
+        })
+        .collect();
+    let text_w = galleys.iter().map(|g| g.size().x).fold(0.0_f32, f32::max);
+    let line_h = galleys.iter().map(|g| g.size().y).fold(0.0_f32, f32::max).max(1.0);
+    let w = text_w + pad * 2.0;
+    let h = galleys.len() as f32 * line_h + pad * 2.0;
 
     // Prefer down-right of the pointer, but flip/clamp to stay on screen.
     let mut tl = pointer + vec2(16.0, 16.0);
@@ -44,19 +57,8 @@ pub fn info_box(painter: &Painter, pointer: Pos2, bounds: Rect, lines: &[String]
 
     let rect = Rect::from_min_size(tl, vec2(w, h));
     painter.rect_filled(rect, 4.0, Color32::from_rgba_unmultiplied(18, 20, 28, 236));
-    for (i, line) in lines.iter().enumerate() {
-        let color = if i == 0 {
-            Color32::from_rgb(240, 210, 120)
-        } else {
-            Color32::from_rgb(220, 224, 235)
-        };
-        painter.text(
-            tl + vec2(pad, pad + i as f32 * line_h),
-            Align2::LEFT_TOP,
-            line,
-            font.clone(),
-            color,
-        );
+    for (i, galley) in galleys.into_iter().enumerate() {
+        painter.galley(tl + vec2(pad, pad + i as f32 * line_h), galley, Color32::WHITE);
     }
 }
 
