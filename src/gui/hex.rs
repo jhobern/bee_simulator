@@ -61,9 +61,11 @@ pub fn offset_center(origin: Pos2, size: f32, col: usize, row: usize) -> Pos2 {
 ///
 /// The camera is a *pure linear* pan/zoom, so straight lines stay straight and
 /// nothing wobbles as you pan. The brick-wall stagger that un-skews the map is
-/// applied *only* to fixed grid features (tiles, cursor, markers) via
-/// [`HexView::tile_center`]; bees are placed with the plain linear
-/// [`HexView::to_screen`], so they fly perfectly straight and smooth.
+/// applied to fixed grid features (tiles, cursor, markers) via
+/// [`HexView::tile_center`], and to bees via [`HexView::bee_point`] — which
+/// nudges a bee onto the same staggered cell so it sits on its apiary or flower,
+/// while a flight still traces a single straight line between its endpoints (the
+/// stagger is blended once across the trip, so there is no per-column weave).
 ///
 /// The simulation centres tile `(x, y)` at `(x + 0.5, y + 0.5)` (see
 /// `Vec2::from`), so feeding a tile's centre — or a bee's raw position — through
@@ -107,6 +109,20 @@ impl HexView {
     /// layout. Used for tiles, the cursor and apiary markers.
     pub fn tile_center(&self, x: i32, y: i32) -> Pos2 {
         self.to_screen(vec2(x as f32 + 0.5, y as f32 + 0.5)) + vec2(0.0, self.col_shift(x))
+    }
+
+    /// Screen point for a bee standing on the tile that contains continuous
+    /// tile-space point `p`: the plain linear position nudged by that tile's
+    /// column stagger, so the bee sits on the very same staggered cell the
+    /// terrain is drawn on — exactly on its apiary marker or the flower it is
+    /// working, rather than the half-a-hex offset a purely linear map leaves.
+    ///
+    /// For a bee in flight, apply this to each endpoint and lerp the two screen
+    /// points: the result is still a single straight line (the stagger is
+    /// blended once across the whole trip, not per column, so there is no
+    /// column-by-column weave) that lands precisely on both tiles' centres.
+    pub fn bee_point(&self, p: Vec2) -> Pos2 {
+        self.to_screen(p) + vec2(0.0, self.col_shift(p.x.floor() as i32))
     }
 
     /// The integer tile whose cell contains screen point `s`, using *floor*

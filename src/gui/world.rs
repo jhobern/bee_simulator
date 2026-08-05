@@ -13,9 +13,10 @@
 //! * fixed grid features (tiles, the cursor, apiary markers) are placed with
 //!   [`HexView::tile_center`], which applies the half-hex column stagger that
 //!   un-skews the map;
-//! * a bee is placed with the plain linear [`HexView::to_screen`] — no stagger
-//!   — so it flies a perfectly straight, smooth line through the hexes it
-//!   reveals;
+//! * a bee is placed with [`HexView::bee_point`], which nudges it onto the same
+//!   staggered cell so it sits on its apiary or the flower it is working; a
+//!   flight lerps the two endpoints' staggered points, tracing a single
+//!   straight line that lands exactly on both tiles;
 //! * picking floors a screen point back to its tile, matching the sim's
 //!   `pos as i32` reveal.
 
@@ -137,22 +138,27 @@ pub fn draw_overworld(
 
         for hive in &ap.hives {
             for bee in &hive.bees {
-                // Bees use the plain linear map (no brick-wall stagger), so they
-                // fly a perfectly straight, smooth line through the hexes they
-                // reveal. A flying bee's exact sub-tick position is reconstructed
-                // from the sim's own straight-line trajectory (it moves by
-                // `from.lerp(to, (tick - depart) / (arrive - depart))` each
-                // tick), advanced by `sub_tick` so it glides between ticks rather
-                // than hopping. Settled bees don't move, so they use `pos`.
-                let pos = match bee.state {
+                // A bee sits on the staggered cell it occupies (via
+                // [`HexView::bee_point`]) so a resting forager lands right on its
+                // apiary marker instead of half a hex above it, and a bee working
+                // a flower sits on that flower. A flying bee's exact sub-tick
+                // position is reconstructed from the sim's own straight-line
+                // trajectory (it moves by `from.lerp(to, progress)` each tick),
+                // advanced by `sub_tick` so it glides between ticks; we lerp the
+                // two endpoints in screen space so the flight is a single
+                // straight line that lands exactly on both tiles.
+                let bc = match bee.state {
                     BeeState::Traveling { from, to, depart, arrive, .. } => {
                         let denom = (arrive.saturating_sub(depart)).max(1) as f64;
-                        let elapsed = app.clock.tick.saturating_sub(depart) as f64 + sub_tick as f64;
-                        from.lerp(to, (elapsed / denom) as f32)
+                        let elapsed =
+                            app.clock.tick.saturating_sub(depart) as f64 + sub_tick as f64;
+                        let f = (elapsed / denom).clamp(0.0, 1.0) as f32;
+                        let a = view.bee_point(vec2(from.x, from.y));
+                        let b = view.bee_point(vec2(to.x, to.y));
+                        a + (b - a) * f
                     }
-                    _ => bee.pos,
+                    _ => view.bee_point(vec2(bee.pos.x, bee.pos.y)),
                 };
-                let bc = view.to_screen(vec2(pos.x, pos.y));
                 if cull.contains(bc) {
                     painter.circle_filled(bc, (size * 0.16).max(2.0), Color32::from_rgb(20, 16, 8));
                     painter.circle_filled(bc, (size * 0.1).max(1.2), Color32::from_rgb(250, 226, 90));
