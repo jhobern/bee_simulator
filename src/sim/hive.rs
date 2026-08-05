@@ -1730,19 +1730,27 @@ impl Hive {
     /// The queen lays an egg in the innermost empty comb of the whole reachable
     /// nest — the empty cell with the smallest `nest_dist`, measured across
     /// frames — so the brood grows as one rounded ball spreading outward (and
-    /// up, below any excluder) instead of filling one frame before the next. If
-    /// the centre is packed she keeps moving out until she finds room, so she is
-    /// never truly space-bound while any comb is free. Needs pollen on hand to
-    /// feed the coming larva.
+    /// up, below any excluder) instead of filling one frame before the next. A
+    /// small bias keeps her laying a run on the frame face she is already on
+    /// before she steps across to the neighbouring one, so she works a patch of
+    /// comb like a real queen rather than flitting between the two symmetric
+    /// brood frames on every egg (which read as her teleporting in the side-on
+    /// view). If the centre is packed she keeps moving out until she finds room,
+    /// so she is never truly space-bound while any comb is free. Needs pollen on
+    /// hand to feed the coming larva.
     fn lay_egg(&mut self) -> bool {
         let hi = self.queen_frame_limit();
         let mut best: Option<(usize, usize, usize, f32)> = None;
         for fi in 0..hi {
             let rows = self.frames[fi].rows;
+            // Cells on her current frame are favoured by a frame's worth of
+            // reach, so she only crosses to another face once this one has no
+            // comparably central comb left.
+            let stay_bonus = if fi == self.queen_frame { FRAME_GAP } else { 0.0 };
             for y in 0..rows {
                 for x in 0..FRAME_COLS {
                     if self.frames[fi].get(x, y).is_comb() {
-                        let d = self.nest_dist(fi, x, y);
+                        let d = (self.nest_dist(fi, x, y) - stay_bonus).max(0.0);
                         if best.map(|(_, _, _, bd)| d < bd).unwrap_or(true) {
                             best = Some((fi, x, y, d));
                         }
