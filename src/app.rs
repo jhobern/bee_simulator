@@ -1557,7 +1557,7 @@ impl App {
     /// Pick up the selected frame for relocation, or — if a frame is already
     /// held — drop it onto the current selection, swapping the two frames'
     /// contents. Picking up and dropping the same frame just cancels.
-    fn toggle_frame_swap(&mut self) {
+    pub fn toggle_frame_swap(&mut self) {
         let sel = self.current_hive_mut().selected_frame;
         match self.frame_swap.take() {
             None => {
@@ -1662,6 +1662,31 @@ impl App {
             SettingField::Scout => s.scout_frac = new_val,
             _ => {}
         }
+    }
+
+    /// Set an outdoor role's share (Gatherer/Water/Scout) to an absolute value
+    /// for the season currently being edited, routed through [`set_role_frac`]'s
+    /// ceiling so the three never exceed the whole force (the rest are house
+    /// bees). Lets the GUI drive the roles with plain sliders while keeping the
+    /// TUI's balancing rule as the single source of truth.
+    pub fn set_role_frac_to(&mut self, field: SettingField, value: f32) {
+        let season = self.edit_season;
+        let cur = {
+            let s = self.current_hive().settings.get(season);
+            match field {
+                SettingField::Gatherer => s.gatherer_frac,
+                SettingField::Water => s.water_frac,
+                SettingField::Scout => s.scout_frac,
+                _ => return,
+            }
+        };
+        self.set_role_frac(field, value - cur);
+    }
+
+    /// The inclusive range (in tiles) a hive's scout range may be tuned to, so
+    /// the GUI can build a slider over the same bounds the TUI clamps to.
+    pub fn scout_range_bounds(&self) -> (f32, f32) {
+        (SCOUT_RANGE_MIN, SCOUT_RANGE_MAX)
     }
 
     pub fn on_key(&mut self, key: KeyEvent) {
