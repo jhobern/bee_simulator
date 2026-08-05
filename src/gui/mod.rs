@@ -382,6 +382,7 @@ impl GuiApp {
         ui.label("Scroll / + − — zoom overworld");
         ui.label("Drag — pan the map");
         ui.label("Click a tile — move cursor");
+        ui.label("Click again — forage that tile");
         ui.label("Click an apiary — select it");
     }
 }
@@ -427,8 +428,9 @@ impl eframe::App for GuiApp {
                     (self.cam, self.world_size) = view.zoomed(pivot, new);
                 }
 
-                // A marker click selects that apiary; a plain tile click just
-                // moves the cursor.
+                // A marker click selects that apiary; a plain tile click moves
+                // the cursor there, and clicking the tile that's already
+                // selected opens its forage scene (the same as `s`/Enter).
                 if let Some(ai) = out.clicked_apiary {
                     self.app.sel_apiary = ai.min(self.app.apiaries.len().saturating_sub(1));
                     let hives = self.app.apiaries[self.app.sel_apiary].hives.len();
@@ -436,7 +438,12 @@ impl eframe::App for GuiApp {
                 } else if let Some(pick) = out.clicked_tile {
                     let nx = pick.0.clamp(0, self.app.world.w - 1);
                     let ny = pick.1.clamp(0, self.app.world.h - 1);
-                    self.app.cursor = (nx, ny);
+                    if (nx, ny) == self.app.cursor {
+                        self.app.resource_tile = Some(self.app.cursor);
+                        self.view = GuiView::Forage;
+                    } else {
+                        self.app.cursor = (nx, ny);
+                    }
                 }
             }
             GuiView::Comb => comb::draw_comb(ui, &self.app),
