@@ -13,7 +13,7 @@ use egui::{
     TextureWrapMode,
 };
 
-use super::palette::{BLOOM, OCEAN, lerp, terrain_color};
+use super::palette::{BLOOM, OCEAN, lerp, shadowed, terrain_color};
 use crate::sim::time::Month;
 use crate::sim::world::World;
 
@@ -92,18 +92,20 @@ impl MapOverview {
                 let col = world
                     .get(x, y)
                     .map(|t| {
-                        // Unexplored ground reads as open sea when zoomed out, so
-                        // the island rises out of the water instead of a black
-                        // fog; explored tiles show their terrain, tinted pink
-                        // where forage is actually in blossom this month so the
-                        // bloom cue survives even at this scale (off-season sites
-                        // read as plain terrain, like the close-up view).
+                        // On-map ground keeps its terrain even when zoomed right
+                        // out: explored tiles show full colour (tinted pink where
+                        // forage is in blossom this month), and unexplored ones
+                        // read as dark fog-of-war — exactly like the close-up hex
+                        // view — so the island's shape stays visible instead of
+                        // dissolving into sea at the overview threshold. Only
+                        // genuine off-map space (beyond the world edge) is water.
+                        let base = terrain_color(t.terrain);
                         if !t.explored {
-                            OCEAN
+                            shadowed(base)
                         } else if t.flowers.as_ref().is_some_and(|f| f.in_bloom(month)) {
-                            lerp(terrain_color(t.terrain), BLOOM, 0.5)
+                            lerp(base, BLOOM, 0.5)
                         } else {
-                            terrain_color(t.terrain)
+                            base
                         }
                     })
                     .unwrap_or(OCEAN);
