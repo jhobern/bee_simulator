@@ -105,6 +105,29 @@ enum GuiView {
     Forage,
 }
 
+/// A one-shot hive/economy action staged by a status-panel button. The panel is
+/// built while holding a read-only borrow of `self.app`, so the button handlers
+/// only record the intent here; it is applied (mutating `self.app`) once that
+/// borrow is dropped, mirroring how the shop/split buttons are deferred.
+enum PanelAction {
+    /// Spin the selected frame's honey into the apiary's bulk store.
+    Extract,
+    /// Sell the selected frame as cut comb.
+    SellComb,
+    /// Add a full-depth super to the selected hive from stores.
+    AddBox,
+    /// Add a shallow half super to the selected hive from stores.
+    AddHalfBox,
+    /// Reclaim the selected hive's empty top box back into stores.
+    RemoveBox,
+    /// Cycle the material the next box will be built from.
+    CycleTier,
+    /// Fit the best lids/floors/boxes from stores onto the selected hive.
+    Upgrade,
+    /// Buy and place a new apiary on the cursor tile.
+    BuyApiary,
+}
+
 /// The six flat-top hex directions, laid out to match the a/w/e/d/x/z key
 /// cluster (with `s` in the centre) rotated to fit the flat-top overworld.
 #[derive(Clone, Copy)]
@@ -448,14 +471,17 @@ impl GuiApp {
                 ui.label("Scroll / + − — zoom · Drag — pan");
                 ui.label("Click tile — cursor · again — forage");
                 ui.label("Click an apiary — open its yard");
+                ui.label("Buy an apiary → right panel");
             }
             GuiView::Yard => {
                 ui.label("← → — select hive");
                 ui.label("s / Enter · click — open the hive");
+                ui.label("Add / upgrade boxes → right panel");
                 ui.label("Esc — back to the overworld");
             }
             GuiView::Comb => {
                 ui.label("Arrows — move over frames");
+                ui.label("Extract · cut comb · boxes → right panel");
                 ui.label("Esc — back to the apiary yard");
             }
             GuiView::Split => {
@@ -474,12 +500,18 @@ impl GuiApp {
     /// and foragers out, queen state, brood, stores and nest temperature — so
     /// the player can read the colony's health at a glance.
     fn status_panel(&mut self, ui: &mut egui::Ui) {
-        // Buttons here only stage intent; the window flags are flipped after the
-        // read-only borrow of `self.app` below is done with.
+        use crate::sim::{APIARY_COST, MIN_APIARY_DIST, interior::MAX_BOXES};
+
+        // Buttons here only stage intent; the window flags and one-shot actions
+        // are applied after the read-only borrow of `self.app` below is done
+        // with.
         let mut open_shop = false;
         let mut open_split = false;
+        let mut action: Option<PanelAction> = None;
         let split_ready = self.app.split_precheck();
+        let cur_view = self.view;
         let show_supplies = self.view == GuiView::Yard;
+        let can_buy_apiary = self.app.can_place_apiary_here();
         let a = &self.app;
         let hdr = |ui: &mut egui::Ui, s: &str| {
             ui.label(RichText::new(s).strong().color(Color32::from_rgb(240, 210, 120)));
@@ -526,6 +558,27 @@ impl GuiApp {
         );
         if ui.button("🛒 Shop — buy & sell").clicked() {
             open_shop = true;
+        }
+        // Expanding the operation: drop a fresh apiary on the cursor tile. Shown
+        // on the overworld, where the cursor picks the site (the sim validates
+        // open, empty land clear of other yards; see `App::buy_apiary`).
+        if cur_view == GuiView::Overworld {
+            let afford = a.wallet >= APIARY_COST;
+            let buy = ui.add_enabled(
+                can_buy_apiary && afford,
+                egui::Button::new(format!("🏡 Buy apiary here (${APIARY_COST})")),
+            );
+            if buy.clicked() {
+                action = Some(PanelAction::BuyApiary);
+            }
+            let hint = if !can_buy_apiary {
+                format!("Move the cursor onto open, empty land ≥{MIN_APIARY_DIST} tiles from other yards")
+            } else if !afford {
+                format!("Need ${APIARY_COST} to buy an apiary")
+            } else {
+                format!("Site: tile ({}, {})", a.cursor.0, a.cursor.1)
+            };
+            ui.label(RichText::new(hint).weak());
         }
         ui.separator();
 
@@ -625,6 +678,99 @@ impl GuiApp {
         };
         ui.label(nest);
 
+        // --- Manage this hive ----------------------------------------------
+        // Woodenware and harvest actions, reusing the exact economy the TUI
+        // drives (boxes come from — and return to — the apiary's stores, bought
+        // at the shop). Shown when a specific hive is in focus.
+        if matches!(cur_view, GuiView::Comb | GuiView::Yard) {
+            ui.separator();
+            hdr(ui, "Manage hive");
+            let n_boxes = hive.boxes();
+            let mat = a.build_material();
+            let have_deep = a.current_apiary().stores.boxes.iter().any(|&n| n > 0);
+            let have_half = a.current_apiary().stores.half_boxes.iter().any(|&n| n > 0);
+            let room = n_boxes < MAX_BOXES;
+            ui.horizontal(|ui| {
+                ui.label(format!("Height {n_boxes}/{MAX_BOXES}"));
+                if ui
+                    .button(format!("Wood: {}", mat.name()))
+                    .on_hover_text("Cycle the material the next box is built from")
+                    .clicked()
+                {
+                    action = Some(PanelAction::CycleTier);
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(room && have_deep, egui::Button::new("➕ Box"))
+                    .on_hover_text("Add a full-depth super from stores")
+                    .clicked()
+                {
+                    action = Some(PanelAction::AddBox);
+                }
+                if ui
+                    .add_enabled(room && have_half, egui::Button::new("➕ Half"))
+                    .on_hover_text("Add a shallow half super from stores")
+                    .clicked()
+                {
+                    action = Some(PanelAction::AddHalfBox);
+                }
+                if ui
+                    .add_enabled(n_boxes > 1, egui::Button::new("➖ Top box"))
+                    .on_hover_text("Reclaim the empty top box into stores")
+                    .clicked()
+                {
+                    action = Some(PanelAction::RemoveBox);
+                }
+            });
+            if room && !have_deep && !have_half {
+                ui.label(RichText::new("No spare boxes — buy some at the shop").weak());
+            }
+            if ui
+                .button("⬆ Upgrade woodenware")
+                .on_hover_text("Swap in the warmest lids, floors and boxes you have in stores")
+                .clicked()
+            {
+                action = Some(PanelAction::Upgrade);
+            }
+
+            // Harvesting the honey off a single frame — only meaningful when
+            // one frame is on screen (the comb view).
+            if cur_view == GuiView::Comb {
+                let sel = hive.selected_frame;
+                let capped = hive.frame_honey(sel);
+                let nectar = hive.frame_nectar(sel);
+                let has_extractor = a.current_apiary().stores.extractor;
+                ui.separator();
+                kv(
+                    ui,
+                    &format!("Frame {}", sel + 1),
+                    format!("{capped} u capped · {nectar} u nectar"),
+                );
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(has_extractor && capped > 0, egui::Button::new("🍯 Extract"))
+                        .on_hover_text("Spin this frame's honey into the bulk store, keeping the comb")
+                        .clicked()
+                    {
+                        action = Some(PanelAction::Extract);
+                    }
+                    if ui
+                        .add_enabled(capped > 0, egui::Button::new("🔪 Cut comb"))
+                        .on_hover_text("Sell this frame as cut comb — the drawn comb goes with it")
+                        .clicked()
+                    {
+                        action = Some(PanelAction::SellComb);
+                    }
+                });
+                if !has_extractor {
+                    ui.label(
+                        RichText::new("Buy an extractor at the shop to spin frames").weak(),
+                    );
+                }
+            }
+        }
+
         // Splitting spins the selected hive off into a new nucleus. Gate it on
         // the same preconditions the sim checks and explain when it's not ready.
         ui.separator();
@@ -636,7 +782,10 @@ impl GuiApp {
             ui.label(RichText::new(reason).weak().color(Color32::from_rgb(200, 160, 120)));
         }
 
-        // Release the read borrow above by flipping the window flags last.
+        // Release the read borrow above by flipping the window flags and
+        // applying any staged one-shot action last (each reuses the TUI's own
+        // economy method, so the GUI and TUI behave identically and share the
+        // same toasts/guards).
         if open_shop {
             self.shop_open = true;
         }
@@ -644,6 +793,18 @@ impl GuiApp {
             self.split_take.clear();
             self.split_buy_queen = false;
             self.view = GuiView::Split;
+        }
+        if let Some(act) = action {
+            match act {
+                PanelAction::Extract => self.app.extract_honey(),
+                PanelAction::SellComb => self.app.sell_comb(),
+                PanelAction::AddBox => self.app.build_box(true),
+                PanelAction::AddHalfBox => self.app.build_box(false),
+                PanelAction::RemoveBox => self.app.remove_top_box(),
+                PanelAction::CycleTier => self.app.cycle_build_tier(),
+                PanelAction::Upgrade => self.app.upgrade_woodenware(),
+                PanelAction::BuyApiary => self.app.buy_apiary(),
+            }
         }
     }
 

@@ -766,7 +766,7 @@ impl App {
     /// wallet, that the tile is explored open land (not water), and that it sits
     /// clear of every existing apiary, then deducts the cost, spawns a starter
     /// hive there and selects the new yard.
-    fn buy_apiary(&mut self) {
+    pub fn buy_apiary(&mut self) {
         let pos = self.cursor;
         if self.apiary_at(pos).is_some() {
             self.set_toast("An apiary already stands here");
@@ -1215,7 +1215,7 @@ impl App {
     }
 
     /// Cycle the material the next box will be built from (Pine → Cedar → Poly).
-    fn cycle_build_tier(&mut self) {
+    pub fn cycle_build_tier(&mut self) {
         self.build_tier = (self.build_tier + 1) % N_TIERS;
         let m = Material::from_tier(self.build_tier);
         self.set_toast(format!("Build material: {}", m.name()));
@@ -1228,7 +1228,7 @@ impl App {
     /// own — so buying a poly box and pressing build "just works" without first
     /// cycling the material. Refuses (without consuming) if the apiary has no
     /// matching box or the hive is already at full height.
-    fn build_box(&mut self, deep: bool) {
+    pub fn build_box(&mut self, deep: bool) {
         let a = self.sel_apiary;
         let tier = {
             let stock = if deep {
@@ -1260,7 +1260,7 @@ impl App {
 
     /// Remove the selected hive's top box; if it comes off cleanly the reclaimed
     /// woodenware returns to the apiary's stores at its own tier and depth.
-    fn remove_top_box(&mut self) {
+    pub fn remove_top_box(&mut self) {
         let a = self.sel_apiary;
         let bi = self.current_hive().boxes().saturating_sub(1);
         let mat = self.current_hive().box_material(bi);
@@ -1278,7 +1278,7 @@ impl App {
     /// Swap in the best-insulating lid and floor the apiary has in stock, if
     /// they beat what the selected hive currently wears. The displaced pieces go
     /// back into stores so nothing is wasted.
-    fn upgrade_woodenware(&mut self) {
+    pub fn upgrade_woodenware(&mut self) {
         let a = self.sel_apiary;
         let mut upgraded = false;
 
@@ -1497,7 +1497,7 @@ impl App {
 
     /// Sell the selected frame's capped honey as cut comb: immediate premium
     /// cash, but the drawn comb goes with it (the cells drop to bare).
-    fn sell_comb(&mut self) {
+    pub fn sell_comb(&mut self) {
         if self.view != ViewMode::Hive {
             return;
         }
@@ -1514,7 +1514,7 @@ impl App {
 
     /// Extract the selected frame's honey (needs an extractor): the honey pools
     /// into the apiary's bulk store and the drawn comb is kept on the frame.
-    fn extract_honey(&mut self) {
+    pub fn extract_honey(&mut self) {
         if self.view != ViewMode::Hive {
             return;
         }
