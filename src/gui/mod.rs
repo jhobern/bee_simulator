@@ -124,6 +124,10 @@ enum PanelAction {
     CycleTier,
     /// Fit the best lids/floors/boxes from stores onto the selected hive.
     Upgrade,
+    /// Pick up the selected frame for relocation, or drop a held frame onto it.
+    SwapFrame,
+    /// Open the colony-settings window.
+    OpenSettings,
     /// Buy and place a new apiary on the cursor tile.
     BuyApiary,
 }
@@ -173,6 +177,10 @@ struct GuiApp {
     /// into the selected apiary). GUI-only; the sim's own `shop_mode` is for the
     /// TUI overlay.
     shop_open: bool,
+    /// Whether the colony-settings window is open (per-season role split, egg
+    /// rate, forage aim, scout range). GUI-only; mirrors the TUI's settings
+    /// screen but with sliders.
+    settings_open: bool,
     /// The split-a-hive staging state (used by the [`GuiView::Split`] view):
     /// which of the selected hive's frames to carry into the new nucleus, and
     /// whether to buy it a laying queen.
@@ -204,6 +212,7 @@ impl GuiApp {
             cam: vec2(fx as f32 + 0.5, fy as f32 + 0.5),
             overview: overview::MapOverview::new(),
             shop_open: false,
+            settings_open: false,
             split_take: Vec::new(),
             split_buy_queen: false,
             retinue: comb::Retinue::default(),
@@ -471,17 +480,17 @@ impl GuiApp {
                 ui.label("Scroll / + − — zoom · Drag — pan");
                 ui.label("Click tile — cursor · again — forage");
                 ui.label("Click an apiary — open its yard");
-                ui.label("Buy an apiary → right panel");
+                ui.label("Buy an apiary » right panel");
             }
             GuiView::Yard => {
-                ui.label("← → — select hive");
+                ui.label("Left / Right — select hive");
                 ui.label("s / Enter · click — open the hive");
-                ui.label("Add / upgrade boxes → right panel");
+                ui.label("Add / upgrade boxes » right panel");
                 ui.label("Esc — back to the overworld");
             }
             GuiView::Comb => {
                 ui.label("Arrows — move over frames");
-                ui.label("Extract · cut comb · boxes → right panel");
+                ui.label("Extract · cut comb · boxes » right panel");
                 ui.label("Esc — back to the apiary yard");
             }
             GuiView::Split => {
@@ -556,7 +565,7 @@ impl GuiApp {
             ))
             .weak(),
         );
-        if ui.button("🛒 Shop — buy & sell").clicked() {
+        if ui.button("💰 Shop — buy & sell").clicked() {
             open_shop = true;
         }
         // Expanding the operation: drop a fresh apiary on the cursor tile. Shown
@@ -733,6 +742,13 @@ impl GuiApp {
             {
                 action = Some(PanelAction::Upgrade);
             }
+            if ui
+                .button("⚙ Colony settings")
+                .on_hover_text("Tune this hive's per-season foraging, brood and comb targets")
+                .clicked()
+            {
+                action = Some(PanelAction::OpenSettings);
+            }
 
             // Harvesting the honey off a single frame — only meaningful when
             // one frame is on screen (the comb view).
@@ -768,13 +784,39 @@ impl GuiApp {
                         RichText::new("Buy an extractor at the shop to spin frames").weak(),
                     );
                 }
+
+                // Frame relocation: pick up the selected frame, then select
+                // another and drop it to swap the two (reusing the TUI's
+                // `toggle_frame_swap`; only same-depth frames may swap).
+                let held = a.frame_swap;
+                let label = match held {
+                    Some(src) if src == sel => "Put the frame back".to_string(),
+                    Some(src) => format!("Drop frame {} here (swap)", src + 1),
+                    None => format!("Move frame {}", sel + 1),
+                };
+                if ui
+                    .button(label)
+                    .on_hover_text(
+                        "Pick up this frame, then select another slot and drop it to swap the two (same depth only)",
+                    )
+                    .clicked()
+                {
+                    action = Some(PanelAction::SwapFrame);
+                }
+                if let Some(src) = held {
+                    ui.label(
+                        RichText::new(format!("Holding frame {} — pick a slot to swap", src + 1))
+                            .weak()
+                            .color(Color32::from_rgb(220, 190, 120)),
+                    );
+                }
             }
         }
 
         // Splitting spins the selected hive off into a new nucleus. Gate it on
         // the same preconditions the sim checks and explain when it's not ready.
         ui.separator();
-        let split_btn = ui.add_enabled(split_ready.is_ok(), egui::Button::new("🪵 Split this hive"));
+        let split_btn = ui.add_enabled(split_ready.is_ok(), egui::Button::new("🐝 Split this hive"));
         if split_btn.clicked() {
             open_split = true;
         }
@@ -803,6 +845,8 @@ impl GuiApp {
                 PanelAction::RemoveBox => self.app.remove_top_box(),
                 PanelAction::CycleTier => self.app.cycle_build_tier(),
                 PanelAction::Upgrade => self.app.upgrade_woodenware(),
+                PanelAction::SwapFrame => self.app.toggle_frame_swap(),
+                PanelAction::OpenSettings => self.settings_open = true,
                 PanelAction::BuyApiary => self.app.buy_apiary(),
             }
         }
@@ -828,7 +872,7 @@ impl GuiApp {
         let region = self.app.current_apiary().region().name().to_string();
         let mut action: Option<ShopRow> = None;
 
-        egui::Window::new("🛒 Market & supplies")
+        egui::Window::new("💰 Market & supplies")
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
@@ -854,7 +898,7 @@ impl GuiApp {
                         stores.honey,
                         stores.jars,
                         stores.packed_jars,
-                        if stores.extractor { " · ✓ extractor" } else { "" }
+                        if stores.extractor { " · ✔ extractor" } else { "" }
                     ))
                     .weak(),
                 );
@@ -881,7 +925,7 @@ impl GuiApp {
                                     let value = (n as f32 * mb).round() as u64;
                                     (
                                         "Sell bulk honey".into(),
-                                        format!("{n} → ${value}"),
+                                        format!("{n} » ${value}"),
                                         "Sell".into(),
                                         true,
                                         n > 0,
@@ -959,6 +1003,139 @@ impl GuiApp {
             self.app.shop_do(row);
         }
         self.shop_open = open;
+    }
+
+    /// The colony-settings window: tune this hive's behaviour for each season
+    /// with sliders. Reads a copy of the season's [`HiveSettings`], builds the
+    /// sliders on that copy, then writes any change back through the App —
+    /// plain fields directly, and the three outdoor roles through
+    /// [`App::set_role_frac_to`] so the sim's "roles sum to <= 1, rest are house
+    /// bees" rule stays the single source of truth (shared with the TUI).
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        use crate::app::SettingField;
+        use crate::sim::Season;
+
+        let mut open = self.settings_open;
+        let edit_season = self.app.edit_season;
+        let live_season = self.app.clock.season();
+        let (rmin, rmax) = self.app.scout_range_bounds();
+        let hive_no = self.app.sel_hive + 1;
+        // A copy of the edited season's settings to drive the sliders; changes
+        // are collected and applied to the App after the window closure.
+        let mut s = *self.app.current_hive().settings.get(edit_season);
+        let house = s.house_frac();
+
+        let seasons = [Season::Spring, Season::Summer, Season::Autumn, Season::Winter];
+        let mut new_season: Option<Season> = None;
+        let mut role_change: Option<(SettingField, f32)> = None;
+        let mut plain_change = false;
+
+        egui::Window::new("⚙ Colony settings")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(340.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!("Hive {hive_no}"))
+                        .strong()
+                        .color(Color32::from_rgb(240, 210, 120)),
+                );
+                ui.label(
+                    RichText::new(
+                        "Each season is tuned separately; the colony always uses \
+                         the current season's settings. Editing another season \
+                         pre-sets it for when it arrives.",
+                    )
+                    .weak(),
+                );
+                ui.separator();
+
+                // Season picker — highlight the one being edited, mark the live one.
+                ui.horizontal(|ui| {
+                    for sea in seasons {
+                        let mut label = sea.name().to_string();
+                        if sea == live_season {
+                            label.push_str(" (now)");
+                        }
+                        if ui.selectable_label(sea == edit_season, label).clicked() {
+                            new_season = Some(sea);
+                        }
+                    }
+                });
+                ui.separator();
+
+                // Plain 0..=1 targets, written straight back to the season.
+                if ui
+                    .add(egui::Slider::new(&mut s.pollen_ratio, 0.0..=1.0).text("Pollen vs nectar"))
+                    .changed()
+                {
+                    plain_change = true;
+                }
+                if ui
+                    .add(egui::Slider::new(&mut s.egg_rate, 0.0..=1.0).text("Egg rate"))
+                    .changed()
+                {
+                    plain_change = true;
+                }
+                if ui
+                    .add(egui::Slider::new(&mut s.target_empty, 0.0..=1.0).text("Empty comb target"))
+                    .changed()
+                {
+                    plain_change = true;
+                }
+                if ui
+                    .add(egui::Slider::new(&mut s.scout_range, rmin..=rmax).text("Scout range"))
+                    .changed()
+                {
+                    plain_change = true;
+                }
+                ui.separator();
+
+                // The three outdoor roles: independent sliders, but each is
+                // capped by the App so the trio never exceeds the whole force.
+                ui.label(RichText::new("Worker roles (rest stay in as house bees)").strong());
+                if ui
+                    .add(egui::Slider::new(&mut s.gatherer_frac, 0.0..=1.0).text("Gatherers"))
+                    .changed()
+                {
+                    role_change = Some((SettingField::Gatherer, s.gatherer_frac));
+                }
+                if ui
+                    .add(egui::Slider::new(&mut s.water_frac, 0.0..=1.0).text("Water crew"))
+                    .changed()
+                {
+                    role_change = Some((SettingField::Water, s.water_frac));
+                }
+                if ui
+                    .add(egui::Slider::new(&mut s.scout_frac, 0.0..=1.0).text("Scouts"))
+                    .changed()
+                {
+                    role_change = Some((SettingField::Scout, s.scout_frac));
+                }
+                ui.label(
+                    RichText::new(format!("House bees {:.0}%", house * 100.0))
+                        .weak()
+                        .color(Color32::from_rgb(150, 200, 230)),
+                );
+            });
+
+        // Apply staged changes after the borrow of `self.app` above is done.
+        if let Some(sea) = new_season {
+            self.app.edit_season = sea;
+        } else if let Some((field, value)) = role_change {
+            self.app.set_role_frac_to(field, value);
+        } else if plain_change {
+            let dst = self.app.current_hive_mut().settings.get_mut(edit_season);
+            dst.pollen_ratio = s.pollen_ratio;
+            dst.egg_rate = s.egg_rate;
+            dst.target_empty = s.target_empty;
+            dst.scout_range = s.scout_range;
+        }
+        self.settings_open = open;
     }
 
     /// The split-a-hive view: the parent hive as a side-on stack down the left,
@@ -1070,7 +1247,7 @@ impl GuiApp {
             } else {
                 for &fi in &staged_list {
                     ui.horizontal(|ui| {
-                        if ui.small_button("✕").clicked() {
+                        if ui.small_button("×").clicked() {
                             self.split_take.retain(|f| *f != fi);
                         }
                         ui.label(format!("Frame {}", fi + 1));
@@ -1100,12 +1277,12 @@ impl GuiApp {
 
             match &ready {
                 Ok(()) => {
-                    if ui.button("🪵 Split off the nucleus").clicked() {
+                    if ui.button("🐝 Split off the nucleus").clicked() {
                         do_split = true;
                     }
                 }
                 Err(reason) => {
-                    ui.add_enabled(false, egui::Button::new("🪵 Split off the nucleus"));
+                    ui.add_enabled(false, egui::Button::new("🐝 Split off the nucleus"));
                     ui.label(RichText::new(*reason).color(Color32::from_rgb(220, 130, 110)));
                 }
             }
@@ -1265,6 +1442,7 @@ impl eframe::App for GuiApp {
         // Floating windows and the transient toast, drawn over every view.
         let ctx = ui.ctx().clone();
         self.shop_window(&ctx);
+        self.settings_window(&ctx);
         self.toast_overlay(ui);
     }
 }
