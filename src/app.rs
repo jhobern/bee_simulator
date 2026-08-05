@@ -45,6 +45,13 @@ const SCOUT_RANGE_MAX: f32 = 70.0;
 const FORAGE_COLD_CUTOFF: f32 = 9.0;
 /// At or above this temperature warmth no longer limits foraging.
 const FORAGE_WARM_ENOUGH: f32 = 16.0;
+/// Daylight fraction (see `Clock::light`) at or above which light no longer
+/// holds bees back. Real foragers get going soon after sunrise rather than
+/// waiting for the sun to climb to its noon peak, so willingness ramps up over
+/// the first slice of morning light and then plateaus for the rest of the day
+/// (weather and warmth permitting) instead of tracking the solar curve all the
+/// way to midday.
+const FORAGE_FULL_LIGHT: f32 = 0.3;
 
 /// A single player-adjustable colony setting, in display order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -618,10 +625,14 @@ impl App {
     /// that yard's own local weather.
     fn forage_factor(clock: &Clock, weather: &Weather) -> f32 {
         let light = clock.light();
+        // Ramp willingness up quickly after dawn and hold it there, rather than
+        // letting it trail the sun's height to noon: bees start working well
+        // before the light peaks, then ease off again as it fades toward dusk.
+        let daylight = (light / FORAGE_FULL_LIGHT).clamp(0.0, 1.0);
         let temp = weather.temperature(clock);
         let warmth = ((temp - FORAGE_COLD_CUTOFF) / (FORAGE_WARM_ENOUGH - FORAGE_COLD_CUTOFF))
             .clamp(0.0, 1.0);
-        weather.sky.forage_factor() * light * warmth
+        weather.sky.forage_factor() * daylight * warmth
     }
 
     /// The weather the UI should show: that of the apiary the player is
