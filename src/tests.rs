@@ -1611,6 +1611,116 @@ fn save_size_report() {
 }
 
 #[test]
+#[ignore = "water reachability report; run with --release --ignored --nocapture"]
+fn water_reachability_report() {
+    use crate::sim::tasmania::lonlat_of_tile;
+    use crate::sim::world::{Terrain, World};
+    use rand::{rngs::StdRng, SeedableRng};
+
+    let mut rng = StdRng::seed_from_u64(42);
+    let world = World::tasmania(42, &mut rng);
+    let (w, h) = (world.w, world.h);
+    let (wu, hu) = (w as usize, h as usize);
+
+    // Chamfer distance transform (3-4 weights ≈ Euclidean) from every water
+    // tile, so each land tile learns its distance to the nearest water in tile
+    // units — a close match to the Euclidean `pos.dist` the water crew uses.
+    const ORTH: f32 = 1.0;
+    const DIAG: f32 = std::f32::consts::SQRT_2;
+    let mut dist = vec![f32::INFINITY; wu * hu];
+    for (i, t) in world.tiles.iter().enumerate() {
+        if t.terrain == Terrain::Water {
+            dist[i] = 0.0;
+        }
+    }
+    let relax = |dist: &mut [f32], x: usize, y: usize, nx: i32, ny: i32, wgt: f32, w: i32, h: i32| {
+        if nx < 0 || ny < 0 || nx >= w || ny >= h {
+            return;
+        }
+        let ni = ny as usize * w as usize + nx as usize;
+        let cand = dist[ni] + wgt;
+        let i = y * w as usize + x;
+        if cand < dist[i] {
+            dist[i] = cand;
+        }
+    };
+    for y in 0..hu {
+        for x in 0..wu {
+            let (xi, yi) = (x as i32, y as i32);
+            relax(&mut dist, x, y, xi - 1, yi, ORTH, w, h);
+            relax(&mut dist, x, y, xi, yi - 1, ORTH, w, h);
+            relax(&mut dist, x, y, xi - 1, yi - 1, DIAG, w, h);
+            relax(&mut dist, x, y, xi + 1, yi - 1, DIAG, w, h);
+        }
+    }
+    for y in (0..hu).rev() {
+        for x in (0..wu).rev() {
+            let (xi, yi) = (x as i32, y as i32);
+            relax(&mut dist, x, y, xi + 1, yi, ORTH, w, h);
+            relax(&mut dist, x, y, xi, yi + 1, ORTH, w, h);
+            relax(&mut dist, x, y, xi + 1, yi + 1, DIAG, w, h);
+            relax(&mut dist, x, y, xi - 1, yi + 1, DIAG, w, h);
+        }
+    }
+
+    // Worst-case (most landlocked) land tile.
+    let mut worst = 0.0f32;
+    let mut worst_at = (0, 0);
+    let mut buckets = [0usize; 6]; // <=50, <=75, <=100, <=125, <=150, >150
+    let mut land = 0usize;
+    for (i, t) in world.tiles.iter().enumerate() {
+        if t.terrain == Terrain::Water {
+            continue;
+        }
+        land += 1;
+        let d = dist[i];
+        if d > worst {
+            worst = d;
+            worst_at = ((i % wu) as i32, (i / wu) as i32);
+        }
+        let b = if d <= 50.0 {
+            0
+        } else if d <= 75.0 {
+            1
+        } else if d <= 100.0 {
+            2
+        } else if d <= 125.0 {
+            3
+        } else if d <= 150.0 {
+            4
+        } else {
+            5
+        };
+        buckets[b] += 1;
+    }
+
+    // Best-case water reach (max_out_dist) at dawn, midsummer, fair weather.
+    // max_out_dist = (daylight_left - GATHER_TIME) * FLIGHT_SPEED * flight_mul / 2.
+    let peak_daylight = 0.80 * 2000.0; // Dec/Jan day_length * TICKS_PER_DAY
+    let reach_peak = (peak_daylight - 26.0) * 0.22 * 1.0 / 2.0;
+    let winter_daylight = 0.34 * 2000.0; // Jul day_length * TICKS_PER_DAY
+    let reach_winter = (winter_daylight - 26.0) * 0.22 * 1.0 / 2.0;
+
+    println!("Tasmania {w}x{h}, {land} land tiles");
+    println!("Water reach (max_out_dist, fair weather, at dawn):");
+    println!("  midsummer peak : {reach_peak:6.1} tiles");
+    println!("  midwinter peak : {reach_winter:6.1} tiles");
+    let (lon, lat) = lonlat_of_tile(worst_at.0, worst_at.1);
+    println!(
+        "Most landlocked land tile: {:.1} tiles from water at ({},{}) ~ ({lon:.2},{lat:.2})",
+        worst, worst_at.0, worst_at.1
+    );
+    let pct = |n: usize| 100.0 * n as f32 / land as f32;
+    println!("Land tiles by distance-to-water:");
+    println!("  <= 50 : {:7} ({:4.1}%)", buckets[0], pct(buckets[0]));
+    println!("  <= 75 : {:7} ({:4.1}%)", buckets[1], pct(buckets[1]));
+    println!("  <=100 : {:7} ({:4.1}%)", buckets[2], pct(buckets[2]));
+    println!("  <=125 : {:7} ({:4.1}%)", buckets[3], pct(buckets[3]));
+    println!("  <=150 : {:7} ({:4.1}%)", buckets[4], pct(buckets[4]));
+    println!("  > 150 : {:7} ({:4.1}%)", buckets[5], pct(buckets[5]));
+}
+
+#[test]
 #[ignore = "world-gen timing; run with --release --ignored --nocapture"]
 fn worldgen_timing() {
     use crate::sim::world::World;

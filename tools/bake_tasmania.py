@@ -34,12 +34,66 @@ Example (matches the checked-in assets):
 """
 
 import argparse
+import math
 import struct
 
 import shapefile  # pyshp
-from shapely.geometry import Point, shape
+from shapely.geometry import Point, Polygon, shape
 from shapely.ops import unary_union
 from shapely.prepared import prep
+
+
+# Tasmania's Central Plateau lake district is absent from Natural Earth 1:10m
+# (that source only carries Lake Gordon + Lake Pedder in the frame), which left
+# the highlands with no reachable water for the bees' nest cooling. These are
+# hand-digitised approximate outlines (centre lon/lat, semi-major & semi-minor
+# axes in km, and the major-axis bearing in degrees CCW from east) for the major
+# highland lakes so the plateau has water within foraging range. Shapes are
+# stylised ellipses -- good enough at the ~0.35 km/tile grid resolution.
+HIGHLAND_LAKES = [
+    # name              clon     clat     a_km  b_km  rot
+    ("Great Lake",      146.72, -41.87,  11.0,  6.0, 100.0),
+    ("Arthurs Lake",    146.90, -41.97,   5.0,  4.0, 110.0),
+    ("Woods Lake",      147.00, -42.03,   3.0,  2.0,  90.0),
+    ("Lake Sorell",     147.17, -42.10,   4.5,  3.5,   0.0),
+    ("Lake Crescent",   147.13, -42.16,   3.5,  2.0,  20.0),
+    ("Lake Echo",       146.62, -42.20,   5.5,  1.5, 110.0),
+    ("Lake St Clair",   146.18, -42.11,   8.0,  1.3, 125.0),
+    ("Lake King Wm",    146.14, -42.23,   5.0,  1.5, 100.0),
+    ("Lake Augusta",    146.55, -41.83,   3.5,  2.0,  30.0),
+    ("Western Lakes",   146.46, -41.75,   2.5,  1.8,   0.0),
+    ("Bronte Lagoon",   146.50, -42.08,   2.5,  1.5,  90.0),
+    ("Dee Lagoon",      146.62, -42.30,   2.0,  1.5,   0.0),
+    # North-west highlands: Mersey/Forth hydro lakes + Cradle Mountain tarns.
+    ("Lake Rowallan",   146.25, -41.73,   4.0,  1.0, 100.0),
+    ("Lake Mackenzie",  146.35, -41.68,   2.5,  2.0,   0.0),
+    ("Lake Cethana",    146.08, -41.52,   3.0,  1.0,  95.0),
+    ("Lake Barrington", 146.15, -41.44,   4.0,  1.0, 110.0),
+    ("Cradle tarns",    145.96, -41.66,   2.0,  1.5,   0.0),
+    # Launceston: Lake Trevallyn, the South Esk reservoir feeding Cataract Gorge.
+    ("Lake Trevallyn",  147.09, -41.46,   1.6,  0.5,  60.0),
+]
+
+
+def _lake_ellipse(clon, clat, a_km, b_km, rot_deg, n=28):
+    """Build a stylised lake polygon from a centre, km semi-axes and bearing."""
+    latr = math.radians(clat)
+    km_per_deg_lat = 111.0
+    km_per_deg_lon = 111.0 * math.cos(latr)
+    rot = math.radians(rot_deg)
+    pts = []
+    for i in range(n):
+        th = 2.0 * math.pi * i / n
+        ex, ey = a_km * math.cos(th), b_km * math.sin(th)
+        rx = ex * math.cos(rot) - ey * math.sin(rot)
+        ry = ex * math.sin(rot) + ey * math.cos(rot)
+        pts.append((clon + rx / km_per_deg_lon, clat + ry / km_per_deg_lat))
+    return Polygon(pts)
+
+
+def highland_lakes_geom():
+    """Union of the hand-digitised Central Plateau lakes."""
+    return unary_union([_lake_ellipse(*lake[1:]) for lake in HIGHLAND_LAKES])
 
 
 def _bbox_overlaps(shp_bbox, W, S, E, N):
@@ -147,6 +201,12 @@ def main():
     ap.add_argument("--cols", type=int, required=True)
     ap.add_argument("--rows", type=int, required=True)
     ap.add_argument("--bbox", nargs=4, type=float, required=True, metavar=("W", "S", "E", "N"))
+    ap.add_argument(
+        "--no-highland-lakes",
+        dest="highland_lakes",
+        action="store_false",
+        help="omit the hand-digitised Central Plateau lakes (Great Lake, ...)",
+    )
     args = ap.parse_args()
 
     W, S, E, N = args.bbox
@@ -162,6 +222,9 @@ def main():
     print(f"  land : {sum(land_grid):>7} land cells -> {args.out_land} ({len(land_bin)} B)")
 
     lakes = load_geoms([args.lakes], W, S, E, N) if args.lakes else None
+    if args.highland_lakes:
+        hl = highland_lakes_geom()
+        lakes = hl if lakes is None else unary_union([lakes, hl])
     rivers = load_geoms(args.rivers, W, S, E, N) if args.rivers else None
     water_grid = rasterize_polygons(lakes, cols, rows, W, S, E, N)
     water_grid = rasterize_lines(rivers, cols, rows, W, S, E, N, grid=water_grid)
