@@ -54,6 +54,21 @@ pub fn offset_center(origin: Pos2, size: f32, col: usize, row: usize) -> Pos2 {
     pos2(x, y)
 }
 
+/// Continuous counterpart of [`offset_center`]: the screen point for a
+/// *fractional* comb position `(col, row)`, used to place crawling hall bees,
+/// loafing drones and the queen smoothly over the honeycomb. The odd-row
+/// half-cell shift is blended smoothly across rows — it matches
+/// [`offset_center`] exactly at integer rows — so a bee walking between rows
+/// glides instead of hopping half a cell sideways as it crosses each one.
+pub fn comb_point(origin: Pos2, size: f32, col: f32, row: f32) -> Pos2 {
+    let w = SQRT3 * size;
+    let stagger = 0.25 * (1.0 - (std::f32::consts::PI * row).cos());
+    pos2(
+        origin.x + col * w + stagger * w + w * 0.5,
+        origin.y + row * 1.5 * size + size,
+    )
+}
+
 /// A view transform for the overworld: maps the simulation's continuous
 /// tile-space onto screen pixels using a flat-top, offset ("brick-wall") hex
 /// layout, panned so tile-space point `cam` sits at screen point `center` and
