@@ -5,7 +5,7 @@ use egui::{Align2, Color32, FontId, Pos2, Sense, Stroke, vec2};
 
 use crate::App;
 use crate::sim::interior::{
-    CAPPED_TICKS, CELL_UNITS, Cell, EGG_TICKS, ENTRANCE_DEPTH, FRAME_COLS, LARVA_TICKS,
+    CAPPED_TICKS, CELL_UNITS, Cell, EGG_TICKS, FRAME_COLS, LARVA_TICKS,
 };
 use crate::sim::time::{DAYS_PER_SEASON, TICKS_PER_DAY};
 use crate::sim::{HallJob, Resource, Season};
@@ -30,10 +30,11 @@ const DRONE_MAX: u32 = 5;
 const ATTENDANTS: usize = 5;
 
 /// Persistent state for the queen's attendant bees. They hold their own
-/// positions and ease toward the queen every frame so they trail her as she
-/// walks (instead of teleporting when she changes direction) and string out
-/// behind her (instead of moving as one blob). Lives in the GUI wrapper, not
-/// the sim, since it is pure cosmetics.
+/// positions and ease toward a personal spot in a loose ring around the queen
+/// every frame, so they cluster about her like a court and follow when she
+/// walks (instead of teleporting when she changes direction, orbiting her, or
+/// strung out in a tail). Lives in the GUI wrapper, not the sim, since it is
+/// pure cosmetics.
 #[derive(Default)]
 pub struct Retinue {
     /// The (hive x, hive y, viewed frame) the current positions belong to; when
@@ -187,13 +188,13 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect, 
     if hive.queen_anim.ready && hive.queen_anim.frame == sel {
         let (qx, qy) = hive.queen_anim.pos(time);
 
-        // A small retinue of attendant workers follows the queen around the
-        // brood nest like a real court. Each holds a persistent position that
-        // eases toward a target near her every frame, so they trail her when she
-        // walks (no teleporting when she changes direction) and string out
-        // behind her heading (no moving as one blob). The court is re-seeded on
-        // her whenever the viewed hive/frame changes so it never streaks in from
-        // a stale spot. Drawn under the queen so she stays on top.
+        // A small retinue of attendant workers gathers around the queen like a
+        // real court. Each holds a persistent position that eases toward a
+        // personal spot in a loose ring about her every frame, so they cluster
+        // around her and follow when she walks (no teleporting when she changes
+        // direction, no orbiting, no tail). The court is re-seeded on her
+        // whenever the viewed hive/frame changes so it never streaks in from a
+        // stale spot. Drawn under the queen so she stays on top.
         let key = (hive.pos.0, hive.pos.1, sel);
         if retinue.key != key || retinue.pos.len() != ATTENDANTS {
             retinue.key = key;
@@ -204,7 +205,8 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect, 
         let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.1);
 
         // Track the queen's velocity (frame-space per second), smoothed so a
-        // direction change eases the tail around rather than flicking it.
+        // direction change eases the court's trailing bias around rather than
+        // flicking it.
         let raw = ((qx - retinue.last_q.0) / dt, (qy - retinue.last_q.1) / dt);
         retinue.last_q = (qx, qy);
         let vs = 1.0 - (-6.0 * dt).exp();
@@ -217,28 +219,28 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect, 
 
         for i in 0..ATTENDANTS {
             let fi = i as f32;
-            // While she walks, the court fans out behind her heading (each bee a
-            // little further back, spread across the tail); at rest it settles
-            // into a loose ring around her.
-            let (ox, oy) = if moving {
-                let back = 0.3 * (fi + 1.0);
-                let side = (fi - (ATTENDANTS as f32 - 1.0) * 0.5) * 0.3;
-                (-dirx * back - diry * side, -diry * back + dirx * side)
-            } else {
-                let ang = fi * (std::f32::consts::TAU / ATTENDANTS as f32) + 0.6;
-                let ro = 0.42 + 0.12 * (fi * 1.7).sin();
-                (ang.cos() * ro, ang.sin() * ro)
-            };
-            let (tx, ty) = (qx + ox, qy + oy);
-            // Bees further back in the tail ease a touch slower, so the group
-            // stretches out along her path rather than moving rigidly.
-            let k = 4.5 - 0.45 * fi;
+            // Each attendant keeps a personal spot in a loose ring around the
+            // queen. The angle is fixed per bee (so the court never rotates or
+            // orbits) with a faint sway to keep them milling. While she walks
+            // the whole ring is nudged a little behind her heading so she leads
+            // her court instead of sitting dead-centre — but they stay clustered
+            // around her rather than strung out in a tail.
+            let ang = fi * (std::f32::consts::TAU / ATTENDANTS as f32) + 0.6;
+            let ro = 0.46 + 0.06 * (fi * 1.7).sin();
+            let sway = 0.05;
+            let rx = ang.cos() * ro + (time * 1.3 + fi * 2.1).sin() * sway;
+            let ry = ang.sin() * ro + (time * 1.1 + fi * 3.3).cos() * sway;
+            let lead = if moving { 0.4 } else { 0.0 };
+            let (tx, ty) = (qx + rx - dirx * lead, qy + ry - diry * lead);
+            // Slightly different stiffness per bee so the court jostles as it
+            // follows rather than moving as one rigid blob.
+            let k = 5.5 - 0.5 * fi;
             let a = 1.0 - (-k * dt).exp();
             let p = &mut retinue.pos[i];
             p.0 += (tx - p.0) * a;
             p.1 += (ty - p.1) * a;
             let ax = p.0.clamp(0.0, cols as f32 - 1.0);
-            let ay = p.1.clamp(-ENTRANCE_DEPTH, rows as f32 - 1.0);
+            let ay = p.1.clamp(0.0, rows as f32 - 1.0);
             let ac = comb_point(origin, size, ax, ay);
             creature(&painter, ac, size * 0.3, size * 0.19, RING, BEE);
         }
