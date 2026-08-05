@@ -43,8 +43,8 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     let here = app.current_hive().bees_on_tile((tx, ty));
     let resting = app.current_hive().bees_resting((tx, ty));
     let incoming = app.current_hive().bees_incoming((tx, ty));
-    let arriving = app.current_hive().bees_arriving((tx, ty), app.clock.tick);
-    let departing = app.current_hive().bees_departing((tx, ty), app.clock.tick);
+    let arriving = app.current_hive().bees_arriving((tx, ty), app.clock.tick as f64);
+    let departing = app.current_hive().bees_departing((tx, ty), app.clock.tick as f64);
     let terrain_name = tile.as_ref().map(|t| t.terrain.name()).unwrap_or("?");
     // Name the crop in bloom here, so the resource view reads as a real place
     // (a field of apple blossom, a leatherwood stand, and so on).
