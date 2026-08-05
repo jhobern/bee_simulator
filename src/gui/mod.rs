@@ -19,6 +19,7 @@ use egui::{Color32, Key, RichText, Vec2, vec2};
 
 use crate::App;
 use crate::app::{Speed, ViewMode};
+use crate::sim::time::TICKS_PER_DAY;
 
 /// Overworld zoom limits: the hex centre-to-corner radius in pixels. The floor
 /// is deliberately tiny so the player can pull right back and frame the whole
@@ -342,30 +343,6 @@ impl GuiApp {
         ui.label(format!("Speed: {}", a.speed.label()));
         ui.separator();
 
-        if let Some(ap) = a.apiaries.get(a.sel_apiary) {
-            hdr(ui, "Apiary");
-            ui.label(format!("Region: {}", ap.region().name()));
-            ui.label(format!("At tile ({}, {})", ap.pos.0, ap.pos.1));
-            ui.label(format!("Hives: {}", ap.hives.len()));
-        }
-        ui.separator();
-
-        let hive = a.current_hive();
-        let honey: u32 = (0..hive.frames.len()).map(|fi| hive.frame_honey(fi)).sum();
-        hdr(ui, "Selected hive");
-        ui.label(format!("Population: {}", hive.population()));
-        ui.label(format!("Boxes: {}", hive.boxes()));
-        ui.label(format!("Honey: {honey} units"));
-        ui.label(format!(
-            "Frame {}/{}",
-            hive.selected_frame + 1,
-            hive.frames.len()
-        ));
-        ui.separator();
-
-        ui.label(format!("Wallet: ${}", a.wallet));
-        ui.separator();
-
         let view = match self.view {
             GuiView::Overworld => "Overworld",
             GuiView::Comb => "Hive comb",
@@ -385,6 +362,140 @@ impl GuiApp {
         ui.label("Click again — forage that tile");
         ui.label("Click an apiary — select it");
     }
+
+    /// The colony status dashboard (right panel): whole-operation totals, the
+    /// selected apiary, and a full readout for the selected hive — population
+    /// and foragers out, queen state, brood, stores and nest temperature — so
+    /// the player can read the colony's health at a glance.
+    fn status_panel(&self, ui: &mut egui::Ui) {
+        let a = &self.app;
+        let hdr = |ui: &mut egui::Ui, s: &str| {
+            ui.label(RichText::new(s).strong().color(Color32::from_rgb(240, 210, 120)));
+        };
+        // A "label: value" row with the value emphasised.
+        let kv = |ui: &mut egui::Ui, k: &str, v: String| {
+            ui.horizontal(|ui| {
+                ui.label(k);
+                ui.label(RichText::new(v).strong());
+            });
+        };
+
+        // --- Whole operation ------------------------------------------------
+        let hives: usize = a.apiaries.iter().map(|ap| ap.hives.len()).sum();
+        let bees: usize = a
+            .apiaries
+            .iter()
+            .flat_map(|ap| ap.hives.iter())
+            .map(|h| h.population())
+            .sum();
+        let comb_honey: u64 = a
+            .apiaries
+            .iter()
+            .flat_map(|ap| ap.hives.iter())
+            .map(|h| h.counts.honey as u64)
+            .sum();
+        let bulk: u64 = a.apiaries.iter().map(|ap| ap.stores.honey as u64).sum();
+        let packed: u64 = a.apiaries.iter().map(|ap| ap.stores.packed_jars as u64).sum();
+
+        hdr(ui, "Colony");
+        kv(ui, "Apiaries", format!("{}", a.apiaries.len()));
+        kv(ui, "Hives", format!("{hives}"));
+        kv(ui, "Bees", format!("{bees}"));
+        kv(ui, "Comb honey", format!("{comb_honey} u"));
+        kv(ui, "Bulk honey", format!("{bulk} u"));
+        kv(ui, "Packed jars", format!("{packed}"));
+        kv(ui, "Wallet", format!("${}", a.wallet));
+        ui.label(
+            RichText::new(format!(
+                "Market  comb ${:.1} · bulk ${:.1} · jar ${:.1}",
+                a.market.comb, a.market.bulk, a.market.jar
+            ))
+            .weak(),
+        );
+        ui.separator();
+
+        // --- Selected apiary ------------------------------------------------
+        if let Some(ap) = a.apiaries.get(a.sel_apiary) {
+            let yard_pop: usize = ap.hives.iter().map(|h| h.population()).sum();
+            hdr(ui, &format!("Apiary · {}", ap.region().name()));
+            kv(ui, "At tile", format!("({}, {})", ap.pos.0, ap.pos.1));
+            let temp = ap.weather.temperature(&a.clock);
+            kv(ui, "Weather", format!("{} · {:.0}°C", ap.weather.sky.name(), temp));
+            kv(ui, "Hives", format!("{} · {} bees", ap.hives.len(), yard_pop));
+            kv(
+                ui,
+                "Jars",
+                format!("{} empty · {} packed", ap.stores.jars, ap.stores.packed_jars),
+            );
+            ui.separator();
+        }
+
+        // --- Selected hive --------------------------------------------------
+        let hive = a.current_hive();
+        let c = &hive.counts;
+        hdr(
+            ui,
+            &format!("Hive {}/{}", a.sel_hive + 1, a.current_apiary().hives.len()),
+        );
+
+        let pop = hive.population();
+        let out = hive.bees_foraging();
+        let out_frac = if pop > 0 { out as f32 / pop as f32 } else { 0.0 };
+        kv(ui, "Population", format!("{pop}"));
+        ui.add(
+            egui::ProgressBar::new(out_frac)
+                .desired_width(228.0)
+                .text(format!("{out} foraging ({:.0}%)", out_frac * 100.0)),
+        );
+
+        // Queen state.
+        if hive.is_queenless() {
+            let msg = match hive.queenless_remaining(a.clock.tick) {
+                Some(t) => format!("Queenless · requeens in {:.1}d", t as f32 / TICKS_PER_DAY as f32),
+                None => "Queenless".to_string(),
+            };
+            ui.label(RichText::new(msg).strong().color(Color32::from_rgb(240, 130, 110)));
+        } else {
+            ui.label(
+                RichText::new(format!("Queen laying (frame {})", hive.queen_frame + 1))
+                    .color(Color32::from_rgb(240, 140, 200)),
+            );
+        }
+
+        kv(
+            ui,
+            "Brood",
+            format!("{} egg · {} larva · {} capped", c.eggs, c.larvae, c.capped),
+        );
+        kv(ui, "Honey", format!("{} u", c.honey));
+        kv(ui, "Nectar", format!("{} u", c.nectar));
+        kv(ui, "Pollen", format!("{} u", c.pollen));
+        kv(ui, "Water", format!("{}", hive.water));
+
+        // Comb build-out: how much of the drawn comb is in use.
+        let drawn = c.drawn();
+        let used = c.used();
+        let comb_frac = if drawn > 0 { used as f32 / drawn as f32 } else { 0.0 };
+        ui.add(
+            egui::ProgressBar::new(comb_frac)
+                .desired_width(228.0)
+                .text(format!("{used}/{drawn} cells used · {} box", hive.boxes())),
+        );
+
+        // Nest temperature, flagged when it drifts out of the brood's safe band.
+        let nest = if hive.nest_overheating() {
+            RichText::new(format!("Nest {:.0}°C · overheating", hive.hive_temp))
+                .strong()
+                .color(Color32::from_rgb(255, 120, 90))
+        } else if hive.nest_chilled() {
+            RichText::new(format!("Nest {:.0}°C · chilled", hive.hive_temp))
+                .strong()
+                .color(Color32::from_rgb(120, 180, 255))
+        } else {
+            RichText::new(format!("Nest {:.0}°C · steady", hive.hive_temp)).weak()
+        };
+        ui.label(nest);
+    }
 }
 
 impl eframe::App for GuiApp {
@@ -402,6 +513,11 @@ impl eframe::App for GuiApp {
             .resizable(false)
             .exact_size(220.0)
             .show(ui, |ui| self.hud(ui));
+
+        egui::Panel::right("status")
+            .resizable(false)
+            .exact_size(248.0)
+            .show(ui, |ui| self.status_panel(ui));
 
         egui::CentralPanel::default().show(ui, |ui| match self.view {
             GuiView::Overworld => {
