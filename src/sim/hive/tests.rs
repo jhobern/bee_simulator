@@ -389,7 +389,7 @@ fn advertised_patches_recruit_more_foragers() {
             flowers: None,
         });
     }
-    let mut world = World { w: 11, h: 11, tiles, hive_pos: (5, 5) };
+    let mut world = World { w: 11, h: 11, tiles, hive_pos: (5, 5), seed: 0, on_tasmania: false, flora_sites: Vec::new(), flora_month: None };
     let advertised = (1, 5);
     let plain = (9, 5);
     world.get_mut(advertised.0, advertised.1).unwrap().flowers = Some(nectar_patch());
@@ -644,7 +644,7 @@ fn heavy_rain_recalls_foragers_but_light_rain_lets_them_shelter() {
                 flowers: None,
             });
         }
-        World { w: 11, h: 11, tiles, hive_pos: (5, 5) }
+        World { w: 11, h: 11, tiles, hive_pos: (5, 5), seed: 0, on_tasmania: false, flora_sites: Vec::new(), flora_month: None }
     };
     // Midday, so daylight-gated shelter behaviour is in effect (a bee
     // shelters through light rain by day; only at dusk would it head home).
@@ -735,7 +735,7 @@ fn a_forager_hops_to_a_nearby_patch_when_its_blossom_runs_dry() {
             flowers,
         });
     }
-    let mut world = World { w: 11, h: 11, tiles, hive_pos: (5, 5) };
+    let mut world = World { w: 11, h: 11, tiles, hive_pos: (5, 5), seed: 0, on_tasmania: false, flora_sites: Vec::new(), flora_month: None };
     hive.known_flowers = vec![empty, full];
 
     hive.bees.push(Bee {
@@ -803,7 +803,7 @@ fn a_forager_heads_home_when_no_nearby_patch_has_forage() {
             flowers,
         });
     }
-    let mut world = World { w: 11, h: 11, tiles, hive_pos: (5, 5) };
+    let mut world = World { w: 11, h: 11, tiles, hive_pos: (5, 5), seed: 0, on_tasmania: false, flora_sites: Vec::new(), flora_month: None };
     hive.known_flowers = vec![empty];
 
     hive.bees.push(Bee {

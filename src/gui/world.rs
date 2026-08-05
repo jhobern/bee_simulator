@@ -98,7 +98,8 @@ pub fn draw_overworld(
         // of striding millions of tiles every frame. The texture is laid out in
         // plain linear tile-space (matching how bees are placed), so `[0, span]`
         // maps corner-to-corner and the tiny half-hex stagger is invisible here.
-        let (tex, (span_w, span_h)) = overview.texture(ui.ctx(), world, app.clock.tick);
+        let (tex, (span_w, span_h)) =
+            overview.texture(ui.ctx(), world, app.clock.tick, app.clock.month());
         let a = view.to_screen(vec2(0.0, 0.0));
         let b = view.to_screen(vec2(span_w, span_h));
         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
@@ -112,11 +113,15 @@ pub fn draw_overworld(
         let y0 = by0.max(0);
         let x1 = bx1.min(world.w - 1);
         let y1 = by1.min(world.h - 1);
+        let month = app.clock.month();
         for y in y0..=y1 {
             for x in x0..=x1 {
                 if let Some(tile) = world.get(x, y) {
                     let base = terrain_color(tile.terrain);
-                    let bloom = tile.explored && tile.flowers.is_some();
+                    // Only tiles whose flowers are actually in blossom this
+                    // month carry the bloom cue; off-season sites read bare.
+                    let bloom = tile.explored
+                        && tile.flowers.as_ref().is_some_and(|f| f.in_bloom(month));
                     // Forage close up gets a distinct dot; when hexes are too
                     // small for that (and the flood of circles would blur
                     // together and stall the frame), fold the cue into the fill.
@@ -252,9 +257,14 @@ fn tile_info(app: &App, x: i32, y: i32) -> Vec<String> {
         Some(t) => {
             out.push(t.terrain.name().to_string());
             if let Some(f) = &t.flowers {
+                let month = app.clock.month();
                 out.push(format!("{} · {:.0}% cover", f.species.name(), f.density * 100.0));
-                out.push(format!("Nectar {:.0}/{:.0}", f.nectar, f.max_nectar));
-                out.push(format!("Pollen {:.0}/{:.0}", f.pollen, f.max_pollen));
+                if f.in_bloom(month) {
+                    out.push(format!("Nectar {:.0}/{:.0}", f.nectar, f.max_nectar));
+                    out.push(format!("Pollen {:.0}/{:.0}", f.pollen, f.max_pollen));
+                } else {
+                    out.push("Dormant this season".into());
+                }
             } else {
                 out.push("No forage here".into());
             }

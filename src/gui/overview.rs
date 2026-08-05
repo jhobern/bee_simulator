@@ -14,6 +14,7 @@ use egui::{
 };
 
 use super::palette::{BLOOM, OCEAN, lerp, terrain_color};
+use crate::sim::time::Month;
 use crate::sim::world::World;
 
 /// While the overview is on screen, re-rasterise it at most this often (in sim
@@ -34,6 +35,9 @@ pub struct MapOverview {
     span: (f32, f32),
     /// Sim tick at the last rebuild, for staleness.
     built_tick: u64,
+    /// Calendar month at the last rebuild, so the bloom tint re-bakes promptly
+    /// when the season turns rather than waiting out the tick refresh window.
+    built_month: Option<Month>,
 }
 
 impl Default for MapOverview {
@@ -44,27 +48,41 @@ impl Default for MapOverview {
 
 impl MapOverview {
     pub fn new() -> Self {
-        Self { handle: None, dims: (0, 0), ds: 1, span: (0.0, 0.0), built_tick: 0 }
+        Self {
+            handle: None,
+            dims: (0, 0),
+            ds: 1,
+            span: (0.0, 0.0),
+            built_tick: 0,
+            built_month: None,
+        }
     }
 
     /// The texture to blit and the tile-space span it covers, rasterising or
     /// refreshing it first if it is stale. Tile-space `[0, span]` maps directly
     /// onto the texture's UV `[0, 1]`.
-    pub fn texture(&mut self, ctx: &Context, world: &World, tick: u64) -> (TextureId, (f32, f32)) {
+    pub fn texture(
+        &mut self,
+        ctx: &Context,
+        world: &World,
+        tick: u64,
+        month: Month,
+    ) -> (TextureId, (f32, f32)) {
         let max_side = ctx.input(|i| i.max_texture_side) as i32;
         let ds = ((world.w.max(world.h) + max_side - 1) / max_side.max(1)).max(1);
         let stale = self.handle.is_none()
             || self.dims != (world.w, world.h)
             || self.ds != ds
+            || self.built_month != Some(month)
             || tick.saturating_sub(self.built_tick) >= REFRESH_TICKS;
         if stale {
-            self.rebuild(ctx, world, ds, tick);
+            self.rebuild(ctx, world, ds, tick, month);
         }
         // `rebuild` always leaves `handle` populated.
         (self.handle.as_ref().unwrap().id(), self.span)
     }
 
-    fn rebuild(&mut self, ctx: &Context, world: &World, ds: i32, tick: u64) {
+    fn rebuild(&mut self, ctx: &Context, world: &World, ds: i32, tick: u64, month: Month) {
         let cw = ((world.w + ds - 1) / ds).max(1);
         let ch = ((world.h + ds - 1) / ds).max(1);
         let mut pixels = Vec::with_capacity((cw * ch) as usize);
@@ -77,11 +95,12 @@ impl MapOverview {
                         // Unexplored ground reads as open sea when zoomed out, so
                         // the island rises out of the water instead of a black
                         // fog; explored tiles show their terrain, tinted pink
-                        // where forage is in reach so the bloom cue survives even
-                        // at this scale (the close-up view dots each flower tile).
+                        // where forage is actually in blossom this month so the
+                        // bloom cue survives even at this scale (off-season sites
+                        // read as plain terrain, like the close-up view).
                         if !t.explored {
                             OCEAN
-                        } else if t.flowers.is_some() {
+                        } else if t.flowers.as_ref().is_some_and(|f| f.in_bloom(month)) {
                             lerp(terrain_color(t.terrain), BLOOM, 0.5)
                         } else {
                             terrain_color(t.terrain)
@@ -109,5 +128,6 @@ impl MapOverview {
         self.ds = ds;
         self.span = ((cw * ds) as f32, (ch * ds) as f32);
         self.built_tick = tick;
+        self.built_month = Some(month);
     }
 }

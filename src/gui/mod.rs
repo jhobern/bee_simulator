@@ -333,9 +333,10 @@ impl GuiApp {
 
         let clock = &a.clock;
         ui.label(format!(
-            "{} · day {} of season",
+            "{} · {} · day {} of month",
+            clock.month().name(),
             clock.season().name(),
-            clock.day_of_season() + 1
+            clock.day_of_month() + 1
         ));
         ui.label(format!("Year day {}", clock.day_of_year() + 1));
         let (hh, mm) = clock.hhmm();
