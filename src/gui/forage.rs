@@ -60,17 +60,22 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
 
     let explored = tile.as_ref().map(|t| t.explored).unwrap_or(false);
     let patch = tile.as_ref().and_then(|t| t.flowers);
+    // A flowering site keeps its patch year-round; it only reads as *in bloom*
+    // (blossoms + working bees) while its plant is in season this month. Out of
+    // season the plant is still drawn — in its right form — but bare.
+    let blooming = patch.as_ref().is_some_and(|f| f.in_bloom(app.clock.month()));
 
     if !explored {
         centre_note(&painter, rect, "Unexplored — send a scout here first");
     } else {
         // Pick the scene from the flora growing here; with no flowers fall back
         // to the terrain so a forest still shows trees and open ground a meadow.
-        let anchors = draw_scene(&painter, rect, horizon, patch.as_ref(), terrain, seed, light);
+        let anchors =
+            draw_scene(&painter, rect, horizon, patch.as_ref(), blooming, terrain, seed, light);
 
         // Bees only work a tile that is actually blooming; when it is, seat the
         // residents on its blossoms and animate foragers gliding in and out.
-        if patch.is_some() {
+        if blooming {
             let resting = super::bees_resting(app, (tx, ty));
             let arriving = super::bees_arriving(app, (tx, ty));
             let departing = super::bees_departing(app, (tx, ty));
@@ -85,8 +90,13 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
     let terrain_name = terrain.map(|t| t.name()).unwrap_or("?");
     let bees = super::bees_on_tile(app, (tx, ty));
     let title = match &patch {
-        Some(p) => format!(
+        Some(p) if blooming => format!(
             "Forage · ({tx}, {ty}) · {} · {} · {bees} bees",
+            terrain_name,
+            p.species.name()
+        ),
+        Some(p) => format!(
+            "Forage · ({tx}, {ty}) · {} · {} (dormant)",
             terrain_name,
             p.species.name()
         ),
@@ -152,13 +162,17 @@ fn centre_note(painter: &Painter, rect: Rect, text: &str) {
 /// Draw the scene for this tile and return the blossom anchor points the bees
 /// work. The scene is chosen from the flora in bloom here; with no flowers it
 /// falls back to the terrain, so a forest tile still shows trees and open ground
-/// a grassy meadow. `patch` is `None` when nothing is blooming, in which case
-/// the plants are drawn bare (no blossoms) and no anchors are returned.
+/// a grassy meadow. `patch` sets the plant's form and look even when it is out
+/// of season; `blooming` gates the blossoms — when it is false the plant is
+/// drawn bare (no blossoms) and no anchors are returned, so an off-season field
+/// reads as bare bramble/bare trees rather than sprouting flowers.
+#[allow(clippy::too_many_arguments)]
 fn draw_scene(
     painter: &Painter,
     rect: Rect,
     horizon: f32,
     patch: Option<&FlowerPatch>,
+    blooming: bool,
     terrain: Option<Terrain>,
     seed: u32,
     light: f32,
@@ -168,10 +182,10 @@ fn draw_scene(
         _ => GrowthForm::Meadow,
     });
     match form {
-        GrowthForm::Tree => draw_forest(painter, rect, horizon, patch, seed, light),
-        GrowthForm::Bush => draw_bush(painter, rect, horizon, patch, seed, light),
-        GrowthForm::Rows => draw_rows(painter, rect, horizon, patch, seed, light),
-        GrowthForm::Meadow => draw_meadow(painter, rect, horizon, patch, seed, light),
+        GrowthForm::Tree => draw_forest(painter, rect, horizon, patch, blooming, seed, light),
+        GrowthForm::Bush => draw_bush(painter, rect, horizon, patch, blooming, seed, light),
+        GrowthForm::Rows => draw_rows(painter, rect, horizon, patch, blooming, seed, light),
+        GrowthForm::Meadow => draw_meadow(painter, rect, horizon, patch, blooming, seed, light),
     }
 }
 
@@ -190,6 +204,7 @@ fn draw_forest(
     rect: Rect,
     horizon: f32,
     patch: Option<&FlowerPatch>,
+    blooming: bool,
     seed: u32,
     light: f32,
 ) -> Vec<Pos2> {
@@ -210,8 +225,8 @@ fn draw_forest(
         let cr = (span * 0.09).max(12.0) * (0.8 + 0.4 * rnd(seed, i + 420));
         let bl = light * 0.7;
         draw_one_tree(
-            painter, x, ground, h, cr, tint, patch, seed ^ i.wrapping_mul(1009), bl, false,
-            &mut anchors,
+            painter, x, ground, h, cr, tint, patch, blooming, seed ^ i.wrapping_mul(1009), bl,
+            false, &mut anchors,
         );
     }
 
@@ -223,8 +238,8 @@ fn draw_forest(
         let cr = (span * 0.14).max(20.0);
         let bl = light * 0.9;
         draw_one_tree(
-            painter, x, ground, h, cr, tint, patch, seed.wrapping_add(i.wrapping_mul(2003)), bl,
-            true, &mut anchors,
+            painter, x, ground, h, cr, tint, patch, blooming,
+            seed.wrapping_add(i.wrapping_mul(2003)), bl, true, &mut anchors,
         );
     }
 
@@ -232,7 +247,9 @@ fn draw_forest(
     let cx = rect.center().x;
     let h = rect.height() * 0.34;
     let cr = (span * 0.2).max(28.0);
-    draw_one_tree(painter, cx, ground, h, cr, tint, patch, seed, light, true, &mut anchors);
+    draw_one_tree(
+        painter, cx, ground, h, cr, tint, patch, blooming, seed, light, true, &mut anchors,
+    );
 
     anchors
 }
@@ -250,6 +267,7 @@ fn draw_one_tree(
     canopy_r: f32,
     tint: Color32,
     patch: Option<&FlowerPatch>,
+    blooming: bool,
     seed: u32,
     light: f32,
     bear_anchors: bool,
@@ -272,7 +290,7 @@ fn draw_one_tree(
         painter.circle_filled(c, canopy_r * (0.55 + 0.4 * rnd(seed, i + 90)), green);
     }
 
-    if let Some(patch) = patch {
+    if let Some(patch) = patch.filter(|_| blooming) {
         let bloss = bloom_color(patch, light);
         let count = (10.0 + patch.density * 44.0) as u32;
         for i in 0..count {
@@ -294,6 +312,7 @@ fn draw_bush(
     rect: Rect,
     horizon: f32,
     patch: Option<&FlowerPatch>,
+    blooming: bool,
     seed: u32,
     light: f32,
 ) -> Vec<Pos2> {
@@ -322,7 +341,7 @@ fn draw_bush(
     }
 
     let mut anchors = Vec::new();
-    if let Some(patch) = patch {
+    if let Some(patch) = patch.filter(|_| blooming) {
         let bloss = bloom_color(patch, light);
         let berry = shade(Color32::from_rgb(40, 20, 50), light);
         let count = (16.0 + patch.density * 40.0) as u32;
@@ -349,10 +368,11 @@ fn draw_rows(
     rect: Rect,
     horizon: f32,
     patch: Option<&FlowerPatch>,
+    blooming: bool,
     _seed: u32,
     light: f32,
 ) -> Vec<Pos2> {
-    let bloss = patch.map(|p| bloom_color(p, light));
+    let bloss = patch.filter(|_| blooming).map(|p| bloom_color(p, light));
     let stem = shade(Color32::from_rgb(60, 110, 60), light);
     let nrows = 6;
     let mut anchors = Vec::new();
@@ -390,10 +410,11 @@ fn draw_meadow(
     rect: Rect,
     horizon: f32,
     patch: Option<&FlowerPatch>,
+    blooming: bool,
     seed: u32,
     light: f32,
 ) -> Vec<Pos2> {
-    let bloss = patch.map(|p| bloom_color(p, light));
+    let bloss = patch.filter(|_| blooming).map(|p| bloom_color(p, light));
     let stem = shade(Color32::from_rgb(70, 120, 64), light);
     let count = (40.0 + patch.map(|p| p.density).unwrap_or(0.5) * 80.0) as u32;
     let mut anchors = Vec::new();

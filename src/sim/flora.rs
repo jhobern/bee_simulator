@@ -282,6 +282,110 @@ pub fn pick_species_form(menu: &[(Species, f32)], roll: f32, want_tree: bool) ->
     pick_species(&filtered, roll)
 }
 
+/// How many staggered-window plants a single flowering tile can carry across
+/// the year. A tile picks this many species from its region menu and presents
+/// whichever is most in bloom each month, so one field can show (say) apple
+/// blossom in spring, blackberry in summer and be bare in winter.
+pub const MAX_TILE_PLANTS: usize = 3;
+
+/// Cheap deterministic PRNG (SplitMix64). The seasonal flora pass revisits
+/// hundreds of thousands of flowering tiles every time the calendar month rolls
+/// over — far too many to spin up a full ChaCha [`rand::rngs::StdRng`] per tile
+/// — so its per-tile draws use this instead.
+pub(crate) fn splitmix(state: &mut u64) -> u32 {
+    *state = state.wrapping_add(0x9E3779B97F4A7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    ((z ^ (z >> 31)) >> 32) as u32
+}
+
+/// A deterministic pseudo-random `f32` in `[0, 1)` drawn from `state`.
+pub(crate) fn frac(state: &mut u64) -> f32 {
+    (splitmix(state) >> 8) as f32 / (1u32 << 24) as f32
+}
+
+/// The species a flowering tile presents in `month`. The tile draws a fixed set
+/// of up to [`MAX_TILE_PLANTS`] species from `menu` (restricted to trees when
+/// `want_tree`, matching the tile's terrain) using `seed`, then shows whichever
+/// of them is most in bloom this month. `seed` fixes the draw so a given tile
+/// cycles the same blossoms every year. Returns `None` only if `menu` is empty.
+pub fn seasonal_species(
+    menu: &[(Species, f32)],
+    seed: u64,
+    want_tree: bool,
+    month: Month,
+) -> Option<Species> {
+    // Restrict to the tile's growth form so a forest tile only ever shows
+    // trees and a meadow only ground flowers; fall back to the whole menu if
+    // the region has none of that form (as `pick_species_form` does).
+    let mut pool: [(Species, f32); 16] = [(Species::Wildflower, 0.0); 16];
+    let mut plen = 0;
+    for &(s, w) in menu {
+        if matches!(s.form(), GrowthForm::Tree) == want_tree && plen < pool.len() {
+            pool[plen] = (s, w);
+            plen += 1;
+        }
+    }
+    if plen == 0 {
+        for &(s, w) in menu {
+            if plen < pool.len() {
+                pool[plen] = (s, w);
+                plen += 1;
+            }
+        }
+    }
+    if plen == 0 {
+        return None;
+    }
+
+    // Draw up to MAX_TILE_PLANTS distinct species, weighted, without
+    // replacement.
+    let mut state = seed;
+    let mut chosen: [Species; MAX_TILE_PLANTS] = [pool[0].0; MAX_TILE_PLANTS];
+    let mut clen = 0;
+    let draws = MAX_TILE_PLANTS.min(plen);
+    for _ in 0..draws {
+        let total: f32 = pool[..plen].iter().map(|(_, w)| w).sum();
+        if total <= 0.0 {
+            break;
+        }
+        let target = frac(&mut state) * total;
+        let mut acc = 0.0;
+        let mut pick = plen - 1;
+        for (j, &(_, w)) in pool[..plen].iter().enumerate() {
+            acc += w;
+            if target < acc {
+                pick = j;
+                break;
+            }
+        }
+        chosen[clen] = pool[pick].0;
+        clen += 1;
+        for j in pick..plen - 1 {
+            pool[j] = pool[j + 1];
+        }
+        plen -= 1;
+    }
+    if clen == 0 {
+        return None;
+    }
+
+    // Present whichever drawn species is most in bloom now; ties keep the
+    // first (highest-weight) draw, so off-season the tile shows a stable bare
+    // plant.
+    let mut best = chosen[0];
+    let mut best_bloom = best.bloom(month);
+    for &s in &chosen[1..clen] {
+        let b = s.bloom(month);
+        if b > best_bloom {
+            best = s;
+            best_bloom = b;
+        }
+    }
+    Some(best)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,5 +436,34 @@ mod tests {
             assert!(!region_flora(r).is_empty());
         }
         assert!(!procedural_flora().is_empty());
+    }
+
+    #[test]
+    fn seasonal_species_tracks_the_calendar() {
+        use Species::*;
+        // Two trees with well-separated windows: wattle floods in late winter,
+        // leatherwood in high summer.
+        let menu = [(Wattle, 1.0f32), (Leatherwood, 1.0f32)];
+        let seed = 0x1234_5678;
+        assert_eq!(seasonal_species(&menu, seed, true, Month::August), Some(Wattle));
+        assert_eq!(seasonal_species(&menu, seed, true, Month::January), Some(Leatherwood));
+        // Deterministic: the same tile answers the same way every time.
+        assert_eq!(
+            seasonal_species(&menu, seed, true, Month::August),
+            seasonal_species(&menu, seed, true, Month::August),
+        );
+    }
+
+    #[test]
+    fn seasonal_species_respects_growth_form() {
+        use Species::*;
+        // A ground (non-tree) tile never shows a tree species while the menu
+        // still holds a ground plant.
+        let menu = [(Wattle, 0.8f32), (WhiteClover, 0.2f32)];
+        let ground = seasonal_species(&menu, 7, false, Month::December).unwrap();
+        assert_eq!(ground.form(), GrowthForm::Meadow);
+        // ...and a wooded tile takes the tree.
+        let tree = seasonal_species(&menu, 7, true, Month::August).unwrap();
+        assert_eq!(tree, Wattle);
     }
 }
