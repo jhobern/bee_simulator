@@ -12,6 +12,7 @@ mod overlay;
 mod overview;
 mod palette;
 mod world;
+mod yard;
 
 use std::time::{Duration, Instant};
 
@@ -91,6 +92,9 @@ pub(super) fn bees_departing(app: &App, tile: (i32, i32), sub_tick: f32) -> Vec<
 #[derive(Clone, Copy, PartialEq)]
 enum GuiView {
     Overworld,
+    /// The selected apiary's yard: its hives standing in a row as little box
+    /// stacks, with ambient foragers (reached by selecting an apiary marker).
+    Yard,
     Comb,
     /// The forage scene for the selected resource tile (reached with `s` from
     /// the overworld).
@@ -177,6 +181,7 @@ impl GuiApp {
         // comb is on screen (matches the TUI's gating).
         self.app.view = match self.view {
             GuiView::Comb => ViewMode::Hive,
+            GuiView::Yard => ViewMode::Apiary,
             GuiView::Overworld | GuiView::Forage => ViewMode::Overworld,
         };
 
@@ -288,25 +293,35 @@ impl GuiApp {
         });
 
         if switch_view {
+            // Tab drills toward the comb and back out to the map.
             self.view = match self.view {
-                GuiView::Overworld | GuiView::Forage => GuiView::Comb,
+                GuiView::Overworld | GuiView::Forage | GuiView::Yard => GuiView::Comb,
                 GuiView::Comb => GuiView::Overworld,
             };
         }
-        // `s` / Enter act on the cursor tile: select the apiary if the cursor
-        // sits on one, otherwise open its forage scene. In the forage scene the
-        // same keys (or Esc) return to the map.
+        // `s` / Enter drill inward, Esc steps back out. On the overworld they act
+        // on the cursor tile: open the apiary's yard if one sits there, else its
+        // forage scene. In the yard they open the selected hive's comb; in the
+        // forage scene or yard they (and Esc) return outward.
         match self.view {
             GuiView::Overworld if toggle_forage => {
                 if let Some(ai) = self.app.apiaries.iter().position(|a| a.pos == self.app.cursor) {
                     self.app.sel_apiary = ai;
                     let hives = self.app.apiaries[ai].hives.len();
                     self.app.sel_hive = self.app.sel_hive.min(hives.saturating_sub(1));
+                    self.view = GuiView::Yard;
                 } else {
                     self.app.resource_tile = Some(self.app.cursor);
                     self.view = GuiView::Forage;
                 }
             }
+            GuiView::Yard if toggle_forage => {
+                if !self.app.apiaries[self.app.sel_apiary].hives.is_empty() {
+                    self.view = GuiView::Comb;
+                }
+            }
+            GuiView::Yard if close_forage => self.view = GuiView::Overworld,
+            GuiView::Comb if close_forage => self.view = GuiView::Yard,
             GuiView::Forage if toggle_forage || close_forage => {
                 self.view = GuiView::Overworld;
             }
@@ -333,6 +348,13 @@ impl GuiApp {
         if dx != 0 || dy != 0 {
             match self.view {
                 GuiView::Comb => self.app.current_hive_mut().select_frame_dir(dx, dy),
+                GuiView::Yard => {
+                    let hives = self.app.apiaries[self.app.sel_apiary].hives.len();
+                    if hives > 0 {
+                        let sel = self.app.sel_hive as i32 + dx;
+                        self.app.sel_hive = sel.clamp(0, hives as i32 - 1) as usize;
+                    }
+                }
                 GuiView::Overworld => {
                     let nx = (self.app.cursor.0 + dx).clamp(0, self.app.world.w - 1);
                     let ny = (self.app.cursor.1 + dy).clamp(0, self.app.world.h - 1);
@@ -367,6 +389,7 @@ impl GuiApp {
 
         let view = match self.view {
             GuiView::Overworld => "Overworld",
+            GuiView::Yard => "Apiary yard",
             GuiView::Comb => "Hive comb",
             GuiView::Forage => "Forage scene",
         };
@@ -374,15 +397,27 @@ impl GuiApp {
         ui.label("Tab — switch view");
         ui.label("Space — pause/resume");
         ui.label("1–5 — speed 1×/2×/4×/8×/16×");
-        ui.label("Arrows — move cursor / frame");
-        ui.label("a/w/e/d/x/z — move over hexes");
-        ui.label("s / Enter — forage / select apiary");
-        ui.label("Esc — back from forage");
-        ui.label("Scroll / + − — zoom overworld");
-        ui.label("Drag — pan the map");
-        ui.label("Click a tile — move cursor");
-        ui.label("Click again — forage that tile");
-        ui.label("Click an apiary — select it");
+        match self.view {
+            GuiView::Overworld => {
+                ui.label("Arrows / a·w·e·d·x·z — move cursor");
+                ui.label("s / Enter — forage tile · open apiary");
+                ui.label("Scroll / + − — zoom · Drag — pan");
+                ui.label("Click tile — cursor · again — forage");
+                ui.label("Click an apiary — open its yard");
+            }
+            GuiView::Yard => {
+                ui.label("← → — select hive");
+                ui.label("s / Enter · click — open the hive");
+                ui.label("Esc — back to the overworld");
+            }
+            GuiView::Comb => {
+                ui.label("Arrows — move over frames");
+                ui.label("Esc — back to the apiary yard");
+            }
+            GuiView::Forage => {
+                ui.label("Esc / s — back to the overworld");
+            }
+        }
     }
 
     /// The colony status dashboard (right panel): whole-operation totals, the
@@ -588,6 +623,15 @@ impl eframe::App for GuiApp {
                         self.view = GuiView::Forage;
                     } else {
                         self.app.cursor = (nx, ny);
+                    }
+                }
+            }
+            GuiView::Yard => {
+                if let Some(hi) = yard::draw_yard(ui, &self.app, self.sub_tick()) {
+                    let hives = self.app.apiaries[self.app.sel_apiary].hives.len();
+                    if hives > 0 {
+                        self.app.sel_hive = hi.min(hives - 1);
+                        self.view = GuiView::Comb;
                     }
                 }
             }
