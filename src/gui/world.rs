@@ -28,12 +28,21 @@ use crate::sim::hive::BeeState;
 use super::hex::{HexView, draw_hex_flat};
 use super::overlay;
 use super::overview::MapOverview;
-use super::palette::{shadowed, terrain_color};
+use super::palette::{BLOOM, OCEAN, lerp, shadowed, terrain_color};
 
 /// Below this hex radius (in pixels) the outlined hexagons shrink past the point
-/// of visible detail, so we stop drawing them one-by-one and blit the cached
-/// [`MapOverview`] raster of the whole map as a single quad instead.
-const OVERVIEW_SIZE: f32 = 2.0;
+/// of useful detail *and* there are so many on screen that drawing them one by
+/// one turns choppy, so we stop drawing them individually and blit the cached
+/// [`MapOverview`] raster of the whole map as a single quad instead. Set well
+/// above one pixel so the expensive near-overview band is covered by the cheap
+/// texture rather than a flood of sub-detail hexes.
+const OVERVIEW_SIZE: f32 = 5.0;
+
+/// At or above this hex radius the per-tile edge outline and the distinct bloom
+/// dot are worth drawing; below it they are invisible clutter that only slows
+/// the frame, so small hexes are drawn as plain fills (with forage shown as a
+/// fill tint instead of a separate dot).
+const DETAIL_SIZE: f32 = 9.0;
 
 /// What the user did to the overworld this frame, handed back to the caller so
 /// it can pan/zoom/move the cursor.
@@ -68,14 +77,20 @@ pub fn draw_overworld(
     let avail = ui.available_size();
     let (resp, painter) = ui.allocate_painter(avail, Sense::click_and_drag());
     let rect = resp.rect;
-    painter.rect_filled(rect, 0.0, Color32::from_rgb(10, 12, 16));
+    painter.rect_filled(rect, 0.0, OCEAN);
 
     // The flat-top, offset hex transform for this frame; `cam` is shown centred.
     let view = HexView::new(rect.center(), cam, size);
 
     let world = &app.world;
     let cull = rect.expand(size * 2.0);
-    let edge = Stroke::new((size * 0.05).max(0.25), Color32::from_rgb(8, 10, 14));
+    // The per-tile outline only earns its keep once hexes are big enough to see
+    // it; at small sizes it is invisible and doubles the shape count, so drop it.
+    let edge = if size >= DETAIL_SIZE {
+        Stroke::new((size * 0.05).max(0.25), Color32::from_rgb(8, 10, 14))
+    } else {
+        Stroke::NONE
+    };
 
     if size < OVERVIEW_SIZE {
         // Pulled right back to frame the island: the hexes would be sub-pixel
@@ -101,17 +116,19 @@ pub fn draw_overworld(
             for x in x0..=x1 {
                 if let Some(tile) = world.get(x, y) {
                     let base = terrain_color(tile.terrain);
-                    let fill = if tile.explored { base } else { shadowed(base) };
+                    let bloom = tile.explored && tile.flowers.is_some();
+                    // Forage close up gets a distinct dot; when hexes are too
+                    // small for that (and the flood of circles would blur
+                    // together and stall the frame), fold the cue into the fill.
+                    let mut fill = if tile.explored { base } else { shadowed(base) };
+                    if bloom && size < DETAIL_SIZE {
+                        fill = lerp(fill, BLOOM, 0.5);
+                    }
                     let c = view.tile_center(x, y);
                     if cull.contains(c) {
                         draw_hex_flat(&painter, c, size * 0.98, fill, edge);
-                        // A tiny bloom dot marks explored tiles holding flowers.
-                        if tile.explored && tile.flowers.is_some() {
-                            painter.circle_filled(
-                                c,
-                                (size * 0.18).max(1.0),
-                                Color32::from_rgb(236, 96, 160),
-                            );
+                        if bloom && size >= DETAIL_SIZE {
+                            painter.circle_filled(c, (size * 0.18).max(1.0), BLOOM);
                         }
                     }
                 }

@@ -9,11 +9,11 @@
 //! fog-of-war progress still shows through without the per-frame cost.
 
 use egui::{
-    Color32, ColorImage, Context, TextureFilter, TextureHandle, TextureId, TextureOptions,
+    ColorImage, Context, TextureFilter, TextureHandle, TextureId, TextureOptions,
     TextureWrapMode,
 };
 
-use super::palette::{shadowed, terrain_color};
+use super::palette::{BLOOM, OCEAN, lerp, terrain_color};
 use crate::sim::world::World;
 
 /// While the overview is on screen, re-rasterise it at most this often (in sim
@@ -74,12 +74,20 @@ impl MapOverview {
                 let col = world
                     .get(x, y)
                     .map(|t| {
-                        let base = terrain_color(t.terrain);
-                        // Dim unexplored ground just as the hex view does, so the
-                        // overview shows the same fog of war.
-                        if t.explored { base } else { shadowed(base) }
+                        // Unexplored ground reads as open sea when zoomed out, so
+                        // the island rises out of the water instead of a black
+                        // fog; explored tiles show their terrain, tinted pink
+                        // where forage is in reach so the bloom cue survives even
+                        // at this scale (the close-up view dots each flower tile).
+                        if !t.explored {
+                            OCEAN
+                        } else if t.flowers.is_some() {
+                            lerp(terrain_color(t.terrain), BLOOM, 0.5)
+                        } else {
+                            terrain_color(t.terrain)
+                        }
                     })
-                    .unwrap_or(Color32::from_rgb(10, 12, 16));
+                    .unwrap_or(OCEAN);
                 pixels.push(col);
             }
         }
