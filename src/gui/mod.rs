@@ -446,7 +446,7 @@ impl eframe::App for GuiApp {
                     }
                 }
             }
-            GuiView::Comb => comb::draw_comb(ui, &self.app),
+            GuiView::Comb => comb::draw_comb(ui, &self.app, self.sub_tick()),
             GuiView::Forage => forage::draw_forage(ui, &self.app, self.sub_tick()),
         });
     }

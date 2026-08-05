@@ -1,21 +1,36 @@
 //! The hive interior: the selected frame's comb, drawn as a hexagonal
 //! honeycomb.
 
-use egui::{Align2, Color32, FontId, Sense, Stroke, vec2};
+use egui::{Align2, Color32, FontId, Pos2, Sense, Stroke, vec2};
 
 use crate::App;
-use crate::sim::interior::{
-    CELL_UNITS, CAPPED_TICKS, Cell, EGG_TICKS, FRAME_COLS, LARVA_TICKS,
-};
-use crate::sim::time::TICKS_PER_DAY;
+use crate::sim::interior::{CAPPED_TICKS, CELL_UNITS, Cell, EGG_TICKS, FRAME_COLS, LARVA_TICKS};
+use crate::sim::time::{DAYS_PER_SEASON, TICKS_PER_DAY};
+use crate::sim::{HallJob, Resource, Season};
 
-use super::hex::{SQRT3, draw_hex, offset_center};
+use super::hex::{SQRT3, comb_point, draw_hex, offset_center};
 use super::overlay;
 use super::palette::{BARE, cell_color};
 
+/// Worker/queen/drone marker colours, matching the terminal theme's hues.
+const BEE: Color32 = Color32::from_rgb(245, 214, 45);
+const WAGGLE: Color32 = Color32::from_rgb(255, 176, 32);
+const NECTAR: Color32 = Color32::from_rgb(232, 196, 96);
+const POLLEN: Color32 = Color32::from_rgb(226, 142, 40);
+const QUEEN: Color32 = Color32::from_rgb(240, 140, 200);
+const DRONE: Color32 = Color32::from_rgb(70, 58, 44);
+/// The dark ring drawn behind every creature so it stays legible on any comb.
+const RING: Color32 = Color32::from_rgb(24, 18, 8);
+/// Most drones ever loafing on one frame, at the high-summer peak.
+const DRONE_MAX: u32 = 5;
+
 /// Draw the currently-selected frame of the current hive as a honeycomb of
-/// hexagonal cells. Fills the available space in `ui`.
-pub fn draw_comb(ui: &mut egui::Ui, app: &App) {
+/// hexagonal cells, with its living crowd — loafing drones, crawling hall bees
+/// (residents milling about plus foragers climbing in from the entrance to
+/// stash a load) and the queen — animated over the comb. `sub_tick` (0..1)
+/// interpolates that traffic between simulation ticks so it glides smoothly
+/// even at low speeds. Fills the available space in `ui`.
+pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
     let hive = app.current_hive();
     let frame = &hive.frames[hive.selected_frame];
     let cols = FRAME_COLS;
@@ -71,6 +86,77 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App) {
         }
     }
 
+    // The living crowd on this frame, drawn over the comb in the same order the
+    // terminal view uses: loafing drones first, then crawling hall bees, then
+    // the queen on top. All positions are in frame-space (column, row); a bee
+    // resting on a cell sits at that cell's integer coordinates.
+    let sel = hive.selected_frame;
+    let tick = app.clock.tick;
+    let time = tick as f32 + sub_tick;
+
+    // Drones: the fat, dark males loaf on drawn comb through the warm months,
+    // most numerous in high summer and gone by winter. Each is hashed to a slow
+    // Lissajous drift around a home cell and only ever shown over drawn comb.
+    let df = drone_factor(app.clock.season(), app.clock.day_of_season(), DAYS_PER_SEASON);
+    let n_drones = (DRONE_MAX as f32 * df).round() as usize;
+    for i in 0..n_drones {
+        let seed = (sel as u64)
+            .wrapping_mul(0x9E37_79B1)
+            .wrapping_add(i as u64 * 0x85EB_CA77);
+        let home_x = (seed % cols as u64) as f32;
+        let home_y = ((seed / cols as u64) % rows as u64) as f32;
+        let ph = i as f32 * 1.7;
+        let dx = (time * 0.09 + ph).sin() * 2.2;
+        let dy = (time * 0.07 + ph * 1.3).cos() * 1.3;
+        let cx = (home_x + dx).clamp(0.0, cols as f32 - 1.0);
+        let cy = (home_y + dy).clamp(0.0, rows as f32 - 1.0);
+        if matches!(frame.get(cx as usize, cy as usize), Cell::Bare) {
+            continue; // never float over bare, undrawn foundation
+        }
+        let c = comb_point(origin, size, cx, cy);
+        creature(&painter, c, size * 0.44, size * 0.32, RING, DRONE);
+    }
+
+    // Hall bees crawling over this frame. A waggle dancer loops a tight
+    // figure-eight over its dance-floor cell instead of holding still.
+    for b in &hive.hall_bees {
+        if b.frame != sel {
+            continue;
+        }
+        let span = b.arrive.saturating_sub(b.depart).max(1) as f32;
+        let t = ((tick.saturating_sub(b.depart) as f32 + sub_tick) / span).clamp(0.0, 1.0);
+        let mut bx = b.from.0 + (b.to.0 - b.from.0) * t;
+        let mut by = b.from.1 + (b.to.1 - b.from.1) * t;
+        if let HallJob::Dancing { .. } = b.job {
+            let phase = (b.depart % 64) as f32 * 0.1;
+            let tt = tick.saturating_sub(b.depart) as f32 + sub_tick;
+            let tt = tt * 0.16 + phase;
+            bx += (tt * 2.0).sin() * 1.3;
+            by += tt.sin() * 1.1;
+        }
+        // Skip bees down in the entrance approach or up the stack — only the
+        // stretch crossing this frame is on the comb.
+        if bx < 0.0 || by < 0.0 || bx >= cols as f32 || by >= rows as f32 {
+            continue;
+        }
+        let body = match b.job {
+            HallJob::Deliver(Resource::Pollen) => POLLEN,
+            HallJob::Deliver(_) => NECTAR,
+            HallJob::Dancing { .. } => WAGGLE,
+            _ => BEE,
+        };
+        let c = comb_point(origin, size, bx, by);
+        creature(&painter, c, size * 0.34, size * 0.22, RING, body);
+    }
+
+    // The queen, larger and unmistakable, on her current frame.
+    if hive.queen_frame == sel {
+        let (qx, qy) = hive.queen_cell;
+        let c = offset_center(origin, size, qx, qy);
+        creature(&painter, c, size * 0.52, size * 0.4, RING, QUEEN);
+        painter.circle_filled(c, (size * 0.14).max(1.0), Color32::from_rgb(255, 236, 170));
+    }
+
     // Title / frame indicator.
     let title = format!(
         "Frame {}/{}  ·  {} cols × {} rows",
@@ -97,6 +183,26 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App) {
         if offset_center(origin, size, col, row).distance(p) <= size * 1.1 {
             overlay::info_box(&painter, p, rect, &cell_info(col, row, frame.get(col, row)));
         }
+    }
+}
+
+/// Draw a bee, drone or queen: a dark ring for legibility on any comb with a
+/// coloured body on top (like the overworld's foragers).
+fn creature(painter: &egui::Painter, c: Pos2, ring_r: f32, body_r: f32, ring: Color32, body: Color32) {
+    painter.circle_filled(c, ring_r.max(2.0), ring);
+    painter.circle_filled(c, body_r.max(1.2), body);
+}
+
+/// Seasonal share of the drone population loafing on the comb, 0..=1: they
+/// build through spring, peak in summer, are evicted across autumn and are gone
+/// through winter. Purely a cosmetic weighting (mirrors the terminal view).
+fn drone_factor(season: Season, day_of_season: u64, days_per_season: u64) -> f32 {
+    let p = (day_of_season as f32 + 0.5) / days_per_season as f32;
+    match season {
+        Season::Spring => 0.25 + 0.65 * p,
+        Season::Summer => 1.0,
+        Season::Autumn => (1.0 - p).max(0.0),
+        Season::Winter => 0.0,
     }
 }
 
