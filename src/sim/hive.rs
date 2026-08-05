@@ -154,11 +154,6 @@ pub struct QueenAnim {
     /// hopping to a new frame) snaps her onto her logical cell rather than
     /// sliding in from a stale position.
     pub ready: bool,
-    /// True while she is crawling up off the on-screen frame's top edge on her
-    /// way to another frame face; once that exit leg ends she is handed to the
-    /// destination frame and walks back in. Keeps a frame change from reading as
-    /// a teleport in the side-on comb view.
-    pub crossing: bool,
 }
 
 impl QueenAnim {

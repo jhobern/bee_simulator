@@ -12,22 +12,13 @@ impl Hive {
         let sel = self.selected_frame;
 
         // Make sure the queen's animated position is live and on her current
-        // frame before anything else. On a fresh entry snap her onto her cell;
-        // otherwise, when her logical frame has changed, crawl her across to it
-        // (off the top edge and back in on the far face) rather than snapping,
-        // so a frame change doesn't read as a teleport. A crossing already in
-        // flight is left to finish.
-        if !self.queen_anim.ready {
+        // frame before anything else: on a fresh entry, or when her logical
+        // frame has changed, snap her onto her cell. A frame change is a hard
+        // cut to another comb face (fine to be instant since it is a different
+        // piece of comb); moves within one frame always slide (see walk_queen),
+        // so she never jumps from cell to cell on the same comb.
+        if !self.queen_anim.ready || self.queen_anim.frame != self.queen_frame {
             self.snap_queen();
-        } else if !self.queen_anim.crossing && self.queen_anim.frame != self.queen_frame {
-            self.begin_frame_change(tick);
-        }
-        // Hand a finished exit leg over to the destination frame: once she has
-        // crawled off the old face, drop her just above the new one and walk her
-        // in to her cell.
-        if self.queen_anim.crossing && tick >= self.queen_anim.arrive {
-            self.queen_anim.crossing = false;
-            self.enter_frame_walk(tick);
         }
 
         // 0. Detect freshly built/filled cells on the viewed frame and dispatch
@@ -250,7 +241,7 @@ impl Hive {
         // Occasionally she strolls to a neighbouring frame, but never crosses a
         // queen excluder. In the cold she instead edges back toward the brood
         // nest and stays put once she is on it. Held off while she is laying.
-        if idle && tick.is_multiple_of(60) {
+        if idle && tick.is_multiple_of(30) {
             let hi = self.queen_frame_limit();
             let nf = if pull > 0.3 {
                 let target = self
@@ -263,16 +254,16 @@ impl Hive {
                 (self.queen_frame as i32 + step).clamp(0, hi as i32 - 1) as usize
             };
             if nf != self.queen_frame {
-                // Just update her logical frame; the next step animates the
-                // crawl across (off this face's top edge and in on the new one)
-                // so the stroll doesn't read as a teleport.
                 self.queen_frame = nf;
+                // A new frame face is a hard cut in this side-on view, so place
+                // her afresh on it rather than sliding across the gap.
+                self.snap_queen();
             }
         }
     }
 
     /// Snap the queen's animated position onto her current logical cell/frame
-    /// with no walk (used on entry only; frame hops now crawl across instead).
+    /// with no walk (used on entry and after she hops to a new frame face).
     fn snap_queen(&mut self) {
         let qrows = self.frames[self.queen_frame].rows.max(1);
         let to = (
@@ -287,56 +278,6 @@ impl Hive {
             arrive: 0,
             lay_until: 0,
             ready: true,
-            crossing: false,
-        };
-    }
-
-    /// Begin animating a change of the queen's logical frame. When she is
-    /// leaving the frame currently on screen she first crawls up off its top
-    /// edge (the exit leg, completed in `interior_step`); a move that does not
-    /// involve the on-screen frame either walks her in from the top edge (if the
-    /// destination is on screen) or, being invisible, simply snaps.
-    fn begin_frame_change(&mut self, tick: u64) {
-        let sel = self.selected_frame;
-        if self.queen_anim.frame == sel {
-            let cur = self.queen_anim.pos(tick as f32);
-            let edge = (cur.0.clamp(0.0, FRAME_COLS as f32 - 1.0), -ENTRANCE_DEPTH);
-            self.queen_anim = QueenAnim {
-                frame: sel,
-                from: cur,
-                to: edge,
-                depart: tick,
-                arrive: tick + leg_ticks(cur, edge),
-                lay_until: 0,
-                ready: true,
-                crossing: true,
-            };
-        } else if self.queen_frame == sel {
-            self.enter_frame_walk(tick);
-        } else {
-            self.snap_queen();
-        }
-    }
-
-    /// Drop the queen just above her destination frame's top edge and walk her
-    /// down onto her logical cell, so she crawls onto the face rather than
-    /// popping into place.
-    fn enter_frame_walk(&mut self, tick: u64) {
-        let qrows = self.frames[self.queen_frame].rows.max(1);
-        let to = (
-            (self.queen_cell.0 as f32).min(FRAME_COLS as f32 - 1.0),
-            (self.queen_cell.1 as f32).min(qrows as f32 - 1.0),
-        );
-        let from = (to.0, -ENTRANCE_DEPTH);
-        self.queen_anim = QueenAnim {
-            frame: self.queen_frame,
-            from,
-            to,
-            depart: tick,
-            arrive: tick + leg_ticks(from, to),
-            lay_until: 0,
-            ready: true,
-            crossing: false,
         };
     }
 
@@ -360,7 +301,6 @@ impl Hive {
             arrive,
             lay_until: if lay_extra > 0 { arrive + lay_extra } else { 0 },
             ready: true,
-            crossing: false,
         };
         self.queen_frame = frame;
         self.queen_cell = (to.0 as usize, to.1 as usize);
