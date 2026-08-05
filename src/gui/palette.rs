@@ -13,9 +13,12 @@ use crate::sim::world::Terrain;
 /// through the fog instead of being solid black.
 pub const SHADOW: Color32 = Color32::from_rgb(14, 16, 22);
 /// Deep open sea. Shown for unexplored / off-map ground in the zoomed-out
-/// overview (and as the map's backdrop) so the surrounds read as ocean rather
-/// than a black void — the island appears to rise out of the water.
-pub const OCEAN: Color32 = Color32::from_rgb(38, 68, 104);
+/// overview and as the map's backdrop, so the surrounds read as ocean rather
+/// than a black void — the island appears to rise out of the water. Deliberately
+/// matches `shadowed(terrain_color(Water))` (RGB 24, 37, 52), the colour an
+/// *unexplored* on-map sea tile takes, so the off-map water is seamless with the
+/// as-yet-unseen ocean around the island rather than the brighter explored sea.
+pub const OCEAN: Color32 = Color32::from_rgb(24, 37, 52);
 /// The bloom marker tint for a tile carrying forage, used both as the little
 /// dot up close and as a fill tint when hexes are too small to dot cleanly.
 pub const BLOOM: Color32 = Color32::from_rgb(236, 96, 160);
@@ -61,5 +64,17 @@ pub fn terrain_color(t: Terrain) -> Color32 {
         Terrain::Forest => Color32::from_rgb(52, 112, 62),
         Terrain::Water => Color32::from_rgb(72, 132, 190),
         Terrain::Hill => Color32::from_rgb(150, 128, 100),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ocean_matches_unexplored_sea() {
+        // The off-map/backdrop water must read exactly like an unexplored on-map
+        // sea tile so the two are seamless; keep OCEAN in step with the terrain.
+        assert_eq!(OCEAN, shadowed(terrain_color(Terrain::Water)));
     }
 }
