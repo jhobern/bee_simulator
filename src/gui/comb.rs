@@ -61,9 +61,19 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
     painter.rect_filled(rect, 4.0, Color32::from_rgb(40, 33, 24));
 
     let wax = Stroke::new((size * 0.12).max(0.6), Color32::from_rgb(96, 78, 46));
+    let sel = hive.selected_frame;
     for y in 0..rows {
         for x in 0..cols {
-            let cell = frame.get(x, y);
+            // A cell being built, filled or laid keeps its old look until the
+            // bee (or, for a new egg, the queen) working it has walked over and
+            // settled — mirroring the terminal view — so nothing pops into place.
+            let idx = y * cols + x;
+            let cell = hive
+                .work_spots
+                .iter()
+                .find(|w| w.frame == sel && w.idx == idx)
+                .map(|w| w.display)
+                .unwrap_or_else(|| frame.get(x, y));
             let c = cell_color(cell);
             let center = offset_center(origin, size, x, y);
             // Bare cells are drawn faintly so drawn comb stands out.
@@ -90,7 +100,6 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
     // terminal view uses: loafing drones first, then crawling hall bees, then
     // the queen on top. All positions are in frame-space (column, row); a bee
     // resting on a cell sits at that cell's integer coordinates.
-    let sel = hive.selected_frame;
     let tick = app.clock.tick;
     let time = tick as f32 + sub_tick;
 
@@ -149,10 +158,12 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
         creature(&painter, c, size * 0.34, size * 0.22, RING, body);
     }
 
-    // The queen, larger and unmistakable, on her current frame.
-    if hive.queen_frame == sel {
-        let (qx, qy) = hive.queen_cell;
-        let c = offset_center(origin, size, qx, qy);
+    // The queen, larger and unmistakable, on her current frame — drawn at her
+    // smoothly-animated position so she strolls the brood nest and, when laying,
+    // walks onto the very cell the egg is about to appear in.
+    if hive.queen_anim.ready && hive.queen_anim.frame == sel {
+        let (qx, qy) = hive.queen_anim.pos(time);
+        let c = comb_point(origin, size, qx, qy);
         creature(&painter, c, size * 0.52, size * 0.4, RING, QUEEN);
         painter.circle_filled(c, (size * 0.14).max(1.0), Color32::from_rgb(255, 236, 170));
     }
