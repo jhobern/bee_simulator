@@ -28,6 +28,19 @@ use crate::sim::time::TICKS_PER_DAY;
 const MIN_ZOOM: f32 = 0.3;
 const MAX_ZOOM: f32 = 60.0;
 
+/// The smallest overworld zoom (hex centre-to-corner radius, in pixels) that
+/// still frames the whole `w`×`h` world within `avail`, leaving a slim ocean
+/// border. The overworld's linear map scales tile-space by `1.5·size` across and
+/// `√3·size` down (see [`hex::HexView`]), so the world spans `w·1.5·size` by
+/// `h·√3·size` pixels; this returns the largest `size` fitting both, trimmed a
+/// touch so a little sea shows around the island. It's the zoom-out floor, so
+/// you can't pull back past the framed island into an empty sea.
+fn fit_zoom(avail: Vec2, w: i32, h: i32) -> f32 {
+    let sx = avail.x / (w.max(1) as f32 * 1.5);
+    let sy = avail.y / (h.max(1) as f32 * hex::SQRT3);
+    (sx.min(sy) * 0.92).max(0.01)
+}
+
 /// Total bees currently on `tile`, summed across every hive in every apiary, so
 /// the map hover and forage scene reflect the whole operation rather than just
 /// the selected hive.
@@ -114,6 +127,10 @@ struct GuiApp {
     view: GuiView,
     /// Overworld hex radius in pixels (zoom).
     world_size: f32,
+    /// Smallest overworld zoom that still frames the whole island in the current
+    /// viewport (recomputed each frame); the zoom-out floor, so you can't pull
+    /// back into an empty sea past the framed island.
+    min_zoom: f32,
     /// Tile-space point shown at the centre of the overworld (pan position).
     cam: Vec2,
     /// Cached whole-map raster, blitted instead of hexes when zoomed right out.
@@ -137,6 +154,7 @@ impl GuiApp {
             app,
             view: GuiView::Overworld,
             world_size: 12.0,
+            min_zoom: MIN_ZOOM,
             cam: vec2(fx as f32 + 0.5, fy as f32 + 0.5),
             overview: overview::MapOverview::new(),
             last: Instant::now(),
@@ -259,10 +277,10 @@ impl GuiApp {
                 speed_pick = Some(Speed::X16);
             }
             if i.key_pressed(Key::Equals) || i.key_pressed(Key::Plus) {
-                self.world_size = (self.world_size * 1.15).clamp(MIN_ZOOM, MAX_ZOOM);
+                self.world_size = (self.world_size * 1.15).clamp(self.min_zoom, MAX_ZOOM);
             }
             if i.key_pressed(Key::Minus) {
-                self.world_size = (self.world_size / 1.15).clamp(MIN_ZOOM, MAX_ZOOM);
+                self.world_size = (self.world_size / 1.15).clamp(self.min_zoom, MAX_ZOOM);
             }
         });
 
@@ -522,6 +540,12 @@ impl eframe::App for GuiApp {
 
         egui::CentralPanel::default().show(ui, |ui| match self.view {
             GuiView::Overworld => {
+                // The zoom-out floor frames the whole island in the current
+                // viewport (with a slim ocean border); clamp before drawing so
+                // you can never pull back into an empty sea.
+                self.min_zoom =
+                    fit_zoom(ui.available_size(), self.app.world.w, self.app.world.h).min(MAX_ZOOM);
+                self.world_size = self.world_size.clamp(self.min_zoom, MAX_ZOOM);
                 let sub = self.sub_tick();
                 let out = world::draw_overworld(
                     ui,
@@ -541,7 +565,8 @@ impl eframe::App for GuiApp {
                 // Scroll to zoom, keeping the tile under the pointer fixed.
                 let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                 if scroll != 0.0 && let Some(pivot) = out.hover_pos {
-                    let new = (self.world_size * (scroll * 0.004).exp()).clamp(MIN_ZOOM, MAX_ZOOM);
+                    let new =
+                        (self.world_size * (scroll * 0.004).exp()).clamp(self.min_zoom, MAX_ZOOM);
                     (self.cam, self.world_size) = view.zoomed(pivot, new);
                 }
 
