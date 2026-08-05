@@ -75,16 +75,28 @@ HIGHLAND_LAKES = [
 ]
 
 
-def _lake_ellipse(clon, clat, a_km, b_km, rot_deg, n=28):
-    """Build a stylised lake polygon from a centre, km semi-axes and bearing."""
+def _lake_ellipse(clon, clat, a_km, b_km, rot_deg, n=48):
+    """Build a stylised, natural-looking lake polygon from a centre, km
+    semi-axes and bearing. The base ellipse radius is perturbed by a few
+    low-frequency harmonics (with per-lake phases derived deterministically
+    from the centre) so each lake gets irregular bays and headlands rather
+    than a perfect oval, while staying reproducible and roughly the same size."""
     latr = math.radians(clat)
     km_per_deg_lat = 111.0
     km_per_deg_lon = 111.0 * math.cos(latr)
     rot = math.radians(rot_deg)
+    # Deterministic pseudo-random phase per lake (classic sin-hash).
+    seed = clon * 12.9898 + clat * 78.233
+
+    def phase(freq):
+        return (math.sin(seed * freq) * 43758.5453) % (2.0 * math.pi)
+
+    harmonics = [(2, 0.12), (3, 0.08), (5, 0.05)]  # (frequency, amplitude)
     pts = []
     for i in range(n):
         th = 2.0 * math.pi * i / n
-        ex, ey = a_km * math.cos(th), b_km * math.sin(th)
+        wobble = 1.0 + sum(amp * math.sin(freq * th + phase(freq)) for freq, amp in harmonics)
+        ex, ey = a_km * math.cos(th) * wobble, b_km * math.sin(th) * wobble
         rx = ex * math.cos(rot) - ey * math.sin(rot)
         ry = ex * math.sin(rot) + ey * math.cos(rot)
         pts.append((clon + rx / km_per_deg_lon, clat + ry / km_per_deg_lat))
