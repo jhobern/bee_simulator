@@ -63,9 +63,11 @@ pub(super) fn bees_resting(app: &App, tile: (i32, i32)) -> Vec<u64> {
 }
 
 /// Foragers in their final approach to `tile` (gliding in from off-scene),
-/// pooled across all hives and apiaries. See [`crate::sim::hive::Hive::bees_arriving`].
-pub(super) fn bees_arriving(app: &App, tile: (i32, i32)) -> Vec<(f32, u64)> {
-    let tick = app.clock.tick;
+/// pooled across all hives and apiaries. `sub_tick` is the renderer's fraction
+/// toward the next simulation tick, so their glide advances smoothly between
+/// ticks. See [`crate::sim::hive::Hive::bees_arriving`].
+pub(super) fn bees_arriving(app: &App, tile: (i32, i32), sub_tick: f32) -> Vec<(f32, u64)> {
+    let tick = app.clock.tick as f64 + sub_tick as f64;
     app.apiaries
         .iter()
         .flat_map(|ap| ap.hives.iter())
@@ -73,10 +75,11 @@ pub(super) fn bees_arriving(app: &App, tile: (i32, i32)) -> Vec<(f32, u64)> {
         .collect()
 }
 
-/// Foragers that have just lifted off `tile` heading home (climbing out of the
-/// scene), pooled across all hives and apiaries.
-pub(super) fn bees_departing(app: &App, tile: (i32, i32)) -> Vec<(f32, u64)> {
-    let tick = app.clock.tick;
+/// Foragers that have just lifted off `tile` — heading home or hopping to a
+/// neighbouring patch — climbing out of the scene, pooled across all hives and
+/// apiaries. `sub_tick` smooths their climb between simulation ticks.
+pub(super) fn bees_departing(app: &App, tile: (i32, i32), sub_tick: f32) -> Vec<(f32, u64)> {
+    let tick = app.clock.tick as f64 + sub_tick as f64;
     app.apiaries
         .iter()
         .flat_map(|ap| ap.hives.iter())

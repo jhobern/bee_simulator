@@ -892,14 +892,52 @@ fn foragers_animate_into_and_out_of_the_resource_scene() {
         dies: 20_000,
     });
 
-    let arriving = hive.bees_arriving(tile, now);
-    let departing = hive.bees_departing(tile, now);
+    let arriving = hive.bees_arriving(tile, now as f64);
+    let departing = hive.bees_departing(tile, now as f64);
     assert_eq!(arriving.len(), 1, "only the near forager should fly in");
     assert_eq!(departing.len(), 1, "the just-left forager should fly out");
     let (s_in, _) = arriving[0];
     assert!(s_in > 0.5 && s_in <= 1.0, "arriving progress = {s_in}");
     let (s_out, _) = departing[0];
     assert!(s_out > 0.0 && s_out < 0.5, "departing progress = {s_out}");
+}
+
+#[test]
+fn a_forager_hopping_to_the_next_patch_still_flies_out_of_the_scene() {
+    // When a blossom runs dry a forager hops straight to a neighbouring patch
+    // rather than heading home. That leg is `ToFlower` bound elsewhere, but it
+    // still *leaves* the viewed tile, so it must read as departing (climbing out
+    // of the scene) instead of blinking away.
+    let mut rng = StdRng::seed_from_u64(22);
+    let mut hive = Hive::new((10, 10), 0, &mut rng);
+    hive.bees.clear();
+    let tile = (12, 8);
+    let now = 10_000u64;
+
+    hive.bees.push(Bee {
+        pos: Vec2::from(tile),
+        state: BeeState::Traveling {
+            from: tile.into(),
+            to: Vec2::from((13, 8)), // the next patch over
+            depart: now - 10,
+            arrive: now + 20,
+            purpose: Purpose::ToFlower {
+                tile: (13, 8),
+                kind: Resource::Nectar,
+            },
+        },
+        carry: 2.0,
+        carry_kind: Resource::Nectar,
+        born: 7,
+        dies: 20_000,
+    });
+
+    let departing = hive.bees_departing(tile, now as f64);
+    let arriving = hive.bees_arriving(tile, now as f64);
+    assert_eq!(departing.len(), 1, "the hopping forager should fly out of this tile");
+    assert!(arriving.is_empty(), "it is leaving, not arriving here");
+    // And it should register as arriving at the tile it is hopping to.
+    assert_eq!(hive.bees_arriving((13, 8), now as f64).len(), 1);
 }
 
 #[test]

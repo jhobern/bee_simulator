@@ -9,7 +9,6 @@ use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Stroke, pos2, ve
 
 use crate::App;
 use crate::sim::flora::GrowthForm;
-use crate::sim::hive::SCENE_TRANSIT_TICKS;
 use crate::sim::world::{FlowerPatch, Terrain};
 
 use super::overlay;
@@ -77,11 +76,10 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
         // residents on its blossoms and animate foragers gliding in and out.
         if blooming {
             let resting = super::bees_resting(app, (tx, ty));
-            let arriving = super::bees_arriving(app, (tx, ty));
-            let departing = super::bees_departing(app, (tx, ty));
+            let arriving = super::bees_arriving(app, (tx, ty), sub_tick);
+            let departing = super::bees_departing(app, (tx, ty), sub_tick);
             draw_bees(
                 &painter, rect, horizon, &anchors, &resting, &arriving, &departing, time,
-                sub_tick,
             );
         }
     }
@@ -459,7 +457,6 @@ fn draw_bees(
     arriving: &[(f32, u64)],
     departing: &[(f32, u64)],
     time: f32,
-    sub_tick: f32,
 ) {
     // Where bees land, rest and lift off; fall back to a spot just above the
     // ground if the plant somehow bears no blossoms.
@@ -504,17 +501,16 @@ fn draw_bees(
     for &bseed in resting.iter().take(90) {
         draw_bee(painter, rest_anchor(bseed), time, bseed);
     }
-    // Foragers gliding down onto the blossom they'll work.
-    let smooth = sub_tick / SCENE_TRANSIT_TICKS as f32;
+    // Foragers gliding down onto the blossom they'll work; `s` already advances
+    // smoothly between sim ticks (the caller folds in the renderer's sub-tick).
     for &(s, bseed) in arriving.iter().take(24) {
-        let s = (s + smooth).clamp(0.0, 1.0);
         let a = sky_pt(bseed);
         let b = rest_anchor(bseed);
         draw_bee(painter, a + (b - a) * s, time, bseed);
     }
-    // Foragers lifting off and climbing out of the scene toward home.
+    // Foragers lifting off and climbing out of the scene — homebound or hopping
+    // to the next patch.
     for &(s, bseed) in departing.iter().take(24) {
-        let s = (s + smooth).clamp(0.0, 1.0);
         let a = rest_anchor(bseed);
         let b = sky_pt(bseed ^ 0x5151_5151);
         draw_bee(painter, a + (b - a) * s, time, bseed);

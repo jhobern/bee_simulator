@@ -1071,9 +1071,11 @@ impl Hive {
     /// approach to `tile`, returned as `(s, seed)` where `s` climbs from 0
     /// (just entering the scene from off-screen) to 1 (about to land on a
     /// flower), and `seed` is a stable per-bee value so the drawn flight path
-    /// doesn't jump between frames. Only bees within the last
-    /// `SCENE_TRANSIT_TICKS` of their trip are included.
-    pub fn bees_arriving(&self, tile: (i32, i32), tick: u64) -> Vec<(f32, u64)> {
+    /// doesn't jump between frames. `tick` may be fractional (the whole tick
+    /// plus the renderer's sub-tick) so the progress advances smoothly between
+    /// simulation ticks. Only bees within the last `SCENE_TRANSIT_TICKS` of
+    /// their trip are included.
+    pub fn bees_arriving(&self, tile: (i32, i32), tick: f64) -> Vec<(f32, u64)> {
         let mut out = Vec::new();
         for b in &self.bees {
             if let BeeState::Traveling {
@@ -1086,11 +1088,11 @@ impl Hive {
                 if t != tile {
                     continue;
                 }
-                let window = SCENE_TRANSIT_TICKS.min(arrive.saturating_sub(depart).max(1));
-                let remaining = arrive.saturating_sub(tick);
+                let window = SCENE_TRANSIT_TICKS.min(arrive.saturating_sub(depart).max(1)) as f64;
+                let remaining = (arrive as f64 - tick).max(0.0);
                 if remaining <= window {
-                    let s = 1.0 - remaining as f32 / window as f32;
-                    out.push((s.clamp(0.0, 1.0), b.born ^ (b.dies << 1)));
+                    let s = 1.0 - remaining / window;
+                    out.push((s.clamp(0.0, 1.0) as f32, b.born ^ (b.dies << 1)));
                 }
             }
         }
@@ -1098,29 +1100,35 @@ impl Hive {
     }
 
     /// Cosmetic companion to `bees_arriving`: foragers that have just lifted off
-    /// `tile` heading home, as `(s, seed)` with `s` climbing from 0 (leaving a
-    /// flower) to 1 (gone off-scene). Only bees within the first
-    /// `SCENE_TRANSIT_TICKS` after departure are included.
-    pub fn bees_departing(&self, tile: (i32, i32), tick: u64) -> Vec<(f32, u64)> {
+    /// `tile`, as `(s, seed)` with `s` climbing from 0 (leaving a flower) to 1
+    /// (gone off-scene). This covers *every* way a bee leaves the tile — heading
+    /// home with a load, or hopping straight to a neighbouring patch when this
+    /// blossom runs dry — so a bee always climbs out of the scene instead of
+    /// blinking away. `tick` may be fractional for smooth motion. Only bees
+    /// within the first `SCENE_TRANSIT_TICKS` after departure are included.
+    pub fn bees_departing(&self, tile: (i32, i32), tick: f64) -> Vec<(f32, u64)> {
         let origin = Vec2::from(tile);
         let mut out = Vec::new();
         for b in &self.bees {
             if let BeeState::Traveling {
                 from,
+                to,
                 depart,
                 arrive,
-                purpose: Purpose::ToHive,
                 ..
             } = b.state
             {
-                if from.dist(origin) > 0.75 {
+                // Only bees whose leg *starts* on this tile and heads elsewhere
+                // are leaving it; a leg arriving here (to ≈ origin) is handled by
+                // `bees_arriving`.
+                if from.dist(origin) > 0.75 || to.dist(origin) <= 0.75 {
                     continue;
                 }
-                let window = SCENE_TRANSIT_TICKS.min(arrive.saturating_sub(depart).max(1));
-                let elapsed = tick.saturating_sub(depart);
+                let window = SCENE_TRANSIT_TICKS.min(arrive.saturating_sub(depart).max(1)) as f64;
+                let elapsed = (tick - depart as f64).max(0.0);
                 if elapsed <= window {
-                    let s = elapsed as f32 / window as f32;
-                    out.push((s.clamp(0.0, 1.0), b.born ^ (b.dies << 1)));
+                    let s = elapsed / window;
+                    out.push((s.clamp(0.0, 1.0) as f32, b.born ^ (b.dies << 1)));
                 }
             }
         }
