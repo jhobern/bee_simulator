@@ -162,6 +162,23 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
     // walks onto the very cell the egg is about to appear in.
     if hive.queen_anim.ready && hive.queen_anim.frame == sel {
         let (qx, qy) = hive.queen_anim.pos(time);
+
+        // A small retinue of attendant workers circles the queen as she moves,
+        // facing inward like a real court. Purely cosmetic: each is placed on a
+        // slow orbit around her live position (so they follow her everywhere)
+        // with a gentle per-bee radius bob so the ring shimmers rather than
+        // spinning rigidly. Drawn under the queen so she stays on top.
+        const ATTENDANTS: usize = 5;
+        for i in 0..ATTENDANTS {
+            let ph = i as f32 * (std::f32::consts::TAU / ATTENDANTS as f32);
+            let ang = ph + time * 0.05;
+            let r = 0.8 + (time * 0.11 + ph * 1.7).sin() * 0.15;
+            let ax = (qx + ang.cos() * r).clamp(0.0, cols as f32 - 1.0);
+            let ay = (qy + ang.sin() * r).clamp(0.0, rows as f32 - 1.0);
+            let ac = comb_point(origin, size, ax, ay);
+            creature(&painter, ac, size * 0.3, size * 0.19, RING, BEE);
+        }
+
         let c = comb_point(origin, size, qx, qy);
         creature(&painter, c, size * 0.52, size * 0.4, RING, QUEEN);
         painter.circle_filled(c, (size * 0.14).max(1.0), Color32::from_rgb(255, 236, 170));
