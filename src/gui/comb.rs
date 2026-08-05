@@ -163,18 +163,25 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
     if hive.queen_anim.ready && hive.queen_anim.frame == sel {
         let (qx, qy) = hive.queen_anim.pos(time);
 
-        // A small retinue of attendant workers circles the queen as she moves,
-        // facing inward like a real court. Purely cosmetic: each is placed on a
-        // slow orbit around her live position (so they follow her everywhere)
-        // with a gentle per-bee radius bob so the ring shimmers rather than
-        // spinning rigidly. Drawn under the queen so she stays on top.
+        // A small retinue of attendant workers trails the queen as she moves,
+        // like a real court following her across the brood nest. Purely
+        // cosmetic and stateless: each samples her animated position at a
+        // slightly different delay (`pos` clamps to the start of her current
+        // leg, so this is the path she just walked), so they string out behind
+        // her and only move once she does — rather than orbiting her. A small,
+        // mostly-static personal offset with a gentle sway keeps them from
+        // stacking single-file on the same past point. Drawn under the queen so
+        // she stays on top.
         const ATTENDANTS: usize = 5;
         for i in 0..ATTENDANTS {
-            let ph = i as f32 * (std::f32::consts::TAU / ATTENDANTS as f32);
-            let ang = ph + time * 0.05;
-            let r = 0.8 + (time * 0.11 + ph * 1.7).sin() * 0.15;
-            let ax = (qx + ang.cos() * r).clamp(0.0, cols as f32 - 1.0);
-            let ay = (qy + ang.sin() * r).clamp(0.0, rows as f32 - 1.0);
+            let fi = i as f32;
+            let lag = 1.4 * (fi + 1.0);
+            let (lx, ly) = hive.queen_anim.pos(time - lag);
+            let ph = fi * 1.9;
+            let ang = ph + (time * 0.04 + ph).sin() * 0.4;
+            let r = 0.3 + (time * 0.07 + ph * 1.3).sin() * 0.05;
+            let ax = (lx + ang.cos() * r).clamp(0.0, cols as f32 - 1.0);
+            let ay = (ly + ang.sin() * r).clamp(0.0, rows as f32 - 1.0);
             let ac = comb_point(origin, size, ax, ay);
             creature(&painter, ac, size * 0.3, size * 0.19, RING, BEE);
         }
