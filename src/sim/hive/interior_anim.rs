@@ -11,6 +11,14 @@ impl Hive {
         let tick = clock.tick;
         let sel = self.selected_frame;
 
+        // Make sure the queen's animated position is live and on her current
+        // frame before anything else: on a fresh entry (or after she hops to a
+        // new frame) snap her onto her logical cell so she doesn't slide in from
+        // a stale spot; otherwise leave her mid-walk.
+        if !self.queen_anim.ready || self.queen_anim.frame != self.queen_frame {
+            self.snap_queen();
+        }
+
         // 0. Detect freshly built/filled cells on the viewed frame and dispatch
         //    a worker to walk over and loiter on each one before it is revealed,
         //    so building and filling look like real jobs rather than pop into
@@ -207,11 +215,16 @@ impl Hive {
         // 6. Amble the queen. When the box is warm she wanders the brood nest
         //    freely; when it turns cold she is drawn into the cluster, ambling
         //    over the brood core and no longer strolling off to distant frames.
+        //    She only sets off on a fresh stroll once her last walk has finished
+        //    and she is not busy walking onto a cell to lay, so egg-laying walks
+        //    (staged in `stage_work`) always play out uninterrupted.
         let pull = self.cluster_pull();
-        if tick.is_multiple_of(3) {
+        let idle = tick >= self.queen_anim.lay_until && tick >= self.queen_anim.arrive;
+        if idle && tick.is_multiple_of(3) {
             let qrows = self.frames[self.queen_frame].rows;
-            let mut qx = self.queen_cell.0 as f32 + rng.random_range(-1.0..=1.0);
-            let mut qy = self.queen_cell.1 as f32 + rng.random_range(-1.0..=1.0);
+            let (cx, cy) = self.queen_cell;
+            let mut qx = cx as f32 + rng.random_range(-1.0..=1.0);
+            let mut qy = cy as f32 + rng.random_range(-1.0..=1.0);
             if pull > 0.3
                 && let Some((bx, by)) = self.brood_centroid(self.queen_frame) {
                     qx += (bx - qx) * 0.5 * pull;
@@ -219,12 +232,14 @@ impl Hive {
                 }
             let qx = (qx.round() as i32).clamp(1, FRAME_COLS as i32 - 2);
             let qy = (qy.round() as i32).clamp(1, qrows as i32 - 2);
-            self.queen_cell = (qx as usize, qy as usize);
+            // Slide there rather than snapping. Cell centres are at integer
+            // (col, row) in comb-point space (see `comb_point`).
+            self.walk_queen(self.queen_frame, (qx as f32, qy as f32), tick, 0);
         }
         // Occasionally she strolls to a neighbouring frame, but never crosses a
         // queen excluder. In the cold she instead edges back toward the brood
-        // nest and stays put once she is on it.
-        if tick.is_multiple_of(30) {
+        // nest and stays put once she is on it. Held off while she is laying.
+        if idle && tick.is_multiple_of(30) {
             let hi = self.queen_frame_limit();
             let nf = if pull > 0.3 {
                 let target = self
@@ -236,8 +251,58 @@ impl Hive {
                 let step: i32 = rng.random_range(-1..=1);
                 (self.queen_frame as i32 + step).clamp(0, hi as i32 - 1) as usize
             };
-            self.queen_frame = nf;
+            if nf != self.queen_frame {
+                self.queen_frame = nf;
+                // A new frame face is a hard cut in this side-on view, so place
+                // her afresh on it rather than sliding across the gap.
+                self.snap_queen();
+            }
         }
+    }
+
+    /// Snap the queen's animated position onto her current logical cell/frame
+    /// with no walk (used on entry and after she hops to a new frame face).
+    fn snap_queen(&mut self) {
+        let qrows = self.frames[self.queen_frame].rows.max(1);
+        let to = (
+            (self.queen_cell.0 as f32).min(FRAME_COLS as f32 - 1.0),
+            (self.queen_cell.1 as f32).min(qrows as f32 - 1.0),
+        );
+        self.queen_anim = QueenAnim {
+            frame: self.queen_frame,
+            from: to,
+            to,
+            depart: 0,
+            arrive: 0,
+            lay_until: 0,
+            ready: true,
+        };
+    }
+
+    /// Start the queen walking from where she is now to frame-space cell `to` on
+    /// `frame`, arriving after a paced leg; returns the arrival tick. `lay_extra`
+    /// keeps her committed (unavailable to the amble) for that many ticks past
+    /// arrival, so she settles over a cell she is about to lay in. Crossing to a
+    /// different frame face snaps her there first (no sliding across the gap).
+    fn walk_queen(&mut self, frame: usize, to: (f32, f32), tick: u64, lay_extra: u64) -> u64 {
+        let from = if self.queen_anim.ready && self.queen_anim.frame == frame {
+            self.queen_anim.pos(tick as f32)
+        } else {
+            to
+        };
+        let arrive = tick + leg_ticks(from, to);
+        self.queen_anim = QueenAnim {
+            frame,
+            from,
+            to,
+            depart: tick,
+            arrive,
+            lay_until: if lay_extra > 0 { arrive + lay_extra } else { 0 },
+            ready: true,
+        };
+        self.queen_frame = frame;
+        self.queen_cell = (to.0 as usize, to.1 as usize);
+        arrive
     }
 
     /// Compare the viewed frame against the last snapshot and, for each cell
@@ -255,10 +320,40 @@ impl Hive {
         }
         let rows = self.frames[sel].rows;
         let mut staged = 0;
+        // Reveal tick shared by every egg the queen lays this pass: she walks
+        // onto the first (nearest) new egg cell and they all appear as she
+        // settles, so brood never pops up on a cell she is not on.
+        let mut egg_reveal: Option<u64> = None;
         for i in 0..len {
             let old = self.snap[i];
             let new = self.frames[sel].cells[i];
             if old.category() == new.category() {
+                continue;
+            }
+            let is_new_egg =
+                matches!(new, Cell::Egg { .. }) && !matches!(old, Cell::Egg { .. });
+            if is_new_egg {
+                // The queen herself lays this cell: walk her onto it (once) and
+                // hold the egg back until she has arrived and settled there.
+                if self.work_spots.iter().all(|w| w.idx != i) {
+                    let cell = ((i % FRAME_COLS) as f32, (i / FRAME_COLS) as f32);
+                    let reveal_at = match egg_reveal {
+                        Some(r) => r,
+                        None => {
+                            let arrive = self.walk_queen(sel, cell, tick, QUEEN_LAY_LOITER);
+                            let r = arrive + QUEEN_LAY_LOITER;
+                            egg_reveal = Some(r);
+                            r
+                        }
+                    };
+                    self.work_spots.push(WorkSpot {
+                        frame: sel,
+                        idx: i,
+                        display: old,
+                        reveal_at,
+                    });
+                }
+                self.snap[i] = new;
                 continue;
             }
             if Self::work_worthy(old, new)
@@ -292,9 +387,10 @@ impl Hive {
         }
     }
 
-    /// Whether a cell change is one a bee visibly works at (building comb,
-    /// storing food, laying, ripening, or capping brood) versus a silent change
-    /// like consumption or emergence.
+    /// Whether a cell change is one a worker bee visibly works at (building
+    /// comb, storing food, ripening, or capping brood) versus a silent change
+    /// like consumption or emergence. New eggs are handled separately — the
+    /// queen walks onto those herself — so they are not listed here.
     fn work_worthy(old: Cell, new: Cell) -> bool {
         matches!(
             (old, new),
@@ -302,7 +398,6 @@ impl Hive {
                 | (Cell::Comb, Cell::Honey(_))
                 | (Cell::Comb, Cell::Nectar(_))
                 | (Cell::Comb, Cell::Pollen(_))
-                | (Cell::Comb, Cell::Egg { .. })
                 | (Cell::Nectar(_), Cell::Honey(_))
                 | (Cell::Egg { .. }, Cell::Larva { .. })
                 | (Cell::Larva { .. }, Cell::Capped { .. })
@@ -316,6 +411,7 @@ impl Hive {
         self.work_spots.clear();
         self.snap.clear();
         self.snap_frame = usize::MAX;
+        self.queen_anim.ready = false;
     }
 
     /// How hard the colony is clustering to keep warm, `0.0` (box at or above

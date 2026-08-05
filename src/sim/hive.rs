@@ -135,6 +135,45 @@ pub struct WorkSpot {
     pub reveal_at: u64,
 }
 
+/// The queen's smoothly-animated position over a comb frame. She strolls the
+/// brood nest and, crucially, *walks onto* each cell she is about to lay in so
+/// the egg appears under her rather than popping up on some cell she is not on.
+/// Interior-view only; rebuilt while the hive is open and never persisted.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QueenAnim {
+    /// The frame face her walk is drawn on (kept in step with `queen_frame`).
+    pub frame: usize,
+    pub from: (f32, f32),
+    pub to: (f32, f32),
+    pub depart: u64,
+    pub arrive: u64,
+    /// While `tick < lay_until` she is committed to walking onto a cell to lay
+    /// and must not be pulled away by the idle amble.
+    pub lay_until: u64,
+    /// False until she has been placed at least once, so entering a hive (or
+    /// hopping to a new frame) snaps her onto her logical cell rather than
+    /// sliding in from a stale position.
+    pub ready: bool,
+}
+
+impl QueenAnim {
+    /// Interpolated frame-space position at fractional time `time` (whole tick
+    /// plus renderer sub-tick), easing smoothly between the leg's endpoints.
+    pub fn pos(&self, time: f32) -> (f32, f32) {
+        let span = self.arrive.saturating_sub(self.depart).max(1) as f32;
+        let t = ((time - self.depart as f32) / span).clamp(0.0, 1.0);
+        (
+            self.from.0 + (self.to.0 - self.from.0) * t,
+            self.from.1 + (self.to.1 - self.from.1) * t,
+        )
+    }
+}
+
+/// Ticks the queen dwells on a cell after arriving before her egg is revealed
+/// there, so she is visibly settled over it as it appears.
+const QUEEN_LAY_LOITER: u64 = 8;
+
+
 /// Ticks for a bee to walk a leg between two frame-space points. Cells are about
 /// twice as tall as wide, so the vertical axis is scaled to match the display.
 fn leg_ticks(from: (f32, f32), to: (f32, f32)) -> u64 {
@@ -336,6 +375,9 @@ pub struct Hive {
     /// Which frame `snap` was taken from (so a frame change re-snaps cleanly).
     #[serde(skip)]
     snap_frame: usize,
+    /// The queen's smoothly-animated position over the comb. Interior-view only.
+    #[serde(skip)]
+    pub queen_anim: QueenAnim,
     /// The latest transient banner the panel is showing, if any, chosen by
     /// `note`. Drained by the app each tick into a wall-clock timer so it
     /// lingers a few seconds regardless of sim speed. Never persisted.
@@ -627,6 +669,7 @@ impl Hive {
             work_spots: Vec::new(),
             snap: Vec::new(),
             snap_frame: usize::MAX,
+            queen_anim: QueenAnim::default(),
             banner_pending: None,
             log: Vec::new(),
             now,

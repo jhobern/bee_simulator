@@ -1292,3 +1292,61 @@ fn nurse_bees_starve_larvae_when_the_pollen_runs_out() {
         "with pollen on hand every larva should survive ({before_fed} -> {after_fed})"
     );
 }
+
+#[test]
+fn queen_walks_onto_a_cell_before_the_egg_is_revealed() {
+    let mut rng = StdRng::seed_from_u64(7);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    let sel = hive.queen_frame;
+    hive.selected_frame = sel;
+    hive.reset_interior_anim();
+
+    // First interior step baselines the frame snapshot and places the queen.
+    hive.interior_step(&Clock { tick: 100 }, 1.0, &mut rng);
+    assert!(hive.queen_anim.ready, "queen anim initialises on entry");
+
+    // Lay an egg on a cell well away from where she is standing, as the colony
+    // economy would.
+    let (egg_col, egg_row) = (2usize, 5usize);
+    let idx = egg_row * FRAME_COLS + egg_col;
+    assert_ne!(
+        hive.queen_cell,
+        (egg_col, egg_row),
+        "egg must start away from the queen for the walk to be visible"
+    );
+    hive.frames[sel].cells[idx] = Cell::Egg { age: 0 };
+
+    // The next step must route the queen onto that cell and hold the egg back.
+    hive.interior_step(&Clock { tick: 101 }, 1.0, &mut rng);
+
+    let spot = hive
+        .work_spots
+        .iter()
+        .find(|w| w.frame == sel && w.idx == idx)
+        .expect("a new egg is staged behind the queen's walk");
+    assert!(
+        matches!(spot.display, Cell::Comb),
+        "the cell keeps its old comb look until she settles over it"
+    );
+    assert!(
+        spot.reveal_at > 101,
+        "the egg only appears once she has walked over and settled"
+    );
+
+    // She is committed to walking onto that exact cell and won't amble off.
+    assert_eq!(hive.queen_anim.frame, sel);
+    assert_eq!(hive.queen_anim.to, (egg_col as f32, egg_row as f32));
+    assert!(
+        hive.queen_anim.lay_until >= spot.reveal_at,
+        "she stays put until the egg is revealed"
+    );
+
+    // The egg is laid by the queen, not a generic staged worker bee.
+    assert!(
+        hive.hall_bees
+            .iter()
+            .all(|b| !matches!(b.job, HallJob::Working { .. })),
+        "no worker bee is dispatched to a cell the queen lays herself"
+    );
+}
