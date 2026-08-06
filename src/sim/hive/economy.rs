@@ -106,7 +106,14 @@ impl Hive {
         // Ripen nectar into honey. Only full nectar cells cap, so the budget is
         // carried between steps (a full cell takes several units of budget) and
         // clamped so a long nectar-poor spell can't bank unlimited ripening.
-        self.ripen_acc += (1.0 + pop / 40.0) * dt_days * 10.0;
+        //
+        // The rate is set so a colony's house bees can comfortably keep up with
+        // what its foragers bring in. If ripening is the narrower of the two,
+        // honey yield stops tracking forage entirely — every colony converges on
+        // the same crop while sitting on a huge unripened nectar backlog, and
+        // competition for forage (crowded yards, poor sites, bad seasons) stops
+        // mattering. Intake is the intended constraint; ripening is not.
+        self.ripen_acc += (1.0 + pop / 12.0) * dt_days * 10.0;
         self.ripen_acc = self.ripen_acc.min(CELL_UNITS * 64.0);
         if self.ripen_acc >= CELL_UNITS - 0.5 {
             let spent = self.ripen(self.ripen_acc);

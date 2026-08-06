@@ -2135,3 +2135,154 @@ fn market_prices_drift_within_bounds() {
     assert!(within(app.market.bulk, BULK_BASE), "bulk price stays bounded");
     assert!(within(app.market.jar, JAR_BASE), "jar price stays bounded");
 }
+
+#[test]
+#[ignore = "forage-pressure report; run with --release --ignored --nocapture"]
+fn apiary_crowding_report() {
+    use crate::sim::hive::BeeState;
+    use crate::sim::TICKS_PER_DAY;
+    use rand::SeedableRng;
+
+    // Distance from the apiary of every bee actually out in the field, and the
+    // forage still standing in rings around the yard.
+    fn sample(app: &App) -> (f32, f32, [f32; 3], [f32; 3], [f32; 3], [f32; 3]) {
+        let ap = &app.apiaries[0];
+        let (ox, oy) = (ap.pos.0 as f32, ap.pos.1 as f32);
+        let mut d_sum = 0.0;
+        let mut d_max: f32 = 0.0;
+        let mut n = 0usize;
+        for h in &ap.hives {
+            for b in &h.bees {
+                let out = matches!(
+                    b.state,
+                    BeeState::Gathering { .. } | BeeState::Traveling { .. }
+                );
+                if !out {
+                    continue;
+                }
+                let d = ((b.pos.x - ox).powi(2) + (b.pos.y - oy).powi(2)).sqrt();
+                d_sum += d;
+                d_max = d_max.max(d);
+                n += 1;
+            }
+        }
+        // Standing nectar/pollen and capacity in rings of radius 8 / 16 / 32.
+        let radii = [8i32, 16, 32];
+        let mut nec = [0.0f32; 3];
+        let mut nec_cap = [0.0f32; 3];
+        let mut pol = [0.0f32; 3];
+        let mut pol_cap = [0.0f32; 3];
+        for (i, r) in radii.iter().enumerate() {
+            for dy in -*r..=*r {
+                for dx in -*r..=*r {
+                    if dx * dx + dy * dy > r * r {
+                        continue;
+                    }
+                    if let Some(f) = app
+                        .world
+                        .get(ap.pos.0 + dx, ap.pos.1 + dy)
+                        .and_then(|t| t.flowers.as_ref())
+                    {
+                        nec[i] += f.nectar;
+                        nec_cap[i] += f.max_nectar;
+                        pol[i] += f.pollen;
+                        pol_cap[i] += f.max_pollen;
+                    }
+                }
+            }
+        }
+        let mean = if n > 0 { d_sum / n as f32 } else { 0.0 };
+        (mean, d_max, nec, nec_cap, pol, pol_cap)
+    }
+
+    for hives in [1usize, 4, 8] {
+        let mut app = App::with_seed(42);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        while app.apiaries[0].hives.len() < hives {
+            let pos = app.apiaries[0].pos;
+            let mut h = crate::sim::Hive::new(pos, app.clock.tick, &mut rng);
+            h.water_source = app.world.nearest_water(pos);
+            app.apiaries[0].hives.push(h);
+        }
+        println!("\n=== {hives} hive(s) in one apiary ===");
+        // How far a forager must fly before it finds any blossom at all.
+        {
+            let ap = &app.apiaries[0];
+            for r in [4i32, 8, 12, 16, 24, 32] {
+                let mut flowered = 0usize;
+                for dy in -r..=r {
+                    for dx in -r..=r {
+                        if dx * dx + dy * dy <= r * r
+                            && app
+                                .world
+                                .get(ap.pos.0 + dx, ap.pos.1 + dy)
+                                .and_then(|t| t.flowers.as_ref())
+                                .is_some()
+                        {
+                            flowered += 1;
+                        }
+                    }
+                }
+                println!("  flowering tiles within r={r:2}: {flowered}");
+            }
+        }
+        println!("day mon  pop   out  meanD  maxD   nec@16  nec@32  pol@16  pol@32   honey/h  nect/h  bloom32");
+        for day in 0..crate::sim::time::DAYS_PER_YEAR {
+            for _ in 0..TICKS_PER_DAY {
+                app.tick();
+            }
+            // An attentive keeper: keep every hive supered so it is never
+            // comb-bound, otherwise comb space — not forage — is the binding
+            // constraint and the crowding question can't be answered.
+            for h in &mut app.apiaries[0].hives {
+                while h.counts.bare < 400 && h.boxes() < crate::sim::interior::MAX_BOXES {
+                    if !h.add_box() {
+                        break;
+                    }
+                }
+            }
+            if !day.is_multiple_of(2) {
+                continue;
+            }
+            let ap = &app.apiaries[0];
+            let pop: usize = ap.hives.iter().map(|h| h.population()).sum();
+            let out: usize = ap.hives.iter().map(|h| h.bees_foraging()).sum();
+            let honey: u32 = ap.hives.iter().map(|h| h.counts.honey).sum();
+            let (mean, dmax, nec, ncap, pol, pcap) = sample(&app);
+            let pct = |a: f32, b: f32| if b > 0.0 { 100.0 * a / b } else { 0.0 };
+            let nect: u32 = ap.hives.iter().map(|h| h.counts.nectar).sum();
+            // How many flowering tiles within 32 are actually in bloom now.
+            let month = app.clock.month();
+            let mut blooming = 0usize;
+            let mut flowered = 0usize;
+            for dy in -32i32..=32 {
+                for dx in -32i32..=32 {
+                    if dx * dx + dy * dy > 32 * 32 {
+                        continue;
+                    }
+                    if let Some(f) = app
+                        .world
+                        .get(ap.pos.0 + dx, ap.pos.1 + dy)
+                        .and_then(|t| t.flowers.as_ref())
+                    {
+                        flowered += 1;
+                        if f.in_bloom(month) {
+                            blooming += 1;
+                        }
+                    }
+                }
+            }
+            let mon = format!("{:?}", month);
+            println!(
+                "{day:3} {:>3} {pop:5} {out:5} {mean:6.1} {dmax:5.1}   {:5.0}% {:6.0}%  {:5.0}% {:6.0}%   {:7.0} {:7.0}  {blooming}/{flowered}",
+                &mon[..3.min(mon.len())],
+                pct(nec[1], ncap[1]),
+                pct(nec[2], ncap[2]),
+                pct(pol[1], pcap[1]),
+                pct(pol[2], pcap[2]),
+                honey as f32 / hives as f32,
+                nect as f32 / hives as f32,
+            );
+        }
+    }
+}
