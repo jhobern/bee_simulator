@@ -841,16 +841,39 @@ impl Hive {
         self.banner_pending.take()
     }
 
-    /// Give the starting colony a lived-in look: drawn comb, some stores and a
-    /// spread of brood in the centre frames.
+    /// Give the starting colony a lived-in look: a rounded mass of drawn comb
+    /// hanging from the top bars, worked solid in the middle of the box and
+    /// petering out toward the walls, with stores and brood laid into it.
     fn seed(&mut self, rng: &mut impl Rng) {
+        // Bees draw comb outward from the cluster, so the centre frames are
+        // fully worked while the outermost pair is still bare foundation with
+        // room to grow into.
+        let centre = (NUM_FRAMES - 1) as f32 / 2.0;
         for fi in 0..NUM_FRAMES {
-            let central = BROOD_FRAMES.contains(&fi) || POLLEN_FRAMES.contains(&fi);
-            let draw_prob = if central { 0.95 } else { 0.6 };
-            for y in 0..FRAME_ROWS {
+            let development = 1.0 - 0.30 * (fi as f32 - centre).abs();
+            // A barely-touched frame reads better as clean foundation than as a
+            // scatter of stray cells.
+            if development < 0.1 {
+                continue;
+            }
+            let rows = self.frames[fi].rows;
+            let cx = FRAME_COLS as f32 / 2.0;
+            for y in 0..rows {
                 for x in 0..FRAME_COLS {
-                    let edge = x == 0 || y == 0 || x == FRAME_COLS - 1 || y == FRAME_ROWS - 1;
-                    if !edge && rng.random::<f32>() < draw_prob {
+                    let nx = (x as f32 + 0.5 - cx) / cx;
+                    let ny = (y as f32 + 0.5) / rows as f32;
+                    // Comb is attached along the top bar and worked downward
+                    // and outward from there, so measure how far a cell is from
+                    // that starting edge. Drawn comb is a solid sheet, not a
+                    // scatter, so this picks the *extent* of the sheet: a
+                    // part-worked frame carries a smaller patch hanging off the
+                    // top bar rather than the same area speckled more thinly.
+                    let d = ((nx * 0.85).powi(2) + (ny * 0.95).powi(2)).sqrt();
+                    let reach = 1.0 - d / 1.28;
+                    // Jitter the boundary so the sheet ends in a ragged margin
+                    // instead of a drawn-on curve.
+                    let ragged = rng.random::<f32>() * 0.14 - 0.07;
+                    if reach + ragged > 1.0 - development {
                         self.frames[fi].set(x, y, Cell::Comb);
                     }
                 }
@@ -859,11 +882,12 @@ impl Hive {
 
         // Honey / nectar on the flank frames (heavier at the top).
         for &fi in &HONEY_FRAMES {
-            for y in 0..FRAME_ROWS {
+            let rows = self.frames[fi].rows;
+            for y in 0..rows {
                 for x in 0..FRAME_COLS {
                     if self.frames[fi].get(x, y).is_comb() {
                         let r: f32 = rng.random();
-                        if y < FRAME_ROWS / 2 && r < 0.7 {
+                        if y < rows / 2 && r < 0.7 {
                             self.frames[fi].set(x, y, Cell::CappedHoney(CELL_UNITS));
                         } else if r < 0.35 {
                             self.frames[fi]
@@ -876,7 +900,8 @@ impl Hive {
 
         // Pollen band.
         for &fi in &POLLEN_FRAMES {
-            for y in 0..FRAME_ROWS {
+            let rows = self.frames[fi].rows;
+            for y in 0..rows {
                 for x in 0..FRAME_COLS {
                     if self.frames[fi].get(x, y).is_comb() && rng.random::<f32>() < 0.5 {
                         self.frames[fi].set(x, y, Cell::Pollen(rng.random_range(3..=6) as f32));
@@ -885,15 +910,17 @@ impl Hive {
             }
         }
 
-        // Brood in the centre, ringed by a little pollen and nectar.
+        // Brood in the centre, ringed by a little pollen and arched over with
+        // honey the way a working brood frame is.
         for &fi in &BROOD_FRAMES {
-            for y in 0..FRAME_ROWS {
+            let rows = self.frames[fi].rows;
+            for y in 0..rows {
                 for x in 0..FRAME_COLS {
                     if !self.frames[fi].get(x, y).is_comb() {
                         continue;
                     }
                     let dx = x as f32 - FRAME_COLS as f32 / 2.0;
-                    let dy = (y as f32 - FRAME_ROWS as f32 / 2.0) * 2.0;
+                    let dy = (y as f32 - rows as f32 / 2.0) * 2.0;
                     let d = (dx * dx + dy * dy).sqrt();
                     if d < 11.0 {
                         let age_kind: f32 = rng.random();
@@ -913,6 +940,9 @@ impl Hive {
                         self.frames[fi].set(x, y, cell);
                     } else if d < 14.0 && rng.random::<f32>() < 0.6 {
                         self.frames[fi].set(x, y, Cell::Pollen(rng.random_range(3..=6) as f32));
+                    } else if y < rows / 3 && rng.random::<f32>() < 0.75 {
+                        // The honey arch across the top of the brood nest.
+                        self.frames[fi].set(x, y, Cell::CappedHoney(CELL_UNITS));
                     } else if rng.random::<f32>() < 0.3 {
                         self.frames[fi].set(x, y, Cell::Nectar(rng.random_range(2..=6) as f32));
                     }
