@@ -13,6 +13,7 @@ use crate::App;
 use crate::geometry::hash01;
 use crate::sim::interior::{BoxKind, Material};
 
+use super::overlay;
 use super::palette::lerp;
 
 /// Base sky/ground/night colours; everything is dimmed toward `NIGHT` by the
@@ -150,6 +151,10 @@ pub fn draw_yard(ui: &mut egui::Ui, app: &App, _sub_tick: f32) -> Option<usize> 
             );
         }
     }
+
+    // The yard's own local weather, drawn over the scene like the terminal
+    // apiary view does, but under the title so the caption stays legible.
+    overlay::precip(&painter, rect, app.weather().sky, time as f64);
 
     title(&painter, rect, app, apiary_name(app));
 

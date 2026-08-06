@@ -21,6 +21,7 @@ use egui::{Color32, Key, RichText, Vec2, vec2};
 
 use crate::App;
 use crate::app::{ShopRow, Speed, ViewMode};
+use crate::sim::MsgLevel;
 use crate::sim::time::TICKS_PER_DAY;
 
 /// Overworld zoom limits: the hex centre-to-corner radius in pixels. The floor
@@ -128,8 +129,16 @@ enum PanelAction {
     SwapFrame,
     /// Open the colony-settings window.
     OpenSettings,
+    /// Open the colony event-log window.
+    OpenLog,
+    /// Place or lift the queen excluder above the selected frame's box.
+    ToggleExcluder,
     /// Buy and place a new apiary on the cursor tile.
     BuyApiary,
+    /// Write the game to the save file.
+    Save,
+    /// Restore the game from the save file.
+    Load,
 }
 
 /// The six flat-top hex directions, laid out to match the a/w/e/d/x/z key
@@ -159,6 +168,16 @@ fn hex_step(x: i32, dir: HexDir) -> (i32, i32) {
     }
 }
 
+/// The colour and icon a colony message of `level` is shown with, shared by the
+/// banner and the log so the two read consistently (and match the TUI's).
+fn msg_style(level: MsgLevel) -> (Color32, char) {
+    match level {
+        MsgLevel::Alert => (Color32::from_rgb(240, 90, 70), '\u{26a0}'),
+        MsgLevel::Notice => (Color32::from_rgb(235, 190, 90), '\u{2691}'),
+        MsgLevel::Info => (Color32::from_rgb(150, 200, 235), '\u{2139}'),
+    }
+}
+
 /// The eframe application: the simulation plus GUI-only view state.
 struct GuiApp {
     app: App,
@@ -181,6 +200,15 @@ struct GuiApp {
     /// rate, forage aim, scout range). GUI-only; mirrors the TUI's settings
     /// screen but with sliders.
     settings_open: bool,
+    /// Whether the colony event-log window is open (the TUI's `L` overlay).
+    log_open: bool,
+    /// Whether the save-before-quitting prompt is up. Set when the window
+    /// manager asks us to close; the close is cancelled until the player picks
+    /// an option, mirroring the TUI's quit prompt.
+    quit_prompt: bool,
+    /// Set once the player has answered the quit prompt, so the close request we
+    /// then send through isn't intercepted a second time.
+    quitting: bool,
     /// The split-a-hive staging state (used by the [`GuiView::Split`] view):
     /// which of the selected hive's frames to carry into the new nucleus, and
     /// whether to buy it a laying queen.
@@ -213,6 +241,9 @@ impl GuiApp {
             overview: overview::MapOverview::new(),
             shop_open: false,
             settings_open: false,
+            log_open: false,
+            quit_prompt: false,
+            quitting: false,
             split_take: Vec::new(),
             split_buy_queen: false,
             retinue: comb::Retinue::default(),
@@ -251,6 +282,33 @@ impl GuiApp {
         if self.acc > per {
             self.acc = Duration::ZERO;
         }
+        // Autosave once when a new season rolls over, exactly as `main.rs` does
+        // for the terminal build (kept out of `tick()` so it can't race).
+        if self.app.should_autosave() {
+            self.app.autosave();
+        }
+    }
+
+    /// Restore the last save, then re-seat the GUI's own view state on it: the
+    /// loaded game has its own selected apiary and map cursor, and `App` knows
+    /// nothing about the GUI's camera or which hex view is open, so without this
+    /// a load can leave you staring at empty sea or at a hive that isn't the one
+    /// the save selected.
+    fn load_game(&mut self) {
+        self.app.load_game();
+        self.view = GuiView::Overworld;
+        self.shop_open = false;
+        self.settings_open = false;
+        self.split_take.clear();
+        self.split_buy_queen = false;
+        let (fx, fy) = self
+            .app
+            .apiaries
+            .get(self.app.sel_apiary)
+            .map(|a| a.pos)
+            .unwrap_or(self.app.cursor);
+        self.cam = vec2(fx as f32 + 0.5, fy as f32 + 0.5);
+        self.acc = Duration::ZERO;
     }
 
     /// How far (0..1) the wall clock has advanced from the last simulation tick
@@ -275,6 +333,9 @@ impl GuiApp {
         let mut hex_move: Option<HexDir> = None;
         let mut toggle_forage = false;
         let mut close_forage = false;
+        let mut save = false;
+        let mut load = false;
+        let mut toggle_log = false;
 
         ctx.input(|i| {
             if i.key_pressed(Key::ArrowLeft) {
@@ -342,21 +403,53 @@ impl GuiApp {
             if i.key_pressed(Key::Minus) {
                 self.world_size = (self.world_size / 1.15).clamp(self.min_zoom, MAX_ZOOM);
             }
+            // Save/load and the colony log, matching the TUI's F5/F9/L.
+            if i.key_pressed(Key::F5) {
+                save = true;
+            }
+            if i.key_pressed(Key::F9) {
+                load = true;
+            }
+            if i.key_pressed(Key::L) {
+                toggle_log = true;
+            }
         });
 
-        // While the shop window is open, swallow map/view navigation so keys and
-        // clicks belong to the window; Escape closes it, and pause/speed stay
-        // live so the sim can be held while shopping.
-        if self.shop_open {
+        // The quit prompt owns the keyboard until it is answered.
+        if self.quit_prompt {
+            return;
+        }
+
+        if save {
+            self.app.save_game();
+        }
+        if load {
+            self.load_game();
+        }
+        // `L` toggles the colony log, but only when no other window already owns
+        // the keyboard — otherwise it would open behind the shop or settings.
+        if toggle_log && !self.shop_open && !self.settings_open {
+            self.log_open = !self.log_open;
+        }
+
+        // Modal windows swallow map/view navigation so keys and clicks belong to
+        // the window, and Escape closes the topmost one instead of stepping the
+        // view behind it. Pause and speed stay live so the sim can be held (or
+        // run on) while a window is open.
+        let modal = if self.shop_open {            Some(&mut self.shop_open)
+        } else if self.settings_open {
+            Some(&mut self.settings_open)
+        } else if self.log_open {
+            Some(&mut self.log_open)
+        } else {
+            None
+        };
+        if let Some(open) = modal {
             if close_forage {
-                self.shop_open = false;
+                *open = false;
             }
             if toggle_pause {
-                self.app.speed = if self.app.speed == Speed::Paused {
-                    Speed::X1
-                } else {
-                    Speed::Paused
-                };
+                self.app.toggle_pause();
             }
             if let Some(s) = speed_pick {
                 self.app.speed = s;
@@ -403,11 +496,7 @@ impl GuiApp {
             _ => {}
         }
         if toggle_pause {
-            self.app.speed = if self.app.speed == Speed::Paused {
-                Speed::X1
-            } else {
-                Speed::Paused
-            };
+            self.app.toggle_pause();
         }
         if let Some(s) = speed_pick {
             self.app.speed = s;
@@ -473,6 +562,7 @@ impl GuiApp {
         ui.label("Tab — switch view");
         ui.label("Space — pause/resume");
         ui.label("1–5 — speed 1×/2×/4×/8×/16×");
+        ui.label("L — colony log · F5/F9 — save/load");
         match self.view {
             GuiView::Overworld => {
                 ui.label("Arrows / a·w·e·d·x·z — move cursor");
@@ -490,7 +580,7 @@ impl GuiApp {
             }
             GuiView::Comb => {
                 ui.label("Arrows — move over frames");
-                ui.label("Extract · cut comb · boxes » right panel");
+                ui.label("Extract · cut comb · excluder » right panel");
                 ui.label("Esc — back to the apiary yard");
             }
             GuiView::Split => {
@@ -509,7 +599,7 @@ impl GuiApp {
     /// and foragers out, queen state, brood, stores and nest temperature — so
     /// the player can read the colony's health at a glance.
     fn status_panel(&mut self, ui: &mut egui::Ui) {
-        use crate::sim::{APIARY_COST, MIN_APIARY_DIST, interior::MAX_BOXES};
+        use crate::sim::{APIARY_COST, MIN_APIARY_DIST, interior::{FRAMES_PER_BOX, MAX_BOXES}};
 
         // Buttons here only stage intent; the window flags and one-shot actions
         // are applied after the read-only borrow of `self.app` below is done
@@ -568,6 +658,25 @@ impl GuiApp {
         if ui.button("💰 Shop — buy & sell").clicked() {
             open_shop = true;
         }
+        ui.horizontal(|ui| {
+            if ui
+                .button("📜 Colony log")
+                .on_hover_text("The hive's running history of shortages, swarms and edits (L)")
+                .clicked()
+            {
+                action = Some(PanelAction::OpenLog);
+            }
+            if ui.button("💾 Save").on_hover_text("Save to bee_save.dat (F5)").clicked() {
+                action = Some(PanelAction::Save);
+            }
+            if ui
+                .button("📂 Load")
+                .on_hover_text("Restore the last save, discarding this run (F9)")
+                .clicked()
+            {
+                action = Some(PanelAction::Load);
+            }
+        });
         // Expanding the operation: drop a fresh apiary on the cursor tile. Shown
         // on the overworld, where the cursor picks the site (the sim validates
         // open, empty land clear of other yards; see `App::buy_apiary`).
@@ -754,6 +863,36 @@ impl GuiApp {
             // one frame is on screen (the comb view).
             if cur_view == GuiView::Comb {
                 let sel = hive.selected_frame;
+
+                // The queen excluder: a grate above a box that pens the queen
+                // into the brood nest below it. `toggle_excluder` acts on the
+                // box holding the selected frame (clamped so it can never cap
+                // the topmost box), so spell out where it will land.
+                let sel_box = sel / FRAMES_PER_BOX;
+                let target = sel_box.min(n_boxes.saturating_sub(2));
+                let fitted = hive.queen_excluder;
+                let excl_label = match fitted {
+                    Some(p) if p == target => format!("⊟ Lift the excluder off box {}", p + 1),
+                    _ => format!("⊞ Fit an excluder above box {}", target + 1),
+                };
+                ui.separator();
+                if ui
+                    .add_enabled(n_boxes >= 2, egui::Button::new(excl_label))
+                    .on_hover_text(
+                        "Confine the queen to the boxes at or below the excluder so the supers \
+                         above it stay free of brood",
+                    )
+                    .clicked()
+                {
+                    action = Some(PanelAction::ToggleExcluder);
+                }
+                let excl_note = match fitted {
+                    _ if n_boxes < 2 => "Needs a second box to fit an excluder".to_string(),
+                    Some(p) => format!("Excluder fitted above box {}", p + 1),
+                    None => "No excluder — the queen may lay anywhere".to_string(),
+                };
+                ui.label(RichText::new(excl_note).weak());
+
                 let capped = hive.frame_honey(sel);
                 let nectar = hive.frame_nectar(sel);
                 let has_extractor = a.current_apiary().stores.extractor;
@@ -847,7 +986,11 @@ impl GuiApp {
                 PanelAction::Upgrade => self.app.upgrade_woodenware(),
                 PanelAction::SwapFrame => self.app.toggle_frame_swap(),
                 PanelAction::OpenSettings => self.settings_open = true,
+                PanelAction::OpenLog => self.log_open = true,
+                PanelAction::ToggleExcluder => self.app.current_hive_mut().toggle_excluder(),
                 PanelAction::BuyApiary => self.app.buy_apiary(),
+                PanelAction::Save => self.app.save_game(),
+                PanelAction::Load => self.load_game(),
             }
         }
     }
@@ -862,7 +1005,7 @@ impl GuiApp {
         }
         use crate::sim::{
             BOX_COST, EXTRACTOR_COST, FLOOR_COST, HALF_BOX_COST, HONEY_PER_JAR, JAR_PACK,
-            JAR_PACK_COST, LID_COST, Material,
+            JAR_PACK_COST, KIT_COST, LID_COST, Material,
         };
         let mut open = self.shop_open;
         let rows = self.app.shop_rows();
@@ -954,6 +1097,16 @@ impl GuiApp {
                                     format!("${JAR_PACK_COST}"),
                                     false,
                                     wallet >= JAR_PACK_COST,
+                                ),
+                                ShopRow::Kit(t) => (
+                                    format!("{} hive kit", Material::from_tier(t).name()),
+                                    format!(
+                                        "box + lid + floor · save ${}",
+                                        BOX_COST[t] + LID_COST[t] + FLOOR_COST[t] - KIT_COST[t]
+                                    ),
+                                    format!("${}", KIT_COST[t]),
+                                    false,
+                                    wallet >= KIT_COST[t],
                                 ),
                                 ShopRow::Box(t) => (
                                     format!("{} box", Material::from_tier(t).name()),
@@ -1123,17 +1276,24 @@ impl GuiApp {
                 );
             });
 
-        // Apply staged changes after the borrow of `self.app` above is done.
-        if let Some(sea) = new_season {
-            self.app.edit_season = sea;
-        } else if let Some((field, value)) = role_change {
+        // Apply staged changes after the borrow of `self.app` above is done. Each
+        // kind of change is applied independently: a slider drag and a season
+        // switch can both land in the same frame, and dropping either would
+        // silently swallow the player's input.
+        if let Some((field, value)) = role_change {
             self.app.set_role_frac_to(field, value);
-        } else if plain_change {
+        }
+        if plain_change {
             let dst = self.app.current_hive_mut().settings.get_mut(edit_season);
             dst.pollen_ratio = s.pollen_ratio;
             dst.egg_rate = s.egg_rate;
             dst.target_empty = s.target_empty;
             dst.scout_range = s.scout_range;
+        }
+        // Switch last, so any edit above still lands on the season it was made
+        // against rather than the newly selected one.
+        if let Some(sea) = new_season {
+            self.app.edit_season = sea;
         }
         self.settings_open = open;
     }
@@ -1312,6 +1472,140 @@ impl GuiApp {
         }
     }
 
+    /// The save-before-quitting prompt, raised when the window manager asks us
+    /// to close. Mirrors the TUI's quit prompt so a run can't be lost to a stray
+    /// click on the window's close button.
+    fn quit_window(&mut self, ctx: &egui::Context) {
+        if !self.quit_prompt {
+            return;
+        }
+        let mut choice: Option<bool> = None; // Some(save?) once answered
+        let mut cancel = false;
+
+        egui::Window::new("Leave the apiary?")
+            .resizable(false)
+            .collapsible(false)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label("The colony keeps going while you're away — but only if you save.");
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("💾 Save & quit").clicked() {
+                        choice = Some(true);
+                    }
+                    if ui.button("Quit without saving").clicked() {
+                        choice = Some(false);
+                    }
+                    if ui.button("Keep playing").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            cancel = true;
+        }
+        if cancel {
+            self.quit_prompt = false;
+            return;
+        }
+        if let Some(save) = choice {
+            if save {
+                self.app.save_game();
+            }
+            self.app.running = false;
+            self.quit_prompt = false;
+            // Let the close request we send through go unintercepted this time.
+            self.quitting = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// The colony banner: the most important message the hives have raised
+    /// recently (a swarm, a shortage, a new queen), drawn across the top so the
+    /// player notices it. Mirrors the TUI's side-panel banner, including its
+    /// level colouring and icon; the full history lives in the colony log.
+    fn banner_overlay(&self, ui: &egui::Ui) {
+        let Some((level, msg)) = self.app.banner() else {
+            return;
+        };
+        let (color, icon) = msg_style(level);
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("gui_banner"),
+        ));
+        let rect = ui.max_rect();
+        let anchor = egui::pos2(rect.center().x, rect.top() + 26.0);
+        let galley = painter.layout_no_wrap(
+            format!("{icon} {msg}"),
+            egui::FontId::proportional(16.0),
+            color,
+        );
+        let pad = vec2(14.0, 7.0);
+        let bg = egui::Rect::from_center_size(anchor, galley.size() + pad * 2.0);
+        painter.rect_filled(bg, 6.0, Color32::from_rgba_unmultiplied(24, 20, 16, 230));
+        painter.rect_stroke(bg, 6.0, egui::Stroke::new(1.5, color), egui::StrokeKind::Middle);
+        painter.galley(bg.min + pad, galley, color);
+    }
+
+    /// The colony event log: the selected hive's rolling history of notices and
+    /// alerts, newest first with an in-game timestamp. The TUI's `L` overlay.
+    fn log_window(&mut self, ctx: &egui::Context) {
+        if !self.log_open {
+            return;
+        }
+        use crate::sim::Clock;
+
+        let mut open = self.log_open;
+        let hive_no = self.app.sel_hive + 1;
+        let entries: Vec<(u64, MsgLevel, String)> = self
+            .app
+            .current_hive()
+            .log
+            .iter()
+            .rev()
+            .map(|e| (e.tick, e.level, e.text.clone()))
+            .collect();
+
+        egui::Window::new("📜 Colony log")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!("Hive {hive_no} — newest first"))
+                        .strong()
+                        .color(Color32::from_rgb(240, 210, 120)),
+                );
+                ui.separator();
+                if entries.is_empty() {
+                    ui.label(
+                        RichText::new("No events yet — the colony's history will appear here.")
+                            .weak(),
+                    );
+                    return;
+                }
+                egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                    for (tick, level, text) in &entries {
+                        let c = Clock { tick: *tick };
+                        let (hh, mm) = c.hhmm();
+                        let stamp = format!(
+                            "{} {} {hh:02}:{mm:02}",
+                            c.month().short(),
+                            c.day_of_month() + 1
+                        );
+                        let (color, icon) = msg_style(*level);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{stamp:<13}")).weak().monospace());
+                            ui.label(RichText::new(format!("{icon} {text}")).color(color));
+                        });
+                    }
+                });
+            });
+        self.log_open = open;
+    }
+
     /// A transient status line (the sim's toast) drawn along the bottom, so the
     /// GUI shows the same buy/sell/split feedback the TUI does.
     fn toast_overlay(&self, ui: &egui::Ui) {
@@ -1339,6 +1633,13 @@ impl GuiApp {
 impl eframe::App for GuiApp {
     /// Non-drawing per-frame work: read input and advance the simulation.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Intercept the window's close button so an unsaved run can't be lost:
+        // cancel the close and raise the save-or-discard prompt instead. Once
+        // the player has answered, `quitting` lets the real close through.
+        if !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
+            self.quit_prompt = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         self.handle_input(ctx);
         self.drive();
         // Keep animating even when the pointer is idle.
@@ -1439,10 +1740,17 @@ impl eframe::App for GuiApp {
             GuiView::Forage => forage::draw_forage(ui, &self.app, self.sub_tick()),
         });
 
-        // Floating windows and the transient toast, drawn over every view.
+        // Floating windows and the transient overlays, drawn over every view.
         let ctx = ui.ctx().clone();
         self.shop_window(&ctx);
         self.settings_window(&ctx);
+        self.log_window(&ctx);
+        self.quit_window(&ctx);
+        // Panel/window actions above may have raised a colony message; surface it
+        // here — while paused `tick()` isn't running to drain it, and the next
+        // tick would discard it if the player had since selected another hive.
+        self.app.surface_hive_banner();
+        self.banner_overlay(ui);
         self.toast_overlay(ui);
     }
 }

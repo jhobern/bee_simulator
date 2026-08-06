@@ -284,6 +284,47 @@ fn shop_buys_supplies_and_building_consumes_them() {        use ratatui::crosste
 }
 
 #[test]
+fn a_hive_kit_stocks_all_three_split_parts_at_a_discount() {
+    use crate::app::ShopRow;
+    use crate::sim::{BOX_COST, FLOOR_COST, KIT_COST, LID_COST};
+
+    let mut app = App::new();
+    app.wallet = 1_000;
+    let start_wallet = app.wallet;
+
+    // A fresh apiary can't split: it has no spare woodenware at all.
+    assert!(app.split_precheck().is_err(), "no woodenware, no split");
+
+    app.shop_do(ShopRow::Kit(0));
+    let stores = &app.apiaries[0].stores;
+    assert_eq!(stores.boxes[0], 1, "the kit stocks a box");
+    assert_eq!(stores.lids[0], 1, "the kit stocks a lid");
+    assert_eq!(stores.floors[0], 1, "the kit stocks a floor");
+    assert_eq!(
+        start_wallet - app.wallet,
+        KIT_COST[0],
+        "the kit costs its bundle price"
+    );
+    assert!(
+        KIT_COST[0] < BOX_COST[0] + LID_COST[0] + FLOOR_COST[0],
+        "the bundle is cheaper than buying the three pieces singly"
+    );
+
+    // One kit is exactly what a split needs.
+    assert!(
+        app.split_precheck().is_ok(),
+        "a single kit covers the split's box, lid and floor"
+    );
+
+    // And it is refused outright when the wallet can't cover it.
+    app.wallet = KIT_COST[0] - 1;
+    let broke = app.wallet;
+    app.shop_do(ShopRow::Kit(0));
+    assert_eq!(app.wallet, broke, "an unaffordable kit costs nothing");
+    assert_eq!(app.apiaries[0].stores.boxes[0], 1, "and stocks nothing");
+}
+
+#[test]
 fn half_boxes_are_a_separate_cheaper_store_and_building_uses_them() {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
