@@ -160,11 +160,11 @@ impl Species {
             Species::Blackberry => (0.5, 1.6),    // Dec–Feb
             Species::Wattle => (7.0, 1.6),        // Jul–Sep
             Species::Wildflower => (10.5, 3.0),   // Sep–Feb (broad)
-            Species::AppleBlossom => (8.5, 1.3),  // Sep–Oct
-            Species::CherryBlossom => (8.5, 1.3), // Sep–Oct
+            Species::AppleBlossom => (8.5, 2.0),  // Aug–Nov
+            Species::CherryBlossom => (8.5, 2.0), // Aug–Nov
             Species::Lavender => (11.5, 1.3),     // Dec–Jan
             Species::Poppy => (10.5, 1.3),        // Nov–Dec
-            Species::Tulip => (8.5, 1.0),         // Sep–Oct
+            Species::Tulip => (8.5, 2.0),         // Aug–Nov
         }
     }
 
@@ -195,35 +195,62 @@ pub fn region_flora(region: Region) -> &'static [(Species, f32)] {
         ],
         // Cold uplands: sparse, hardy wildflowers and wattle.
         Region::Highlands => &[(Wildflower, 0.5), (Wattle, 0.3), (WhiteClover, 0.2)],
-        // Farmed interior: clover pasture, blackberry, wattle.
+        // Farmed interior: clover pasture, blackberry, wattle, and enough blue
+        // gum to carry a colony through the winter months.
         Region::Midlands => &[
-            (WhiteClover, 0.4),
-            (Blackberry, 0.25),
+            (WhiteClover, 0.35),
+            (Blackberry, 0.2),
             (Wattle, 0.15),
-            (Wildflower, 0.2),
+            (Wildflower, 0.15),
+            (BlueGum, 0.15),
         ],
         // Warm dry coast: clover, blackberry, blue gum.
         Region::EastCoast => &[
-            (WhiteClover, 0.35),
-            (Blackberry, 0.3),
+            (WhiteClover, 0.3),
+            (Blackberry, 0.25),
             (BlueGum, 0.2),
-            (Wildflower, 0.15),
+            (Wattle, 0.15),
+            (Wildflower, 0.1),
         ],
         // Southern orchards & forests: apples, blue gum, leatherwood, clover.
         Region::South => &[
             (BlueGum, 0.3),
-            (WhiteClover, 0.25),
+            (WhiteClover, 0.2),
             (Leatherwood, 0.2),
-            (Blackberry, 0.15),
+            (Blackberry, 0.1),
             (Wildflower, 0.1),
+            (Wattle, 0.1),
         ],
         // Maritime islands: clover pasture, blue gum, coastal wildflowers.
-        Region::BassStrait => &[(WhiteClover, 0.45), (BlueGum, 0.25), (Wildflower, 0.3)],
+        Region::BassStrait => &[
+            (WhiteClover, 0.4),
+            (BlueGum, 0.25),
+            (Wildflower, 0.2),
+            (Wattle, 0.15),
+        ],
     }
 }
 
-/// The signature crops seeded at the named landmark localities (design §11.3),
-/// as `(lon, lat, species, radius_in_native_tiles)`. World-gen gives flowering
+/// What share of a landmark locality's flowering tiles carry its signature crop.
+/// The remainder fall back to the regional mix, so an orchard has hedgerow and
+/// pasture between its rows. A pure monoculture looks spectacular for the three
+/// weeks it is in flower and is a dead zone for the rest of the year, which is
+/// punishing when the player's first apiary sits inside one.
+pub const LANDMARK_PURITY: f32 = 0.7;
+
+/// Whether a flowering tile inside a landmark footprint grows the signature crop
+/// rather than the regional mix. Driven by the tile's stable flora seed (not the
+/// world-gen RNG stream) so world-gen and every later seasonal reseat agree on
+/// which tiles are orchard and which are hedgerow.
+pub fn landmark_applies(tile_seed: u64) -> bool {
+    let mut z = tile_seed ^ 0x517C_C1B7_2722_0A95;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    ((z >> 11) as f64 / (1u64 << 53) as f64) < LANDMARK_PURITY as f64
+}
+
+/// The signature crops seeded at the named landmark localities (design §11.3),/// as `(lon, lat, species, radius_in_native_tiles)`. World-gen gives flowering
 /// tiles within `radius` (× `TAS_SCALE`) of a landmark that species, so Spreyton
 /// really is a sea of apple blossom and Bridestowe a block of lavender. Radii
 /// are in baked-mask tiles; the mask is currently 574×340 (≈0.7 km/tile), so

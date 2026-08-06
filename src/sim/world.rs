@@ -4,7 +4,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::flora::{
-    frac, pick_species_form, procedural_flora, region_flora, seasonal_species, Species, LANDMARKS,
+    frac, landmark_applies, pick_species_form, procedural_flora, region_flora, seasonal_species,
+    Species, LANDMARKS,
 };
 use super::tasmania::{region_of, tile_of_lonlat, TAS_SCALE};
 use super::time::{Clock, Month, Season};
@@ -238,6 +239,7 @@ impl World {
                     let (dx, dy) = (x - lx, y - ly);
                     dx * dx + dy * dy <= r * r
                 })
+                .filter(|_| landmark_applies(tile_flora_seed(seed, i)))
                 .map(|&(_, _, sp, _)| sp)
                 .or_else(|| {
                     let menu = if on_tasmania {
@@ -404,7 +406,10 @@ impl World {
             let terrain = plan.terrain;
             let flowers = if matches!(terrain, Terrain::Water) {
                 None
-            } else if let Some(sp) = plan.landmark {
+            } else if let Some(sp) = plan
+                .landmark
+                .filter(|_| landmark_applies(tile_flora_seed(seed, i as u32)))
+            {
                 // Signature crop: dense and reliable, and allowed to bloom even
                 // on plain grass so the locality reads clearly.
                 if rng.random::<f32>() < 0.85 {
@@ -506,38 +511,102 @@ impl World {
             n as usize
         };
 
-        let mut best = (cx, cy);
-        let mut secondary: Option<(i32, i32)> = None;
-        let mut fallback: Option<(i32, i32)> = None;
-        'search: for r in 0..(self.w.max(self.h)) {
+        // How many months of the year the flora around a candidate can actually
+        // feed a colony. Raw flower count alone is a trap: the richest tile in
+        // the district is usually deep inside a single-crop landmark (Spreyton's
+        // apple blossom, Bridestowe's lavender), which is spectacular for its
+        // three weeks and barren for the other eleven months. A slightly thinner
+        // but mixed neighbourhood keeps bees fed across the season.
+        let bloom_months = |x: i32, y: i32| -> usize {
+            let mut per_month = [0.0f32; 12];
+            let r = 16i32;
             for dy in -r..=r {
                 for dx in -r..=r {
-                    let (x, y) = (cx + dx, cy + dy);
-                    if let Some(t) = self.get(x, y)
-                        && matches!(t.terrain, Terrain::Grass | Terrain::Meadow) {
-                            if fallback.is_none() {
-                                fallback = Some((x, y));
-                            }
-                            // Prefer a home with forage in range...
-                            if flowers_within(x, y, 30) >= 12 {
-                                // ...but not right on the doorstep: a barren
-                                // buffer around the hive means bees must fly out
-                                // to reach the blossom fields.
-                                if flowers_within(x, y, 9) == 0 {
-                                    best = (x, y);
-                                    break 'search;
-                                }
-                                if secondary.is_none() {
-                                    secondary = Some((x, y));
-                                }
-                            }
+                    if dx * dx + dy * dy > r * r {
+                        continue;
+                    }
+                    if let Some(f) = self.get(x + dx, y + dy).and_then(|t| t.flowers.as_ref()) {
+                        for (m, slot) in per_month.iter_mut().enumerate() {
+                            *slot += f.species.bloom(Month::from_index(m as u64)) * f.density;
                         }
+                    }
                 }
             }
+            let peak = per_month.iter().copied().fold(0.0f32, f32::max);
+            if peak <= 0.0 {
+                return 0;
+            }
+            per_month.iter().filter(|&&v| v >= peak * 0.15).count()
+        };
+
+        let mut best: Vec<(i64, i32, i32)> = Vec::new();
+        let mut secondary: Vec<(i64, i32, i32)> = Vec::new();
+        let mut fallback: Option<(i32, i32)> = None;
+        // Search outward in bands and stop at the first band that yields a
+        // usable site. Scoring a whole window instead would let a rich meadow
+        // far away outbid a good local one and drag the yard off the requested
+        // locality (or onto the map edge, where half the forage radius is
+        // off-grid).
+        let span = self.w.max(self.h);
+        let mut r = 0i32;
+        while r < span {
+            let outer = (r + 8).min(span);
+            for dy in -outer..=outer {
+                for dx in -outer..=outer {
+                    // Only the fresh band; inner tiles were scored already.
+                    if dx.abs() <= r && dy.abs() <= r {
+                        continue;
+                    }
+                    let (x, y) = (cx + dx, cy + dy);
+                    let Some(t) = self.get(x, y) else { continue };
+                    if !matches!(t.terrain, Terrain::Grass | Terrain::Meadow) {
+                        continue;
+                    }
+                    if fallback.is_none() {
+                        fallback = Some((x, y));
+                    }
+                    let near = flowers_within(x, y, 10) as i64;
+                    let mid = flowers_within(x, y, 20) as i64;
+                    let far = flowers_within(x, y, 30) as i64;
+                    if far < 12 {
+                        continue;
+                    }
+                    // The rings a forager can work cheaply carry most of the
+                    // weight: near forage is what a young colony lives on.
+                    let score = near * 8 + mid * 3 + far;
+                    // Blossom literally against the hive wall is the one thing
+                    // ruled out — a short barren doorstep keeps the yard from
+                    // standing in the middle of a meadow, and makes foragers
+                    // visibly fly out to work. Anything past that competes on
+                    // score.
+                    if flowers_within(x, y, 3) == 0 {
+                        best.push((score, x, y));
+                    } else {
+                        secondary.push((score, x, y));
+                    }
+                }
+            }
+            if !best.is_empty() || !secondary.is_empty() {
+                break;
+            }
+            r = outer;
         }
-        if best == (cx, cy) {
-            best = secondary.or(fallback).unwrap_or(best);
-        }
+        // Re-rank only the strongest handful by season coverage, since scanning
+        // a species histogram per candidate is far dearer than a flower count.
+        let pick = |mut v: Vec<(i64, i32, i32)>| -> Option<(i32, i32)> {
+            if v.is_empty() {
+                return None;
+            }
+            v.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+            v.truncate(48);
+            v.into_iter()
+                .max_by_key(|&(s, x, y)| s * (1 + bloom_months(x, y) as i64))
+                .map(|(_, x, y)| (x, y))
+        };
+        let best = pick(best)
+            .or_else(|| pick(secondary))
+            .or(fallback)
+            .unwrap_or((cx, cy));
         self.hive_pos = best;
         // Reveal a starting radius around the hive.
         for dy in -5..=5 {
