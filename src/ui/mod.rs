@@ -135,7 +135,7 @@ fn draw_shop(frame: &mut Frame, app: &App) {
     use crate::app::ShopRow;
     use crate::sim::{
         Material, BOX_COST, EXTRACTOR_COST, FLOOR_COST, HALF_BOX_COST, HONEY_PER_JAR, JAR_PACK,
-        JAR_PACK_COST, LID_COST,
+        JAR_PACK_COST, KIT_COST, LID_COST,
     };
     let area = frame.area();
     let rows = app.shop_rows();
@@ -225,6 +225,16 @@ fn draw_shop(frame: &mut Frame, app: &App) {
                     Some(JAR_PACK_COST),
                     false,
                     app.wallet >= JAR_PACK_COST,
+                ),
+                ShopRow::Kit(t) => (
+                    format!("{:<5} hive kit", Material::from_tier(t).name()),
+                    format!(
+                        "box+lid+floor, save ${}",
+                        BOX_COST[t] + LID_COST[t] + FLOOR_COST[t] - KIT_COST[t]
+                    ),
+                    Some(KIT_COST[t]),
+                    false,
+                    app.wallet >= KIT_COST[t],
                 ),
                 ShopRow::Box(t) => (
                     format!("{:<5} box", Material::from_tier(t).name()),

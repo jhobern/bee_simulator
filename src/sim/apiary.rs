@@ -20,6 +20,21 @@ pub const LID_COST: [u64; N_TIERS] = [20, 45, 75];
 /// Purchase price of a spare floor, by material tier (about half a box).
 pub const FLOOR_COST: [u64; N_TIERS] = [20, 45, 75];
 
+/// The bundle discount on a hive kit, in percent off the parts bought singly.
+const KIT_DISCOUNT_PCT: u64 = 10;
+
+/// Price of a complete hive kit — one full-depth box, a lid and a floor — of one
+/// material tier: everything a split (or a new hive) needs in a single purchase,
+/// at a small discount over buying the three pieces separately.
+const fn kit_cost(tier: usize) -> u64 {
+    let parts = BOX_COST[tier] + LID_COST[tier] + FLOOR_COST[tier];
+    parts * (100 - KIT_DISCOUNT_PCT) / 100
+}
+
+/// Hive-kit price by material tier, derived from the component prices so the two
+/// can never drift apart.
+pub const KIT_COST: [u64; N_TIERS] = [kit_cost(0), kit_cost(1), kit_cost(2)];
+
 /// Cost of a mated, laying queen. Buying one for a freshly split nucleus ends
 /// its queenless period at once instead of waiting ~half a season for the
 /// colony to rear its own (design §6.4).

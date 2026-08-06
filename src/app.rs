@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::sim::{
     Apiary, BoxKind, Clock, Hive, HiveSettings, MapKind, Market, Material, MsgLevel, Season,
     Terrain, Weather, World, APIARY_COST, BOX_COST, EXTRACTOR_COST, FLOOR_COST, HALF_BOX_COST,
-    HONEY_PER_JAR, JAR_PACK, JAR_PACK_COST, JAR_SALES_PER_DAY, LID_COST, MIN_APIARY_DIST, N_TIERS,
-    QUEEN_COST, TICKS_PER_DAY,
+    HONEY_PER_JAR, JAR_PACK, JAR_PACK_COST, JAR_SALES_PER_DAY, KIT_COST, LID_COST, MIN_APIARY_DIST,
+    N_TIERS, QUEEN_COST, TICKS_PER_DAY,
 };
 
 /// Where a saved game is written to / read from. Binary format (see
@@ -175,6 +175,9 @@ pub enum ShopRow {
     BuyExtractor,
     /// Buy a pack of empty jars.
     BuyJars,
+    /// Buy a complete hive kit — box, lid and floor — of the given tier in one
+    /// go, at a small discount over the three pieces bought separately.
+    Kit(usize),
     /// Buy a full-depth box of the given material tier.
     Box(usize),
     /// Buy a shallow (half) box of the given tier.
@@ -454,6 +457,17 @@ impl App {
         }
     }
 
+    /// Surface any message the selected hive has just raised as a banner. Player
+    /// actions (adding a box, moving a frame, fitting an excluder) raise these
+    /// outside `tick()`, so both front-ends drain them by hand — otherwise the
+    /// message is invisible while paused, and the next `tick()` would drop it on
+    /// the floor if the player had meanwhile selected another hive.
+    pub fn surface_hive_banner(&mut self) {
+        if let Some((level, msg)) = self.current_hive_mut().take_banner() {
+            self.set_banner(level, msg);
+        }
+    }
+
     /// Show a colony banner. More important messages linger longer so the player
     /// has time to notice a swarm or a shortage before it fades.
     fn set_banner(&mut self, level: MsgLevel, msg: String) {
@@ -466,8 +480,7 @@ impl App {
     }
 
     /// The current colony banner (level + text), if one is set and unexpired.
-    pub fn banner(&self) -> Option<(MsgLevel, &str)> {
-        match &self.banner {
+    pub fn banner(&self) -> Option<(MsgLevel, &str)> {        match &self.banner {
             Some((lvl, m, exp)) if Instant::now() < *exp => Some((*lvl, m.as_str())),
             _ => None,
         }
@@ -586,7 +599,7 @@ impl App {
     }
 
     /// Serialise the game to `SAVE_PATH` (player-initiated save).
-    fn save_game(&mut self) {
+    pub fn save_game(&mut self) {
         self.write_save(format!("Game saved to {SAVE_PATH}"));
     }
 
@@ -608,7 +621,7 @@ impl App {
     }
 
     /// Restore the game from `SAVE_PATH`, if it exists and parses.
-    fn load_game(&mut self) {
+    pub fn load_game(&mut self) {
         let parsed = std::fs::read(SAVE_PATH)
             .map_err(|e| e.to_string())
             .and_then(|bytes| Self::decode_save(&bytes));
@@ -713,7 +726,10 @@ impl App {
         self.cursor.1 = (self.cursor.1 + dy * step).clamp(0, self.world.h - 1);
     }
 
-    fn toggle_pause(&mut self) {
+    /// Pause the sim, or resume it at the speed it was running before. Public so
+    /// both front-ends share the one implementation (and so the GUI restores the
+    /// pre-pause speed rather than always dropping back to 1×).
+    pub fn toggle_pause(&mut self) {
         if self.speed == Speed::Paused {
             self.speed = self.last_speed;
         } else {
@@ -1105,7 +1121,7 @@ impl App {
             && s.lids.iter().any(|&n| n > 0)
             && s.floors.iter().any(|&n| n > 0);
         if !have_all {
-            return Err("Split needs a spare box, lid and floor \u{2014} buy them at the shop");
+            return Err("Split needs a spare box, lid and floor \u{2014} buy a hive kit at the shop");
         }
         Ok(())
     }
@@ -1367,6 +1383,11 @@ impl App {
             rows.push(ShopRow::BuyExtractor);
         }
         rows.push(ShopRow::BuyJars);
+        // The kit comes first among the woodenware: it's what a split needs, and
+        // buying it saves three separate trips through the list.
+        for t in 0..N_TIERS {
+            rows.push(ShopRow::Kit(t));
+        }
         for t in 0..N_TIERS {
             rows.push(ShopRow::Box(t));
         }
@@ -1400,11 +1421,38 @@ impl App {
             ShopRow::PackJars => self.pack_jars(),
             ShopRow::BuyExtractor => self.buy_extractor(),
             ShopRow::BuyJars => self.buy_jars(),
+            ShopRow::Kit(t) => self.buy_kit(t),
             ShopRow::Box(t) => self.buy_component(0, t),
             ShopRow::HalfBox(t) => self.buy_component(1, t),
             ShopRow::Lid(t) => self.buy_component(2, t),
             ShopRow::Floor(t) => self.buy_component(3, t),
         }
+    }
+
+    /// Buy a complete hive kit — one full-depth box, a lid and a floor — of the
+    /// given tier in a single purchase. It is exactly what [`perform_split`] (or
+    /// a new hive) consumes, so the player doesn't have to pick the three pieces
+    /// out of the list one at a time, and it comes at a small bundle discount.
+    ///
+    /// [`perform_split`]: Self::perform_split
+    fn buy_kit(&mut self, tier: usize) {
+        let cost = KIT_COST[tier];
+        if self.wallet < cost {
+            self.set_toast(format!("Not enough money (need ${cost})"));
+            return;
+        }
+        self.wallet -= cost;
+        let stores = &mut self.apiaries[self.sel_apiary].stores;
+        stores.boxes[tier] = stores.boxes[tier].saturating_add(1);
+        stores.lids[tier] = stores.lids[tier].saturating_add(1);
+        stores.floors[tier] = stores.floors[tier].saturating_add(1);
+        // As with a plain box, preselect the tier so building it is one keypress.
+        self.build_tier = tier;
+        let mat = Material::from_tier(tier);
+        self.set_toast(format!(
+            "Bought a {} hive kit \u{2014} box, lid and floor \u{2014} for ${cost}",
+            mat.name()
+        ));
     }
 
     /// Buy one woodenware component (0=box, 1=half box, 2=lid, 3=floor) of the
@@ -1733,9 +1781,7 @@ impl App {
         // frames and confirms (or cancels) splitting the selected hive.
         if self.split_mode {
             self.on_key_split(key);
-            if let Some((level, msg)) = self.current_hive_mut().take_banner() {
-                self.set_banner(level, msg);
-            }
+            self.surface_hive_banner();
             return;
         }
         // Global controls available in every view.
@@ -1804,8 +1850,6 @@ impl App {
         }
         // A key press may have raised a colony message (adding a box, moving a
         // frame); surface it even while paused, when tick() isn't running.
-        if let Some((level, msg)) = self.current_hive_mut().take_banner() {
-            self.set_banner(level, msg);
-        }
+        self.surface_hive_banner();
     }
 }
