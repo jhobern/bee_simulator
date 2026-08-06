@@ -170,8 +170,12 @@ pub enum Cell {
     Bare,
     /// Empty drawn comb, ready to receive stores or an egg.
     Comb,
-    /// Ripened, capped honey — the `f32` is how many units the cell holds.
+    /// Ripened honey, still open — the `f32` is how many units the cell holds.
+    /// Bees seal these under wax a little after ripening them, so a fresh cell
+    /// glistens for a while before it is capped.
     Honey(f32),
+    /// Ripened honey sealed under a wax capping.
+    CappedHoney(f32),
     /// Fresh, uncapped nectar — the `f32` is how many units the cell holds.
     Nectar(f32),
     /// Stored pollen ("bee bread") — the `f32` is how many units the cell holds.
@@ -192,7 +196,11 @@ impl Cell {
         matches!(self, Cell::Egg { .. } | Cell::Larva { .. } | Cell::Capped { .. })
     }
     pub fn is_honey(self) -> bool {
-        matches!(self, Cell::Honey(_))
+        matches!(self, Cell::Honey(_) | Cell::CappedHoney(_))
+    }
+    /// Honey that has been sealed under a wax capping.
+    pub fn is_capped_honey(self) -> bool {
+        matches!(self, Cell::CappedHoney(_))
     }
     pub fn is_nectar(self) -> bool {
         matches!(self, Cell::Nectar(_))
@@ -202,12 +210,15 @@ impl Cell {
     }
     /// A store cell (honey / nectar / pollen), whatever its fill level.
     pub fn is_store(self) -> bool {
-        matches!(self, Cell::Honey(_) | Cell::Nectar(_) | Cell::Pollen(_))
+        matches!(
+            self,
+            Cell::Honey(_) | Cell::CappedHoney(_) | Cell::Nectar(_) | Cell::Pollen(_)
+        )
     }
     /// Units of stores this cell holds (0 for non-store cells).
     pub fn amount(self) -> f32 {
         match self {
-            Cell::Honey(a) | Cell::Nectar(a) | Cell::Pollen(a) => a,
+            Cell::Honey(a) | Cell::CappedHoney(a) | Cell::Nectar(a) | Cell::Pollen(a) => a,
             _ => 0.0,
         }
     }
@@ -230,6 +241,7 @@ impl Cell {
             Cell::Egg { .. } => 5,
             Cell::Larva { .. } => 6,
             Cell::Capped { .. } => 7,
+            Cell::CappedHoney(_) => 8,
         }
     }
     #[allow(dead_code)]
@@ -237,7 +249,8 @@ impl Cell {
         match self {
             Cell::Bare => "bare",
             Cell::Comb => "empty comb",
-            Cell::Honey(_) => "capped honey",
+            Cell::Honey(_) => "ripe honey",
+            Cell::CappedHoney(_) => "capped honey",
             Cell::Nectar(_) => "open nectar",
             Cell::Pollen(_) => "pollen",
             Cell::Egg { .. } => "egg",

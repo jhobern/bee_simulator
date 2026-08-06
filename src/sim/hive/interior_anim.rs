@@ -401,6 +401,7 @@ impl Hive {
                 | (Cell::Comb, Cell::Nectar(_))
                 | (Cell::Comb, Cell::Pollen(_))
                 | (Cell::Nectar(_), Cell::Honey(_))
+                | (Cell::Honey(_), Cell::CappedHoney(_))
                 | (Cell::Egg { .. }, Cell::Larva { .. })
                 | (Cell::Larva { .. }, Cell::Capped { .. })
         )

@@ -996,6 +996,7 @@ fn draw_legend(buf: &mut Buffer, area: Rect, start_y: u16) {
         Cell::Bare,
         Cell::Comb,
         Cell::Honey(CELL_UNITS),
+        Cell::CappedHoney(CELL_UNITS),
         Cell::Nectar(CELL_UNITS),
         Cell::Pollen(CELL_UNITS),
         Cell::Egg { age: 0 },

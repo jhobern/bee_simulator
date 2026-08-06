@@ -1350,3 +1350,55 @@ fn queen_walks_onto_a_cell_before_the_egg_is_revealed() {
         "no worker bee is dispatched to a cell the queen lays herself"
     );
 }
+
+#[test]
+fn ripe_honey_is_sealed_under_wax_only_after_a_visible_open_spell() {
+    let mut rng = StdRng::seed_from_u64(11);
+    let mut hive = Hive::new((10, 10), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    // A frame of finished nectar, ready for the bees to ripen and then seal.
+    for c in &mut hive.frames[0].cells {
+        *c = Cell::Nectar(CELL_UNITS);
+    }
+    hive.recount();
+    let clock = Clock::default();
+
+    let tally = |h: &Hive| {
+        let open = h.frames[0].cells.iter().filter(|c| matches!(c, Cell::Honey(_))).count();
+        let sealed = h.frames[0].cells.iter().filter(|c| c.is_capped_honey()).count();
+        (open, sealed)
+    };
+
+    // Ripening outruns capping, so there must be a spell where the frame holds
+    // ripened-but-open cells — that band of gold is the whole point of the
+    // extra step.
+    let mut saw_open_before_sealed = false;
+    for _ in 0..40 {
+        hive.economy_step(&clock, 20.0, &mut rng);
+        let (open, sealed) = tally(&hive);
+        if open > 0 && sealed == 0 {
+            saw_open_before_sealed = true;
+        }
+    }
+    assert!(
+        saw_open_before_sealed,
+        "cells should read as open ripe honey before any of them are capped"
+    );
+
+    // Capping is cosmetic: it must not create or destroy stores.
+    for c in &mut hive.frames[1].cells {
+        *c = Cell::Honey(CELL_UNITS);
+    }
+    hive.recount();
+    let honey_before = hive.counts.honey;
+    let spent = hive.cap_honey(CELL_UNITS * 8.0);
+    assert!(spent > 0.0, "a budget should buy some capping");
+    assert!(
+        hive.frames[1].cells.iter().any(|c| c.is_capped_honey()),
+        "the bees should get round to sealing ripe cells"
+    );
+    assert_eq!(
+        hive.counts.honey, honey_before,
+        "sealing a cell changes its appearance, not the colony's stores"
+    );
+}
