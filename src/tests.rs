@@ -1813,6 +1813,11 @@ fn selling_a_frame_as_comb_empties_it_and_pays() {
     let mut app = App::new();
     app.view = crate::app::ViewMode::Hive;
     let fi = app.current_hive().selected_frame;
+    // Start from a known-empty frame: the seeded colony arches honey over its
+    // brood, so the frame is not blank to begin with.
+    for c in app.current_hive_mut().frames[fi].cells.iter_mut() {
+        *c = Cell::Comb;
+    }
     for i in 0..100 {
         app.current_hive_mut().frames[fi].cells[i] = Cell::Honey(CELL_UNITS);
     }
@@ -1839,6 +1844,11 @@ fn extracting_needs_an_extractor_and_keeps_the_comb() {
     let mut app = App::new();
     app.view = crate::app::ViewMode::Hive;
     let fi = app.current_hive().selected_frame;
+    // Start from a known-empty frame: the seeded colony arches honey over its
+    // brood, so the frame is not blank to begin with.
+    for c in app.current_hive_mut().frames[fi].cells.iter_mut() {
+        *c = Cell::Comb;
+    }
     for i in 0..80 {
         app.current_hive_mut().frames[fi].cells[i] = Cell::Honey(CELL_UNITS);
     }
