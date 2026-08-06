@@ -19,7 +19,7 @@ pub const SAVE_PATH: &str = "bee_save.dat";
 /// Magic bytes + format version prefixing every save file, so a future format
 /// change can be detected (and old/foreign files rejected) cleanly.
 const SAVE_MAGIC: &[u8; 4] = b"BEEB";
-const SAVE_VERSION: u8 = 9;
+const SAVE_VERSION: u8 = 10;
 
 /// The sandbox starts the player with this much money to buy woodenware.
 const STARTING_WALLET: u64 = 1000;

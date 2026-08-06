@@ -309,7 +309,8 @@ fn cell_info(x: usize, y: usize, cell: Cell) -> Vec<String> {
     let line = match cell {
         Cell::Bare => "Bare wax".to_string(),
         Cell::Comb => "Drawn comb".to_string(),
-        Cell::Honey(a) => format!("Honey · {:.0}% full", pct(a)),
+        Cell::Honey(a) => format!("Ripe honey · {:.0}% full", pct(a)),
+        Cell::CappedHoney(a) => format!("Capped honey · {:.0}% full", pct(a)),
         Cell::Nectar(a) => format!("Nectar · {:.0}% full", pct(a)),
         Cell::Pollen(a) => format!("Pollen · {:.0}% full", pct(a)),
         Cell::Egg { age } => brood_line("Egg", age, EGG_TICKS, "hatch"),

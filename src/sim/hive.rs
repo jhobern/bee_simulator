@@ -426,6 +426,9 @@ pub struct Hive {
     build_debt: f32,
     build_food: f32,
     ripen_acc: f32,
+    /// Wax-capping effort carried between economy steps, so sealing a cell that
+    /// costs several units of budget isn't lost to a small per-step allowance.
+    cap_acc: f32,
     /// Fractional pollen owed to the open brood as nurse rations, carried
     /// between economy steps so a larva's protein draw accrues smoothly.
     #[serde(default)]
@@ -686,6 +689,7 @@ impl Hive {
             build_debt: 0.0,
             build_food: 0.0,
             ripen_acc: 0.0,
+            cap_acc: 0.0,
             nurse_pollen_debt: 0.0,
             nurse_food_debt: 0.0,
             brood_starve_debt: 0.0,
@@ -860,7 +864,7 @@ impl Hive {
                     if self.frames[fi].get(x, y).is_comb() {
                         let r: f32 = rng.random();
                         if y < FRAME_ROWS / 2 && r < 0.7 {
-                            self.frames[fi].set(x, y, Cell::Honey(CELL_UNITS));
+                            self.frames[fi].set(x, y, Cell::CappedHoney(CELL_UNITS));
                         } else if r < 0.35 {
                             self.frames[fi]
                                 .set(x, y, Cell::Nectar(rng.random_range(2..=6) as f32));
@@ -924,7 +928,7 @@ impl Hive {
                 match cell {
                     Cell::Bare => c.bare += 1,
                     Cell::Comb => c.comb += 1,
-                    Cell::Honey(a) => {
+                    Cell::Honey(a) | Cell::CappedHoney(a) => {
                         c.honey += a.round() as u32;
                         c.store_cells += 1;
                     }
@@ -1510,7 +1514,9 @@ impl Hive {
     fn withdraw_cell(&mut self, fi: usize, x: usize, y: usize) {
         let c = self.frames[fi].get(x, y);
         match c {
-            Cell::Honey(_) => self.counts.honey = self.counts.honey.saturating_sub(1),
+            Cell::Honey(_) | Cell::CappedHoney(_) => {
+                self.counts.honey = self.counts.honey.saturating_sub(1)
+            }
             Cell::Nectar(_) => self.counts.nectar = self.counts.nectar.saturating_sub(1),
             Cell::Pollen(_) => self.counts.pollen = self.counts.pollen.saturating_sub(1),
             _ => return,
@@ -1522,7 +1528,8 @@ impl Hive {
             self.counts.comb += 1;
         } else {
             let cell = match c {
-                Cell::Honey(_) => Cell::Honey(amt),
+                // Breaking into a sealed cell leaves it open again.
+                Cell::Honey(_) | Cell::CappedHoney(_) => Cell::Honey(amt),
                 Cell::Nectar(_) => Cell::Nectar(amt),
                 _ => Cell::Pollen(amt),
             };
@@ -1798,6 +1805,38 @@ impl Hive {
                         let u = amt.round() as u32;
                         self.counts.nectar = self.counts.nectar.saturating_sub(u);
                         self.counts.honey += u;
+                        left -= amt;
+                    }
+                }
+            }
+        }
+        budget - left
+    }
+
+    /// Seal ripe honey cells under a wax capping, spending a unit `budget` the
+    /// same way [`Hive::ripen`] does. Capping is a separate, later job from
+    /// ripening — bees dehydrate a cell first and only draw wax over it once it
+    /// is finished — so a freshly ripened cell reads as open gold for a while
+    /// before it whitens over. Only full cells are worth sealing; a part-filled
+    /// one is still being topped up. Returns the budget actually spent.
+    fn cap_honey(&mut self, budget: f32) -> f32 {
+        let mut left = budget;
+        for fi in 0..self.frames.len() {
+            if left < CELL_UNITS - 0.5 {
+                break;
+            }
+            let rows = self.frames[fi].rows;
+            for y in 0..rows {
+                for x in 0..FRAME_COLS {
+                    if left < CELL_UNITS - 0.5 {
+                        break;
+                    }
+                    let c = self.frames[fi].get(x, y);
+                    if matches!(c, Cell::Honey(_)) && c.amount() >= CELL_UNITS - 0.5 {
+                        let amt = c.amount();
+                        self.frames[fi].set(x, y, Cell::CappedHoney(amt));
+                        // Both states already count as honey, so the tallies
+                        // are untouched — this is a change of appearance only.
                         left -= amt;
                     }
                 }

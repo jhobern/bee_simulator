@@ -112,10 +112,12 @@ pub fn cell_style(cell: crate::sim::interior::Cell) -> (char, Color, Color) {
         Cell::Bare => (' ', Color::Reset, BARE),
         Cell::Comb => (' ', Color::Reset, COMB),
         // Capped honey wears a pale wax cap (upper-half block in wax cream over
-        // the gold cell), so sealed stores read differently from open nectar.
+        // the gold cell), so sealed stores read differently from honey the bees
+        // have ripened but not yet got round to sealing.
         // Open stores shade from empty comb toward their full colour as the
         // cell fills, so a part-full cell reads as partly stocked.
-        Cell::Honey(_) => ('\u{2580}', WAXCAP, fill_shade(COMB, HONEY, cell.fill_frac())),
+        Cell::CappedHoney(_) => ('\u{2580}', WAXCAP, fill_shade(COMB, HONEY, cell.fill_frac())),
+        Cell::Honey(_) => (' ', Color::Reset, fill_shade(COMB, HONEY, cell.fill_frac())),
         Cell::Nectar(_) => (' ', Color::Reset, fill_shade(COMB, NECTAR, cell.fill_frac())),
         Cell::Pollen(_) => (' ', Color::Reset, fill_shade(COMB, POLLEN, cell.fill_frac())),
         Cell::Egg { .. } => ('\u{00b7}', Color::Rgb(245, 245, 245), COMB),

@@ -120,6 +120,17 @@ impl Hive {
             self.ripen_acc -= spent;
         }
 
+        // Seal ripe cells under wax, a job the bees get to shortly after
+        // ripening them. Deliberately slower than ripening so there is always a
+        // visible band of open gold at the working edge of the stores rather
+        // than cells flicking straight to white.
+        self.cap_acc += (1.0 + pop / 20.0) * dt_days * 10.0;
+        self.cap_acc = self.cap_acc.min(CELL_UNITS * 64.0);
+        if self.cap_acc >= CELL_UNITS - 0.5 {
+            let spent = self.cap_honey(self.cap_acc);
+            self.cap_acc -= spent;
+        }
+
         // Draw new comb from house-bee effort (costs food). The indoor pool
         // only works toward the season's target of empty drawn comb: once that
         // many cells are already empty and waiting, they stop so no honey is
