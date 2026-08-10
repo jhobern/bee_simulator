@@ -6,6 +6,7 @@
 //! No simulation logic lives here.
 
 mod comb;
+mod flower;
 mod forage;
 mod hex;
 mod overlay;
@@ -20,6 +21,7 @@ use std::time::{Duration, Instant};
 use egui::{Color32, Key, RichText, Vec2, vec2};
 
 use crate::App;
+use crate::sim::hex as sim_hex;
 use crate::app::{ShopRow, Speed, ViewMode};
 use crate::sim::MsgLevel;
 use crate::sim::time::TICKS_PER_DAY;
@@ -33,15 +35,15 @@ const MAX_ZOOM: f32 = 60.0;
 
 /// The smallest overworld zoom (hex centre-to-corner radius, in pixels) that
 /// still frames the whole `w`×`h` world within `avail`, leaving a slim ocean
-/// border. The overworld's linear map scales tile-space by `1.5·size` across and
-/// `√3·size` down (see [`hex::HexView`]), so the world spans `w·1.5·size` by
-/// `h·√3·size` pixels; this returns the largest `size` fitting both, trimmed a
-/// touch so a little sea shows around the island. It's the zoom-out floor, so
-/// you can't pull back past the framed island into an empty sea.
+/// border. World space runs `w·COL_STEP` across and `h` down, and the view
+/// scales it by `√3·size` pixels per unit (see [`hex::HexView`]); this returns
+/// the largest `size` fitting both axes, trimmed a touch so a little sea shows
+/// around the island. It's the zoom-out floor, so you can't pull back past the
+/// framed island into an empty sea.
 fn fit_zoom(avail: Vec2, w: i32, h: i32) -> f32 {
-    let sx = avail.x / (w.max(1) as f32 * 1.5);
-    let sy = avail.y / (h.max(1) as f32 * hex::SQRT3);
-    (sx.min(sy) * 0.92).max(0.01)
+    let ppu_x = avail.x / (w.max(1) as f32 * sim_hex::COL_STEP);
+    let ppu_y = avail.y / h.max(1) as f32;
+    (ppu_x.min(ppu_y) / hex::SQRT3 * 0.92).max(0.01)
 }
 
 /// Total bees currently on `tile`, summed across every hive in every apiary, so
@@ -153,19 +155,32 @@ enum HexDir {
     Nw,
 }
 
-/// The `(dx, dy)` tile step for moving one flat-top hex in `dir` from column
-/// `x`. The two "diagonal" pairs depend on the column's parity because odd
-/// columns sit half a hex lower in the brick-wall layout.
-fn hex_step(x: i32, dir: HexDir) -> (i32, i32) {
-    let odd = x.rem_euclid(2) == 1;
-    match dir {
-        HexDir::N => (0, -1),
-        HexDir::S => (0, 1),
-        HexDir::Ne => if odd { (1, 0) } else { (1, -1) },
-        HexDir::Se => if odd { (1, 1) } else { (1, 0) },
-        HexDir::Nw => if odd { (-1, 0) } else { (-1, -1) },
-        HexDir::Sw => if odd { (-1, 1) } else { (-1, 0) },
-    }
+/// The neighbouring hex one step in `dir` from `(x, y)`.
+///
+/// Rather than hand-rolling the odd-column parity, this asks the simulation for
+/// the cell's six neighbours and takes whichever lies furthest along the
+/// compass direction in world space — so the keys always move the way the map
+/// looks, and can never drift out of step with the grid's own geometry.
+fn hex_step(x: i32, y: i32, dir: HexDir) -> (i32, i32) {
+    let aim = match dir {
+        HexDir::N => (0.0, -1.0),
+        HexDir::S => (0.0, 1.0),
+        HexDir::Ne => (0.866, -0.5),
+        HexDir::Se => (0.866, 0.5),
+        HexDir::Nw => (-0.866, -0.5),
+        HexDir::Sw => (-0.866, 0.5),
+    };
+    let here = sim_hex::center(x, y);
+    sim_hex::neighbors(x, y)
+        .into_iter()
+        .max_by(|&a, &b| {
+            let dot = |n: (i32, i32)| {
+                let c = sim_hex::center(n.0, n.1);
+                (c.x - here.x) * aim.0 + (c.y - here.y) * aim.1
+            };
+            dot(a).total_cmp(&dot(b))
+        })
+        .unwrap_or((x, y))
 }
 
 /// The colour and icon a colony message of `level` is shown with, shared by the
@@ -503,15 +518,21 @@ impl GuiApp {
         }
 
         if self.view == GuiView::Overworld && let Some(dir) = hex_move {
-            let (sx, sy) = hex_step(self.app.cursor.0, dir);
-            let nx = (self.app.cursor.0 + sx).clamp(0, self.app.world.w - 1);
-            let ny = (self.app.cursor.1 + sy).clamp(0, self.app.world.h - 1);
-            self.app.cursor = (nx, ny);
+            let (nx, ny) = hex_step(self.app.cursor.0, self.app.cursor.1, dir);
+            self.app.cursor = (
+                nx.clamp(0, self.app.world.w - 1),
+                ny.clamp(0, self.app.world.h - 1),
+            );
         }
 
         if dx != 0 || dy != 0 {
             match self.view {
-                GuiView::Comb | GuiView::Split => self.app.current_hive_mut().select_frame_dir(dx, dy),
+                // The stack is drawn bottom-up, so screen-up must climb toward
+                // the supers: the frame selector counts `dy > 0` as up the
+                // stack, the opposite of the screen's downward-growing y.
+                GuiView::Comb | GuiView::Split => {
+                    self.app.current_hive_mut().select_frame_dir(dx, -dy)
+                }
                 GuiView::Yard => {
                     let hives = self.app.apiaries[self.app.sel_apiary].hives.len();
                     if hives > 0 {

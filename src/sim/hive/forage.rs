@@ -1,5 +1,6 @@
 use super::*;
 use crate::geometry::Vec2;
+use crate::sim::hex;
 use crate::sim::time::{Clock, RainKind, Season};
 use crate::sim::world::{Terrain, World};
 use rand::{Rng, RngExt};
@@ -141,15 +142,13 @@ impl Hive {
                                 }
                             }
                             Purpose::Scout => {
-                                for dy in -3..=3 {
-                                    for dx in -3..=3 {
-                                        if dx * dx + dy * dy <= 9
-                                            && let Some(fk) = world.reveal(
-                                                bee.pos.x as i32 + dx,
-                                                bee.pos.y as i32 + dy,
-                                            ) {
-                                                discoveries.push(fk);
-                                            }
+                                // Standing at the frontier, a scout takes in the
+                                // ring of hexes around it — the hex disc that
+                                // replaces the old square grid's circle of tiles.
+                                let here = hex::hex_at(bee.pos);
+                                for (x, y) in hex::disc(here.0, here.1, SCOUT_SIGHT) {
+                                    if let Some(fk) = world.reveal(x, y) {
+                                        discoveries.push(fk);
                                     }
                                 }
                                 // Having pushed out this far, work the richest
@@ -157,7 +156,6 @@ impl Hive {
                                 // load there also dances the distant patch up, so
                                 // the colony gets recruited to fresh far forage.
                                 // If the frontier was barren, just fly home.
-                                let here = (bee.pos.x as i32, bee.pos.y as i32);
                                 if let Some((tile, kind)) =
                                     best_flower_near(here, want_pollen, world)
                                 {
@@ -525,66 +523,20 @@ impl Hive {
     }
 }
 
-/// Reveal every tile the segment `a`\u{2192}`b` (tile-space, tile `(x, y)` owning
-/// `[x, x+1) \u{d7} [y, y+1)`) passes through, pushing any newly-discovered
-/// flowering tiles into `out`. Walking the whole segment each tick \u{2014} rather
-/// than sampling only the bee's integer position \u{2014} keeps the fog-of-war trail
-/// continuous even when a near-45\u{b0} flight crosses an x- and a y-boundary within
-/// one tick (which would otherwise jump diagonally and skip the two corner
-/// tiles). A standard grid DDA; on an exact corner crossing both corner-adjacent
-/// cells are revealed (supercover) so the path never pinches to a point.
-/// Deterministic: tiles are visited in a fixed order along the segment.
+/// Reveal every hex the world-space segment `a`→`b` passes over, pushing any
+/// newly-discovered flowering tiles into `out`. Walking the whole segment each
+/// tick — rather than sampling only the hex under the bee's current position
+/// — keeps the fog-of-war trail continuous when a fast leg crosses several
+/// cells within one tick.
+///
+/// The traversal is [`hex::line`], the very same geometry the graphical map
+/// draws its hexagons with, so the fog now uncovers exactly the cells the
+/// player watches the bee fly over. Deterministic: tiles are visited in a fixed
+/// order along the segment.
 fn reveal_segment(world: &mut World, a: Vec2, b: Vec2, out: &mut Vec<(i32, i32)>) {
-    let mut x = a.x.floor() as i32;
-    let mut y = a.y.floor() as i32;
-    let xe = b.x.floor() as i32;
-    let ye = b.y.floor() as i32;
-    if let Some(fk) = world.reveal(x, y) {
-        out.push(fk);
-    }
-    if x == xe && y == ye {
-        return;
-    }
-
-    let dx = b.x - a.x;
-    let dy = b.y - a.y;
-    let step_x = if dx >= 0.0 { 1 } else { -1 };
-    let step_y = if dy >= 0.0 { 1 } else { -1 };
-    // Parametric distance (0..=1 along a\u{2192}b) to the next grid line in each axis,
-    // and the increment of one whole cell.
-    let dt_x = if dx != 0.0 { 1.0 / dx.abs() } else { f32::INFINITY };
-    let dt_y = if dy != 0.0 { 1.0 / dy.abs() } else { f32::INFINITY };
-    let next_vx = if dx > 0.0 { (x + 1) as f32 } else { x as f32 };
-    let next_vy = if dy > 0.0 { (y + 1) as f32 } else { y as f32 };
-    let mut t_x = if dx != 0.0 { (next_vx - a.x) / dx } else { f32::INFINITY };
-    let mut t_y = if dy != 0.0 { (next_vy - a.y) / dy } else { f32::INFINITY };
-
-    // A segment can't cross more cells than the Manhattan span of its endpoints.
-    let max_steps = (xe - x).abs() + (ye - y).abs() + 2;
-    for _ in 0..max_steps {
-        if x == xe && y == ye {
-            break;
-        }
-        if (t_x - t_y).abs() < 1e-6 {
-            // Exact corner: reveal both corner-adjacent cells before stepping
-            // diagonally so the trail stays a connected band, not a dotted line.
-            if let Some(fk) = world.reveal(x + step_x, y) {
-                out.push(fk);
-            }
-            if let Some(fk) = world.reveal(x, y + step_y) {
-                out.push(fk);
-            }
-            x += step_x;
-            y += step_y;
-            t_x += dt_x;
-            t_y += dt_y;
-        } else if t_x < t_y {
-            x += step_x;
-            t_x += dt_x;
-        } else {
-            y += step_y;
-            t_y += dt_y;
-        }
+    let mut path = Vec::new();
+    hex::line(a, b, &mut path);
+    for (x, y) in path {
         if let Some(fk) = world.reveal(x, y) {
             out.push(fk);
         }
@@ -666,28 +618,22 @@ fn best_flower_near(
     world: &World,
 ) -> Option<((i32, i32), Resource)> {
     let mut best: Option<((i32, i32), Resource, f32)> = None;
-    for dy in -3..=3 {
-        for dx in -3..=3 {
-            if dx * dx + dy * dy > 9 {
-                continue;
-            }
-            let (x, y) = (center.0 + dx, center.1 + dy);
-            let Some(f) = world.get(x, y).and_then(|t| t.flowers.as_ref()) else {
-                continue;
-            };
-            let pick = if want_pollen && f.has_pollen() {
-                Some((Resource::Pollen, f.pollen))
-            } else if f.has_nectar() {
-                Some((Resource::Nectar, f.nectar))
-            } else if f.has_pollen() {
-                Some((Resource::Pollen, f.pollen))
-            } else {
-                None
-            };
-            let Some((kind, amt)) = pick else { continue };
-            if best.is_none_or(|(_, _, b)| amt > b) {
-                best = Some(((x, y), kind, amt));
-            }
+    for (x, y) in hex::disc(center.0, center.1, SCOUT_SIGHT) {
+        let Some(f) = world.get(x, y).and_then(|t| t.flowers.as_ref()) else {
+            continue;
+        };
+        let pick = if want_pollen && f.has_pollen() {
+            Some((Resource::Pollen, f.pollen))
+        } else if f.has_nectar() {
+            Some((Resource::Nectar, f.nectar))
+        } else if f.has_pollen() {
+            Some((Resource::Pollen, f.pollen))
+        } else {
+            None
+        };
+        let Some((kind, amt)) = pick else { continue };
+        if best.is_none_or(|(_, _, b)| amt > b) {
+            best = Some(((x, y), kind, amt));
         }
     }
     best.map(|(p, k, _)| (p, k))
@@ -733,38 +679,46 @@ mod reveal_tests {
     }
 
     #[test]
-    fn diagonal_flight_reveals_a_connected_band_without_gaps() {
-        let mut world = blank_world(8);
+    fn a_flight_reveals_a_connected_band_of_hexes_without_gaps() {
+        let mut world = blank_world(10);
         let mut out = Vec::new();
-        // A perfect 45\u{b0} leg: sampling only the integer position each tick would
-        // jump (0,0)->(1,1)->(2,2)... and skip every corner tile.
-        reveal_segment(&mut world, Vec2::new(0.5, 0.5), Vec2::new(4.5, 4.5), &mut out);
+        // A long slanted leg across the hex grid. Sampling only the hex under
+        // the bee each tick would leave holes; the trail must be continuous.
+        let a = hex::center(0, 0);
+        let b = hex::center(6, 5);
+        reveal_segment(&mut world, a, b, &mut out);
         let seen = explored(&world);
-        for d in 0..=4 {
-            assert!(seen.contains(&(d, d)), "missing diagonal tile ({d},{d})");
+        assert!(seen.contains(&(0, 0)) && seen.contains(&(6, 5)));
+        // Every cell the flight passes over is revealed...
+        for i in 0..=400 {
+            let p = a.lerp(b, i as f32 / 400.0);
+            let t = hex::hex_at(p);
+            assert!(seen.contains(&t), "flight passed over {t:?} but left it fogged");
         }
-        // Each diagonal step has its corner filled, so the band is edge-connected.
-        for d in 0..4 {
-            assert!(
-                seen.contains(&(d + 1, d)) && seen.contains(&(d, d + 1)),
-                "diagonal step from ({d},{d}) left an unfilled corner",
-            );
+        // ...and nothing else: the fog only lifts where the bee actually flew.
+        for t in &seen {
+            let c = hex::center(t.0, t.1);
+            let ab = Vec2::new(b.x - a.x, b.y - a.y);
+            let len2 = ab.x * ab.x + ab.y * ab.y;
+            let along = (((c.x - a.x) * ab.x + (c.y - a.y) * ab.y) / len2).clamp(0.0, 1.0);
+            assert!(a.lerp(b, along).dist(c) <= 0.6, "{t:?} was revealed off the flight path");
         }
     }
 
     #[test]
-    fn a_sub_tile_hop_reveals_only_its_own_tile() {
+    fn a_sub_hex_hop_reveals_only_its_own_tile() {
         let mut world = blank_world(4);
         let mut out = Vec::new();
-        reveal_segment(&mut world, Vec2::new(0.5, 0.5), Vec2::new(0.7, 0.6), &mut out);
-        assert_eq!(explored(&world), vec![(0, 0)]);
+        let c = hex::center(1, 1);
+        reveal_segment(&mut world, c, Vec2::new(c.x + 0.1, c.y + 0.1), &mut out);
+        assert_eq!(explored(&world), vec![(1, 1)]);
     }
 
     #[test]
-    fn an_axis_aligned_leg_reveals_each_tile_in_order() {
+    fn a_flight_down_a_column_reveals_each_hex_in_order() {
         let mut world = blank_world(6);
         let mut out = Vec::new();
-        reveal_segment(&mut world, Vec2::new(0.5, 2.5), Vec2::new(4.5, 2.5), &mut out);
-        assert_eq!(explored(&world), vec![(0, 2), (1, 2), (2, 2), (3, 2), (4, 2)]);
+        reveal_segment(&mut world, hex::center(2, 0), hex::center(2, 4), &mut out);
+        assert_eq!(explored(&world), vec![(2, 0), (2, 1), (2, 2), (2, 3), (2, 4)]);
     }
 }

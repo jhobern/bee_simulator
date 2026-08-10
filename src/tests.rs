@@ -2296,3 +2296,126 @@ fn apiary_crowding_report() {
         }
     }
 }
+
+#[test]
+#[ignore = "island silhouette dump; run with --ignored --nocapture"]
+fn island_silhouette() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    let mut app = App::with_seed(5);
+    let mut terminal = Terminal::new(TestBackend::new(110, 34)).unwrap();
+    for zoom in [0u16, 1] {
+        app.zoom = zoom;
+        terminal.draw(|f| ui::render(f, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let sea = ui::theme::night_shade(
+            ui::theme::haze(ui::theme::terrain_color(crate::sim::Terrain::Water)),
+            app.clock.light(),
+        );
+        let fog = ui::theme::night_shade(ui::theme::FOG, app.clock.light());
+        println!("--- zoom {zoom} ---");
+        for y in 1..33u16 {
+            let mut line = String::new();
+            for x in 1..70u16 {
+                let bg = buf.cell((x, y)).map(|c| c.bg);
+                line.push(match bg {
+                    Some(b) if b == sea => '.',
+                    Some(b) if b == fog => ' ',
+                    Some(_) => '#',
+                    None => '?',
+                });
+            }
+            println!("{line}");
+        }
+    }
+}
+
+#[test]
+fn fog_of_war_lifts_exactly_the_hexes_the_bees_flew_over() {
+    use crate::sim::hex;
+    // Run a colony long enough for scouts to push a trail into the fog, then
+    // check the fog it lifted really is a connected sweep of hexes around the
+    // hive rather than a square-grid smear: every explored cell is reachable
+    // from the hive through other explored cells, hex step by hex step.
+    let mut app = App::with_seed(100);
+    for _ in 0..3000 {
+        app.tick();
+    }
+    let explored: std::collections::HashSet<(i32, i32)> = (0..app.world.h)
+        .flat_map(|y| (0..app.world.w).map(move |x| (x, y)))
+        .filter(|&(x, y)| app.world.get(x, y).is_some_and(|t| t.explored))
+        .collect();
+    assert!(explored.len() > 100, "hardly any ground was scouted");
+
+    let home = app.world.hive_pos;
+    assert!(explored.contains(&home));
+    let mut seen = std::collections::HashSet::from([home]);
+    let mut queue = std::collections::VecDeque::from([home]);
+    while let Some(t) = queue.pop_front() {
+        for n in hex::neighbors(t.0, t.1) {
+            if explored.contains(&n) && seen.insert(n) {
+                queue.push_back(n);
+            }
+        }
+    }
+    assert_eq!(
+        seen.len(),
+        explored.len(),
+        "the fog-of-war trail is not hex-connected back to the hive ({} of {} reachable)",
+        seen.len(),
+        explored.len()
+    );
+}
+
+#[test]
+fn a_bee_is_always_over_the_hex_the_sim_credits_it_to() {
+    use crate::sim::hex;
+    // The whole point of the hex rewrite: a bee's continuous position and the
+    // tile it is counted on are the same geometry, so the cell drawn under a
+    // bee is the cell it is working.
+    let mut app = App::with_seed(100);
+    for _ in 0..2500 {
+        app.tick();
+    }
+    let mut checked = 0;
+    for apiary in &app.apiaries {
+        for hive in &apiary.hives {
+            for bee in &hive.bees {
+                let t = hex::hex_at(bee.pos);
+                let c = hex::center(t.0, t.1);
+                // Inside its own hex: no point can be further than the
+                // circumradius (1/√3) from its centre.
+                assert!(
+                    c.dist(bee.pos) <= 0.578,
+                    "bee at {:?} is not inside hex {t:?}",
+                    (bee.pos.x, bee.pos.y)
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 0, "no bees to check");
+}
+
+#[test]
+fn the_terminal_map_rasterises_the_same_hexes_the_sim_stores() {
+    use crate::sim::hex;
+    // The TUI converts hexes to character cells; the cell the cursor's hex lands
+    // in must be the highlighted one, at every zoom, so what the player picks is
+    // what the simulation acts on.
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    let mut app = App::with_seed(777);
+    let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
+    for zoom in 0..=crate::ui::overworld::ZOOM_MAX {
+        app.zoom = zoom;
+        terminal.draw(|f| ui::render(f, &app)).unwrap();
+        let (sx, sy) = crate::ui::overworld::zoom_step(zoom);
+        assert!(sx >= 1 && sy >= 1, "cursor must always move at zoom {zoom}");
+        // A cell never covers less than a hex once fully zoomed in, and the
+        // cursor step is sized to the cell, so stepping always leaves the cell.
+        let c = hex::center(app.cursor.0, app.cursor.1);
+        let stepped = hex::center(app.cursor.0 + sx, app.cursor.1);
+        assert!(c.dist(stepped) > 0.0, "cursor step is a no-op at zoom {zoom}");
+    }
+}

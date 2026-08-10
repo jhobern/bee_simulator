@@ -5,6 +5,7 @@ use rand::SeedableRng;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use serde::{Deserialize, Serialize};
 
+use crate::sim::hex;
 use crate::sim::{
     Apiary, BoxKind, Clock, Hive, HiveSettings, MapKind, Market, Material, MsgLevel, Season,
     Terrain, Weather, World, APIARY_COST, BOX_COST, EXTRACTOR_COST, FLOOR_COST, HALF_BOX_COST,
@@ -19,7 +20,10 @@ pub const SAVE_PATH: &str = "bee_save.dat";
 /// Magic bytes + format version prefixing every save file, so a future format
 /// change can be detected (and old/foreign files rejected) cleanly.
 const SAVE_MAGIC: &[u8; 4] = b"BEEB";
-const SAVE_VERSION: u8 = 10;
+/// Bumped to 11 when the world became hexagonal: saves carry positions and the
+/// fog-of-war overlay in grid coordinates whose meaning (and, on the Tasmania
+/// map, whose column count) changed, so older files can't be read across.
+const SAVE_VERSION: u8 = 11;
 
 /// The sandbox starts the player with this much money to buy woodenware.
 const STARTING_WALLET: u64 = 1000;
@@ -718,12 +722,13 @@ impl App {
     }
 
     fn move_cursor(&mut self, dx: i32, dy: i32) {
-        // When zoomed out, one screen cell covers a `step`×`step` block of
-        // tiles, so step the cursor a whole block per press — otherwise it moves
-        // within the same visible cell and appears not to move at all.
-        let step = crate::ui::overworld::zoom_step(self.zoom);
-        self.cursor.0 = (self.cursor.0 + dx * step).clamp(0, self.world.w - 1);
-        self.cursor.1 = (self.cursor.1 + dy * step).clamp(0, self.world.h - 1);
+        // When zoomed out, one screen cell covers several hexes, so step the
+        // cursor by a whole cell's worth per press — otherwise it moves within
+        // the same visible cell and appears not to move at all. Columns are
+        // narrower than rows are tall, so the two axes step differently.
+        let (step_x, step_y) = crate::ui::overworld::zoom_step(self.zoom);
+        self.cursor.0 = (self.cursor.0 + dx * step_x).clamp(0, self.world.w - 1);
+        self.cursor.1 = (self.cursor.1 + dy * step_y).clamp(0, self.world.h - 1);
     }
 
     /// Pause the sim, or resume it at the speed it was running before. Public so
@@ -797,10 +802,10 @@ impl App {
             self.set_toast("Need open land (grass, meadow or forest) to place an apiary");
             return;
         }
-        let too_close = self.apiaries.iter().any(|a| {
-            let (dx, dy) = (a.pos.0 - pos.0, a.pos.1 - pos.1);
-            dx * dx + dy * dy < MIN_APIARY_DIST * MIN_APIARY_DIST
-        });
+        let too_close = self
+            .apiaries
+            .iter()
+            .any(|a| hex::distance(a.pos, pos) < MIN_APIARY_DIST);
         if too_close {
             self.set_toast(format!(
                 "Too close to another apiary \u{2014} keep {MIN_APIARY_DIST} tiles clear"
@@ -818,12 +823,8 @@ impl App {
         hive.water_source = self.world.nearest_water(pos);
         self.apiaries.push(Apiary::with_hive(hive));
         // Clear the fog around the new home so its bees have somewhere to forage.
-        for dy in -5..=5 {
-            for dx in -5..=5 {
-                if dx * dx + dy * dy <= 25 {
-                    self.world.reveal(pos.0 + dx, pos.1 + dy);
-                }
-            }
+        for (x, y) in hex::disc(pos.0, pos.1, 5) {
+            self.world.reveal(x, y);
         }
         self.sel_apiary = self.apiaries.len() - 1;
         self.sel_hive = 0;
@@ -878,10 +879,10 @@ impl App {
         if !land_ok {
             return false;
         }
-        !self.apiaries.iter().any(|a| {
-            let (dx, dy) = (a.pos.0 - pos.0, a.pos.1 - pos.1);
-            dx * dx + dy * dy < MIN_APIARY_DIST * MIN_APIARY_DIST
-        })
+        !self
+            .apiaries
+            .iter()
+            .any(|a| hex::distance(a.pos, pos) < MIN_APIARY_DIST)
     }
 
     /// Move the hive selection within the current apiary by `delta`, wrapping.

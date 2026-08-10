@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-/// A continuous 2D position/vector in *tile* units (fractional allowed).
+/// A continuous 2D position/vector in the world space of the hex grid, where
+/// neighbouring tiles sit exactly `1.0` apart (see [`crate::sim::hex`]).
+/// Conversion from a tile — `Vec2::from((col, row))`, the tile's centre — lives
+/// with that geometry in [`crate::sim::hex`].
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Vec2 {
     pub x: f32,
@@ -22,12 +25,6 @@ impl Vec2 {
         let dx = other.x - self.x;
         let dy = other.y - self.y;
         (dx * dx + dy * dy).sqrt()
-    }
-}
-
-impl From<(i32, i32)> for Vec2 {
-    fn from(v: (i32, i32)) -> Self {
-        Vec2::new(v.0 as f32 + 0.5, v.1 as f32 + 0.5)
     }
 }
 

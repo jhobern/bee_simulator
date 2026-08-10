@@ -16,16 +16,19 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::hex;
+use crate::geometry::Vec2;
 use super::time::Climate;
 
-/// How many world tiles each baked-mask cell expands into, per axis. The mask
-/// is stored at its native `MASK_COLS × MASK_ROWS` resolution and upsampled at
-/// load time. It is currently `1` (the baked mask is already at playable
-/// resolution, so the coastline and rivers are crisp), but the upsample path is
-/// kept so a future, larger island is a one-line bump here plus a re-bake of
-/// the masks at a matching native resolution (see `tools/bake_tasmania.py`). A
-/// bigger grid keeps a colony's foragers to a smaller, more realistic slice of
-/// the island — bees on one coast no longer reach the other.
+/// How many world hexes each baked-mask cell expands into, per axis. The mask
+/// is stored at its native `MASK_COLS × MASK_ROWS` resolution and resampled
+/// onto the hex grid at load time. It is currently `1` (the baked mask is
+/// already at playable resolution, so the coastline and rivers are crisp), but
+/// the upsample path is kept so a future, larger island is a one-line bump here
+/// plus a re-bake of the masks at a matching native resolution (see
+/// `tools/bake_tasmania.py`). A bigger grid keeps a colony's foragers to a
+/// smaller, more realistic slice of the island — bees on one coast no longer
+/// reach the other.
 pub const TAS_SCALE: i32 = 1;
 
 /// Native columns/rows of the baked mask grids. These MUST match the header
@@ -34,10 +37,16 @@ pub const TAS_SCALE: i32 = 1;
 const MASK_COLS: i32 = 2296;
 const MASK_ROWS: i32 = 1360;
 
-/// Columns/rows of the playable world grid, after upsampling the baked mask by
-/// [`TAS_SCALE`].
-pub const TAS_COLS: i32 = MASK_COLS * TAS_SCALE;
+/// Rows of the playable world grid. Hex rows step a full world unit, so they
+/// map one-for-one onto the baked mask's rows (times [`TAS_SCALE`]).
 pub const TAS_ROWS: i32 = MASK_ROWS * TAS_SCALE;
+
+/// Columns of the playable world grid, sized so the map covers the *real*
+/// ground proportions (see [`WORLD_W`]) rather than the mask's pixel count.
+///
+/// Hex columns are only [`hex::COL_STEP`] (≈0.866) of a world unit apart, so it
+/// takes proportionally more of them to span a given width of world space.
+pub const TAS_COLS: i32 = (WORLD_W / hex::COL_STEP) as i32 + 1;
 
 /// Geographic bounding box the grid spans (degrees). Column 0 is the western
 /// edge, row 0 the northern edge. Used to map real lat/lon landmark coordinates
@@ -47,13 +56,44 @@ pub const TAS_S: f32 = -43.75;
 pub const TAS_W: f32 = 143.7;
 pub const TAS_E: f32 = 148.5;
 
+/// Kilometres per degree of latitude, and of longitude at the map's mid
+/// latitude (≈41.6°S). Checked against `f32::cos` by a test below.
+const KM_PER_DEG_LAT: f32 = 110.574;
+const KM_PER_DEG_LON: f32 = 83.2126;
+
+/// Ground the bounding box covers, in kilometres: ≈399 km west–east by ≈470 km
+/// north–south. Tasmania really is taller than it is wide.
+const MAP_W_KM: f32 = (TAS_E - TAS_W) * KM_PER_DEG_LON;
+const MAP_H_KM: f32 = (TAS_N - TAS_S) * KM_PER_DEG_LAT;
+
+/// World-space extent of the map. Hexes are regular, so world space has one
+/// uniform scale on both axes and the map's proportions must come from the
+/// *ground*, not from the mask's pixel counts.
+///
+/// The baked mask is equirectangular — it spreads degrees evenly over its
+/// columns and rows — so at Tasmania's latitude its cells are about twice as
+/// tall as they are wide on the ground (≈0.17 km × 0.35 km). Laying one hex per
+/// mask cell would therefore stretch the island to nearly twice its true width.
+/// Instead rows map one-for-one onto mask rows (so no vertical detail is lost)
+/// and the width is derived from the real east–west distance; the mask is then
+/// resampled horizontally to suit. One world unit — one hex — is ≈0.35 km.
+const WORLD_H: f32 = (MASK_ROWS * TAS_SCALE) as f32;
+const WORLD_W: f32 = WORLD_H * (MAP_W_KM / MAP_H_KM);
+
 static MASK_BYTES: &[u8] = include_bytes!("tasmania_mask.bin");
 static WATER_BYTES: &[u8] = include_bytes!("tasmania_water.bin");
 
 /// Unpack a bit-packed mask asset (shared `MAGIC` + `u16 cols` + `u16 rows`
-/// header, then row-major bits, MSB first) and upsample it to the playable
-/// world grid by [`TAS_SCALE`]× per axis (nearest-neighbour, so shapes keep
-/// their form). Returns a row-major `bool` grid of `TAS_COLS * TAS_ROWS` tiles.
+/// header, then row-major bits, MSB first) and resample it onto the hex grid.
+///
+/// Each hex takes the mask cell its *centre* falls in (nearest-neighbour, so
+/// coastlines keep their shape), with the mask stretched over the map's world
+/// extent so its non-square cells land on the right ground. Because hexes are
+/// laid out in world space — columns [`hex::COL_STEP`] apart, odd columns half a
+/// row lower — this is what makes the map's geography agree with the picture
+/// the player sees: the hex under a stretch of coast really is the baked coast
+/// there, stagger and all.
+/// Returns a row-major `bool` grid of `TAS_COLS * TAS_ROWS` hexes.
 fn unpack_mask(bytes: &[u8], magic: &[u8; 4]) -> Vec<bool> {
     debug_assert_eq!(&bytes[0..4], magic, "bad Tasmania mask magic");
     let cols = u16::from_le_bytes([bytes[4], bytes[5]]) as i32;
@@ -64,15 +104,13 @@ fn unpack_mask(bytes: &[u8], magic: &[u8; 4]) -> Vec<bool> {
     let native: Vec<bool> = (0..native_len)
         .map(|i| (bits[i >> 3] >> (7 - (i & 7))) & 1 == 1)
         .collect();
-    if TAS_SCALE == 1 {
-        return native;
-    }
     let mut out = vec![false; (TAS_COLS * TAS_ROWS) as usize];
     for y in 0..TAS_ROWS {
-        let sy = y / TAS_SCALE;
         for x in 0..TAS_COLS {
-            let sx = x / TAS_SCALE;
-            out[(y * TAS_COLS + x) as usize] = native[(sy * MASK_COLS + sx) as usize];
+            let c = hex::center(x, y);
+            let sx = ((c.x / WORLD_W * cols as f32) as i32).clamp(0, cols - 1);
+            let sy = ((c.y / WORLD_H * rows as f32) as i32).clamp(0, rows - 1);
+            out[(y * TAS_COLS + x) as usize] = native[(sy * cols + sx) as usize];
         }
     }
     out
@@ -92,20 +130,24 @@ pub fn water_mask() -> Vec<bool> {
     unpack_mask(WATER_BYTES, b"TASW")
 }
 
-/// Map a geographic coordinate to its tile on the Tasmania grid, clamped to the
+/// Map a geographic coordinate to its hex on the Tasmania grid, clamped to the
 /// grid. Landmark localities are specified in lat/lon (design §11.3); this is
-/// how they find their home tile.
+/// how they find their home tile. The lon/lat box is laid over *world space*,
+/// then the containing hex is looked up, so a locality lands on the hex drawn
+/// over it.
 pub fn tile_of_lonlat(lon: f32, lat: f32) -> (i32, i32) {
-    let c = ((lon - TAS_W) / (TAS_E - TAS_W) * TAS_COLS as f32).floor() as i32;
-    let r = ((lat - TAS_N) / (TAS_S - TAS_N) * TAS_ROWS as f32).floor() as i32;
+    let x = (lon - TAS_W) / (TAS_E - TAS_W) * WORLD_W;
+    let y = (lat - TAS_N) / (TAS_S - TAS_N) * WORLD_H;
+    let (c, r) = hex::hex_at(Vec2::new(x, y));
     (c.clamp(0, TAS_COLS - 1), r.clamp(0, TAS_ROWS - 1))
 }
 
-/// The (lon, lat) at the centre of tile `(x, y)` — the inverse of
+/// The (lon, lat) at the centre of hex `(x, y)` — the inverse of
 /// [`tile_of_lonlat`]. Used to look up which climate region a tile falls in.
 pub fn lonlat_of_tile(x: i32, y: i32) -> (f32, f32) {
-    let lon = TAS_W + (TAS_E - TAS_W) * (x as f32 + 0.5) / TAS_COLS as f32;
-    let lat = TAS_N + (TAS_S - TAS_N) * (y as f32 + 0.5) / TAS_ROWS as f32;
+    let c = hex::center(x, y);
+    let lon = TAS_W + (TAS_E - TAS_W) * c.x / WORLD_W;
+    let lat = TAS_N + (TAS_S - TAS_N) * c.y / WORLD_H;
     (lon, lat)
 }
 
@@ -274,6 +316,39 @@ mod tests {
         assert_eq!(reg(147.33, -42.88), Region::South, "Hobart");
         assert_eq!(reg(143.98, -39.88), Region::BassStrait, "King Island");
         assert_eq!(reg(148.05, -40.0), Region::BassStrait, "Flinders Island");
+    }
+
+    #[test]
+    fn the_map_is_laid_out_at_tasmanias_real_proportions() {
+        // The baked constant must agree with the mid-latitude cosine it stands
+        // in for (const fns can't call `cos`).
+        let mid = (TAS_N + TAS_S) / 2.0;
+        let km_per_deg_lon = 111.320 * (mid.to_radians()).cos().abs();
+        assert!((km_per_deg_lon - KM_PER_DEG_LON).abs() < 0.05, "{km_per_deg_lon}");
+
+        // Tasmania is about 400 km across and 470 km tall: taller than wide.
+        // World space must carry that shape, since hexes are regular.
+        let ground = MAP_W_KM / MAP_H_KM;
+        let world = WORLD_W / WORLD_H;
+        assert!((world - ground).abs() < 1e-4, "world {world} vs ground {ground}");
+        assert!(world < 1.0, "the island should be taller than it is wide");
+
+        // And the land itself, as sampled onto hexes, has that shape too.
+        let land = land_mask();
+        let (mut x0, mut x1, mut y0, mut y1) = (TAS_COLS, 0, TAS_ROWS, 0);
+        for y in 0..TAS_ROWS {
+            for x in 0..TAS_COLS {
+                if land[(y * TAS_COLS + x) as usize] {
+                    x0 = x0.min(x);
+                    x1 = x1.max(x);
+                    y0 = y0.min(y);
+                    y1 = y1.max(y);
+                }
+            }
+        }
+        let w = (x1 - x0) as f32 * hex::COL_STEP;
+        let h = (y1 - y0) as f32;
+        assert!(w < h, "land bbox {w} x {h} — the island came out too wide");
     }
 
     #[test]
