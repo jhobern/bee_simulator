@@ -474,6 +474,10 @@ const FORAGE_SPREAD: f32 = 6.0;
 /// than trailing home half-loaded it drifts to a nearby patch that still has
 /// forage on offer, but only within this radius of where it is standing.
 const HOP_RADIUS: f32 = 8.0;
+/// How far a scout sees, in hexes, from wherever it fetches up: every cell
+/// within this many steps is lifted out of the fog, and the richest flower
+/// among them is the one it works before heading home.
+const SCOUT_SIGHT: i32 = 3;
 /// Waggle-dance recruitment tuning. Advertising is added to a patch each time a
 /// forager fills a full load there (`WAGGLE_BOOST`), capped (`WAGGLE_MAX`) so a
 /// single bonanza can't monopolise the whole workforce, and decays a little

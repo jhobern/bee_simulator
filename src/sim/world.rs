@@ -7,6 +7,7 @@ use super::flora::{
     frac, landmark_applies, pick_species_form, procedural_flora, region_flora, seasonal_species,
     Species, LANDMARKS,
 };
+use super::hex;
 use super::tasmania::{region_of, tile_of_lonlat, TAS_SCALE};
 use super::time::{Clock, Month, Season};
 
@@ -137,14 +138,15 @@ impl World {
 
     /// Nearest water tile to `from` (used to route the hive's water crew). Scans
     /// the whole map once; water sources are static so callers cache the result.
+    /// Distance is measured in world space — what a bee actually flies over the
+    /// hex grid — rather than in raw storage coordinates.
     pub fn nearest_water(&self, from: (i32, i32)) -> Option<(i32, i32)> {
-        let mut best: Option<((i32, i32), i64)> = None;
+        let origin = hex::center(from.0, from.1);
+        let mut best: Option<((i32, i32), f32)> = None;
         for y in 0..self.h {
             for x in 0..self.w {
                 if self.get(x, y).map(|t| t.terrain == Terrain::Water).unwrap_or(false) {
-                    let dx = (x - from.0) as i64;
-                    let dy = (y - from.1) as i64;
-                    let d = dx * dx + dy * dy;
+                    let d = origin.dist(hex::center(x, y));
                     if best.map(|(_, bd)| d < bd).unwrap_or(true) {
                         best = Some(((x, y), d));
                     }
@@ -478,26 +480,23 @@ impl World {
                     psum[base + x as usize] + self.tiles[row + x as usize].flowers.is_some() as i32;
             }
         }
-        // Count flowering tiles within a circle of radius `r` around (x, y),
-        // matching the old `dx*dx + dy*dy <= r*r` disc exactly (off-grid tiles
-        // count as empty).
+        // Count flowering tiles within a world-space disc of radius `r` around
+        // (x, y). Columns sit `hex::COL_STEP` apart, so a disc spans fewer
+        // columns than rows; the half-hex stagger of odd columns is ignored here
+        // (it shifts a cell by at most half a step, which cannot move it in or
+        // out of a forage neighbourhood in any way that matters) so the count
+        // stays a per-row span lookup rather than a per-cell test.
         let flowers_within = |x: i32, y: i32, r: i32| -> usize {
             let mut n = 0i32;
-            for dy in -r..=r {
+            let r = r as f32;
+            let dy_max = r.floor() as i32;
+            for dy in -dy_max..=dy_max {
                 let yy = y + dy;
                 if yy < 0 || yy >= h {
                     continue;
                 }
-                let lim = r * r - dy * dy;
-                // Largest integer dx with dx*dx <= lim, corrected for any fp
-                // rounding so the disc matches the old integer test exactly.
-                let mut dxmax = (lim as f64).sqrt() as i32;
-                while (dxmax + 1) * (dxmax + 1) <= lim {
-                    dxmax += 1;
-                }
-                while dxmax * dxmax > lim {
-                    dxmax -= 1;
-                }
+                let half = (r * r - (dy * dy) as f32).max(0.0).sqrt();
+                let dxmax = (half / hex::COL_STEP).floor() as i32;
                 let xa = x - dxmax;
                 let xb = x + dxmax;
                 if xb < 0 || xa >= w {
@@ -519,16 +518,10 @@ impl World {
         // but mixed neighbourhood keeps bees fed across the season.
         let bloom_months = |x: i32, y: i32| -> usize {
             let mut per_month = [0.0f32; 12];
-            let r = 16i32;
-            for dy in -r..=r {
-                for dx in -r..=r {
-                    if dx * dx + dy * dy > r * r {
-                        continue;
-                    }
-                    if let Some(f) = self.get(x + dx, y + dy).and_then(|t| t.flowers.as_ref()) {
-                        for (m, slot) in per_month.iter_mut().enumerate() {
-                            *slot += f.species.bloom(Month::from_index(m as u64)) * f.density;
-                        }
+            for (tx, ty) in hex::disc(x, y, 16) {
+                if let Some(f) = self.get(tx, ty).and_then(|t| t.flowers.as_ref()) {
+                    for (m, slot) in per_month.iter_mut().enumerate() {
+                        *slot += f.species.bloom(Month::from_index(m as u64)) * f.density;
                     }
                 }
             }
@@ -608,13 +601,9 @@ impl World {
             .or(fallback)
             .unwrap_or((cx, cy));
         self.hive_pos = best;
-        // Reveal a starting radius around the hive.
-        for dy in -5..=5 {
-            for dx in -5..=5 {
-                if dx * dx + dy * dy <= 25 {
-                    self.reveal(best.0 + dx, best.1 + dy);
-                }
-            }
+        // Reveal a starting neighbourhood of hexes around the hive.
+        for (x, y) in hex::disc(best.0, best.1, 5) {
+            self.reveal(x, y);
         }
     }
 }

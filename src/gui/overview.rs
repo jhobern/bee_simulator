@@ -14,6 +14,7 @@ use egui::{
 };
 
 use super::palette::{BLOOM, OCEAN, lerp, shadowed, terrain_color};
+use crate::sim::hex;
 use crate::sim::time::Month;
 use crate::sim::world::World;
 
@@ -31,7 +32,8 @@ pub struct MapOverview {
     dims: (i32, i32),
     /// Tiles per texel (1 unless the map exceeds the max texture size).
     ds: i32,
-    /// Tile-space extent the texture covers, so `[0, span]` maps onto UV `[0,1]`.
+    /// World-space extent the texture covers, so `[0, span]` maps onto UV
+    /// `[0, 1]` once the caller offsets by half a cell (see [`Self::texture`]).
     span: (f32, f32),
     /// Sim tick at the last rebuild, for staleness.
     built_tick: u64,
@@ -58,9 +60,11 @@ impl MapOverview {
         }
     }
 
-    /// The texture to blit and the tile-space span it covers, rasterising or
-    /// refreshing it first if it is stale. Tile-space `[0, span]` maps directly
-    /// onto the texture's UV `[0, 1]`.
+    /// The texture to blit and the *world-space* span it covers, rasterising or
+    /// refreshing it first if it is stale. One texel per hex, laid out on the
+    /// hex grid's own world space (columns [`hex::COL_STEP`] apart, rows a full
+    /// unit), so the quad drops onto the same ground the individual hexes cover
+    /// and the switch at the overview threshold doesn't shift the island.
     pub fn texture(
         &mut self,
         ctx: &Context,
@@ -115,11 +119,18 @@ impl MapOverview {
         let image = ColorImage::new([cw as usize, ch as usize], pixels);
         // Crisp per-tile squares when magnified (so the switch from hexes is
         // seamless), smoothed when minified right down to the whole island.
+        //
+        // Mipmaps matter here: the raster is over a thousand texels across but
+        // the whole island may sit in a few hundred pixels, and plain linear
+        // minification then point-samples a sparse scattering of texels — thin
+        // features like rivers and headlands flicker in and out and the coast
+        // crawls as you pan. Mipmapping averages the ground each pixel really
+        // covers instead, so zooming out loses *scale* rather than detail.
         let opts = TextureOptions {
             magnification: TextureFilter::Nearest,
             minification: TextureFilter::Linear,
             wrap_mode: TextureWrapMode::ClampToEdge,
-            mipmap_mode: None,
+            mipmap_mode: Some(TextureFilter::Linear),
         };
         let same = self.dims == (world.w, world.h) && self.ds == ds;
         match &mut self.handle {
@@ -128,7 +139,7 @@ impl MapOverview {
         }
         self.dims = (world.w, world.h);
         self.ds = ds;
-        self.span = ((cw * ds) as f32, (ch * ds) as f32);
+        self.span = ((cw * ds) as f32 * hex::COL_STEP, (ch * ds) as f32);
         self.built_tick = tick;
         self.built_month = Some(month);
     }

@@ -45,8 +45,9 @@ pub const QUEEN_COST: u64 = 120;
 /// bought separately into its stores.
 pub const APIARY_COST: u64 = 250;
 
-/// Apiaries must sit at least this many tiles apart, so their yards and the
-/// forage fields around them don't overlap into one another.
+/// Apiaries must sit at least this many hexes apart (grid distance, so the
+/// spacing is the same in every direction), keeping their yards and the forage
+/// fields around them from overlapping into one another.
 pub const MIN_APIARY_DIST: i32 = 10;
 
 /// Cost of a honey extractor (bought once per apiary). Owning one lets the

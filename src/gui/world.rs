@@ -1,48 +1,70 @@
-//! The overworld: a hexagonal map of the world's tiles with fog of war,
-//! apiary/hive markers and foraging bees.
+//! The overworld: the world's hexagonal map, with fog of war, apiary/hive
+//! markers and foraging bees.
 //!
-//! The simulation itself still works on the square tile grid (foraging,
-//! distances and straight-line flight are unchanged); this view is a purely
-//! cosmetic remap of those square tiles onto flat-top hexagons via
-//! [`HexView`], which uses an offset ("brick-wall") layout so the map looks
-//! rectangular rather than skewed.
+//! The simulation itself is hexagonal (see [`crate::sim::hex`]): tiles are
+//! hexes in an odd-q offset grid and every position, distance and flight lives
+//! in a shared continuous world space. This view is therefore nothing more than
+//! a pan/zoom of that space through [`HexView`] — what the player sees is
+//! literally what the simulation computed:
 //!
-//! Everything shares one coordinate space — the simulation's continuous
-//! tile-space, in which tile `(x, y)` is centred at `(x + 0.5, y + 0.5)` (see
-//! `Vec2::from((i32, i32))`):
-//! * fixed grid features (tiles, the cursor, apiary markers) are placed with
-//!   [`HexView::tile_center`], which applies the half-hex column stagger that
-//!   un-skews the map;
-//! * a bee is placed with [`HexView::bee_point`], which nudges it onto the same
-//!   staggered cell so it sits on its apiary or the flower it is working; a
-//!   flight lerps the two endpoints' staggered points, tracing a single
-//!   straight line that lands exactly on both tiles;
-//! * picking floors a screen point back to its tile, matching the sim's
-//!   `pos as i32` reveal.
+//! * a hex is drawn at its own world-space centre;
+//! * a bee is drawn at its world-space position, so it sits on the very hex the
+//!   simulation credits it to and its flight is the straight line it flew;
+//! * picking resolves a screen point to the hex containing it, exactly as the
+//!   simulation does when deciding what a bee is over.
 
-use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
+use egui::epaint::Mesh;
+use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2, pos2, vec2};
 
 use crate::App;
+use crate::sim::flora::Species;
 use crate::sim::hive::BeeState;
+use crate::sim::time::Month;
+use crate::sim::world::World;
+
+use crate::sim::hex;
 
 use super::hex::{HexView, draw_hex_flat};
+use super::flower;
 use super::overlay;
 use super::overview::MapOverview;
 use super::palette::{BLOOM, OCEAN, lerp, shadowed, terrain_color};
 
-/// Below this hex radius (in pixels) the outlined hexagons shrink past the point
-/// of useful detail *and* there are so many on screen that drawing them one by
-/// one turns choppy, so we stop drawing them individually and blit the cached
-/// [`MapOverview`] raster of the whole map as a single quad instead. Set well
-/// above one pixel so the expensive near-overview band is covered by the cheap
-/// texture rather than a flood of sub-detail hexes.
-const OVERVIEW_SIZE: f32 = 5.0;
+/// Smallest a drawn hexagon is allowed to get, as a centre-to-corner radius in
+/// pixels. Zooming out past this doesn't shrink the hexes — it merges them (see
+/// the level-of-detail lattice in [`draw_overworld`]), so the map stays visibly
+/// a honeycomb at every zoom instead of dissolving into a flat picture.
+const MIN_HEX_PX: f32 = 4.0;
 
-/// At or above this hex radius the per-tile edge outline and the distinct bloom
-/// dot are worth drawing; below it they are invisible clutter that only slows
-/// the frame, so small hexes are drawn as plain fills (with forage shown as a
-/// fill tint instead of a separate dot).
-const DETAIL_SIZE: f32 = 9.0;
+/// Most hexes to draw in a frame. How many a given zoom puts on screen depends
+/// on the window, not the zoom alone — a 4K viewport holds four times as many
+/// as a small one — so the budget, not the zoom, is what caps the work: past it
+/// the level of detail coarsens further. Generous, because hexes are batched
+/// into one mesh of four triangles each.
+const HEX_BUDGET: i64 = 90_000;
+
+/// Coarsest level of detail worth drawing as hexes. Past this each hexagon
+/// stands for such a wide block of country that the cached whole-map raster
+/// (which averages the ground properly) is the better picture. No real screen
+/// on the Tasmania map reaches it.
+const MAX_LOD: i32 = 40;
+
+/// At or above this hex radius the per-tile edge outline is worth drawing;
+/// below it it is a sub-pixel hairline that only slows the frame, so smaller
+/// hexes are drawn as plain fills.
+const EDGE_SIZE: f32 = 7.0;
+
+/// At or above this hex radius forage in blossom gets its own distinct mark.
+/// The bloom cue is *information*, not decoration, so it is kept down to a much
+/// smaller hex than the outline; below this the mark could no longer be told
+/// from the fill, and the cue folds into a tint of the fill instead.
+const BLOOM_DOT_SIZE: f32 = 4.0;
+
+/// At or above this hex radius a blooming tile is drawn as a little flower of
+/// its own species (see [`super::flower`]) rather than a bare dot — there is
+/// finally room for petals to read as petals. Below it the same species colour
+/// is kept, just as a simple blossom dot.
+const FLOWER_SIZE: f32 = 11.0;
 
 /// What the user did to the overworld this frame, handed back to the caller so
 /// it can pan/zoom/move the cursor.
@@ -60,7 +82,70 @@ pub struct Overworld {
     pub center: Pos2,
 }
 
-/// Draw the overworld. `cam` is the tile-space point shown at screen centre,
+/// How many tiles across each drawn hexagon should stand for, given the zoom
+/// (`size`, a hex radius in pixels) and how many tiles the viewport covers.
+///
+/// Whichever demand is coarser wins: keeping a drawn hex big enough to see
+/// ([`MIN_HEX_PX`]), or keeping the frame's hex count inside [`HEX_BUDGET`].
+/// The budget term scales as the square root because the count grows with the
+/// *area* each coarse cell covers.
+fn lod_for(size: f32, visible: i64) -> i32 {
+    let readable = (MIN_HEX_PX / size.max(0.001)).ceil().max(1.0) as i32;
+    let affordable = ((visible as f64 / HEX_BUDGET as f64).sqrt().ceil() as i32).max(1);
+    readable.max(affordable)
+}
+
+/// The blended look of one level-of-detail cell: `lod × lod` tiles seen as one.
+struct Patch {
+    /// Terrain colour, dimmed where the ground is still under fog of war.
+    fill: Color32,
+    /// The species in blossom here and its colour, if any tile in the block is
+    /// flowering this month.
+    bloom: Option<(Species, Color32)>,
+}
+
+/// Sample the level-of-detail cell `(cx, cy)` — the block of `lod × lod` tiles
+/// starting at `(cx·lod, cy·lod)` — into the single hexagon that stands for it.
+///
+/// At `lod == 1` this is just the tile. Coarser than that it averages a small
+/// spread of taps across the block rather than snatching one corner tile, so a
+/// coastline softens as it merges instead of breaking up into speckle, and a
+/// district in bloom still announces itself. Returns `None` for a block wholly
+/// off the map, which the caller leaves as open sea.
+fn sample_patch(world: &World, cx: i32, cy: i32, lod: i32, month: Month) -> Option<Patch> {
+    // Up to 3×3 taps, spread evenly through the block.
+    let n = lod.min(3);
+    let (mut r, mut g, mut b, mut hits) = (0u32, 0u32, 0u32, 0u32);
+    let mut bloom = None;
+    for iy in 0..n {
+        for ix in 0..n {
+            let x = cx * lod + (2 * ix + 1) * lod / (2 * n);
+            let y = cy * lod + (2 * iy + 1) * lod / (2 * n);
+            let Some(tile) = world.get(x, y) else { continue };
+            let base = terrain_color(tile.terrain);
+            let col = if tile.explored { base } else { shadowed(base) };
+            r += col.r() as u32;
+            g += col.g() as u32;
+            b += col.b() as u32;
+            hits += 1;
+            if bloom.is_none() && tile.explored {
+                // Only tiles whose flowers are actually in blossom this month
+                // carry the bloom cue; off-season sites read bare.
+                if let Some(f) = tile.flowers.as_ref().filter(|f| f.in_bloom(month)) {
+                    let (fr, fg, fb) = f.species.color();
+                    bloom = Some((f.species, Color32::from_rgb(fr, fg, fb)));
+                }
+            }
+        }
+    }
+    if hits == 0 {
+        return None;
+    }
+    let fill = Color32::from_rgb((r / hits) as u8, (g / hits) as u8, (b / hits) as u8);
+    Some(Patch { fill, bloom })
+}
+
+/// Draw the overworld. `cam` is the world-space point shown at screen centre,
 /// `size` is the hex radius in pixels (the zoom level) and `sub_tick` is how far
 /// (0..1) the wall clock has advanced toward the next simulation tick, used to
 /// interpolate flying bees so they glide smoothly between ticks even at low
@@ -84,60 +169,111 @@ pub fn draw_overworld(
 
     let world = &app.world;
     let cull = rect.expand(size * 2.0);
-    // The per-tile outline only earns its keep once hexes are big enough to see
-    // it; at small sizes it is invisible and doubles the shape count, so drop it.
-    let edge = if size >= DETAIL_SIZE {
-        Stroke::new((size * 0.05).max(0.25), Color32::from_rgb(8, 10, 14))
+    // Which hexes the viewport covers, clipped to the map. The Tasmania map is
+    // millions of tiles, so only this window is ever visited.
+    let (bx0, by0, bx1, by1) = view.visible_bounds(rect);
+    let x0 = bx0.max(0);
+    let y0 = by0.max(0);
+    let x1 = bx1.min(world.w - 1);
+    let y1 = by1.min(world.h - 1);
+    let visible = ((x1 - x0 + 1).max(0) as i64) * ((y1 - y0 + 1).max(0) as i64);
+
+    // Level of detail. Rather than giving up on hexagons the moment they get
+    // small, zooming out merges them: `lod × lod` tiles are drawn as a single
+    // coarse hexagon in their blended colour, on a hex lattice of the same
+    // shape. The world stays a honeycomb all the way out — it simply loses
+    // resolution, the way a map does — instead of flipping to a flat picture.
+    //
+    // `lod` is whichever is coarser: enough to keep a drawn hex readable, or
+    // enough to keep the frame's hex count inside [`HEX_BUDGET`] (which is what
+    // makes this safe on a huge viewport, where the same zoom shows far more).
+    let lod = lod_for(size, visible);
+    let cell = size * lod as f32;
+
+    // The outline only earns its keep once hexes are big enough to see it; at
+    // small sizes it is invisible and doubles the shape count, so drop it.
+    let edge = if cell >= EDGE_SIZE {
+        Stroke::new((cell * 0.05).max(0.25), Color32::from_rgb(8, 10, 14))
     } else {
         Stroke::NONE
     };
 
-    if size < OVERVIEW_SIZE {
-        // Pulled right back to frame the island: the hexes would be sub-pixel
-        // specks, so blit the pre-rendered whole-map raster as one quad instead
-        // of striding millions of tiles every frame. The texture is laid out in
-        // plain linear tile-space (matching how bees are placed), so `[0, span]`
-        // maps corner-to-corner and the tiny half-hex stagger is invisible here.
+    if lod > MAX_LOD {
+        // Beyond this the mosaic is coarser than the cached raster of the whole
+        // map, which averages the ground properly, so blit that single quad
+        // instead. Only a viewport far larger than any real screen, or a map far
+        // larger than Tasmania, gets here. The texture is laid out on the hex
+        // grid's own world space, one texel per hex, so `[0, span]` maps
+        // corner-to-corner onto exactly the ground the hexes would cover.
         let (tex, (span_w, span_h)) =
             overview.texture(ui.ctx(), world, app.clock.tick, app.clock.month());
-        let a = view.to_screen(vec2(0.0, 0.0));
-        let b = view.to_screen(vec2(span_w, span_h));
+        // The raster's first texel is hex (0, 0), whose *centre* sits at world
+        // origin, so the quad starts half a cell up and to the left of it.
+        let o = vec2(hex::COL_STEP * 0.5, 0.5);
+        let a = view.to_screen(vec2(0.0, 0.0) - o);
+        let b = view.to_screen(vec2(span_w, span_h) - o);
         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         painter.image(tex, Rect::from_two_pos(a, b), uv, Color32::WHITE);
     } else {
-        // Close enough to see individual cells: draw the outlined hexagons, but
-        // only for tiles inside the viewport — the Tasmania map is millions of
-        // tiles, so scanning the whole grid every frame would be ruinous.
-        let (bx0, by0, bx1, by1) = view.visible_bounds(rect);
-        let x0 = bx0.max(0);
-        let y0 = by0.max(0);
-        let x1 = bx1.min(world.w - 1);
-        let y1 = by1.min(world.h - 1);
         let month = app.clock.month();
-        for y in y0..=y1 {
-            for x in x0..=x1 {
-                if let Some(tile) = world.get(x, y) {
-                    let base = terrain_color(tile.terrain);
-                    // Only tiles whose flowers are actually in blossom this
-                    // month carry the bloom cue; off-season sites read bare.
-                    let bloom = tile.explored
-                        && tile.flowers.as_ref().is_some_and(|f| f.in_bloom(month));
-                    // Forage close up gets a distinct dot; when hexes are too
-                    // small for that (and the flood of circles would blur
-                    // together and stall the frame), fold the cue into the fill.
-                    let mut fill = if tile.explored { base } else { shadowed(base) };
-                    if bloom && size < DETAIL_SIZE {
-                        fill = lerp(fill, BLOOM, 0.5);
-                    }
-                    let c = view.tile_center(x, y);
-                    if cull.contains(c) {
-                        draw_hex_flat(&painter, c, size * 0.98, fill, edge);
-                        if bloom && size >= DETAIL_SIZE {
-                            painter.circle_filled(c, (size * 0.18).max(1.0), BLOOM);
-                        }
+        // Outlined hexes are inset slightly so the dark edges read as separate
+        // cells. Without outlines that inset would instead open hairline seams
+        // of background between neighbours — a dark lattice that swallows the
+        // terrain colour just as the hexes get small — so unoutlined hexes are
+        // drawn a touch oversized and tile solidly.
+        let draw_size = if edge == Stroke::NONE { cell * 1.02 } else { cell * 0.98 };
+        // Fills and blossoms each go into one mesh: a wide view can hold tens of
+        // thousands of hexes, and a handful of flat triangles apiece is what
+        // keeps that affordable where per-shape polygons and circles would not.
+        let terrain_cull = rect.expand(cell * 2.0);
+        let mut fills = Mesh::default();
+        let mut blossoms = Mesh::default();
+        // Coarse lattice indices covering the visible window (one extra ring to
+        // cover the half-cell stagger and partly-visible edge cells).
+        let (cx0, cy0) = (x0 / lod - 1, y0 / lod - 1);
+        let (cx1, cy1) = ((x1 / lod) + 1, (y1 / lod) + 1);
+        for cy in cy0..=cy1 {
+            for cx in cx0..=cx1 {
+                let Some(patch) = sample_patch(world, cx, cy, lod, month) else {
+                    continue;
+                };
+                let mut fill = patch.fill;
+                let petals = patch.bloom;
+                if let Some((_, col)) = petals.filter(|_| cell < BLOOM_DOT_SIZE) {
+                    // Too small to mark individually: the species colour washes
+                    // through the fill so a flowering district still reads as
+                    // one from across the island.
+                    fill = lerp(fill, lerp(col, BLOOM, 0.35), 0.5);
+                }
+                // The coarse lattice is a hex grid in its own right — columns
+                // `lod · COL_STEP` apart, odd ones half a coarse row lower — so
+                // its hexes tile exactly as the fine ones do.
+                let wx = cx as f32 * lod as f32 * hex::COL_STEP;
+                let wy = (cy as f32 + 0.5 * (cx & 1) as f32) * lod as f32;
+                let c = view.to_screen(vec2(wx, wy));
+                if !terrain_cull.contains(c) {
+                    continue;
+                }
+                if edge == Stroke::NONE {
+                    super::hex::hex_mesh(&mut fills, c, draw_size, fill);
+                } else {
+                    draw_hex_flat(&painter, c, draw_size, fill, edge);
+                }
+                if let Some((species, col)) = petals.filter(|_| cell >= BLOOM_DOT_SIZE) {
+                    if lod == 1 && cell >= FLOWER_SIZE {
+                        // Room for petals: draw the species' own blossom.
+                        flower::add(&mut blossoms, c, cell * 0.62, species, flower::tile_rot(cx, cy));
+                    } else {
+                        painter.circle_filled(c, (cell * 0.2).max(1.0), col);
                     }
                 }
             }
+        }
+        if !fills.is_empty() {
+            painter.add(Shape::mesh(fills));
+        }
+        if !blossoms.is_empty() {
+            painter.add(Shape::mesh(blossoms));
         }
     }
 
@@ -170,26 +306,23 @@ pub fn draw_overworld(
             }
 
             for bee in &hive.bees {
-                // A bee sits on the staggered cell it occupies (via
-                // [`HexView::bee_point`]) so a resting forager lands right on its
-                // apiary marker instead of half a hex above it, and a bee working
-                // a flower sits on that flower. A flying bee's exact sub-tick
-                // position is reconstructed from the sim's own straight-line
-                // trajectory (it moves by `from.lerp(to, progress)` each tick),
-                // advanced by `sub_tick` so it glides between ticks; we lerp the
-                // two endpoints in screen space so the flight is a single
-                // straight line that lands exactly on both tiles.
+                // A bee is simply drawn where the simulation has it: world space
+                // is shared, so a resting forager sits on its apiary marker or
+                // the flower it is working, and a flight is the straight line
+                // the sim flew. A flying bee's exact sub-tick position is
+                // reconstructed from the sim's own trajectory (it moves by
+                // `from.lerp(to, progress)` each tick), advanced by `sub_tick`
+                // so it glides between ticks.
                 let bc = match bee.state {
                     BeeState::Traveling { from, to, depart, arrive, .. } => {
                         let denom = (arrive.saturating_sub(depart)).max(1) as f64;
                         let elapsed =
                             app.clock.tick.saturating_sub(depart) as f64 + sub_tick as f64;
                         let f = (elapsed / denom).clamp(0.0, 1.0) as f32;
-                        let a = view.bee_point(vec2(from.x, from.y));
-                        let b = view.bee_point(vec2(to.x, to.y));
-                        a + (b - a) * f
+                        let p = from.lerp(to, f);
+                        view.to_screen(vec2(p.x, p.y))
                     }
-                    _ => view.bee_point(vec2(bee.pos.x, bee.pos.y)),
+                    _ => view.to_screen(vec2(bee.pos.x, bee.pos.y)),
                 };
                 if cull.contains(bc) {
                     painter.circle_filled(bc, (size * 0.16).max(2.0), Color32::from_rgb(20, 16, 8));
@@ -325,4 +458,49 @@ fn tile_info(app: &App, x: i32, y: i32) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::hex;
+
+    #[test]
+    fn zooming_out_coarsens_the_hexes_instead_of_shrinking_them() {
+        // Whatever the zoom, a drawn hexagon stays big enough to read as one.
+        for &size in &[24.0_f32, 12.0, 6.0, 3.0, 1.0, 0.3, 0.05] {
+            let lod = lod_for(size, 10_000);
+            assert!(
+                size * lod as f32 >= MIN_HEX_PX,
+                "size {size} drew {}px hexes",
+                size * lod as f32
+            );
+        }
+        // Close in, tiles are drawn one-for-one — no detail is merged away.
+        assert_eq!(lod_for(12.0, 10_000), 1);
+    }
+
+    #[test]
+    fn a_huge_viewport_coarsens_further_to_stay_inside_the_budget() {
+        // Same zoom, four times the window: the level of detail must give way,
+        // because it is the hex *count* that costs, not the zoom.
+        let small = lod_for(4.0, 50_000);
+        let huge = lod_for(4.0, 4_000_000);
+        assert!(huge > small, "{huge} !> {small}");
+        let drawn = 4_000_000 / (huge as i64 * huge as i64);
+        assert!(drawn <= HEX_BUDGET, "{drawn} hexes exceeds the budget");
+    }
+
+    #[test]
+    fn the_coarse_lattice_is_the_real_hex_grid_at_full_detail() {
+        // At lod 1 the level-of-detail lattice must be the simulation's own hex
+        // grid, or the map would drift as the detail level changed.
+        let lod = 1;
+        for (x, y) in [(0, 0), (1, 0), (7, 3), (12, 9)] {
+            let wx = x as f32 * lod as f32 * hex::COL_STEP;
+            let wy = (y as f32 + 0.5 * (x & 1) as f32) * lod as f32;
+            let c = hex::center(x, y);
+            assert!((wx - c.x).abs() < 1e-5 && (wy - c.y).abs() < 1e-5);
+        }
+    }
 }

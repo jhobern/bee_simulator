@@ -617,24 +617,81 @@ fn draw_bees(
         pos2(x, rect.top() - 8.0)
     };
 
-    // Residents working the patch.
+    // Residents working the patch, each simulated forager standing in for a
+    // little knot of bees (see [`BEE_CROWD`]).
     for &bseed in resting.iter().take(90) {
-        draw_bee(painter, rest_anchor(bseed), time, bseed);
+        for seed in crowd(bseed) {
+            draw_bee(painter, rest_anchor(seed), time, seed);
+        }
     }
     // Foragers gliding down onto the blossom they'll work; `s` already advances
     // smoothly between sim ticks (the caller folds in the renderer's sub-tick).
+    // The crowd fans out across the sky, each bee dropping in on its own
+    // blossom in its own time, so a returning group reads as a straggling
+    // flurry rather than a wing-to-wing formation.
     for &(s, bseed) in arriving.iter().take(24) {
-        let a = sky_pt(bseed);
-        let b = rest_anchor(bseed);
-        draw_bee(painter, a + (b - a) * s, time, bseed);
+        for seed in crowd(bseed) {
+            let a = sky_pt(seed);
+            let b = rest_anchor(seed);
+            let t = stagger(s, seed);
+            draw_bee(painter, a + (b - a) * t, time, seed);
+        }
     }
     // Foragers lifting off and climbing out of the scene — homebound or hopping
-    // to the next patch.
+    // to the next patch. Staggered the same way, so the knot breaks up: one bee
+    // is away while another is still working its flower.
     for &(s, bseed) in departing.iter().take(24) {
-        let a = rest_anchor(bseed);
-        let b = sky_pt(bseed ^ 0x5151_5151);
-        draw_bee(painter, a + (b - a) * s, time, bseed);
+        for seed in crowd(bseed) {
+            let a = rest_anchor(seed);
+            let b = sky_pt(seed ^ 0x5151_5151);
+            let t = stagger(s, seed);
+            draw_bee(painter, a + (b - a) * t, time, seed);
+        }
     }
+}
+
+/// How much of a flight each bee of a crowd spends waiting its turn, as a
+/// fraction of the whole trip. The simulation moves the group as one, so
+/// without this every bee in the knot would leave and land on exactly the same
+/// frame — a rigid formation that reads as one big bee rather than a flurry.
+const CROWD_STAGGER: f32 = 0.55;
+
+/// One crowd member's own progress along a flight the simulation gives as a
+/// single `s` in `0..1`.
+///
+/// Each bee is dealt a fixed slot in the window: the keenest sets off straight
+/// away and is settled by two-thirds of the way through, the last dawdles and
+/// only arrives right at the end. Clamping is what sells it — before its turn a
+/// bee is still parked off-frame in the sky, and once down it is left on its
+/// blossom (where `rest_anchor` keeps it busy) while its sisters trickle in.
+fn stagger(s: f32, seed: u64) -> f32 {
+    let lead = hash01((seed >> 13) as u32) * CROWD_STAGGER;
+    (s * (1.0 + CROWD_STAGGER) - lead).clamp(0.0, 1.0)
+}
+
+/// How many bees are drawn per simulated forager.
+///
+/// A tile's forage is worked by far more bees than the simulation tracks
+/// individually — a real patch in full bloom hums. Each simulated forager is
+/// therefore shown as a small knot of bees that work the same patch together:
+/// purely cosmetic, and it costs nothing in the simulation, but the scene reads
+/// as a busy field of flowers instead of a handful of dots.
+const BEE_CROWD: u64 = 5;
+
+/// The identity seeds of the little group standing in for one simulated bee.
+/// Every member is derived from the original seed, so the crowd is stable frame
+/// to frame while each bee picks its own blossom, phase and wing flicker.
+fn crowd(bseed: u64) -> impl Iterator<Item = u64> {
+    (0..BEE_CROWD).map(move |k| {
+        if k == 0 {
+            bseed
+        } else {
+            bseed
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(k.wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                .rotate_left(17)
+        }
+    })
 }
 
 /// A single bee: a little striped body with a flickering wing.

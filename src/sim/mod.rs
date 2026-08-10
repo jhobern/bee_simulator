@@ -1,5 +1,6 @@
 pub mod apiary;
 pub mod flora;
+pub mod hex;
 pub mod hive;
 pub mod interior;
 pub mod tasmania;
