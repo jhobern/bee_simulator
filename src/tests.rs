@@ -1644,7 +1644,9 @@ fn save_size_report() {
         app.tick();
     }
     let explored = app.world.tiles.iter().filter(|t| t.explored).count();
+    let flowering = app.world.tiles.iter().filter(|t| t.flowers.is_some()).count();
     let tiles = app.world.tiles.len();
+    println!("flowering sites {flowering} of {tiles}");
     let bytes = app.encode_save().unwrap();
     let json = serde_json::to_string(&app.save_snapshot()).unwrap().len();
     println!(
@@ -1782,7 +1784,14 @@ fn worldgen_timing() {
             dims = f();
             best = best.min(t.elapsed().as_secs_f64() * 1000.0);
         }
-        println!("{label:28} {}x{} tiles -> {best:7.1} ms", dims.0, dims.1);
+        let tiles = dims.0 as i64 * dims.1 as i64;
+        let mib = tiles * std::mem::size_of::<crate::sim::world::Tile>() as i64 / (1 << 20);
+        println!(
+            "{label:28} {}x{} = {:.2}M tiles -> {best:7.1} ms, {mib} MiB",
+            dims.0,
+            dims.1,
+            tiles as f64 / 1e6
+        );
     };
 
     bench(

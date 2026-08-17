@@ -32,7 +32,8 @@ Example (matches the checked-in assets):
       --rivers      data/ne_10m_rivers_australia/ne_10m_rivers_australia \
       --out-land    src/sim/tasmania_mask.bin \
       --out-water   src/sim/tasmania_water.bin \
-      --cols 574 --rows 340 \
+      --osm-water   tools/data/tas_water.geojson \
+      --cols 4592 --rows 2720 \
       --bbox 143.7 -43.75 148.5 -39.5
 """
 
@@ -41,10 +42,11 @@ import json
 import os
 import struct
 
+import numpy as np
 import shapefile  # pyshp
-from shapely.geometry import Point, shape
+import shapely
+from shapely.geometry import shape
 from shapely.ops import unary_union
-from shapely.prepared import prep
 
 
 # Tasmania's Central Plateau lake district (Great Lake, Arthurs, St Clair,
@@ -65,6 +67,28 @@ def highland_lakes_geom(path=HIGHLAND_LAKES_GEOJSON):
         fc = json.load(f)
     geoms = [shape(feat["geometry"]).buffer(0) for feat in fc["features"]]
     return unary_union(geoms) if geoms else None
+
+
+def osm_water_geoms(path):
+    """Split an OpenStreetMap water GeoJSON (see `tools/fetch_tas_water.py`)
+    into (lake polygons, waterway centrelines).
+
+    Natural Earth's 1:10m rivers are only the trunk streams, which leaves whole
+    districts dry on a grid this fine. This layer is every creek and tarn OSM
+    knows, so the map's water is as dense as the real country's."""
+    with open(path) as f:
+        fc = json.load(f)
+    lakes, ways = [], []
+    for feat in fc["features"]:
+        g = shape(feat["geometry"])
+        if feat.get("properties", {}).get("kind") == "waterway":
+            ways.append(g)
+        else:
+            lakes.append(g.buffer(0))
+    return (
+        unary_union(lakes) if lakes else None,
+        unary_union(ways) if ways else None,
+    )
 
 
 def _bbox_overlaps(shp_bbox, W, S, E, N):
@@ -96,16 +120,21 @@ def tile_center(x, y, cols, rows, W, S, E, N):
 
 
 def rasterize_polygons(geom, cols, rows, W, S, E, N):
-    """Land/lake fill: a cell is set when its centre falls inside `geom`."""
+    """Land/lake fill: a cell is set when its centre falls inside `geom`.
+
+    Tested a row at a time through shapely's vectorised point-in-polygon, which
+    matters at bake resolutions of ten million-plus cells — the same job cell by
+    cell in Python takes the best part of an hour."""
     grid = bytearray(cols * rows)
     if geom is None:
         return grid
-    prepared = prep(geom)
+    shapely.prepare(geom)
+    lons = W + (E - W) * (np.arange(cols) + 0.5) / cols
     for y in range(rows):
-        for x in range(cols):
-            lon, lat = tile_center(x, y, cols, rows, W, S, E, N)
-            if prepared.contains(Point(lon, lat)):
-                grid[y * cols + x] = 1
+        lat = N + (S - N) * (y + 0.5) / rows
+        hit = shapely.contains_xy(geom, lons, np.full(cols, lat))
+        if hit.any():
+            grid[y * cols : (y + 1) * cols] = hit.astype(np.uint8).tobytes()
     return grid
 
 
@@ -173,6 +202,11 @@ def main():
     ap.add_argument("--rows", type=int, required=True)
     ap.add_argument("--bbox", nargs=4, type=float, required=True, metavar=("W", "S", "E", "N"))
     ap.add_argument(
+        "--osm-water",
+        help="OpenStreetMap water GeoJSON from tools/fetch_tas_water.py "
+             "(every creek and tarn; Natural Earth alone is far too sparse)",
+    )
+    ap.add_argument(
         "--no-highland-lakes",
         dest="highland_lakes",
         action="store_false",
@@ -197,6 +231,12 @@ def main():
         hl = highland_lakes_geom()
         lakes = hl if lakes is None else unary_union([lakes, hl])
     rivers = load_geoms(args.rivers, W, S, E, N) if args.rivers else None
+    if args.osm_water:
+        osm_lakes, osm_ways = osm_water_geoms(args.osm_water)
+        if osm_lakes is not None:
+            lakes = osm_lakes if lakes is None else unary_union([lakes, osm_lakes])
+        if osm_ways is not None:
+            rivers = osm_ways if rivers is None else unary_union([rivers, osm_ways])
     water_grid = rasterize_polygons(lakes, cols, rows, W, S, E, N)
     water_grid = rasterize_lines(rivers, cols, rows, W, S, E, N, grid=water_grid)
     water_bin = pack_bits(water_grid, cols, rows, b"TASW")

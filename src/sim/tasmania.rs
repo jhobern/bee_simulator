@@ -20,26 +20,39 @@ use super::hex;
 use crate::geometry::Vec2;
 use super::time::Climate;
 
-/// How many world hexes each baked-mask cell expands into, per axis. The mask
-/// is stored at its native `MASK_COLS × MASK_ROWS` resolution and resampled
-/// onto the hex grid at load time. It is currently `1` (the baked mask is
-/// already at playable resolution, so the coastline and rivers are crisp), but
-/// the upsample path is kept so a future, larger island is a one-line bump here
-/// plus a re-bake of the masks at a matching native resolution (see
-/// `tools/bake_tasmania.py`). A bigger grid keeps a colony's foragers to a
-/// smaller, more realistic slice of the island — bees on one coast no longer
-/// reach the other.
-pub const TAS_SCALE: i32 = 1;
+/// How finely the world grid divides Tasmania, as a multiple of the reference
+/// [`BASE_ROWS`] resolution the game's distances were authored against.
+///
+/// At `2` a hex is roughly 170 m across and the state is about 2670 × 2720
+/// hexes. Everything the bees do is measured in hexes, so doubling this halves
+/// how far a colony reaches *in kilometres* without touching a single tuning
+/// constant: a yard now works a believable few kilometres of country instead of
+/// a broad swathe of the island, and there is real room for far-flung apiaries.
+/// It costs grid memory (four hexes where there was one) and world-gen time,
+/// both of which scale with the square of this number, so raising it further
+/// wants a fresh look at those — and at whether the baked masks still hold
+/// enough detail to feed it.
+pub const TAS_SCALE: i32 = 2;
+
+/// Rows the world grid had when the game's map distances — landmark radii and
+/// the like — were first authored. Those are expressed as multiples of
+/// [`TAS_SCALE`] against this reference, so changing the grid's fineness moves
+/// them with it and a locality keeps its real-world footprint.
+const BASE_ROWS: i32 = 1360;
 
 /// Native columns/rows of the baked mask grids. These MUST match the header
 /// written into `tasmania_mask.bin` / `tasmania_water.bin`; the loaders assert
 /// it at load.
-const MASK_COLS: i32 = 2296;
-const MASK_ROWS: i32 = 1360;
+///
+/// Independent of [`TAS_SCALE`]: the masks are simply the sharpest picture of
+/// the coast and waterways we have, resampled onto whatever grid the game
+/// wants. They are baked fine enough to stay ahead of it (see
+/// `tools/bake_tasmania.py`), so the grid never has to invent detail.
+const MASK_COLS: i32 = 4592;
+const MASK_ROWS: i32 = 2720;
 
-/// Rows of the playable world grid. Hex rows step a full world unit, so they
-/// map one-for-one onto the baked mask's rows (times [`TAS_SCALE`]).
-pub const TAS_ROWS: i32 = MASK_ROWS * TAS_SCALE;
+/// Rows of the playable world grid.
+pub const TAS_ROWS: i32 = BASE_ROWS * TAS_SCALE;
 
 /// Columns of the playable world grid, sized so the map covers the *real*
 /// ground proportions (see [`WORLD_W`]) rather than the mask's pixel count.
@@ -74,10 +87,10 @@ const MAP_H_KM: f32 = (TAS_N - TAS_S) * KM_PER_DEG_LAT;
 /// columns and rows — so at Tasmania's latitude its cells are about twice as
 /// tall as they are wide on the ground (≈0.17 km × 0.35 km). Laying one hex per
 /// mask cell would therefore stretch the island to nearly twice its true width.
-/// Instead rows map one-for-one onto mask rows (so no vertical detail is lost)
-/// and the width is derived from the real east–west distance; the mask is then
-/// resampled horizontally to suit. One world unit — one hex — is ≈0.35 km.
-const WORLD_H: f32 = (MASK_ROWS * TAS_SCALE) as f32;
+/// So the grid's height sets the scale and the width is derived from the real
+/// east–west distance, with the mask resampled to suit on both axes. One world
+/// unit — one hex — is ≈0.17 km at `TAS_SCALE == 2`.
+const WORLD_H: f32 = TAS_ROWS as f32;
 const WORLD_W: f32 = WORLD_H * (MAP_W_KM / MAP_H_KM);
 
 static MASK_BYTES: &[u8] = include_bytes!("tasmania_mask.bin");
@@ -249,15 +262,20 @@ mod tests {
         let land = land_mask();
         assert_eq!(water.len(), (TAS_COLS * TAS_ROWS) as usize);
         // The rivers + lakes layer (incl. the hand-added Central Plateau lakes)
-        // is still a slim tracery, far smaller than the land.
+        // is still a slim tracery, far smaller than the land. Measured as a
+        // share of the grid so the bounds hold at any [`TAS_SCALE`].
         let wet = water.iter().filter(|&&w| w).count();
-        assert!(wet > 300, "too little inland water: {wet}");
-        assert!(wet < 40_000, "inland water swamped the map: {wet}");
+        let share = wet as f64 / water.len() as f64;
+        assert!(share > 0.0005, "too little inland water: {wet} ({share:.4})");
+        assert!(share < 0.03, "inland water swamped the map: {wet} ({share:.4})");
         // The Derwent runs inland from Hobart; this lower-estuary tile is baked
         // as fresh water sitting on the island (not open sea).
         let (dx, dy) = tile_of_lonlat(147.08, -42.79); // lower Derwent
-        let near_water = (-3..=3).any(|oy| {
-            (-3..=3).any(|ox| {
+        // Search a fixed *ground* distance, so the tolerance doesn't shrink as
+        // [`TAS_SCALE`] divides the same country into finer hexes.
+        let near = 3 * TAS_SCALE;
+        let near_water = (-near..=near).any(|oy| {
+            (-near..=near).any(|ox| {
                 let (x, y) = (dx + ox, dy + oy);
                 (0..TAS_COLS).contains(&x)
                     && (0..TAS_ROWS).contains(&y)
