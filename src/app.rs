@@ -23,7 +23,7 @@ const SAVE_MAGIC: &[u8; 4] = b"BEEB";
 /// Bumped to 11 when the world became hexagonal: saves carry positions and the
 /// fog-of-war overlay in grid coordinates whose meaning (and, on the Tasmania
 /// map, whose column count) changed, so older files can't be read across.
-const SAVE_VERSION: u8 = 11;
+const SAVE_VERSION: u8 = 12;
 
 /// The sandbox starts the player with this much money to buy woodenware.
 const STARTING_WALLET: u64 = 1000;

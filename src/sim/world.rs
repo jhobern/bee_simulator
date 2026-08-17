@@ -121,6 +121,12 @@ const POLLEN_YIELD_SCALE: f32 = 0.6;
 /// ticks), scaled by season and daylight. Making regrowth proportional to
 /// capacity means a rich nectar field replenishes far more nectar per step than
 /// a thin pollen source does pollen.
+/// How far from a starting hive site drinking water must be, in hexes at
+/// `TAS_SCALE == 1` (the caller scales it), which is comfortably inside a
+/// summer forager's round trip. Sites farther than this from water are only
+/// chosen when the search turns up nothing better anywhere.
+const WATER_REACH: i32 = 50;
+
 const REGEN_FRAC: f32 = 0.03;
 
 impl World {
@@ -584,8 +590,25 @@ impl World {
             }
             r = outer;
         }
+        // Is there drinking water within a working flight? A colony needs water
+        // as surely as it needs nectar — to cool the hive and to dilute stores —
+        // and the fetch is measured in hexes like every other flight, so a site
+        // in the middle of dry highland country can leave foragers unable to
+        // reach a drop of it. Bounded to a disc rather than the whole grid, so
+        // this stays cheap enough to run over the shortlist.
+        let water_in_reach = |x: i32, y: i32| -> bool {
+            hex::disc(x, y, WATER_REACH * TAS_SCALE)
+                .into_iter()
+                .any(|(tx, ty)| {
+                    self.get(tx, ty).map(|t| t.terrain == Terrain::Water).unwrap_or(false)
+                })
+        };
         // Re-rank only the strongest handful by season coverage, since scanning
         // a species histogram per candidate is far dearer than a flower count.
+        // Water beats forage: the richest meadow is no use to a colony that
+        // cannot drink, so a site within reach of water outranks every site
+        // that isn't, and the flower score only settles the order within each
+        // group.
         let pick = |mut v: Vec<(i64, i32, i32)>| -> Option<(i32, i32)> {
             if v.is_empty() {
                 return None;
@@ -593,7 +616,9 @@ impl World {
             v.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
             v.truncate(48);
             v.into_iter()
-                .max_by_key(|&(s, x, y)| s * (1 + bloom_months(x, y) as i64))
+                .max_by_key(|&(s, x, y)| {
+                    (water_in_reach(x, y), s * (1 + bloom_months(x, y) as i64))
+                })
                 .map(|(_, x, y)| (x, y))
         };
         let best = pick(best)
