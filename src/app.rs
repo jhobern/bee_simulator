@@ -6,8 +6,9 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use serde::{Deserialize, Serialize};
 
 use crate::sim::hex;
+use crate::sim::time::DAYS_PER_YEAR;
 use crate::sim::{
-    Apiary, BoxKind, Clock, Hive, HiveSettings, MapKind, Market, Material, MsgLevel, Season,
+    Apiary, BoxKind, Clock, Hive, HiveSettings, MapKind, Market, Material, Month, MsgLevel, Season,
     Terrain, Weather, World, APIARY_COST, BOX_COST, EXTRACTOR_COST, FLOOR_COST, HALF_BOX_COST,
     HONEY_PER_JAR, JAR_PACK, JAR_PACK_COST, JAR_SALES_PER_DAY, KIT_COST, LID_COST, MIN_APIARY_DIST,
     N_TIERS, QUEEN_COST, TICKS_PER_DAY,
@@ -24,6 +25,127 @@ const SAVE_MAGIC: &[u8; 4] = b"BEEB";
 /// fog-of-war overlay in grid coordinates whose meaning (and, on the Tasmania
 /// map, whose column count) changed, so older files can't be read across.
 const SAVE_VERSION: u8 = 12;
+
+/// How many numbered save slots the menu offers, alongside the quick save and
+/// the autosave. Five is enough to keep a few seasons or a few experiments
+/// side by side without turning the menu into a filing cabinet.
+pub const NUM_SAVE_SLOTS: usize = 5;
+
+/// One place a game can be saved to. Slots are plain files in the working
+/// directory; the quick slot is the historical [`SAVE_PATH`], so saves made
+/// before slots existed still load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveSlot {
+    /// F5/F9's single slot — the one the game has always used.
+    Quick,
+    /// Written by the game itself when a season turns. Kept apart from the
+    /// quick slot so an autosave can never overwrite a deliberate save.
+    Auto,
+    /// A numbered slot the player picks from the menu, 0-based.
+    Numbered(usize),
+}
+
+impl SaveSlot {
+    /// Every slot the menu shows, in the order it shows them.
+    pub fn all() -> Vec<SaveSlot> {
+        let mut v = vec![SaveSlot::Quick, SaveSlot::Auto];
+        v.extend((0..NUM_SAVE_SLOTS).map(SaveSlot::Numbered));
+        v
+    }
+
+    /// The name of the file this slot lives in.
+    pub fn file_name(self) -> String {
+        match self {
+            SaveSlot::Quick => SAVE_PATH.to_string(),
+            SaveSlot::Auto => "bee_save_auto.dat".to_string(),
+            SaveSlot::Numbered(i) => format!("bee_save_{}.dat", i + 1),
+        }
+    }
+
+    /// The file this slot lives in, under the working directory (where the
+    /// game has always kept its save).
+    pub fn path(self) -> std::path::PathBuf {
+        self.path_in(std::path::Path::new("."))
+    }
+
+    /// The file this slot lives in under `dir`. Kept separate so tests can put
+    /// a whole set of slots somewhere temporary.
+    pub fn path_in(self, dir: &std::path::Path) -> std::path::PathBuf {
+        dir.join(self.file_name())
+    }
+
+    /// What the player sees this slot called.
+    pub fn label(self) -> String {
+        match self {
+            SaveSlot::Quick => "Quick save".to_string(),
+            SaveSlot::Auto => "Autosave".to_string(),
+            SaveSlot::Numbered(i) => format!("Slot {}", i + 1),
+        }
+    }
+
+    /// Whether the game may write here on the player's say-so. The autosave is
+    /// the game's own, so the menu offers it for loading only.
+    pub fn player_writable(self) -> bool {
+        !matches!(self, SaveSlot::Auto)
+    }
+}
+
+/// What the menu knows about a slot without loading it: enough of a description
+/// to tell one save from another at a glance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SlotInfo {
+    pub slot: SaveSlot,
+    /// `None` when the file isn't there; `Some(Err(_))` when it is but can't be
+    /// read (a save from an older version, say), so the menu can say so rather
+    /// than pretending the slot is empty.
+    pub state: Option<Result<SlotSummary, String>>,
+}
+
+impl SlotInfo {
+    /// True when this slot holds a game that can actually be loaded.
+    pub fn loadable(&self) -> bool {
+        matches!(self.state, Some(Ok(_)))
+    }
+}
+
+/// The headline facts about a saved game, read out of the save itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SlotSummary {
+    pub year: u64,
+    pub month: Month,
+    pub day_of_month: u64,
+    pub season: Season,
+    pub map: MapKind,
+    pub wallet: u64,
+    pub apiaries: usize,
+    pub hives: usize,
+    pub bees: usize,
+}
+
+impl SlotSummary {
+    /// A one-line description for the slot table.
+    pub fn line(&self) -> String {
+        format!(
+            "Year {} \u{2014} {} {} \u{00b7} {} hive{} in {} apiar{} \u{00b7} ${}",
+            self.year,
+            self.month.name(),
+            self.day_of_month + 1,
+            self.hives,
+            if self.hives == 1 { "" } else { "s" },
+            self.apiaries,
+            if self.apiaries == 1 { "y" } else { "ies" },
+            self.wallet
+        )
+    }
+
+    /// The map a save was made on, named.
+    pub fn map_name(&self) -> &'static str {
+        match self.map {
+            MapKind::Tasmania => "Tasmania",
+            MapKind::Procedural { .. } => "Procedural island",
+        }
+    }
+}
 
 /// The sandbox starts the player with this much money to buy woodenware.
 const STARTING_WALLET: u64 = 1000;
@@ -192,6 +314,49 @@ pub enum ShopRow {
     Floor(usize),
 }
 
+impl ShopRow {
+    /// What this row buys, named for a toast. Sell/pack rows describe the
+    /// action instead, since they are never bought in a quantity.
+    pub fn name(self) -> String {
+        match self {
+            ShopRow::SellBulk => "bulk honey".to_string(),
+            ShopRow::PackJars => "packed jars".to_string(),
+            ShopRow::BuyExtractor => "honey extractor".to_string(),
+            ShopRow::BuyJars => format!("jars \u{00d7}{JAR_PACK}"),
+            ShopRow::Kit(t) => format!("{} hive kit", Material::from_tier(t).name()),
+            ShopRow::Box(t) => format!("{} box", Material::from_tier(t).name()),
+            ShopRow::HalfBox(t) => format!("{} half box", Material::from_tier(t).name()),
+            ShopRow::Lid(t) => format!("{} lid", Material::from_tier(t).name()),
+            ShopRow::Floor(t) => format!("{} floor", Material::from_tier(t).name()),
+        }
+    }
+
+    /// What one of this row costs, or `None` for the rows that sell rather than
+    /// buy. Lets a caller work out how many the wallet can stand.
+    pub fn unit_cost(self) -> Option<u64> {
+        match self {
+            ShopRow::SellBulk | ShopRow::PackJars => None,
+            ShopRow::BuyExtractor => Some(EXTRACTOR_COST),
+            ShopRow::BuyJars => Some(JAR_PACK_COST),
+            ShopRow::Kit(t) => Some(KIT_COST[t]),
+            ShopRow::Box(t) => Some(BOX_COST[t]),
+            ShopRow::HalfBox(t) => Some(HALF_BOX_COST[t]),
+            ShopRow::Lid(t) => Some(LID_COST[t]),
+            ShopRow::Floor(t) => Some(FLOOR_COST[t]),
+        }
+    }
+
+    /// Whether buying several at once means anything. Selling and packing
+    /// already work on everything the apiary has, and an apiary only ever needs
+    /// the one extractor.
+    pub fn stackable(self) -> bool {
+        !matches!(
+            self,
+            ShopRow::SellBulk | ShopRow::PackJars | ShopRow::BuyExtractor
+        )
+    }
+}
+
 pub struct App {
     pub world: World,
     /// The world seed and which map this game is, kept so a save can store just
@@ -291,6 +456,17 @@ pub enum SplitHeld {
     Nuc(usize),
 }
 
+/// A frame somewhere in the selected apiary: which hive it hangs in, and which
+/// slot of that hive it hangs in. The GUI drags these around — between slots in
+/// one hive, from hive to hive across the frame bench, and into a split's
+/// nucleus — so the coordinates a frame is identified by are shared here rather
+/// than reinvented per view.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FrameRef {
+    pub hive: usize,
+    pub frame: usize,
+}
+
 /// The persistable slice of the game — everything needed to restore play,
 /// leaving out purely-runtime bits like the RNG and the quit flag.
 #[derive(Serialize, Deserialize)]
@@ -367,7 +543,6 @@ impl App {
     /// Build a fresh game from an explicit world seed. `new` uses a random one;
     /// tests use a fixed seed so their assertions are deterministic.
     pub fn with_seed(seed: u32) -> Self {
-        let mut rng = StdRng::seed_from_u64(seed as u64);
         // The map is Tasmania by default; set BEE_MAP=procedural for the old
         // noise-generated island instead (design §11.6: procedural as an
         // alternative to the baked coastline).
@@ -376,6 +551,14 @@ impl App {
         } else {
             MapKind::Tasmania
         };
+        Self::with_seed_map(seed, map)
+    }
+
+    /// A fresh game on an explicit map, so the new-game menu can offer the
+    /// choice the `BEE_MAP` environment variable used to be the only way to
+    /// make.
+    pub fn with_seed_map(seed: u32, map: MapKind) -> Self {
+        let mut rng = StdRng::seed_from_u64(seed as u64);
         let world = match map {
             MapKind::Procedural { w, h } => World::generate(w, h, seed, &mut rng),
             MapKind::Tasmania => World::tasmania(seed, &mut rng),
@@ -607,9 +790,18 @@ impl App {
         self.write_save(format!("Game saved to {SAVE_PATH}"));
     }
 
-    /// Autosave triggered when the season rolls over.
+    /// Autosave triggered when the season rolls over. It has its own slot, so
+    /// the game turning a season can never quietly overwrite the save the
+    /// player made on purpose.
     pub fn autosave(&mut self) {
-        self.write_save("Autosaved \u{2014} new season".to_string());
+        let path = SaveSlot::Auto.path();
+        match self
+            .encode_save()
+            .and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string()))
+        {
+            Ok(()) => self.set_toast("Autosaved \u{2014} new season".to_string()),
+            Err(e) => self.set_toast(format!("Autosave failed: {e}")),
+        }
     }
 
     /// Returns true exactly once per season change, updating the stored season.
@@ -622,6 +814,123 @@ impl App {
         } else {
             false
         }
+    }
+
+    /// Write the game into `slot`, telling the player where it went.
+    pub fn save_to_slot(&mut self, slot: SaveSlot) -> bool {
+        self.save_to_slot_in(slot, std::path::Path::new("."))
+    }
+
+    /// As [`save_to_slot`](Self::save_to_slot), with the slots under `dir`.
+    pub fn save_to_slot_in(&mut self, slot: SaveSlot, dir: &std::path::Path) -> bool {
+        let path = slot.path_in(dir);
+        match self
+            .encode_save()
+            .and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string()))
+        {
+            Ok(()) => {
+                self.set_toast(format!("Saved to {}", slot.label().to_lowercase()));
+                true
+            }
+            Err(e) => {
+                self.set_toast(format!("Save failed: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Restore the game from `slot`. Returns whether it worked, so a menu can
+    /// stay open on a failure rather than dropping the player into the game
+    /// they were already playing.
+    pub fn load_from_slot(&mut self, slot: SaveSlot) -> bool {
+        self.load_from_slot_in(slot, std::path::Path::new("."))
+    }
+
+    /// As [`load_from_slot`](Self::load_from_slot), with the slots under `dir`.
+    pub fn load_from_slot_in(&mut self, slot: SaveSlot, dir: &std::path::Path) -> bool {
+        let parsed = std::fs::read(slot.path_in(dir))
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| Self::decode_save(&bytes));
+        match parsed {
+            Ok(save) => {
+                self.apply_snapshot(save);
+                self.set_toast(format!("Loaded {}", slot.label().to_lowercase()));
+                true
+            }
+            Err(e) => {
+                self.set_toast(format!("Load failed: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Delete a slot's file. Missing is success — the slot is empty either way.
+    pub fn delete_slot(&mut self, slot: SaveSlot) {
+        self.delete_slot_in(slot, std::path::Path::new("."));
+    }
+
+    /// As [`delete_slot`](Self::delete_slot), with the slots under `dir`.
+    pub fn delete_slot_in(&mut self, slot: SaveSlot, dir: &std::path::Path) {
+        match std::fs::remove_file(slot.path_in(dir)) {
+            Ok(()) => self.set_toast(format!("Cleared {}", slot.label().to_lowercase())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => self.set_toast(format!("Couldn't clear the slot: {e}")),
+        }
+    }
+
+    /// Read every slot's headline facts for the save/load menu. Each save is
+    /// decoded but not applied, and the world is *not* regenerated, so this is
+    /// cheap enough to call whenever the menu opens.
+    pub fn slot_infos() -> Vec<SlotInfo> {
+        Self::slot_infos_in(std::path::Path::new("."))
+    }
+
+    /// As [`slot_infos`](Self::slot_infos), reading the slots under `dir`.
+    pub fn slot_infos_in(dir: &std::path::Path) -> Vec<SlotInfo> {
+        SaveSlot::all()
+            .into_iter()
+            .map(|slot| SlotInfo {
+                slot,
+                state: match std::fs::read(slot.path_in(dir)) {
+                    Ok(bytes) => Some(Self::decode_save(&bytes).map(|s| Self::summarise(&s))),
+                    Err(_) => None,
+                },
+            })
+            .collect()
+    }
+
+    /// Boil a decoded save down to the line the menu shows.
+    fn summarise(save: &SaveGame) -> SlotSummary {
+        SlotSummary {
+            year: save.clock.total_days() / DAYS_PER_YEAR + 1,
+            month: save.clock.month(),
+            day_of_month: save.clock.day_of_month(),
+            season: save.clock.season(),
+            map: save.map,
+            wallet: save.wallet,
+            apiaries: save.apiaries.len(),
+            hives: save.apiaries.iter().map(|a| a.hives.len()).sum(),
+            bees: save
+                .apiaries
+                .iter()
+                .flat_map(|a| a.hives.iter())
+                .map(|h| h.population())
+                .sum(),
+        }
+    }
+
+    /// Throw the current game away and start a fresh one on `map` from `seed`.
+    ///
+    /// Everything the player had is replaced, so a menu must ask first; nothing
+    /// is written to disk, so their saves survive regardless.
+    pub fn start_new_game(&mut self, seed: u32, map: MapKind) {
+        let fresh = App::with_seed_map(seed, map);
+        // Keep the things that describe this *session* rather than the game:
+        // the window's running flag and how fast the player likes time to run.
+        let running = self.running;
+        *self = fresh;
+        self.running = running;
+        self.set_toast(format!("New game \u{2014} seed {seed}"));
     }
 
     /// Restore the game from `SAVE_PATH`, if it exists and parses.
@@ -1430,6 +1739,38 @@ impl App {
         }
     }
 
+    /// Buy `n` of a row in one go, stopping early if the wallet runs dry, and
+    /// report the lot as a single message rather than a stream of them.
+    ///
+    /// Kitting out a new apiary means buying eight boxes and eight frames'
+    /// worth of woodenware; clicking a row eight times (and reading eight
+    /// toasts) is the sort of thing a menu should be doing for the player.
+    pub fn shop_do_n(&mut self, row: ShopRow, n: usize) {
+        if !row.stackable() || n <= 1 {
+            self.shop_do(row);
+            return;
+        }
+        let start = self.wallet;
+        let mut bought = 0usize;
+        for _ in 0..n {
+            let before = self.wallet;
+            self.shop_do(row);
+            // A purchase that didn't move the wallet didn't happen: the last
+            // one's "not enough money" toast is left standing as the reason.
+            if self.wallet == before {
+                break;
+            }
+            bought += 1;
+        }
+        if bought > 1 {
+            self.set_toast(format!(
+                "Bought {bought} \u{00d7} {} for ${}",
+                row.name(),
+                start - self.wallet
+            ));
+        }
+    }
+
     /// Buy a complete hive kit — one full-depth box, a lid and a floor — of the
     /// given tier in a single purchase. It is exactly what [`perform_split`] (or
     /// a new hive) consumes, so the player doesn't have to pick the three pieces
@@ -1601,6 +1942,88 @@ impl App {
             self.wallet += earned;
             self.set_toast(format!("Sold {sold} jar(s) of honey for ${earned}"));
         }
+    }
+
+    /// Swap two frames over — within one hive, or between two hives standing in
+    /// the same apiary. Moving a frame of brood into a weak colony, or spreading
+    /// a heavy honey frame around the yard, is everyday beekeeping, so the frame
+    /// bench lets the player drag one straight from stack to stack.
+    ///
+    /// A frame only ever changes places with a slot of the same depth, and the
+    /// queen's own frame never leaves her hive: carrying her into another colony
+    /// by a slip of the mouse would kill one of the two queens, so she has to be
+    /// moved deliberately with a split instead.
+    ///
+    /// Dropping a frame back on itself is a no-op and reports an empty message.
+    pub fn move_frame(&mut self, src: FrameRef, dst: FrameRef) -> Result<String, String> {
+        if src == dst {
+            return Ok(String::new());
+        }
+        let sel_apiary = self.sel_apiary;
+        let ap = self
+            .apiaries
+            .get_mut(sel_apiary)
+            .ok_or("No apiary selected")?;
+        let ok_slot = |h: &Hive, fi: usize| fi < h.frames.len();
+        let hive_a = ap.hives.get(src.hive).ok_or("No such hive")?;
+        let hive_b = ap.hives.get(dst.hive).ok_or("No such hive")?;
+        if !ok_slot(hive_a, src.frame) || !ok_slot(hive_b, dst.frame) {
+            return Err("No such frame".to_string());
+        }
+
+        // Within one hive the hive itself owns the rules (depth, the queen
+        // riding along with her comb, the redraw); reuse them rather than
+        // keeping a second copy here.
+        if src.hive == dst.hive {
+            let hive = &mut ap.hives[src.hive];
+            return if hive.swap_frames(src.frame, dst.frame) {
+                Ok(format!(
+                    "Swapped frames {} and {}",
+                    src.frame + 1,
+                    dst.frame + 1
+                ))
+            } else {
+                Err("Frames of different depth can't swap slots".to_string())
+            };
+        }
+
+        if hive_a.frames[src.frame].rows != hive_b.frames[dst.frame].rows {
+            return Err("Frames of different depth can't swap slots".to_string());
+        }
+        if hive_a.queen_frame == src.frame || hive_b.queen_frame == dst.frame {
+            return Err("The queen is on that frame — split the hive to move her".to_string());
+        }
+
+        // Two hives out of the same Vec: split the slice so both are borrowed at
+        // once, keeping the source in `a` and the destination in `b` whichever
+        // way round the indices run.
+        let (a, b) = if src.hive < dst.hive {
+            let (left, right) = ap.hives.split_at_mut(dst.hive);
+            (&mut left[src.hive], &mut right[0])
+        } else {
+            let (left, right) = ap.hives.split_at_mut(src.hive);
+            (&mut right[0], &mut left[dst.hive])
+        };
+        std::mem::swap(&mut a.frames[src.frame], &mut b.frames[dst.frame]);
+        for (hive, slot, other) in [
+            (&mut *a, src.frame, dst.hive),
+            (&mut *b, dst.frame, src.hive),
+        ] {
+            hive.selected_frame = slot;
+            hive.recount();
+            hive.reset_interior_anim();
+            hive.note(
+                MsgLevel::Notice,
+                format!("Frame {} swapped with hive {}", slot + 1, other + 1),
+            );
+        }
+        Ok(format!(
+            "Swapped hive {}'s frame {} with hive {}'s frame {}",
+            src.hive + 1,
+            src.frame + 1,
+            dst.hive + 1,
+            dst.frame + 1
+        ))
     }
 
     /// Pick up the selected frame for relocation, or — if a frame is already

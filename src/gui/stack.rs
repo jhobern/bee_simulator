@@ -5,8 +5,9 @@
 //! the split view so the player can always see which frame they're looking at
 //! and, in a split, which frames are staged for the new nucleus.
 
-use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, pos2};
+use egui::{Align2, Color32, FontId, Id, Pos2, Rect, Sense, Stroke, pos2};
 
+use crate::app::FrameRef;
 use crate::sim::Hive;
 use crate::sim::interior::{BoxKind, FRAMES_PER_BOX};
 
@@ -38,11 +39,72 @@ const LID_H: f32 = 12.0;
 /// stretching to fill the whole panel.
 const MIN_DEEP_BOXES: f32 = 4.0;
 
-/// Draw `hive` as a side-on Langstroth stack filling `rect`, and return the
-/// frame index the player clicked, if any. `staged` marks frames picked for a
-/// split (a cyan cap); the hive's own `selected_frame` gets a yellow cap and
-/// the queen's frame a pink dot.
-pub fn draw_stack(ui: &mut egui::Ui, rect: Rect, hive: &Hive, staged: Option<&[usize]>) -> Option<usize> {
+/// A frame in flight between the mouse button going down and coming up again.
+///
+/// Carries more than the frame's address because a drop lands on a stack that
+/// may know nothing about where the frame came from — on the frame bench the
+/// two hives are different colonies — and the slot under the cursor has to
+/// colour itself as accepting or refusing *before* the player lets go.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameDrag {
+    /// Where the frame was picked up from.
+    pub from: FrameRef,
+    /// Its depth in cell rows, since only same-depth frames swap slots.
+    pub rows: usize,
+    /// Whether the queen herself is on it, which pins it to its own hive.
+    pub queen: bool,
+}
+
+/// What the player did to a stack this frame.
+#[derive(Clone, Copy, Debug)]
+pub enum StackEvent {
+    /// A frame was clicked: bring it into the comb view.
+    Select(FrameRef),
+    /// A frame was dropped onto a slot: swap the two over.
+    Swap { src: FrameRef, dst: FrameRef },
+}
+
+/// How one stack is drawn and what it will let the player do.
+pub struct StackOpts<'a> {
+    /// Which hive of the selected apiary this stack shows, so a frame dragged
+    /// out of it (or dropped into it) knows which colony it belongs to.
+    pub hive: usize,
+    /// Frames staged for a split, drawn with a cyan cap.
+    pub staged: Option<&'a [usize]>,
+    /// A caption drawn along the top (the frame bench names every hive).
+    pub caption: Option<String>,
+    /// Whether frames here can be picked up and dropped. Off for a read-only
+    /// stack, so a view that isn't about rearranging can't be rearranged by a
+    /// stray drag.
+    pub draggable: bool,
+}
+
+impl StackOpts<'_> {
+    /// A plain interactive stack of hive `hive`, with nothing staged.
+    pub fn hive(hive: usize) -> Self {
+        Self { hive, staged: None, caption: None, draggable: true }
+    }
+}
+
+/// Colour of the outline drawn round a slot a frame is hovering over: green
+/// where it would land, red where the swap would be refused.
+const DROP_OK: Color32 = Color32::from_rgb(120, 220, 140);
+const DROP_NO: Color32 = Color32::from_rgb(225, 110, 95);
+
+/// Draw `hive` as a side-on Langstroth stack filling `rect`, and return what the
+/// player did to it, if anything.
+///
+/// Frames can be picked up and dropped on one another to swap them over — the
+/// mouse gesture a beekeeper would make at the hive — including across two
+/// stacks drawn side by side, which is how a frame moves between colonies. The
+/// hive's own `selected_frame` gets a yellow cap, frames staged for a split a
+/// cyan one, and the queen's frame a pink dot.
+pub fn draw_stack(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    hive: &Hive,
+    opts: &StackOpts<'_>,
+) -> Option<StackEvent> {
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, PANEL);
 
@@ -52,6 +114,16 @@ pub fn draw_stack(ui: &mut egui::Ui, rect: Rect, hive: &Hive, staged: Option<&[u
     }
 
     let margin = 8.0;
+    let cap_h = if opts.caption.is_some() { 16.0 } else { 0.0 };
+    if let Some(text) = &opts.caption {
+        painter.text(
+            pos2(rect.center().x, rect.top() + 3.0),
+            Align2::CENTER_TOP,
+            text,
+            FontId::proportional(12.0),
+            LABEL,
+        );
+    }
     let label_w = if rect.width() > 120.0 { 26.0 } else { 0.0 };
     let box_left = rect.left() + margin + label_w;
     let box_right = rect.right() - margin;
@@ -69,7 +141,7 @@ pub fn draw_stack(ui: &mut egui::Ui, rect: Rect, hive: &Hive, staged: Option<&[u
     let box_units_sum: f32 = units.iter().sum();
     let base_h = BASE_H.min(rect.height() * 0.2);
     let lid_h = LID_H.min(rect.height() * 0.15);
-    let box_area_h = (rect.height() - 2.0 * margin - base_h - lid_h).max(16.0);
+    let box_area_h = (rect.height() - 2.0 * margin - cap_h - base_h - lid_h).max(16.0);
     let capacity_units = box_units_sum.max(MIN_DEEP_BOXES * deep_u);
     let uh_cap = (box_w * 0.6 / deep_u).max(6.0);
     let uh = (box_area_h / capacity_units).clamp(3.0, uh_cap);
@@ -108,7 +180,7 @@ pub fn draw_stack(ui: &mut egui::Ui, rect: Rect, hive: &Hive, staged: Option<&[u
                 pos2(sx + 1.0, box_top + 2.0),
                 pos2(sx + strip_w - 1.0, box_bottom - 2.0),
             );
-            draw_frame_strip(&painter, strip, hive, fi, staged);
+            draw_frame_strip(&painter, strip, hive, fi, opts.staged);
             frame_rects.push((fi, Rect::from_min_max(pos2(sx, box_top), pos2(sx + strip_w, box_bottom))));
         }
 
@@ -163,12 +235,130 @@ pub fn draw_stack(ui: &mut egui::Ui, rect: Rect, hive: &Hive, staged: Option<&[u
         lid_edge,
     );
 
-    // Click hit-test: report which frame's strip was clicked.
-    let resp = ui.allocate_rect(rect, Sense::click());
-    if resp.clicked() && let Some(p) = resp.interact_pointer_pos() {
-        return frame_rects.iter().find(|(_, r)| r.contains(p)).map(|(fi, _)| *fi);
+    // Interaction: every frame is its own little widget, so one can be picked up
+    // and dropped onto another. The slot under a held frame outlines itself
+    // green or red so the player knows whether letting go will do anything
+    // before they do it.
+    let mut event = None;
+    let mut refusal: Option<&'static str> = None;
+    for (fi, hit) in frame_rects {
+        let me = FrameRef { hive: opts.hive, frame: fi };
+        let sense = if opts.draggable {
+            Sense::click_and_drag()
+        } else {
+            Sense::click()
+        };
+        let resp = ui.interact(hit, Id::new(("hive-frame", opts.hive, fi)), sense);
+        if resp.clicked() {
+            event = Some(StackEvent::Select(me));
+        }
+        if !opts.draggable {
+            continue;
+        }
+        resp.dnd_set_drag_payload(FrameDrag {
+            from: me,
+            rows: hive.frames[fi].rows,
+            queen: hive.queen_frame == fi,
+        });
+        if ui.ctx().is_being_dragged(resp.id) {
+            // The frame is in the air: show the slot it came out of as empty.
+            painter.rect_filled(hit.shrink(1.0), 0.0, BARE);
+            painter.rect_stroke(
+                hit.shrink(1.0),
+                0.0,
+                Stroke::new(1.0, LABEL),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if let Some(drag) = resp.dnd_hover_payload::<FrameDrag>() {
+            let (accept, why) = drop_verdict(&drag, hive, me);
+            painter.rect_stroke(
+                hit,
+                0.0,
+                Stroke::new(2.0, if accept { DROP_OK } else { DROP_NO }),
+                egui::StrokeKind::Inside,
+            );
+            if !accept && !why.is_empty() {
+                refusal = Some(why);
+            }
+        }
+        if let Some(drag) = resp.dnd_release_payload::<FrameDrag>()
+            && drag.from != me
+        {
+            event = Some(StackEvent::Swap { src: drag.from, dst: me });
+        }
     }
-    None
+    // Say *why* a slot is refusing the frame, rather than leaving the player to
+    // guess at a red outline.
+    if let Some(why) = refusal
+        && let Some(p) = ui.ctx().pointer_interact_pos()
+    {
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            Id::new(("frame-refusal", opts.hive)),
+        ));
+        let at = p + egui::vec2(16.0, 20.0);
+        let galley = painter.layout_no_wrap(why.to_string(), FontId::proportional(12.0), DROP_NO);
+        painter.rect_filled(
+            Rect::from_min_size(at, galley.size()).expand(4.0),
+            3.0,
+            Color32::from_black_alpha(210),
+        );
+        painter.galley(at, galley, DROP_NO);
+    }
+    event
+}
+
+/// Whether a held frame may land on `slot`, and why not if it may not. The sim
+/// has the final say (see [`crate::App::move_frame`]); this is the same rule
+/// read ahead of the drop so the cursor can promise what will happen.
+fn drop_verdict(drag: &FrameDrag, hive: &Hive, slot: FrameRef) -> (bool, &'static str) {
+    if drag.from == slot {
+        return (false, "");
+    }
+    let Some(frame) = hive.frames.get(slot.frame) else {
+        return (false, "no such frame");
+    };
+    if frame.rows != drag.rows {
+        return (false, "frames of different depth can't swap slots");
+    }
+    let across = drag.from.hive != slot.hive;
+    if across && (drag.queen || hive.queen_frame == slot.frame) {
+        return (false, "the queen stays with her hive");
+    }
+    (true, "")
+}
+
+/// Draw the frame currently being carried by the pointer, so a drag across the
+/// bench reads as picking a frame up out of the hive rather than as the slot
+/// merely blinking. Call once per frame, after every stack has been drawn.
+pub fn draw_dragged_frame(ui: &egui::Ui, hives: &[Hive]) {
+    let ctx = ui.ctx();
+    let Some(drag) = egui::DragAndDrop::payload::<FrameDrag>(ctx) else {
+        return;
+    };
+    let Some(p) = ctx.pointer_interact_pos() else {
+        return;
+    };
+    let Some(hive) = hives.get(drag.from.hive) else {
+        return;
+    };
+    if drag.from.frame >= hive.frames.len() {
+        return;
+    }
+    let ghost = Rect::from_center_size(p, egui::vec2(18.0, 62.0));
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        Id::new("dragged-frame"),
+    ));
+    painter.rect_filled(ghost.expand(2.0), 2.0, Color32::from_black_alpha(120));
+    draw_frame_strip(&painter, ghost, hive, drag.from.frame, None);
+    painter.rect_stroke(
+        ghost,
+        0.0,
+        Stroke::new(1.0, SEL_CAP),
+        egui::StrokeKind::Outside,
+    );
 }
 
 /// One hanging frame as a thin vertical composition bar: stores and brood
