@@ -392,14 +392,20 @@ impl Hive {
             let target = scout_target(self.pos, range, world, rng);
             travel(pos, target.into(), tick, flight_speed, Purpose::Scout)
         } else if r < g + sc {
-            // Dedicated scout: push the fog outward as far as it can fly and
-            // still gather a load and get home before dark. Unlike an ordinary
-            // trip it budgets a *full* load's gathering time, so a far-ranging
-            // scout isn't caught out after dusk, and it aims for the frontier
-            // rather than circling at a fixed radius.
-            let scout_reach = ((daylight_left - CARRY_CAPACITY * GATHER_TIME as f32).max(0.0))
+            // Dedicated scout: push the fog outward, but no further than the
+            // colony's own scout range (the player's slider, closed in by bad
+            // weather through `scout_mul`) and no further than it can fly and
+            // still gather a *full* load and get home before dark — so a
+            // far-ranging scout isn't caught out after dusk. Unlike an ordinary
+            // trip it aims for the frontier rather than circling at a fixed
+            // radius. Without the range cap, scouts struck out to the entire
+            // remaining daylight — over a hundred tiles on a long summer day,
+            // far past the slider's maximum — which read as bees streaming off
+            // to the horizon with good forage untouched on the doorstep.
+            let daylight_reach = ((daylight_left - CARRY_CAPACITY * GATHER_TIME as f32).max(0.0))
                 * flight_speed
                 / 2.0;
+            let scout_reach = daylight_reach.min(scout_range);
             if scout_reach < 2.0 {
                 BeeState::InHive { until: tick + 40 }
             } else {
@@ -435,12 +441,12 @@ impl Hive {
         world: &World,
         rng: &mut impl Rng,
     ) -> Option<((i32, i32), Resource)> {
-        // Pick a reachable patch by a distance-weighted random draw rather than
-        // always the closest one: nearer patches are far more likely, but there
-        // is enough spread that foragers fan out across many patches instead of
-        // all streaming to the single nearest (a "laser-beam blob"). Done as a
-        // one-pass weighted reservoir sample so it stays allocation-free even
-        // with hundreds of known patches.
+        // Pick a reachable patch by a weighted random draw rather than always
+        // the closest one: near, well-stocked patches are far more likely, but
+        // there is enough spread that foragers fan out across many patches
+        // instead of all streaming to the single nearest (a "laser-beam blob").
+        // Done as a one-pass weighted reservoir sample so it stays
+        // allocation-free even with hundreds of known patches.
         let mut chosen: Option<((i32, i32), Resource)> = None;
         let mut total = 0.0f32;
         for &(x, y) in &self.known_flowers {
@@ -459,7 +465,7 @@ impl Hive {
                     if d > max_dist {
                         continue; // too far to get home before dark
                     }
-                    let mut weight = (-d / FORAGE_SPREAD).exp();
+                    let mut weight = patch_weight(d) * load_share(f, kind);
                     // Waggle-dance recruitment: a patch other foragers have been
                     // dancing up is more likely to be chosen, so a rich find
                     // draws a growing crowd.
@@ -494,14 +500,13 @@ impl Hive {
         let mut chosen: Option<((i32, i32), Resource)> = None;
         let mut total = 0.0f32;
         for &(x, y) in &self.known_flowers {
-            let has = world
-                .get(x, y)
-                .and_then(|t| t.flowers.as_ref())
-                .map(|f| match kind {
-                    Resource::Pollen => f.has_pollen(),
-                    _ => f.has_nectar(),
-                })
-                .unwrap_or(false);
+            let Some(f) = world.get(x, y).and_then(|t| t.flowers.as_ref()) else {
+                continue;
+            };
+            let has = match kind {
+                Resource::Pollen => f.has_pollen(),
+                _ => f.has_nectar(),
+            };
             if !has {
                 continue;
             }
@@ -513,7 +518,7 @@ impl Hive {
             if home.dist(p) > max_out_dist {
                 continue; // couldn't get home before dusk from there
             }
-            let weight = (-hop / FORAGE_SPREAD).exp();
+            let weight = patch_weight(hop) * load_share(f, kind);
             total += weight;
             if rng.random::<f32>() * total < weight {
                 chosen = Some(((x, y), kind));
@@ -521,6 +526,41 @@ impl Hive {
         }
         chosen
     }
+}
+
+/// How much of a forager's load the patch can actually fill, as a fraction of
+/// [`CARRY_CAPACITY`] (capped at one full load, since a bee can carry no more
+/// than that however lavish the blossom).
+///
+/// This is what stops a colony sending bees past good forage: a tile holding a
+/// single unit is a fifth as attractive as one holding a whole load, so a
+/// worked-out patch quietly fades out of the draw as it empties and the traffic
+/// shifts to whatever still has something in it — rather than every flowering
+/// tile counting the same and distance alone deciding.
+fn load_share(f: &crate::sim::world::FlowerPatch, kind: Resource) -> f32 {
+    let avail = match kind {
+        Resource::Pollen => f.pollen,
+        _ => f.nectar,
+    };
+    (avail / CARRY_CAPACITY).clamp(0.0, 1.0)
+}
+
+/// How much a patch `d` tiles away is favoured, before richness and dancing are
+/// taken into account.
+///
+/// Two terms, and both are needed. The inverse square is the important one: a
+/// colony knows *far* more distant tiles than near ones — the count of patches
+/// at a given distance grows with that ring's circumference — so under a plain
+/// exponential the crowd of far patches quietly out-votes the doorstep, and
+/// bees stream past clover in the home paddock to work the horizon. Falling as
+/// `1/d²` cancels that growth and leaves a genuine preference for what's close,
+/// which is also how flight cost really scales against a fixed load.
+///
+/// The exponential then supplies the outer cut-off at the colony's practical
+/// range ([`FORAGE_SPREAD`]), so distant forage is a last resort rather than a
+/// long tail of the draw.
+fn patch_weight(d: f32) -> f32 {
+    (-d / FORAGE_SPREAD).exp() / (1.0 + d).powi(2)
 }
 
 /// Reveal every hex the world-space segment `a`→`b` passes over, pushing any

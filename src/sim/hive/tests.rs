@@ -1402,3 +1402,154 @@ fn ripe_honey_is_sealed_under_wax_only_after_a_visible_open_spell() {
         "sealing a cell changes its appearance, not the colony's stores"
     );
 }
+
+/// A patch of clover holding `nectar` units and nothing else, for the
+/// forage-choice tests below.
+#[cfg(test)]
+fn clover_with(nectar: f32) -> crate::sim::world::FlowerPatch {
+    crate::sim::world::FlowerPatch {
+        species: crate::sim::flora::Species::WhiteClover,
+        density: 1.0,
+        pollen_ratio: 0.0,
+        nectar,
+        max_nectar: 100.0,
+        pollen: 0.0,
+        max_pollen: 0.0,
+        color: (240, 220, 90),
+    }
+}
+
+/// A bare grass world of `n × n` tiles with the hive at its centre.
+#[cfg(test)]
+fn bare_world(n: i32) -> crate::sim::world::World {
+    use crate::sim::world::{Terrain, Tile, World};
+    let tiles = (0..n * n)
+        .map(|_| Tile {
+            terrain: Terrain::Grass,
+            elevation: 0.5,
+            explored: true,
+            flowers: None,
+        })
+        .collect();
+    World {
+        w: n,
+        h: n,
+        tiles,
+        hive_pos: (n / 2, n / 2),
+        seed: 0,
+        on_tasmania: false,
+        flora_sites: Vec::new(),
+        flora_month: None,
+    }
+}
+
+#[test]
+fn foragers_pass_over_a_worked_out_patch_for_a_stocked_one() {
+    let mut rng = StdRng::seed_from_u64(21);
+    let mut hive = Hive::new((10, 10), 0, &mut rng);
+    let mut world = bare_world(21);
+
+    // Two patches the same distance either side of the hive: one with barely a
+    // sip left in it, one with loads. Distance can't break the tie, so only how
+    // much forage is actually on offer can.
+    let (thin, full) = ((6, 10), (14, 10));
+    world.get_mut(thin.0, thin.1).unwrap().flowers = Some(clover_with(1.0));
+    world.get_mut(full.0, full.1).unwrap().flowers = Some(clover_with(100.0));
+    hive.known_flowers = vec![thin, full];
+
+    let from = Vec2::from((10, 10));
+    let (mut thin_n, mut full_n) = (0u32, 0u32);
+    for _ in 0..4000 {
+        match hive.choose_flower(from, false, 100.0, &world, &mut rng) {
+            Some((t, _)) if t == thin => thin_n += 1,
+            Some((t, _)) if t == full => full_n += 1,
+            _ => {}
+        }
+    }
+    assert!(
+        full_n > thin_n * 3,
+        "a well-stocked patch should draw far more foragers than an equidistant \
+         near-empty one ({full_n} vs {thin_n})"
+    );
+}
+
+#[test]
+fn foragers_work_the_doorstep_before_the_far_side_of_the_map() {
+    let mut rng = StdRng::seed_from_u64(22);
+    let mut hive = Hive::new((10, 10), 0, &mut rng);
+    let mut world = bare_world(41);
+
+    // One good patch two hexes from home, against a whole distant arc of
+    // equally good ones. The far patches outnumber the near one twenty to one,
+    // which is exactly the situation that used to send bees streaming past good
+    // forage: there are simply many more distant tiles than near ones.
+    let near = (22, 20);
+    world.get_mut(near.0, near.1).unwrap().flowers = Some(clover_with(100.0));
+    hive.known_flowers = vec![near];
+    let mut far = Vec::new();
+    for y in 10..30 {
+        let p = (38, y);
+        world.get_mut(p.0, p.1).unwrap().flowers = Some(clover_with(100.0));
+        hive.known_flowers.push(p);
+        far.push(p);
+    }
+
+    let from = Vec2::from((20, 20));
+    let (mut near_n, mut far_n) = (0u32, 0u32);
+    for _ in 0..4000 {
+        match hive.choose_flower(from, false, 100.0, &world, &mut rng) {
+            Some((t, _)) if t == near => near_n += 1,
+            Some((t, _)) if far.contains(&t) => far_n += 1,
+            _ => {}
+        }
+    }
+    assert!(
+        near_n > far_n * 10,
+        "forage on the doorstep should win overwhelmingly against a distant arc \
+         of patches, however many of them there are ({near_n} near vs {far_n} far)"
+    );
+}
+
+#[test]
+fn scouts_stay_within_the_colonys_scout_range() {
+    let mut rng = StdRng::seed_from_u64(23);
+    let mut hive = Hive::new((20, 20), 0, &mut rng);
+    let mut world = bare_world(41);
+    // Nothing but fog to find, so every scout pushes for the frontier.
+    for t in &mut world.tiles {
+        t.explored = false;
+    }
+
+    // All bees scout, with a deliberately short range.
+    let range = 8.0;
+    for season in [Season::Spring, Season::Summer, Season::Autumn, Season::Winter] {
+        let s = hive.settings.get_mut(season);
+        s.gatherer_frac = 0.0;
+        s.water_frac = 0.0;
+        s.scout_frac = 1.0;
+        s.scout_range = range;
+    }
+
+    // Dawn on a long day: the daylight budget alone would allow a flight of
+    // dozens of tiles, so anything the scouts do stay within is their range.
+    let clock = Clock { tick: 30 * TICKS_PER_DAY + TICKS_PER_DAY / 4 };
+    let home = Vec2::from((20, 20));
+    for bee in &mut hive.bees {
+        bee.state = BeeState::InHive { until: 0 };
+        bee.pos = home;
+    }
+    hive.forage_step(&clock, &mut world, 1.0, 1.0, 1.0, RainKind::None, &mut rng);
+
+    let mut flew = 0;
+    for bee in &hive.bees {
+        if let BeeState::Traveling { to, .. } = bee.state {
+            flew += 1;
+            assert!(
+                home.dist(to) <= range + 1.5,
+                "a scout struck out {:.1} tiles with a scout range of {range}",
+                home.dist(to)
+            );
+        }
+    }
+    assert!(flew > 0, "some bees should have set out to scout");
+}

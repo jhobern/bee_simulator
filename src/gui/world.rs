@@ -28,12 +28,15 @@ use super::hex::{HexView, draw_hex_flat};
 use super::flower;
 use super::overlay;
 use super::overview::MapOverview;
+use super::summary::MapSummary;
 use super::palette::{BLOOM, OCEAN, lerp, shadowed, terrain_color};
 
 /// Smallest a drawn hexagon is allowed to get, as a centre-to-corner radius in
 /// pixels. Zooming out past this doesn't shrink the hexes — it merges them (see
-/// the level-of-detail lattice in [`draw_overworld`]), so the map stays visibly
-/// a honeycomb at every zoom instead of dissolving into a flat picture.
+/// the level-of-detail lattice in [`draw_overworld`]), so the map stays a
+/// mosaic of readable cells instead of dissolving into speckle. Merged cells
+/// are drawn as plain fills: they stand for blocks of country, not tiles, and
+/// are deliberately not dressed up as tiles with outlines or per-tile marks.
 const MIN_HEX_PX: f32 = 4.0;
 
 /// Most hexes to draw in a frame. How many a given zoom puts on screen depends
@@ -52,19 +55,27 @@ const MAX_LOD: i32 = 40;
 /// At or above this hex radius the per-tile edge outline is worth drawing;
 /// below it it is a sub-pixel hairline that only slows the frame, so smaller
 /// hexes are drawn as plain fills.
+///
+/// Only ever applied at `lod == 1`. An outline draws a *tile boundary*, and a
+/// coarse cell's edge is not one: outlining merged clumps drew a crisp lattice
+/// around country that no longer had cells in it, so zooming out past the
+/// merge point made the map appear to snap back into bigger tiles.
 const EDGE_SIZE: f32 = 7.0;
 
 /// At or above this hex radius forage in blossom gets its own distinct mark.
 /// The bloom cue is *information*, not decoration, so it is kept down to a much
-/// smaller hex than the outline; below this the mark could no longer be told
-/// from the fill, and the cue folds into a tint of the fill instead.
+/// smaller hex than the outline; below this — or once tiles are merged, when a
+/// mark could no longer stand for any one patch — the cue folds into a tint of
+/// the fill instead.
 const BLOOM_DOT_SIZE: f32 = 4.0;
 
 /// At or above this hex radius a blooming tile is drawn as a little flower of
-/// its own species (see [`super::flower`]) rather than a bare dot — there is
-/// finally room for petals to read as petals. Below it the same species colour
-/// is kept, just as a simple blossom dot.
-const FLOWER_SIZE: f32 = 11.0;
+/// its own species (see [`super::flower`]) rather than a bare dot. Set well
+/// above the point where petals first become *visible*: between the two the
+/// glyph is too coarse to tell one species from another yet big enough to
+/// clutter a wide view, so the plain species-coloured dot — which says the same
+/// thing more quietly — carries the middle zooms.
+const FLOWER_SIZE: f32 = 20.0;
 
 /// What the user did to the overworld this frame, handed back to the caller so
 /// it can pan/zoom/move the cursor.
@@ -95,6 +106,35 @@ fn lod_for(size: f32, visible: i64) -> i32 {
     readable.max(affordable)
 }
 
+/// Which per-tile cues a zoom has earned: the tile outline, a mark on tiles in
+/// blossom, and the species' own blossom glyph for that mark.
+///
+/// All three describe a *single tile*, so all three are withheld the moment
+/// tiles merge into level-of-detail clumps, however big those clumps are drawn.
+/// That is what keeps the zoom monotonic: detail is shed steadily on the way
+/// out and never comes back. Testing the drawn hexagon's size instead would
+/// bring outlines and marks back the instant `lod` stepped up (a merged cell is
+/// `lod` times wider than a tile), which read as the map snapping back into
+/// bigger tiles.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Detail {
+    /// Draw the dark outline around each hexagon.
+    edge: bool,
+    /// Mark tiles in blossom individually, rather than tinting their fill.
+    mark: bool,
+    /// Draw that mark as the species' blossom rather than a plain dot.
+    flower: bool,
+}
+
+fn detail_for(size: f32, lod: i32) -> Detail {
+    let per_tile = lod == 1;
+    Detail {
+        edge: per_tile && size >= EDGE_SIZE,
+        mark: per_tile && size >= BLOOM_DOT_SIZE,
+        flower: per_tile && size >= FLOWER_SIZE,
+    }
+}
+
 /// The blended look of one level-of-detail cell: `lod × lod` tiles seen as one.
 struct Patch {
     /// Terrain colour, dimmed where the ground is still under fog of war.
@@ -107,41 +147,45 @@ struct Patch {
 /// Sample the level-of-detail cell `(cx, cy)` — the block of `lod × lod` tiles
 /// starting at `(cx·lod, cy·lod)` — into the single hexagon that stands for it.
 ///
-/// At `lod == 1` this is just the tile. Coarser than that it averages a small
-/// spread of taps across the block rather than snatching one corner tile, so a
-/// coastline softens as it merges instead of breaking up into speckle, and a
-/// district in bloom still announces itself. Returns `None` for a block wholly
-/// off the map, which the caller leaves as open sea.
-fn sample_patch(world: &World, cx: i32, cy: i32, lod: i32, month: Month) -> Option<Patch> {
-    // Up to 3×3 taps, spread evenly through the block.
-    let n = lod.min(3);
-    let (mut r, mut g, mut b, mut hits) = (0u32, 0u32, 0u32, 0u32);
-    let mut bloom = None;
-    for iy in 0..n {
-        for ix in 0..n {
-            let x = cx * lod + (2 * ix + 1) * lod / (2 * n);
-            let y = cy * lod + (2 * iy + 1) * lod / (2 * n);
-            let Some(tile) = world.get(x, y) else { continue };
-            let base = terrain_color(tile.terrain);
-            let col = if tile.explored { base } else { shadowed(base) };
-            r += col.r() as u32;
-            g += col.g() as u32;
-            b += col.b() as u32;
-            hits += 1;
-            if bloom.is_none() && tile.explored {
-                // Only tiles whose flowers are actually in blossom this month
-                // carry the bloom cue; off-season sites read bare.
-                if let Some(f) = tile.flowers.as_ref().filter(|f| f.in_bloom(month)) {
-                    let (fr, fg, fb) = f.species.color();
-                    bloom = Some((f.species, Color32::from_rgb(fr, fg, fb)));
-                }
-            }
-        }
+/// At `lod == 1` the cell *is* a tile, and is read straight from the world.
+/// Coarser than that the block is read from the cached pyramid (see
+/// [`MapSummary`]), which has already averaged the whole of it: sampling a few
+/// tiles out of the block instead — as this used to — skipped most of the
+/// ground from `lod == 4` outward, and skipped a *different* part of it at each
+/// zoom step, so small features such as a newly explored clearing or a
+/// thread-thin river popped in and out as the player zoomed.
+///
+/// Returns `None` for a block wholly off the map, which the caller leaves as
+/// open sea.
+fn sample_patch(
+    world: &World,
+    summary: &MapSummary,
+    cx: i32,
+    cy: i32,
+    lod: i32,
+    month: Month,
+) -> Option<Patch> {
+    if lod > 1 {
+        let block = summary.block(cx, cy, lod)?;
+        let bloom = block.bloom.map(|s| {
+            let (r, g, b) = s.color();
+            (s, Color32::from_rgb(r, g, b))
+        });
+        return Some(Patch { fill: block.fill, bloom });
     }
-    if hits == 0 {
-        return None;
-    }
-    let fill = Color32::from_rgb((r / hits) as u8, (g / hits) as u8, (b / hits) as u8);
+    let tile = world.get(cx, cy)?;
+    let base = terrain_color(tile.terrain);
+    let fill = if tile.explored { base } else { shadowed(base) };
+    // Only tiles whose flowers are actually in blossom this month carry the
+    // bloom cue; off-season sites read bare.
+    let bloom = tile
+        .flowers
+        .as_ref()
+        .filter(|f| tile.explored && f.in_bloom(month))
+        .map(|f| {
+            let (r, g, b) = f.species.color();
+            (f.species, Color32::from_rgb(r, g, b))
+        });
     Some(Patch { fill, bloom })
 }
 
@@ -154,6 +198,7 @@ pub fn draw_overworld(
     ui: &mut egui::Ui,
     app: &App,
     overview: &mut MapOverview,
+    summary: &mut MapSummary,
     cam: Vec2,
     size: f32,
     sub_tick: f32,
@@ -190,9 +235,18 @@ pub fn draw_overworld(
     let lod = lod_for(size, visible);
     let cell = size * lod as f32;
 
-    // The outline only earns its keep once hexes are big enough to see it; at
-    // small sizes it is invisible and doubles the shape count, so drop it.
-    let edge = if cell >= EDGE_SIZE {
+    // The outline only earns its keep once hexes are big enough to see it, and
+    // only while each one still *is* a tile: at small sizes it is invisible and
+    // doubles the shape count, and on the merged lattice it would outline
+    // clumps rather than cells. Both cases drop it.
+    //
+    // Note the test is on `size` (pixels per tile), not on `cell` (pixels per
+    // drawn hexagon). Those are the same until tiles merge, after which `cell`
+    // jumps back up — which is exactly how detail used to reappear on the way
+    // out. Every per-tile cue below is gated the same way, so the map loses
+    // detail steadily as it zooms out and never regains it.
+    let detail = detail_for(size, lod);
+    let edge = if detail.edge {
         Stroke::new((cell * 0.05).max(0.25), Color32::from_rgb(8, 10, 14))
     } else {
         Stroke::NONE
@@ -216,6 +270,11 @@ pub fn draw_overworld(
         painter.image(tex, Rect::from_two_pos(a, b), uv, Color32::WHITE);
     } else {
         let month = app.clock.month();
+        if lod > 1 {
+            // Coarse cells read the cached pyramid rather than the tiles under
+            // them, so bring it up to date first — a band at a time, on a timer.
+            summary.refresh(world, app.clock.tick, month);
+        }
         // Outlined hexes are inset slightly so the dark edges read as separate
         // cells. Without outlines that inset would instead open hairline seams
         // of background between neighbours — a dark lattice that swallows the
@@ -234,15 +293,16 @@ pub fn draw_overworld(
         let (cx1, cy1) = ((x1 / lod) + 1, (y1 / lod) + 1);
         for cy in cy0..=cy1 {
             for cx in cx0..=cx1 {
-                let Some(patch) = sample_patch(world, cx, cy, lod, month) else {
+                let Some(patch) = sample_patch(world, summary, cx, cy, lod, month) else {
                     continue;
                 };
                 let mut fill = patch.fill;
                 let petals = patch.bloom;
-                if let Some((_, col)) = petals.filter(|_| cell < BLOOM_DOT_SIZE) {
-                    // Too small to mark individually: the species colour washes
-                    // through the fill so a flowering district still reads as
-                    // one from across the island.
+                // A single mark can only speak for a single tile. Once tiles are
+                // merged — or drawn too small to carry a mark — the species
+                // colour washes through the fill instead, so a flowering
+                // district still reads as one from across the island.
+                if let Some((_, col)) = petals.filter(|_| !detail.mark) {
                     fill = lerp(fill, lerp(col, BLOOM, 0.35), 0.5);
                 }
                 // The coarse lattice is a hex grid in its own right — columns
@@ -259,10 +319,13 @@ pub fn draw_overworld(
                 } else {
                     draw_hex_flat(&painter, c, draw_size, fill, edge);
                 }
-                if let Some((species, col)) = petals.filter(|_| cell >= BLOOM_DOT_SIZE) {
-                    if lod == 1 && cell >= FLOWER_SIZE {
-                        // Room for petals: draw the species' own blossom.
-                        flower::add(&mut blossoms, c, cell * 0.62, species, flower::tile_rot(cx, cy));
+                if let Some((species, col)) = petals.filter(|_| detail.mark) {
+                    if detail.flower {
+                        // Room for petals: draw the species' own blossom, sized
+                        // to sit inside its tile with ground showing around it,
+                        // and softened onto the terrain it stands on.
+                        let r = cell * 0.38;
+                        flower::add(&mut blossoms, c, r, species, flower::tile_rot(cx, cy), fill);
                     } else {
                         painter.circle_filled(c, (cell * 0.2).max(1.0), col);
                     }
@@ -464,6 +527,34 @@ fn tile_info(app: &App, x: i32, y: i32) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::sim::hex;
+    use crate::sim::world::{Terrain, Tile};
+
+    #[test]
+    fn a_single_tile_is_drawn_as_itself() {
+        // At full detail a cell *is* a tile, so it is read straight from the
+        // world — no averaging, no pyramid, and fog still hides its blossom.
+        let tile = |explored| Tile {
+            terrain: Terrain::Forest,
+            elevation: 0.5,
+            explored,
+            flowers: None,
+        };
+        let world = World {
+            w: 2,
+            h: 1,
+            tiles: vec![tile(true), tile(false)],
+            hive_pos: (0, 0),
+            seed: 1,
+            on_tasmania: false,
+            flora_sites: Vec::new(),
+            flora_month: None,
+        };
+        let summary = super::super::summary::MapSummary::new();
+        let at = |x| sample_patch(&world, &summary, x, 0, 1, Month::January).map(|p| p.fill);
+        assert_eq!(at(0), Some(terrain_color(Terrain::Forest)));
+        assert_eq!(at(1), Some(shadowed(terrain_color(Terrain::Forest))));
+        assert_eq!(at(2), None, "off the map is open sea");
+    }
 
     #[test]
     fn zooming_out_coarsens_the_hexes_instead_of_shrinking_them() {
@@ -489,6 +580,57 @@ mod tests {
         assert!(huge > small, "{huge} !> {small}");
         let drawn = 4_000_000 / (huge as i64 * huge as i64);
         assert!(drawn <= HEX_BUDGET, "{drawn} hexes exceeds the budget");
+    }
+
+    #[test]
+    fn zooming_out_only_ever_sheds_detail() {
+        // Walk the zoom out in fine steps, keeping the viewport fixed, and
+        // check no cue ever comes back once it has gone. The map used to fail
+        // this: outlines and bloom marks are earned by a *drawn* hexagon's
+        // size, and the moment tiles merged the drawn hexagon doubled, so both
+        // reappeared and the map seemed to snap back into bigger tiles.
+        let (mut edge, mut mark, mut flower) = (true, true, true);
+        let mut steps = 0;
+        let mut size = 60.0_f32;
+        while size > 0.05 {
+            // Tiles on screen grow as the square of the zoom-out.
+            let visible = ((1_600.0 / size) * (900.0 / size)) as i64;
+            let d = detail_for(size, lod_for(size, visible));
+            assert!(!(d.edge && !edge), "outlines came back at size {size}");
+            assert!(!(d.mark && !mark), "bloom marks came back at size {size}");
+            assert!(!(d.flower && !flower), "blossoms came back at size {size}");
+            assert!(
+                !d.flower || d.mark,
+                "a blossom is a kind of bloom mark, at size {size}"
+            );
+            edge = d.edge;
+            mark = d.mark;
+            flower = d.flower;
+            size *= 0.99;
+            steps += 1;
+        }
+        assert!(steps > 500, "the sweep should be fine-grained ({steps} steps)");
+        // ...and by the far end everything has gone.
+        assert_eq!(
+            detail_for(0.05, lod_for(0.05, 10_000_000)),
+            Detail { edge: false, mark: false, flower: false }
+        );
+    }
+
+    #[test]
+    fn merged_tiles_are_never_dressed_up_as_tiles() {
+        // However big a coarse cell is drawn, it stands for a block of country
+        // rather than a tile, so it earns no per-tile cue.
+        for lod in [2, 5, 40] {
+            for &size in &[3.9_f32, 8.0, 30.0] {
+                let d = detail_for(size, lod);
+                assert_eq!(
+                    d,
+                    Detail { edge: false, mark: false, flower: false },
+                    "lod {lod} at size {size} dressed a clump up as a tile"
+                );
+            }
+        }
     }
 
     #[test]

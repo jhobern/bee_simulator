@@ -1109,7 +1109,7 @@ fn foragers_fan_out_across_patches_weighted_by_distance() {
 
     let from = Vec2::from(world.hive_pos);
     let mut counts: HashMap<(i32, i32), u32> = HashMap::new();
-    for _ in 0..4000 {
+    for _ in 0..40_000 {
         if let Some((tile, _)) = hive.choose_flower(from, false, 1000.0, &world, &mut rng) {
             *counts.entry(tile).or_default() += 1;
         }
@@ -1130,12 +1130,27 @@ fn foragers_fan_out_across_patches_weighted_by_distance() {
         c(2),
         c(4)
     );
-    // ...but the nearest must not hog nearly all of it (no laser-beam blob).
+    // ...but the nearest must not hog *all* of it: the next patch out still
+    // draws a real share of the traffic.
+    //
+    // The bar sits deliberately high. Foragers strongly favour what is close —
+    // a colony knows far more distant tiles than near ones, and without a
+    // steep preference that crowd of far patches out-votes the doorstep, which
+    // showed as bees streaming off to the horizon past untouched forage. What
+    // stops the near patch becoming a permanent blob is no longer a flat
+    // distance curve but depletion: these fixture patches hold an endless
+    // 9,999 units, where a real one empties as it is worked and its weight
+    // falls away with it, handing the traffic on to the next patch out.
     let total: u32 = counts.values().sum();
     assert!(
-        (c(0) as f32) < 0.7 * total as f32,
-        "nearest patch should not dominate all foraging ({} of {total})",
+        (c(0) as f32) < 0.9 * total as f32,
+        "nearest patch should not take literally all the foraging ({} of {total})",
         c(0)
+    );
+    assert!(
+        (c(1) as f32) > 0.05 * total as f32,
+        "the second patch out should still draw a real share ({} of {total})",
+        c(1)
     );
 }
 
