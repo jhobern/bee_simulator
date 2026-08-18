@@ -96,18 +96,39 @@ const WORLD_W: f32 = WORLD_H * (MAP_W_KM / MAP_H_KM);
 static MASK_BYTES: &[u8] = include_bytes!("tasmania_mask.bin");
 static WATER_BYTES: &[u8] = include_bytes!("tasmania_water.bin");
 
+/// How a hex takes its value from the baked mask underneath it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Sample {
+    /// The one mask cell the hex's *centre* falls in. Right for the coastline:
+    /// a shore stays exactly where it was baked, and neither grows nor shrinks
+    /// as the mask's resolution changes.
+    Center,
+    /// Set if *any* mask cell under the hex's footprint is set. Right for
+    /// rivers, which are stroked a single mask cell wide.
+    ///
+    /// Without this, a mask finer than the grid loses water. Nothing says the
+    /// two resolutions must match — the masks are baked as sharp as the source
+    /// vectors allow, the grid is sized by [`TAS_SCALE`] — and once the mask is
+    /// the finer of the two, centre-sampling steps *over* mask cells. At the
+    /// current sizes it visits only every other mask column, so a one-cell-wide
+    /// Derwent came out as a dotted line of disconnected puddles: no river to
+    /// look at, and no reliable water for a colony to drink from. Reading the
+    /// whole footprint keeps thin features intact whatever the two resolutions
+    /// are.
+    Any,
+}
+
 /// Unpack a bit-packed mask asset (shared `MAGIC` + `u16 cols` + `u16 rows`
 /// header, then row-major bits, MSB first) and resample it onto the hex grid.
 ///
-/// Each hex takes the mask cell its *centre* falls in (nearest-neighbour, so
-/// coastlines keep their shape), with the mask stretched over the map's world
-/// extent so its non-square cells land on the right ground. Because hexes are
-/// laid out in world space — columns [`hex::COL_STEP`] apart, odd columns half a
-/// row lower — this is what makes the map's geography agree with the picture
-/// the player sees: the hex under a stretch of coast really is the baked coast
-/// there, stagger and all.
+/// The mask is stretched over the map's world extent so its non-square cells
+/// land on the right ground. Because hexes are laid out in world space —
+/// columns [`hex::COL_STEP`] apart, odd columns half a row lower — this is what
+/// makes the map's geography agree with the picture the player sees: the hex
+/// under a stretch of coast really is the baked coast there, stagger and all.
+///
 /// Returns a row-major `bool` grid of `TAS_COLS * TAS_ROWS` hexes.
-fn unpack_mask(bytes: &[u8], magic: &[u8; 4]) -> Vec<bool> {
+fn unpack_mask(bytes: &[u8], magic: &[u8; 4], sample: Sample) -> Vec<bool> {
     debug_assert_eq!(&bytes[0..4], magic, "bad Tasmania mask magic");
     let cols = u16::from_le_bytes([bytes[4], bytes[5]]) as i32;
     let rows = u16::from_le_bytes([bytes[6], bytes[7]]) as i32;
@@ -117,22 +138,48 @@ fn unpack_mask(bytes: &[u8], magic: &[u8; 4]) -> Vec<bool> {
     let native: Vec<bool> = (0..native_len)
         .map(|i| (bits[i >> 3] >> (7 - (i & 7))) & 1 == 1)
         .collect();
+    // Mask cells per hex on each axis, which is what decides whether sampling
+    // the footprint costs anything at all: at parity this is one cell and `Any`
+    // is simply `Center`.
+    let (px, py) = (cols as f32 / WORLD_W, rows as f32 / WORLD_H);
     let mut out = vec![false; (TAS_COLS * TAS_ROWS) as usize];
     for y in 0..TAS_ROWS {
         for x in 0..TAS_COLS {
             let c = hex::center(x, y);
-            let sx = ((c.x / WORLD_W * cols as f32) as i32).clamp(0, cols - 1);
-            let sy = ((c.y / WORLD_H * rows as f32) as i32).clamp(0, rows - 1);
-            out[(y * TAS_COLS + x) as usize] = native[(sy * cols + sx) as usize];
+            let sx = ((c.x * px) as i32).clamp(0, cols - 1);
+            let sy = ((c.y * py) as i32).clamp(0, rows - 1);
+            let hit = match sample {
+                Sample::Center => native[(sy * cols + sx) as usize],
+                Sample::Any => {
+                    let (x0, y0, x1, y1) = footprint(c, px, py, cols, rows);
+                    (y0..=y1).any(|my| (x0..=x1).any(|mx| native[(my * cols + mx) as usize]))
+                }
+            };
+            out[(y * TAS_COLS + x) as usize] = hit;
         }
     }
     out
 }
 
+/// The block of mask cells a hex centred at `c` covers, as inclusive
+/// `(x0, y0, x1, y1)` bounds. `px`/`py` are mask cells per world unit.
+///
+/// A hex owns the ground from half a column step either side of its centre and
+/// half a row above and below, so consecutive hexes' footprints meet edge to
+/// edge: between them they cover every mask cell, and nothing baked into the
+/// mask can fall down a gap. Always at least one cell, however coarse the mask.
+fn footprint(c: Vec2, px: f32, py: f32, cols: i32, rows: i32) -> (i32, i32, i32, i32) {
+    let x0 = (((c.x - hex::COL_STEP * 0.5) * px).floor() as i32).clamp(0, cols - 1);
+    let x1 = (((c.x + hex::COL_STEP * 0.5) * px).ceil() as i32 - 1).clamp(x0, cols - 1);
+    let y0 = (((c.y - 0.5) * py).floor() as i32).clamp(0, rows - 1);
+    let y1 = (((c.y + 0.5) * py).ceil() as i32 - 1).clamp(y0, rows - 1);
+    (x0, y0, x1, y1)
+}
+
 /// The baked land mask: a row-major `bool` grid of `TAS_COLS * TAS_ROWS` tiles
 /// (`true` = land, `false` = open sea).
 pub fn land_mask() -> Vec<bool> {
-    unpack_mask(MASK_BYTES, b"TASM")
+    unpack_mask(MASK_BYTES, b"TASM", Sample::Center)
 }
 
 /// The baked inland-water mask (rivers + lakes): a row-major `bool` grid of
@@ -140,7 +187,7 @@ pub fn land_mask() -> Vec<bool> {
 /// [`land_mask`] but world-gen paints them as [`super::world::Terrain::Water`]
 /// so the Tamar, Derwent and the western lakes read on the map.
 pub fn water_mask() -> Vec<bool> {
-    unpack_mask(WATER_BYTES, b"TASW")
+    unpack_mask(WATER_BYTES, b"TASW", Sample::Any)
 }
 
 /// Map a geographic coordinate to its hex on the Tasmania grid, clamped to the
@@ -246,6 +293,59 @@ mod tests {
     use rand::{rngs::StdRng, SeedableRng};
 
     #[test]
+    fn hex_footprints_cover_every_mask_cell() {
+        // The invariant the water mask leans on: neighbouring hexes' footprints
+        // meet without a gap, so no baked cell — no stretch of river — can fall
+        // between two hexes and vanish. Checked at the shipped mask size and at
+        // sizes either side of it, since the masks are deliberately free to be
+        // baked finer than the grid.
+        for &(cols, rows) in &[(MASK_COLS, MASK_ROWS), (MASK_COLS * 2, MASK_ROWS * 2), (1000, 800)] {
+            let (px, py) = (cols as f32 / WORLD_W, rows as f32 / WORLD_H);
+            for y in [0, 1, 137, TAS_ROWS / 2] {
+                let mut prev: Option<(i32, i32)> = None;
+                for x in 0..64 {
+                    let (x0, _, x1, _) = footprint(hex::center(x, y), px, py, cols, rows);
+                    assert!(x1 >= x0, "empty footprint at ({x}, {y})");
+                    if let Some((_, px1)) = prev {
+                        assert!(
+                            x0 <= px1 + 1,
+                            "mask columns {}..{} fall between hexes {} and {} at {cols}x{rows}",
+                            px1 + 1,
+                            x0 - 1,
+                            x - 1,
+                            x
+                        );
+                    }
+                    prev = Some((x0, x1));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_finer_mask_needs_footprint_sampling_to_keep_its_rivers() {
+        // Why `Sample::Any` exists. The masks are baked as sharp as the source
+        // vectors allow and the grid is sized by `TAS_SCALE`; nothing keeps the
+        // two in step. Where the mask is the finer, a hex's centre lands in only
+        // some of the cells it covers, so a river stroked one cell wide is
+        // sampled full of holes — which is what `Sample::Any` is for.
+        let (px, _) = (MASK_COLS as f32 / WORLD_W, MASK_ROWS as f32 / WORLD_H);
+        assert!(
+            px > 1.05,
+            "the shipped mask is no longer finer than the grid ({px} cells per hex); \
+             if that is deliberate, `Sample::Any` costs nothing, but this test \
+             should be revisited"
+        );
+        // Consecutive hex centres skip at least one mask column somewhere along
+        // the row: those are the cells centre-sampling never sees.
+        let centres: Vec<i32> = (0..64)
+            .map(|x| (hex::center(x, 0).x * px) as i32)
+            .collect();
+        let skipped = centres.windows(2).filter(|w| w[1] - w[0] > 1).count();
+        assert!(skipped > 0, "no mask column is skipped, so nothing to fix");
+    }
+
+    #[test]
     fn mask_loads_with_matching_header_and_plausible_land() {
         let mask = land_mask();
         assert_eq!(mask.len(), (TAS_COLS * TAS_ROWS) as usize);
@@ -264,10 +364,18 @@ mod tests {
         // The rivers + lakes layer (incl. the hand-added Central Plateau lakes)
         // is still a slim tracery, far smaller than the land. Measured as a
         // share of the grid so the bounds hold at any [`TAS_SCALE`].
+        //
+        // The ceiling is generous because the layer is now OpenStreetMap's full
+        // drainage network — every creek and tarn — rather than Natural Earth's
+        // handful of trunk rivers: the baked hexes are ~170 m, so a creek only
+        // metres wide still costs a whole tile, and Tasmania has a great many
+        // creeks. That over-draws the water on purpose. The alternative, seen
+        // when only the trunk rivers were baked, was whole districts sitting
+        // further from a drink than a colony can fly.
         let wet = water.iter().filter(|&&w| w).count();
         let share = wet as f64 / water.len() as f64;
         assert!(share > 0.0005, "too little inland water: {wet} ({share:.4})");
-        assert!(share < 0.03, "inland water swamped the map: {wet} ({share:.4})");
+        assert!(share < 0.09, "inland water swamped the map: {wet} ({share:.4})");
         // The Derwent runs inland from Hobart; this lower-estuary tile is baked
         // as fresh water sitting on the island (not open sea).
         let (dx, dy) = tile_of_lonlat(147.08, -42.79); // lower Derwent

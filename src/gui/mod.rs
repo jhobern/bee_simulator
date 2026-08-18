@@ -13,6 +13,7 @@ mod overlay;
 mod overview;
 mod palette;
 mod stack;
+mod summary;
 mod world;
 mod yard;
 
@@ -207,6 +208,9 @@ struct GuiApp {
     cam: Vec2,
     /// Cached whole-map raster, blitted instead of hexes when zoomed right out.
     overview: overview::MapOverview,
+    /// Cached mip pyramid of the map, so merged hexes show the average of the
+    /// country they cover rather than a few tiles sampled out of it.
+    summary: summary::MapSummary,
     /// Whether the market / supplies window is open (buy woodenware, sell honey
     /// into the selected apiary). GUI-only; the sim's own `shop_mode` is for the
     /// TUI overlay.
@@ -254,6 +258,7 @@ impl GuiApp {
             min_zoom: MIN_ZOOM,
             cam: vec2(fx as f32 + 0.5, fy as f32 + 0.5),
             overview: overview::MapOverview::new(),
+            summary: summary::MapSummary::new(),
             shop_open: false,
             settings_open: false,
             log_open: false,
@@ -1692,6 +1697,7 @@ impl eframe::App for GuiApp {
                     ui,
                     &self.app,
                     &mut self.overview,
+                    &mut self.summary,
                     self.cam,
                     self.world_size,
                     sub,

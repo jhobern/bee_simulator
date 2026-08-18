@@ -6,6 +6,13 @@
 //! purple lavender spike, a red poppy cup, the gum's starburst of filaments —
 //! so the map reads as *what* is in blossom, not merely that something is.
 //!
+//! They are drawn as *map symbols*, not illustrations: well inside their tile
+//! with clear ground around them, and softened toward the terrain underneath so
+//! blossom reads as a marking of the land rather than a sticker laid on top.
+//! Nothing is drawn in a colour the flower does not have — no brown eyes, no
+//! green stems — because at this scale those are a couple of stray pixels of
+//! unrelated hue, and stray hue is exactly what makes a mark shout.
+//!
 //! Everything is appended to a single [`Mesh`] rather than painted as its own
 //! shape: a wide view can hold thousands of flowering tiles at once, and one
 //! mesh of a few flat triangles each keeps that free, where a few thousand
@@ -43,18 +50,25 @@ fn bloom_of(sp: Species) -> Bloom {
     }
 }
 
-/// The eye at the centre of an open flower, and the stem colour for the shapes
-/// that have one. Kept dark enough to hold the flower together against pale
-/// petals on pale ground.
-const EYE: Color32 = Color32::from_rgb(120, 84, 24);
-const STEM: Color32 = Color32::from_rgb(58, 96, 52);
+/// How far the petal colour is pulled toward the ground it sits on. Enough to
+/// take the cut-out edge off the glyph and let the eye rest, not so much that
+/// species colour stops being readable.
+const SOFTEN: f32 = 0.25;
+
+/// How far the flower's centre is deepened from its own petals. A shade of the
+/// petal rather than a contrasting colour: it holds the shape together without
+/// introducing a hue the blossom does not have.
+const EYE_DEPTH: f32 = 0.42;
 
 /// Append the blossom of `sp`, centred on `c` with overall radius `r`, to
 /// `mesh`. `rot` (radians) turns the flower so neighbouring tiles don't line up
-/// like a stencil.
-pub fn add(mesh: &mut Mesh, c: Pos2, r: f32, sp: Species, rot: f32) {
+/// like a stencil. `ground` is the terrain colour under the tile: petals are
+/// blended a little way toward it so the glyph settles into the map.
+pub fn add(mesh: &mut Mesh, c: Pos2, r: f32, sp: Species, rot: f32, ground: Color32) {
     let (cr, cg, cb) = sp.color();
-    let petal = Color32::from_rgb(cr, cg, cb);
+    let petal = mix(Color32::from_rgb(cr, cg, cb), ground, SOFTEN);
+    // A deeper shade of the same petal, softened onto the ground alongside it.
+    let eye = mix(deepen(Color32::from_rgb(cr, cg, cb)), ground, SOFTEN);
     match bloom_of(sp) {
         Bloom::Star(n) => {
             let pr = r * 0.55;
@@ -63,27 +77,32 @@ pub fn add(mesh: &mut Mesh, c: Pos2, r: f32, sp: Species, rot: f32) {
                 let at = c + vec2(a.cos(), a.sin()) * (r - pr * 0.72);
                 blob(mesh, at, pr, pr * 0.78, a, petal);
             }
-            blob(mesh, c, r * 0.3, r * 0.3, 0.0, EYE);
+            blob(mesh, c, r * 0.3, r * 0.3, 0.0, eye);
         }
         Bloom::Cup => {
-            // Stem below, then three broad petals leaning out of a dark throat.
-            bar(mesh, c + vec2(0.0, r * 0.35), r * 0.12, r * 0.75, STEM);
+            // Three broad petals leaning out of a rounded bowl. No stem: at map
+            // scale it was two pixels of green that belonged to no flower, and
+            // without one the blossom sits centred in its tile instead of
+            // hanging off the top of a stalk.
+            blob(mesh, c + vec2(0.0, r * 0.26), r * 0.34, r * 0.40, 0.0, petal);
             for (i, lean) in [-0.72_f32, 0.0, 0.72].iter().enumerate() {
                 let a = -std::f32::consts::FRAC_PI_2 + lean;
-                let at = c + vec2(a.cos(), a.sin()) * r * 0.42;
+                let at = c + vec2(a.cos(), a.sin()) * r * 0.34;
                 let squash = if i == 1 { 1.0 } else { 0.85 };
-                blob(mesh, at, r * 0.44 * squash, r * 0.62, a, petal);
+                blob(mesh, at, r * 0.42 * squash, r * 0.58, a, petal);
             }
-            blob(mesh, c + vec2(0.0, -r * 0.1), r * 0.2, r * 0.24, 0.0, EYE);
+            blob(mesh, c + vec2(0.0, r * 0.02), r * 0.18, r * 0.22, 0.0, eye);
         }
         Bloom::Spike => {
-            // A stem with buds stepping up it, densest at the top.
-            bar(mesh, c + vec2(0.0, r * 0.4), r * 0.1, r * 0.9, STEM);
-            for i in 0..4 {
-                let up = r * (0.55 - i as f32 * 0.42);
-                let side = if i % 2 == 0 { -1.0 } else { 1.0 } * r * 0.16;
-                let s = r * (0.3 - i as f32 * 0.04);
-                blob(mesh, c + vec2(side, -up + r * 0.15), s, s * 1.25, 0.0, petal);
+            // Buds stacked up an implied stem, densest at the top — the column
+            // itself gives the upright silhouette, so no stem is drawn. Kept
+            // near-vertical: staggered any wider it reads as a squiggle rather
+            // than a lavender head.
+            for i in 0..5 {
+                let up = r * (0.62 - i as f32 * 0.34);
+                let side = if i % 2 == 0 { -1.0 } else { 1.0 } * r * 0.08;
+                let s = r * (0.30 - i as f32 * 0.03);
+                blob(mesh, c + vec2(side, -up + r * 0.2), s, s * 1.2, 0.0, petal);
             }
         }
         Bloom::Puff => {
@@ -100,9 +119,24 @@ pub fn add(mesh: &mut Mesh, c: Pos2, r: f32, sp: Species, rot: f32) {
                 let at = c + vec2(a.cos(), a.sin()) * r * 0.52;
                 blob(mesh, at, r * 0.5, r * 0.11, a, petal);
             }
-            blob(mesh, c, r * 0.26, r * 0.26, 0.0, EYE);
+            blob(mesh, c, r * 0.26, r * 0.26, 0.0, eye);
         }
     }
+}
+
+/// Blend `a` a fraction `t` of the way toward `b`.
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
+}
+
+/// A deeper shade of the petal, for the flower's centre. Pale blossom (most of
+/// the Tasmanian species are cream or white) has to darken toward its own faint
+/// hue rather than to grey, or the eye of a white clover comes out as a smudge.
+fn deepen(c: Color32) -> Color32 {
+    let k = 1.0 - EYE_DEPTH;
+    let f = |x: u8| (x as f32 * k).round() as u8;
+    Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
 }
 
 /// A rounded petal/ball: a hexagon of half-extents `rx`/`ry` (before rotation)
@@ -119,18 +153,6 @@ fn blob(mesh: &mut Mesh, c: Pos2, rx: f32, ry: f32, rot: f32, col: Color32) {
     for i in 1..5 {
         mesh.add_triangle(base, base + i, base + i + 1);
     }
-}
-
-/// An upright bar (a stem), centred on `c`.
-fn bar(mesh: &mut Mesh, c: Pos2, half_w: f32, h: f32, col: Color32) {
-    let base = mesh.vertices.len() as u32;
-    let (w, hh) = (half_w.max(0.35), h * 0.5);
-    push(mesh, c + vec2(-w, -hh), col);
-    push(mesh, c + vec2(w, -hh), col);
-    push(mesh, c + vec2(w, hh), col);
-    push(mesh, c + vec2(-w, hh), col);
-    mesh.add_triangle(base, base + 1, base + 2);
-    mesh.add_triangle(base, base + 2, base + 3);
 }
 
 fn push(mesh: &mut Mesh, p: Pos2, color: Color32) {

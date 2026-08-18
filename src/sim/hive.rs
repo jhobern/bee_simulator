@@ -465,11 +465,10 @@ const CARRY_CAPACITY: f32 = 5.0;
 /// side-view near a tile, in ticks. Purely cosmetic: it sets the window over
 /// which arriving bees descend to the flowers and departing bees climb away.
 pub const SCENE_TRANSIT_TICKS: u64 = 240;
-/// Characteristic spread (in tiles) of forage-target selection. Foragers pick a
-/// known patch at random with weight `exp(-distance / FORAGE_SPREAD)`, so they
-/// strongly favour nearby patches yet still fan out across many of them within
-/// roughly this range instead of all beelining to the single closest one.
-const FORAGE_SPREAD: f32 = 6.0;
+/// Characteristic spread (in tiles) of forage-target selection, setting the
+/// outer cut-off of `patch_weight`: past roughly this far, a patch's odds fall
+/// away sharply however good it looks.
+const FORAGE_SPREAD: f32 = 4.0;
 /// How far a forager will hop when the blossom it was working runs dry: rather
 /// than trailing home half-loaded it drifts to a nearby patch that still has
 /// forage on offer, but only within this radius of where it is standing.
