@@ -2443,3 +2443,215 @@ fn the_terminal_map_rasterises_the_same_hexes_the_sim_stores() {
         assert!(c.dist(stepped) > 0.0, "cursor step is a no-op at zoom {zoom}");
     }
 }
+
+/// A frame dragged onto another slot in the same hive swaps the two, and the
+/// hive's own depth rule still applies (the sim, not the GUI, has the say).
+#[test]
+fn move_frame_swaps_within_one_hive() {
+    use crate::app::FrameRef;
+    use crate::sim::interior::Cell;
+    let mut app = App::new();
+
+    // Make frame 0 unmistakable, then swap it with frame 3.
+    for c in app.current_hive_mut().frames[0].cells.iter_mut() {
+        *c = Cell::Honey(crate::sim::interior::CELL_UNITS);
+    }
+    app.current_hive_mut().recount();
+    let honey_0 = app.current_hive().frame_honey(0);
+    let honey_3 = app.current_hive().frame_honey(3);
+    assert!(honey_0 > honey_3, "the test frame is the fuller of the two");
+
+    let msg = app
+        .move_frame(FrameRef { hive: 0, frame: 0 }, FrameRef { hive: 0, frame: 3 })
+        .expect("same-depth frames in one hive swap");
+    assert!(!msg.is_empty(), "the swap is reported to the player");
+    assert_eq!(
+        app.current_hive().frame_honey(3),
+        honey_0,
+        "the honey rode across to slot 3"
+    );
+    assert_eq!(
+        app.current_hive().frame_honey(0),
+        honey_3,
+        "slot 0 took the frame that was in slot 3"
+    );
+
+    // Dropping a frame back on itself is a no-op, not an error.
+    let same = FrameRef { hive: 0, frame: 3 };
+    assert_eq!(app.move_frame(same, same), Ok(String::new()));
+}
+
+/// Frames move between two hives of the same apiary — the frame-bench gesture —
+/// but the queen's frame stays home.
+#[test]
+fn move_frame_crosses_hives_but_not_with_the_queen() {
+    use crate::app::FrameRef;
+    use crate::sim::interior::Cell;
+    use rand::SeedableRng;
+    let mut app = App::with_seed(11);
+
+    // A second hive in the same yard to move frames into.
+    let mut rng = rand::rngs::StdRng::seed_from_u64(3);
+    let pos = app.apiaries[0].pos;
+    let h = crate::sim::Hive::new(pos, app.clock.tick, &mut rng);
+    app.apiaries[0].hives.push(h);
+
+    // Pick a frame in hive 0 that the queen is not sitting on, and fill it.
+    let queen = app.apiaries[0].hives[0].queen_frame;
+    let src_fi = if queen == 0 { 1 } else { 0 };
+    for c in app.apiaries[0].hives[0].frames[src_fi].cells.iter_mut() {
+        *c = Cell::Honey(crate::sim::interior::CELL_UNITS);
+    }
+    app.apiaries[0].hives[0].recount();
+    let honey = app.apiaries[0].hives[0].frame_honey(src_fi);
+
+    let dst_fi = if app.apiaries[0].hives[1].queen_frame == 0 { 1 } else { 0 };
+    app.move_frame(
+        FrameRef { hive: 0, frame: src_fi },
+        FrameRef { hive: 1, frame: dst_fi },
+    )
+    .expect("same-depth frames swap between hives");
+    assert_eq!(
+        app.apiaries[0].hives[1].frame_honey(dst_fi),
+        honey,
+        "the honey frame is now in the second hive"
+    );
+    assert_eq!(
+        app.apiaries[0].hives[0].frame_honey(src_fi),
+        0,
+        "the empty frame came back the other way"
+    );
+
+    // The queen may not be carried off to another colony.
+    let queen = app.apiaries[0].hives[0].queen_frame;
+    assert!(
+        app.move_frame(
+            FrameRef { hive: 0, frame: queen },
+            FrameRef { hive: 1, frame: dst_fi },
+        )
+        .is_err(),
+        "the queen's frame can't leave her hive"
+    );
+
+    // Nor is there a hive 9 to drop into.
+    assert!(
+        app.move_frame(
+            FrameRef { hive: 0, frame: 0 },
+            FrameRef { hive: 9, frame: 0 },
+        )
+        .is_err(),
+        "an unknown hive is refused"
+    );
+}
+
+/// Saves go into the slot they were asked for, come back out of it, and each
+/// slot keeps its own game — the point of having slots at all.
+#[test]
+fn save_slots_keep_separate_games() {
+    use crate::app::{SaveSlot, SlotInfo};
+
+    let dir = std::env::temp_dir().join(format!("bee_slots_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut app = App::with_seed(5);
+    app.wallet = 111;
+    assert!(app.save_to_slot_in(SaveSlot::Numbered(0), &dir), "slot 1 saved");
+    app.wallet = 222;
+    assert!(app.save_to_slot_in(SaveSlot::Numbered(1), &dir), "slot 2 saved");
+
+    // Each slot describes the game it holds, and the empty ones stay empty.
+    let infos = App::slot_infos_in(&dir);
+    let by_slot = |s: SaveSlot| -> SlotInfo {
+        infos.iter().find(|i| i.slot == s).cloned().expect("every slot is listed")
+    };
+    let one = by_slot(SaveSlot::Numbered(0));
+    assert!(one.loadable(), "slot 1 holds a readable game");
+    match &one.state {
+        Some(Ok(sum)) => {
+            assert_eq!(sum.wallet, 111, "the summary reads the saved wallet");
+            assert!(sum.hives >= 1, "the summary counts the hives");
+            assert!(!sum.line().is_empty());
+        }
+        other => panic!("slot 1 should summarise, got {other:?}"),
+    }
+    assert!(
+        by_slot(SaveSlot::Numbered(4)).state.is_none(),
+        "an unused slot reads as empty"
+    );
+
+    // Loading a slot brings back that slot's game, not the other's.
+    app.wallet = 999;
+    assert!(app.load_from_slot_in(SaveSlot::Numbered(0), &dir), "slot 1 loads");
+    assert_eq!(app.wallet, 111, "slot 1's wallet came back");
+    assert!(app.load_from_slot_in(SaveSlot::Numbered(1), &dir), "slot 2 loads");
+    assert_eq!(app.wallet, 222, "slot 2 is a different game");
+
+    // Clearing empties the slot; clearing an empty one is harmless.
+    app.delete_slot_in(SaveSlot::Numbered(0), &dir);
+    assert!(
+        App::slot_infos_in(&dir)
+            .iter()
+            .find(|i| i.slot == SaveSlot::Numbered(0))
+            .is_some_and(|i| i.state.is_none()),
+        "the cleared slot is empty again"
+    );
+    app.delete_slot_in(SaveSlot::Numbered(0), &dir);
+    assert!(!app.load_from_slot_in(SaveSlot::Numbered(0), &dir), "an empty slot won't load");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A new game really is new: a fresh world on the chosen map and seed, one
+/// hive, and the starting wallet.
+#[test]
+fn starting_a_new_game_replaces_the_run() {
+    let mut app = App::with_seed(3);
+    for _ in 0..600 {
+        app.tick();
+    }
+    app.wallet = 12345;
+    let old_tick = app.clock.tick;
+    assert!(old_tick > crate::sim::Clock::new().tick, "the run got somewhere");
+
+    app.start_new_game(77, crate::sim::MapKind::Procedural { w: 120, h: 90 });
+    // The chosen seed is what grew the island: the same seed and map again
+    // gives the same ground.
+    let twin = App::with_seed_map(77, crate::sim::MapKind::Procedural { w: 120, h: 90 });
+    assert_eq!(app.world.hive_pos, twin.world.hive_pos, "the chosen seed is used");
+    assert!(app.clock.tick < old_tick, "the clock starts again");
+    assert_ne!(app.wallet, 12345, "the old wallet is gone");
+    assert_eq!(app.world.w, 120, "the chosen map is generated");
+    assert_eq!(app.apiaries.len(), 1, "one apiary");
+    assert_eq!(app.apiaries[0].hives.len(), 1, "with its one hive");
+    assert!(app.running, "the game is still running");
+}
+
+/// Buying several of a row at once takes the money for all of them, and stops
+/// at what the wallet can stand rather than going into debt.
+#[test]
+fn buying_in_quantity_stops_when_the_money_runs_out() {
+    use crate::app::ShopRow;
+    use crate::sim::BOX_COST;
+
+    let mut app = App::new();
+    let cost = BOX_COST[0];
+    app.wallet = cost * 5;
+    let have = app.current_apiary().stores.boxes[0];
+
+    app.shop_do_n(ShopRow::Box(0), 3);
+    assert_eq!(app.current_apiary().stores.boxes[0], have + 3, "three boxes bought");
+    assert_eq!(app.wallet, cost * 2, "three boxes' worth left the wallet");
+
+    // Ten more are asked for; only two are affordable.
+    app.shop_do_n(ShopRow::Box(0), 10);
+    assert_eq!(app.current_apiary().stores.boxes[0], have + 5, "only what was affordable");
+    assert_eq!(app.wallet, 0, "spent down to nothing, never below");
+
+    // Selling and packing already work on the whole store, so a quantity is
+    // ignored rather than repeated.
+    app.wallet = 0;
+    app.apiaries[0].stores.honey = 100;
+    app.shop_do_n(ShopRow::SellBulk, 5);
+    assert_eq!(app.apiaries[0].stores.honey, 0, "the bulk honey went in one sale");
+    assert!(app.wallet > 0, "and was paid for");
+}

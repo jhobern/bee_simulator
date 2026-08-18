@@ -9,6 +9,7 @@ mod comb;
 mod flower;
 mod forage;
 mod hex;
+mod menu;
 mod overlay;
 mod overview;
 mod palette;
@@ -104,9 +105,62 @@ enum GuiView {
     /// Setting up a split of the selected hive: the parent stack, a comb detail
     /// of the frame being inspected, and the staging controls.
     Split,
+    /// The frame bench: every hive in the yard side by side as a side-on stack,
+    /// so frames can be dragged from one colony into another.
+    Bench,
     /// The forage scene for the selected resource tile (reached with `s` from
     /// the overworld).
     Forage,
+}
+
+/// How many of a shop row one click buys.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShopQty {
+    One,
+    Five,
+    Ten,
+    /// As many as the wallet can stand.
+    Max,
+}
+
+impl ShopQty {
+    const ALL: [ShopQty; 4] = [ShopQty::One, ShopQty::Five, ShopQty::Ten, ShopQty::Max];
+
+    fn label(self) -> &'static str {
+        match self {
+            ShopQty::One => "\u{00d7}1",
+            ShopQty::Five => "\u{00d7}5",
+            ShopQty::Ten => "\u{00d7}10",
+            ShopQty::Max => "max",
+        }
+    }
+
+    /// How many of an item costing `unit_cost` this setting buys with `wallet`
+    /// in hand. Rows that sell rather than buy always act once.
+    fn count(self, unit_cost: Option<u64>, wallet: u64) -> usize {
+        let Some(cost) = unit_cost.filter(|c| *c > 0) else {
+            return 1;
+        };
+        let afford = (wallet / cost) as usize;
+        match self {
+            ShopQty::One => 1,
+            ShopQty::Five => afford.min(5),
+            ShopQty::Ten => afford.min(10),
+            ShopQty::Max => afford,
+        }
+    }
+}
+
+/// Which part of the shop list a row belongs under.
+fn shop_section(row: ShopRow) -> &'static str {
+    match row {
+        ShopRow::SellBulk | ShopRow::PackJars => "Selling the crop",
+        ShopRow::BuyExtractor | ShopRow::BuyJars => "Equipment",
+        ShopRow::Kit(_) => "Hive kits",
+        ShopRow::Box(_) | ShopRow::HalfBox(_) | ShopRow::Lid(_) | ShopRow::Floor(_) => {
+            "Woodenware"
+        }
+    }
 }
 
 /// A one-shot hive/economy action staged by a status-panel button. The panel is
@@ -130,6 +184,8 @@ enum PanelAction {
     Upgrade,
     /// Pick up the selected frame for relocation, or drop a held frame onto it.
     SwapFrame,
+    /// Open the save/load/new-game menu.
+    OpenMenu,
     /// Open the colony-settings window.
     OpenSettings,
     /// Open the colony event-log window.
@@ -219,8 +275,12 @@ struct GuiApp {
     /// rate, forage aim, scout range). GUI-only; mirrors the TUI's settings
     /// screen but with sliders.
     settings_open: bool,
+    /// How many of a woodenware row the shop's buy buttons take at once.
+    shop_qty: ShopQty,
     /// Whether the colony event-log window is open (the TUI's `L` overlay).
     log_open: bool,
+    /// The save/load/new-game menu (Esc on the overworld, or F10).
+    menu: menu::GameMenu,
     /// Whether the save-before-quitting prompt is up. Set when the window
     /// manager asks us to close; the close is cancelled until the player picks
     /// an option, mirroring the TUI's quit prompt.
@@ -259,6 +319,8 @@ impl GuiApp {
             cam: vec2(fx as f32 + 0.5, fy as f32 + 0.5),
             overview: overview::MapOverview::new(),
             summary: summary::MapSummary::new(),
+            menu: menu::GameMenu::default(),
+            shop_qty: ShopQty::One,
             shop_open: false,
             settings_open: false,
             log_open: false,
@@ -284,7 +346,7 @@ impl GuiApp {
         // comb is on screen (matches the TUI's gating).
         self.app.view = match self.view {
             GuiView::Comb | GuiView::Split => ViewMode::Hive,
-            GuiView::Yard => ViewMode::Apiary,
+            GuiView::Yard | GuiView::Bench => ViewMode::Apiary,
             GuiView::Overworld | GuiView::Forage => ViewMode::Overworld,
         };
 
@@ -356,6 +418,8 @@ impl GuiApp {
         let mut save = false;
         let mut load = false;
         let mut toggle_log = false;
+        let mut toggle_bench = false;
+        let mut open_menu = false;
 
         ctx.input(|i| {
             if i.key_pressed(Key::ArrowLeft) {
@@ -433,6 +497,14 @@ impl GuiApp {
             if i.key_pressed(Key::L) {
                 toggle_log = true;
             }
+            if i.key_pressed(Key::F10) {
+                open_menu = true;
+            }
+            // `b` opens the frame bench, where the yard's hives stand side by
+            // side and frames can be dragged between them.
+            if i.key_pressed(Key::B) {
+                toggle_bench = true;
+            }
         });
 
         // The quit prompt owns the keyboard until it is answered.
@@ -456,6 +528,14 @@ impl GuiApp {
         // the window, and Escape closes the topmost one instead of stepping the
         // view behind it. Pause and speed stay live so the sim can be held (or
         // run on) while a window is open.
+        // The game menu handles its own keys (Escape backs out of it), and it
+        // sits over everything, so nothing else reads the keyboard while it's up.
+        if self.menu.open {
+            if toggle_pause {
+                self.app.toggle_pause();
+            }
+            return;
+        }
         let modal = if self.shop_open {            Some(&mut self.shop_open)
         } else if self.settings_open {
             Some(&mut self.settings_open)
@@ -477,12 +557,30 @@ impl GuiApp {
             return;
         }
 
+        // Escape on the overworld — where there is no view to step back out to —
+        // opens the game menu, the way Escape does in most games. F10 opens it
+        // from anywhere.
+        if open_menu || (close_forage && self.view == GuiView::Overworld) {
+            self.menu.open();
+            return;
+        }
+
+        // `b` swings the yard's hives onto the frame bench and back again. It
+        // needs a yard to work in, so it is ignored out on the map.
+        if toggle_bench {
+            self.view = match self.view {
+                GuiView::Bench => GuiView::Yard,
+                GuiView::Yard | GuiView::Comb => GuiView::Bench,
+                other => other,
+            };
+        }
         if switch_view {
-            // Tab drills toward the comb and back out to the map (the split view
-            // is entered from its button, not the Tab cycle).
+            // Tab drills toward the comb and back out to the map (the split and
+            // bench views are entered from their own buttons, not the Tab cycle).
             self.view = match self.view {
                 GuiView::Overworld | GuiView::Forage | GuiView::Yard => GuiView::Comb,
                 GuiView::Comb => GuiView::Overworld,
+                GuiView::Bench => GuiView::Bench,
                 GuiView::Split => GuiView::Split,
             };
         }
@@ -509,6 +607,7 @@ impl GuiApp {
             }
             GuiView::Yard if close_forage => self.view = GuiView::Overworld,
             GuiView::Comb if close_forage => self.view = GuiView::Yard,
+            GuiView::Bench if close_forage => self.view = GuiView::Yard,
             GuiView::Split if close_forage => self.view = GuiView::Yard,
             GuiView::Forage if toggle_forage || close_forage => {
                 self.view = GuiView::Overworld;
@@ -538,7 +637,7 @@ impl GuiApp {
                 GuiView::Comb | GuiView::Split => {
                     self.app.current_hive_mut().select_frame_dir(dx, -dy)
                 }
-                GuiView::Yard => {
+                GuiView::Yard | GuiView::Bench => {
                     let hives = self.app.apiaries[self.app.sel_apiary].hives.len();
                     if hives > 0 {
                         let sel = self.app.sel_hive as i32 + dx;
@@ -581,6 +680,7 @@ impl GuiApp {
             GuiView::Overworld => "Overworld",
             GuiView::Yard => "Apiary yard",
             GuiView::Comb => "Hive comb",
+            GuiView::Bench => "Frame bench",
             GuiView::Split => "Split hive",
             GuiView::Forage => "Forage scene",
         };
@@ -588,7 +688,8 @@ impl GuiApp {
         ui.label("Tab — switch view");
         ui.label("Space — pause/resume");
         ui.label("1–5 — speed 1×/2×/4×/8×/16×");
-        ui.label("L — colony log · F5/F9 — save/load");
+        ui.label("L — colony log · F5/F9 — quick save/load");
+        ui.label("Esc (on the map) / F10 — saves & new game");
         match self.view {
             GuiView::Overworld => {
                 ui.label("Arrows / a·w·e·d·x·z — move cursor");
@@ -597,21 +698,30 @@ impl GuiApp {
                 ui.label("Click tile — cursor · again — forage");
                 ui.label("Click an apiary — open its yard");
                 ui.label("Buy an apiary » right panel");
+                ui.label("Esc — the game menu");
             }
             GuiView::Yard => {
                 ui.label("Left / Right — select hive");
                 ui.label("s / Enter · click — open the hive");
+                ui.label("b — frame bench (drag frames between hives)");
                 ui.label("Add / upgrade boxes » right panel");
                 ui.label("Esc — back to the overworld");
             }
             GuiView::Comb => {
                 ui.label("Arrows — move over frames");
+                ui.label("Drag a frame — swap it with another");
                 ui.label("Extract · cut comb · excluder » right panel");
-                ui.label("Esc — back to the apiary yard");
+                ui.label("b — frame bench · Esc — back to the yard");
+            }
+            GuiView::Bench => {
+                ui.label("Drag a frame onto another slot to swap");
+                ui.label("Works across hives — same depth only");
+                ui.label("Left / Right — select hive");
+                ui.label("b / Esc — back to the apiary yard");
             }
             GuiView::Split => {
                 ui.label("Click a frame · arrows — inspect");
-                ui.label("Stage frames on the right");
+                ui.label("Drag frames into the nucleus box");
                 ui.label("Esc — cancel, back to the yard");
             }
             GuiView::Forage => {
@@ -632,6 +742,7 @@ impl GuiApp {
         // with.
         let mut open_shop = false;
         let mut open_split = false;
+        let mut open_bench = false;
         let mut action: Option<PanelAction> = None;
         let split_ready = self.app.split_precheck();
         let cur_view = self.view;
@@ -697,12 +808,19 @@ impl GuiApp {
             }
             if ui
                 .button("📂 Load")
-                .on_hover_text("Restore the last save, discarding this run (F9)")
+                .on_hover_text("Restore the quick save, discarding this run (F9)")
                 .clicked()
             {
                 action = Some(PanelAction::Load);
             }
         });
+        if ui
+            .button("🗂 Saves & new game…")
+            .on_hover_text("Save slots, load a saved game, or start a new one (Esc / F10)")
+            .clicked()
+        {
+            action = Some(PanelAction::OpenMenu);
+        }
         // Expanding the operation: drop a fresh apiary on the cursor tile. Shown
         // on the overworld, where the cursor picks the site (the sim validates
         // open, empty land clear of other yards; see `App::buy_apiary`).
@@ -962,7 +1080,8 @@ impl GuiApp {
                 if ui
                     .button(label)
                     .on_hover_text(
-                        "Pick up this frame, then select another slot and drop it to swap the two (same depth only)",
+                        "Pick up this frame, then select another slot and drop it to swap the two \
+                         (same depth only). You can also drag a frame straight onto another slot.",
                     )
                     .clicked()
                 {
@@ -981,6 +1100,16 @@ impl GuiApp {
         // Splitting spins the selected hive off into a new nucleus. Gate it on
         // the same preconditions the sim checks and explain when it's not ready.
         ui.separator();
+        // The frame bench stands every hive in the yard side by side so frames
+        // can be dragged between them — the yard job that needs two hives open
+        // at once.
+        if ui
+            .button("🧰 Frame bench")
+            .on_hover_text("Stand this yard's hives side by side and drag frames between them (b)")
+            .clicked()
+        {
+            open_bench = true;
+        }
         let split_btn = ui.add_enabled(split_ready.is_ok(), egui::Button::new("🐝 Split this hive"));
         if split_btn.clicked() {
             open_split = true;
@@ -995,6 +1124,9 @@ impl GuiApp {
         // same toasts/guards).
         if open_shop {
             self.shop_open = true;
+        }
+        if open_bench {
+            self.view = GuiView::Bench;
         }
         if open_split {
             self.split_take.clear();
@@ -1017,6 +1149,7 @@ impl GuiApp {
                 PanelAction::BuyApiary => self.app.buy_apiary(),
                 PanelAction::Save => self.app.save_game(),
                 PanelAction::Load => self.load_game(),
+                PanelAction::OpenMenu => self.menu.open(),
             }
         }
     }
@@ -1040,6 +1173,7 @@ impl GuiApp {
         let stores = self.app.current_apiary().stores.clone();
         let region = self.app.current_apiary().region().name().to_string();
         let mut action: Option<ShopRow> = None;
+        let mut qty = self.shop_qty;
 
         egui::Window::new("💰 Market & supplies")
             .open(&mut open)
@@ -1073,12 +1207,40 @@ impl GuiApp {
                 );
                 ui.separator();
 
+                // How many a buy button takes at once. Stocking up an apiary
+                // means buying the same box eight times over, which is a lot of
+                // clicking for something the shop can just as well do in one.
+                ui.horizontal(|ui| {
+                    ui.label("Buy");
+                    for q in ShopQty::ALL {
+                        ui.selectable_value(&mut qty, q, q.label());
+                    }
+                    ui.label(RichText::new("at a time").weak());
+                });
+                ui.separator();
+
                 egui::Grid::new("shop_grid")
                     .num_columns(3)
                     .spacing([10.0, 6.0])
                     .striped(true)
                     .show(ui, |ui| {
+                        let mut section = None;
                         for row in &rows {
+                            // A heading whenever the list moves on to another
+                            // kind of thing, so the woodenware doesn't read as
+                            // one long undifferentiated list.
+                            let this_section = shop_section(*row);
+                            if section != Some(this_section) {
+                                section = Some(this_section);
+                                ui.label(
+                                    RichText::new(this_section)
+                                        .strong()
+                                        .color(Color32::from_rgb(240, 210, 120)),
+                                );
+                                ui.label("");
+                                ui.label("");
+                                ui.end_row();
+                            }
                             // Per row: display name, a right-hand detail, the
                             // button label, whether it's a sell action, and
                             // whether it can be done right now.
@@ -1168,9 +1330,21 @@ impl GuiApp {
                             } else {
                                 Color32::from_rgb(220, 220, 225)
                             };
+                            // The chosen quantity, trimmed to what the wallet
+                            // can actually stand, so the button never promises
+                            // more than it can deliver.
+                            let n = qty.count(row.unit_cost(), wallet).max(1);
+                            let stacked = row.stackable() && n > 1;
+                            let btn_label = match row.unit_cost() {
+                                Some(c) if stacked => format!("{n}× ${}", c * n as u64),
+                                _ => btn,
+                            };
                             ui.label(RichText::new(name).color(name_col));
                             ui.label(RichText::new(detail).weak());
-                            if ui.add_enabled(enabled, egui::Button::new(btn)).clicked() {
+                            if ui
+                                .add_enabled(enabled, egui::Button::new(btn_label))
+                                .clicked()
+                            {
                                 action = Some(*row);
                             }
                             ui.end_row();
@@ -1178,8 +1352,10 @@ impl GuiApp {
                     });
             });
 
+        self.shop_qty = qty;
         if let Some(row) = action {
-            self.app.shop_do(row);
+            let n = qty.count(row.unit_cost(), wallet).max(1);
+            self.app.shop_do_n(row, n);
         }
         self.shop_open = open;
     }
@@ -1356,9 +1532,13 @@ impl GuiApp {
         // comb detail (staged frames wear a cyan cap, the viewed frame yellow).
         let sub = self.sub_tick();
         let staged = self.split_take.clone();
-        if let Some(fi) = stack::draw_stack(ui, stack_rect, self.app.current_hive(), Some(&staged)) {
-            self.app.current_hive_mut().selected_frame = fi;
-        }
+        let opts = stack::StackOpts {
+            hive: self.app.sel_hive,
+            staged: Some(&staged),
+            caption: Some(format!("Hive {}", self.app.sel_hive + 1)),
+            draggable: true,
+        };
+        let stack_event = stack::draw_stack(ui, stack_rect, self.app.current_hive(), &opts);
         comb::draw_comb(ui, &self.app, sub, comb_rect, &mut self.retinue);
 
         // Read-only bits for the controls, gathered before the child UI borrows.
@@ -1372,6 +1552,8 @@ impl GuiApp {
         let staged_list = self.split_take.clone();
         let mut do_split = false;
         let mut cancel = false;
+        let mut unstage: Vec<usize> = Vec::new();
+        let mut stage_drop: Option<stack::FrameDrag> = None;
 
         let builder = egui::UiBuilder::new()
             .max_rect(ctrl_rect)
@@ -1426,19 +1608,34 @@ impl GuiApp {
                 RichText::new(format!("Staged {}/{} frames", staged_list.len(), FRAMES_PER_BOX))
                     .strong(),
             );
-            if staged_list.is_empty() {
-                ui.label(
-                    RichText::new("Nothing staged — the nucleus starts on bare comb.").weak(),
-                );
-            } else {
-                for &fi in &staged_list {
-                    ui.horizontal(|ui| {
-                        if ui.small_button("×").clicked() {
-                            self.split_take.retain(|f| *f != fi);
+            // The staged list doubles as a drop zone: a frame can be dragged
+            // straight out of the parent stack and into the nucleus box, which
+            // is how the job actually goes in the yard.
+            let (_, dropped) = ui.dnd_drop_zone::<stack::FrameDrag, _>(
+                egui::Frame::new().inner_margin(6.0),
+                |ui| {
+                    ui.set_min_size(vec2(ui.available_width(), 46.0));
+                    if staged_list.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "Nothing staged — drop frames here, or use the button above.",
+                            )
+                            .weak(),
+                        );
+                    } else {
+                        for &fi in &staged_list {
+                            ui.horizontal(|ui| {
+                                if ui.small_button("×").clicked() {
+                                    unstage.push(fi);
+                                }
+                                ui.label(format!("Frame {}", fi + 1));
+                            });
                         }
-                        ui.label(format!("Frame {}", fi + 1));
-                    });
-                }
+                    }
+                },
+            );
+            if let Some(drag) = dropped {
+                stage_drop = Some(*drag);
             }
             ui.separator();
 
@@ -1477,6 +1674,15 @@ impl GuiApp {
             }
         });
 
+        // Deferred stack/drop-zone work, now the child UI's borrows are done.
+        self.apply_stack_event(stack_event);
+        for fi in unstage {
+            self.split_take.retain(|f| *f != fi);
+        }
+        if let Some(drag) = stage_drop {
+            self.stage_dropped_frame(drag);
+        }
+
         if cancel {
             self.split_take.clear();
             self.split_buy_queen = false;
@@ -1496,6 +1702,148 @@ impl GuiApp {
             self.split_buy_queen = false;
             self.view = GuiView::Yard;
         }
+    }
+
+    /// Take a frame dropped onto the nucleus box and stage it for the split.
+    ///
+    /// The drop is only meaningful for the hive being split, and only for a
+    /// frame the bees have actually drawn out; anything else earns a toast
+    /// explaining why the nucleus won't take it.
+    fn stage_dropped_frame(&mut self, drag: stack::FrameDrag) {
+        if drag.from.hive != self.app.sel_hive {
+            self.app.set_toast("Only frames from the hive being split can go in the nucleus");
+            return;
+        }
+        if self.split_take.contains(&drag.from.frame) {
+            return;
+        }
+        if !self
+            .app
+            .current_hive()
+            .splittable_frames()
+            .contains(&drag.from.frame)
+        {
+            self.app.set_toast("Bare foundation — nothing to move");
+            return;
+        }
+        if self.split_take.len() >= crate::sim::interior::FRAMES_PER_BOX {
+            self.app.set_toast("Nucleus box full (8 frames)");
+            return;
+        }
+        self.split_take.push(drag.from.frame);
+    }
+
+    /// Apply whatever the player just did to a hive stack: bring a clicked frame
+    /// into view, or carry a dragged one to the slot it was dropped on.
+    ///
+    /// Every stack in every view funnels through here, so a frame behaves the
+    /// same whether it is dragged within one hive, across the frame bench into
+    /// another colony, or in the middle of setting up a split. The sim has the
+    /// final say on whether a swap is allowed (see [`App::move_frame`]); its
+    /// refusal is surfaced as a toast rather than silently ignored.
+    fn apply_stack_event(&mut self, event: Option<stack::StackEvent>) {
+        match event {
+            Some(stack::StackEvent::Select(f)) => {
+                let hives = self.app.current_apiary().hives.len();
+                if f.hive < hives {
+                    self.app.sel_hive = f.hive;
+                    if f.frame < self.app.current_hive().frames.len() {
+                        self.app.current_hive_mut().selected_frame = f.frame;
+                    }
+                }
+            }
+            Some(stack::StackEvent::Swap { src, dst }) => match self.app.move_frame(src, dst) {
+                Ok(msg) if !msg.is_empty() => self.app.set_toast(msg),
+                Ok(_) => {}
+                Err(why) => self.app.set_toast(why),
+            },
+            None => {}
+        }
+    }
+
+    /// The frame bench: every hive in the yard stood side by side as a side-on
+    /// stack, so a frame can be dragged out of one colony and into another.
+    ///
+    /// This is the everyday work of a yard — a frame of brood moved across to
+    /// prop up a weak colony, a heavy honey frame spread around, a drawn comb
+    /// given to a hive still on foundation — and it is awkward to express as
+    /// anything but picking the frame up and putting it down somewhere else.
+    fn draw_bench(&mut self, ui: &mut egui::Ui) {
+        let n = self.app.current_apiary().hives.len();
+        if n == 0 {
+            ui.centered_and_justified(|ui| {
+                ui.label("Empty yard — nothing to move frames between.");
+            });
+            return;
+        }
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Frame bench")
+                    .strong()
+                    .color(Color32::from_rgb(240, 210, 120)),
+            );
+            ui.label(
+                RichText::new(
+                    "Drag a frame onto another slot to swap the two \u{2014} within a hive or \
+                     across to its neighbour. Same depth only, and the queen stays home.",
+                )
+                .weak(),
+            );
+        });
+
+        // Hives get a readable column each and scroll sideways once the yard
+        // outgrows the window, rather than being squeezed to slivers.
+        let avail = ui.available_rect_before_wrap();
+        let col_w = (avail.width() / n as f32).clamp(130.0, 280.0);
+        let col_h = (avail.height() - 6.0).max(80.0);
+        let sel = self.app.sel_hive;
+        let mut event = None;
+        egui::ScrollArea::horizontal()
+            .id_salt("bench")
+            .show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    let app = &self.app;
+                    for (hi, hive) in app.current_apiary().hives.iter().enumerate() {
+                        let (rect, _) =
+                            ui.allocate_exact_size(vec2(col_w, col_h), egui::Sense::hover());
+                        let caption = format!(
+                            "{}Hive {} \u{00b7} {} bees",
+                            if hi == sel { "\u{25b8} " } else { "" },
+                            hi + 1,
+                            hive.population()
+                        );
+                        let opts = stack::StackOpts {
+                            hive: hi,
+                            staged: None,
+                            caption: Some(caption),
+                            draggable: true,
+                        };
+                        if let Some(ev) = stack::draw_stack(ui, rect, hive, &opts) {
+                            event = Some(ev);
+                        }
+                    }
+                });
+            });
+        self.apply_stack_event(event);
+    }
+
+    /// Settle the view after the game underneath has been swapped out — loaded
+    /// from a slot, or started fresh. The camera was framing a landscape that no
+    /// longer exists and the open view may be looking at a hive that is gone, so
+    /// both go back to the map over the player's first apiary.
+    fn on_game_changed(&mut self) {
+        self.view = GuiView::Overworld;
+        self.split_take.clear();
+        self.split_buy_queen = false;
+        let (fx, fy) = self
+            .app
+            .apiaries
+            .first()
+            .map(|a| a.pos)
+            .unwrap_or(self.app.world.hive_pos);
+        self.cam = vec2(fx as f32 + 0.5, fy as f32 + 0.5);
+        self.world_size = 12.0;
     }
 
     /// The save-before-quitting prompt, raised when the window manager asks us
@@ -1758,20 +2106,30 @@ impl eframe::App for GuiApp {
                 let comb_rect =
                     egui::Rect::from_min_max(egui::pos2(full.left() + stack_w, full.top()), full.max);
                 let sub = self.sub_tick();
-                if let Some(fi) = stack::draw_stack(ui, stack_rect, self.app.current_hive(), None) {
-                    self.app.current_hive_mut().selected_frame = fi;
-                }
+                let opts = stack::StackOpts::hive(self.app.sel_hive);
+                let ev = stack::draw_stack(ui, stack_rect, self.app.current_hive(), &opts);
                 comb::draw_comb(ui, &self.app, sub, comb_rect, &mut self.retinue);
+                self.apply_stack_event(ev);
             }
+            GuiView::Bench => self.draw_bench(ui),
             GuiView::Split => self.draw_split_view(ui),
             GuiView::Forage => forage::draw_forage(ui, &self.app, self.sub_tick()),
         });
+
+        // A frame in mid-air rides above every panel, so it stays visible as it
+        // crosses from one hive to the next.
+        stack::draw_dragged_frame(ui, &self.app.current_apiary().hives);
 
         // Floating windows and the transient overlays, drawn over every view.
         let ctx = ui.ctx().clone();
         self.shop_window(&ctx);
         self.settings_window(&ctx);
         self.log_window(&ctx);
+        match self.menu.show(&ctx, &mut self.app) {
+            menu::MenuAction::Quit => self.quit_prompt = true,
+            menu::MenuAction::GameChanged => self.on_game_changed(),
+            menu::MenuAction::None => {}
+        }
         self.quit_window(&ctx);
         // Panel/window actions above may have raised a colony message; surface it
         // here — while paused `tick()` isn't running to drain it, and the next
@@ -1790,4 +2148,42 @@ pub fn run() -> eframe::Result {
         options,
         Box::new(|_cc| Ok(Box::new(GuiApp::new()))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The quantity buttons never promise more than the wallet can pay for, and
+    /// rows that sell rather than buy always act exactly once.
+    #[test]
+    fn shop_quantities_respect_the_wallet() {
+        assert_eq!(ShopQty::One.count(Some(10), 1000), 1);
+        assert_eq!(ShopQty::Five.count(Some(10), 1000), 5);
+        assert_eq!(ShopQty::Ten.count(Some(10), 1000), 10);
+        assert_eq!(ShopQty::Max.count(Some(10), 1000), 100);
+        // A thin wallet trims every setting down to what it can afford.
+        assert_eq!(ShopQty::Ten.count(Some(10), 25), 2);
+        assert_eq!(ShopQty::Max.count(Some(10), 5), 0);
+        // Selling rows have no unit cost and are done once.
+        assert_eq!(ShopQty::Max.count(None, 1000), 1);
+    }
+
+    /// Every shop row lands under a heading, and the rows arrive already
+    /// grouped, so no heading is ever printed twice.
+    #[test]
+    fn shop_sections_group_the_list() {
+        let rows = App::new().shop_rows();
+        let mut seen: Vec<&'static str> = Vec::new();
+        let mut last: Option<&'static str> = None;
+        for row in rows {
+            let s = shop_section(row);
+            if last != Some(s) {
+                assert!(!seen.contains(&s), "section {s} is split up");
+                seen.push(s);
+                last = Some(s);
+            }
+        }
+        assert!(seen.len() >= 3, "the list is broken into sections");
+    }
 }
