@@ -1456,7 +1456,7 @@ impl App {
                     continue;
                 }
                 let (boxes, lid, floor) = self.apiaries[ai].hives[hi].woodenware();
-                let dead = self.apiaries[ai].hives.remove(hi);
+                self.apiaries[ai].hives.remove(hi);
                 let stores = &mut self.apiaries[ai].stores;
                 for (deep, mat) in boxes {
                     let slot = if deep {
@@ -1474,7 +1474,6 @@ impl App {
                     MsgLevel::Alert,
                     format!("A colony has died out at {name} \u{2014} its gear is back in the yard"),
                 );
-                let _ = dead;
                 // Selections point at positions in this list, so pull them back
                 // in step rather than leaving them dangling past the end.
                 if self.sel_apiary == ai && self.sel_hive > hi {
@@ -2385,8 +2384,9 @@ impl App {
         self.set_toast(format!("Extracted {n} honey from frame {} into bulk", fi + 1));
     }
 
-    /// Sell up to `JAR_SALES_PER_DAY` packed jars from each apiary at the day's
-    /// jar price, trickling the premium jar income into the wallet.
+    /// Sell packed jars at the day's jar price, up to what the operation's
+    /// retail round will take ([`App::retail_demand`]), trickling the premium
+    /// jar income into the wallet.
     fn sell_packed_jars(&mut self) {
         let price = self.market.jar;
         // One round of customers for the whole business, drawn on wherever the

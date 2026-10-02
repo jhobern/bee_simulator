@@ -619,7 +619,7 @@ const WINTER_BEE_LIFESPAN_MULT: f32 = 3.5;
 /// 0.35 it burned 99% and even an unharvested year was marginal. Here it eats
 /// roughly a third of a good crop getting through to spring, so taking the
 /// honey is a decision with a real cost on the other side of it.
-const FEED_PER_BEE_DAY: f32 = 0.20;
+pub(crate) const FEED_PER_BEE_DAY: f32 = 0.20;
 /// How long a bee lasts on an empty larder before it dies, in days.
 ///
 /// Honey is not a comfort the colony can simply go without. A cluster with
