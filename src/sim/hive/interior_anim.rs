@@ -693,8 +693,9 @@ impl Hive {
             .filter(|b| b.job == HallJob::Resident)
             .count();
         if have < want {
-            for _ in 0..(want - have).min(24) {
-                if let Some((frame, (sx, sy))) = self.random_resident_spot(rng) {
+            let spots = ResidentSpots::new(self);
+            for _ in 0..(want - have).min(RESIDENT_SPAWN_PER_TICK) {
+                if let Some((frame, (sx, sy))) = self.random_resident_spot(&spots, rng) {
                     let rows = self.frames[frame].rows as f32;
                     let from = (sx as f32, sy as f32);
                     let to = (
@@ -727,29 +728,20 @@ impl Hive {
 
     /// Pick a frame + cell for a new resting bee, weighting frames by how much
     /// comb they have drawn (and the brood extra) so bees cluster on the nest
-    /// and only the odd one wanders an empty super.
-    fn random_resident_spot(&self, rng: &mut impl Rng) -> Option<(usize, (usize, usize))> {
-        let pull = self.cluster_pull();
-        let weights: Vec<f32> = (0..self.frames.len())
-            .map(|fi| {
-                let drawn = self.frames[fi].count(|c| !c.is_bare()) as f32;
-                // Cold packs the crowd onto the brood: brood frames gain weight
-                // while the empty supers lose almost all appeal.
-                let brood = if is_brood_frame(fi) {
-                    drawn * (1.5 + pull * 8.0)
-                } else {
-                    0.0
-                };
-                drawn * (1.0 - 0.85 * pull) + brood + 0.5
-            })
-            .collect();
-        let total: f32 = weights.iter().sum();
-        if total <= 0.0 {
+    /// and only the odd one wanders an empty super. `spots` is the frame
+    /// weighting, worked out once per restock rather than once per bee.
+    fn random_resident_spot(
+        &self,
+        spots: &ResidentSpots,
+        rng: &mut impl Rng,
+    ) -> Option<(usize, (usize, usize))> {
+        let pull = spots.pull;
+        if spots.total <= 0.0 {
             return None;
         }
-        let mut pick = rng.random::<f32>() * total;
+        let mut pick = rng.random::<f32>() * spots.total;
         let mut frame = self.frames.len() - 1;
-        for (fi, w) in weights.iter().enumerate() {
+        for (fi, w) in spots.weights.iter().enumerate() {
             if pick < *w {
                 frame = fi;
                 break;
@@ -760,7 +752,7 @@ impl Hive {
         // When clustering, sit right on or beside the brood so the nest is
         // visibly blanketed by bees.
         if pull > 0.3
-            && let Some((bx, by)) = self.brood_centroid(frame) {
+            && let Some((bx, by)) = spots.centroids[frame] {
                 let spread = 4.0 - 2.5 * pull;
                 for _ in 0..8 {
                     let x = (bx + rng.random_range(-spread..spread))
@@ -785,6 +777,40 @@ impl Hive {
             frame,
             (rng.random_range(0..FRAME_COLS), rng.random_range(0..rows)),
         ))
+    }
+}
+
+/// How a restock spreads new resting bees over the frames: each frame's
+/// weight (drawn comb, with the brood nest favoured as the colony clusters) and,
+/// when clustering, its brood centroid.
+struct ResidentSpots {
+    pull: f32,
+    weights: Vec<f32>,
+    total: f32,
+    centroids: Vec<Option<(f32, f32)>>,
+}
+
+impl ResidentSpots {
+    fn new(hive: &Hive) -> Self {
+        let pull = hive.cluster_pull();
+        let weights: Vec<f32> = (0..hive.frames.len())
+            .map(|fi| {
+                let drawn = hive.frames[fi].count(|c| !c.is_bare()) as f32;
+                // Cold packs the crowd onto the brood: brood frames gain weight
+                // while the empty supers lose almost all appeal.
+                let brood = if is_brood_frame(fi) {
+                    drawn * (1.5 + pull * 8.0)
+                } else {
+                    0.0
+                };
+                drawn * (1.0 - 0.85 * pull) + brood + 0.5
+            })
+            .collect();
+        let total = weights.iter().sum();
+        let centroids = (0..hive.frames.len())
+            .map(|fi| if pull > 0.3 { hive.brood_centroid(fi) } else { None })
+            .collect();
+        Self { pull, weights, total, centroids }
     }
 }
 

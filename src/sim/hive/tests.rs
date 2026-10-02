@@ -1527,7 +1527,9 @@ fn ripe_honey_is_sealed_under_wax_only_after_a_visible_open_spell() {
         "cells should read as open ripe honey before any of them are capped"
     );
 
-    // Capping is cosmetic: it must not create or destroy stores.
+    // Capping is cosmetic: it must not create or destroy stores. Clear frame 0
+    // so its leftover ripe cells don't soak up the whole capping budget.
+    hive.frames[0].cells.fill(Cell::Comb);
     for c in &mut hive.frames[1].cells {
         *c = Cell::Honey(CELL_UNITS);
     }

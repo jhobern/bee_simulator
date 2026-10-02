@@ -390,6 +390,12 @@ pub fn draw_overworld(
                 // `from.lerp(to, progress)` each tick), advanced by `sub_tick`
                 // so it glides between ticks.
                 let bc = match bee.state {
+                    // Bees at home are inside the box, out of sight; skipping them
+                    // keeps a big operation from painting tens of thousands of dots
+                    // stacked on the apiary marker every frame.
+                    BeeState::InHive { .. } | BeeState::Unloading { .. } | BeeState::HoldingWater => {
+                        continue;
+                    }
                     BeeState::Traveling { from, to, depart, arrive, .. } => {
                         let denom = (arrive.saturating_sub(depart)).max(1) as f64;
                         let elapsed =

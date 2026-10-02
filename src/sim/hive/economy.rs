@@ -108,6 +108,18 @@ impl Hive {
             self.lay_debt = 0.0;
         }
 
+        // Seal ripe cells under wax, a job the bees get to shortly after
+        // ripening them. Deliberately slower than ripening so there is always a
+        // visible band of open gold at the working edge of the stores rather
+        // than cells flicking straight to white. Sealing runs before this
+        // step's ripening, so a freshly ripened cell always shows open first.
+        self.cap_acc += (1.0 + pop / 20.0) * dt_days * 10.0;
+        self.cap_acc = self.cap_acc.min(CELL_UNITS * 64.0);
+        if self.cap_acc >= CELL_UNITS - 0.5 {
+            let spent = self.cap_honey(self.cap_acc);
+            self.cap_acc -= spent;
+        }
+
         // Ripen nectar into honey. Only full nectar cells cap, so the budget is
         // carried between steps (a full cell takes several units of budget) and
         // clamped so a long nectar-poor spell can't bank unlimited ripening.
@@ -123,17 +135,6 @@ impl Hive {
         if self.ripen_acc >= CELL_UNITS - 0.5 {
             let spent = self.ripen(self.ripen_acc);
             self.ripen_acc -= spent;
-        }
-
-        // Seal ripe cells under wax, a job the bees get to shortly after
-        // ripening them. Deliberately slower than ripening so there is always a
-        // visible band of open gold at the working edge of the stores rather
-        // than cells flicking straight to white.
-        self.cap_acc += (1.0 + pop / 20.0) * dt_days * 10.0;
-        self.cap_acc = self.cap_acc.min(CELL_UNITS * 64.0);
-        if self.cap_acc >= CELL_UNITS - 0.5 {
-            let spent = self.cap_honey(self.cap_acc);
-            self.cap_acc -= spent;
         }
 
         // Draw new comb from house-bee effort (costs food). The indoor pool

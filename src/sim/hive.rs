@@ -134,8 +134,12 @@ impl HallBee {
 
 /// Interior walking speed, in cell-widths per tick, used to pace a bee's leg.
 const INTERIOR_SPEED: f32 = 0.6;
-/// Most resting house bees to animate at once (a packed brood box at night).
-const MAX_RESIDENTS: usize = 520;
+/// Most resting house bees to animate at once (a packed brood box at night):
+/// enough for a strong colony to visibly blanket its brood frames.
+const MAX_RESIDENTS: usize = 2000;
+/// Most resting bees added to the interior view per tick, so a full hive eases
+/// in over a second or so rather than popping into existence.
+const RESIDENT_SPAWN_PER_TICK: usize = 96;
 /// Ticks a worker loiters on a cell once it arrives, before the job "completes"
 /// and the cell's new contents are revealed.
 const WORK_LOITER: u64 = 36;
@@ -235,7 +239,7 @@ impl QueenAnim {
 /// there, so she is visibly settled over it as it appears.
 const QUEEN_LAY_LOITER: u64 = 4;
 /// Her dwell per egg once she is running behind a burst of laying.
-const QUEEN_LAY_LOITER_BUSY: u64 = 2;
+const QUEEN_LAY_LOITER_BUSY: u64 = 1;
 
 
 /// Ticks for a bee to walk a leg between two frame-space points. Cells are about
@@ -260,7 +264,7 @@ const QUEEN_CROSS_TICKS: u64 = 5;
 /// If her planned walk already runs this many ticks into the future, fresh eggs
 /// stop queueing their own visit and are revealed as she finishes the round,
 /// so a burst of laying can never leave her endlessly behind.
-const QUEEN_MAX_BACKLOG: u64 = 120;
+const QUEEN_MAX_BACKLOG: u64 = 240;
 
 /// Ticks for the queen to walk between two frame-space points at `pace` times
 /// her normal speed (rows count double, as in `leg_ticks`). A zero-length leg
@@ -675,20 +679,23 @@ const UNLOAD_FAST: u32 = 6;
 /// Unload time when the returning bee has to stash its own load.
 const UNLOAD_SLOW: u32 = 34;
 /// How many water carriers may loiter at the hive holding water at once.
-const WATER_RESERVE_CAP: usize = 24;
+const WATER_RESERVE_CAP: usize = 40;
 
 // Colony tuning.
 const ECON_INTERVAL: u64 = 25;
-const MAX_POP: usize = 2800;
-/// Workers in the starter colony a new game (or a new apiary) begins with.
-const STARTER_BEES: usize = 50;
+/// Most adult workers a colony can hold — a strong summer colony at full size,
+/// roughly a tenth of a real one's numbers.
+const MAX_POP: usize = 5000;
+/// Workers in the starter colony a new game (or a new apiary) begins with —
+/// about a tenth of a strong colony, the size of a real nucleus.
+const STARTER_BEES: usize = 500;
 /// Radius, in cells, of the starter colony's brood ball on each brood frame.
 const STARTER_BROOD_RADIUS: f32 = 11.0;
 /// Frames of comb, brood and stores a bought nucleus colony comes on.
 pub const NUC_FRAMES: usize = 4;
-/// Workers covering a bought nucleus colony's frames — a little under the
-/// starter colony, which is spread over more comb.
-pub const NUC_BEES: usize = 40;
+/// Workers covering a bought nucleus colony's frames — half the starter
+/// colony, but enough to keep its brood warm (see `CLUSTER_FULL`).
+pub const NUC_BEES: usize = 250;
 /// Radius, in cells, of a nucleus colony's brood ball on each brood frame.
 const NUC_BROOD_RADIUS: f32 = 9.0;
 const LIFESPAN_MIN: u64 = 22_000;
@@ -702,14 +709,16 @@ const WINTER_BEE_LIFESPAN_MULT: f32 = 3.5;
 /// Honey a single bee eats per day, in units.
 ///
 /// Derived from what a winter has to cost rather than from a bee's appetite,
-/// because the colony is abstracted and its larder is not: `MAX_POP` is 2,800
+/// because the colony is abstracted and its larder is not: `MAX_POP` is 5,000
 /// against a real colony's ~50,000, while a four-box hive still holds a
-/// realistic crop. Measured across seeds: at the old 0.05 a colony burned ~2%
-/// of its stores over winter and could be stripped bare without noticing; at
-/// 0.35 it burned 99% and even an unharvested year was marginal. Here it eats
-/// roughly a third of a good crop getting through to spring, so taking the
-/// honey is a decision with a real cost on the other side of it.
-pub(crate) const FEED_PER_BEE_DAY: f32 = 0.20;
+/// realistic crop. Measured across seeds (at the old 2,800-bee cap, where this
+/// was 0.20): at 0.05 a colony burned ~2% of its stores over winter and could
+/// be stripped bare without noticing; at 0.35 it burned 99% and even an
+/// unharvested year was marginal. Here it eats roughly a third of a good crop
+/// getting through to spring, so taking the honey is a decision with a real
+/// cost on the other side of it. Scaled with the cap so a colony as a whole
+/// eats what it did when it had fewer, hungrier bees.
+pub(crate) const FEED_PER_BEE_DAY: f32 = 0.11;
 /// How long a bee lasts on an empty larder before it dies, in days.
 ///
 /// Honey is not a comfort the colony can simply go without. A cluster with
@@ -722,12 +731,12 @@ const COMFORT_TEMP: f32 = 18.0;
 /// Degrees below comfort that double the colony's food consumption.
 const COLD_FEED_SCALE: f32 = 14.0;
 /// Peak eggs the queen will lay in a day at full tilt. Sized so the brood ball
-/// genuinely spreads across four or more frames: brood spends ~5 days in the
-/// cell, so steady brood ≈ 5× the daily lay, and a strong spring lay of a few
+/// genuinely spreads across six or more frames: brood spends ~5 days in the
+/// cell, so steady brood ≈ 5× the daily lay, and a strong spring lay of several
 /// hundred eggs a day fills a rounded ball spanning the central frames. A queen
 /// this prolific builds the colony toward its several-thousand-bee cap instead
 /// of stalling with too few bees to forage and build at once.
-const MAX_EGGS_DAY: f32 = 300.0;
+const MAX_EGGS_DAY: f32 = 500.0;
 /// How far apart, in comb-cell widths, adjacent frames sit when measuring the
 /// brood ball's spread across the frame stack (see `nest_dist`). Small enough
 /// that a strong nest bulges across four or more frames, large enough that she
@@ -741,20 +750,21 @@ const LAY_REACH: f32 = 0.3;
 /// Walk distance (cells) past which `LAY_REACH` stops adding up, so the pull
 /// only orders nearby cells and never stretches the brood ball out of shape.
 const LAY_REACH_MAX: f32 = 8.0;
-const BUILD_PER_BUILDER_DAY: f32 = 9.0;
+/// Comb cells each house bee on building duty draws per day.
+const BUILD_PER_BUILDER_DAY: f32 = 5.0;
 /// Nurse rations fed to each open larva per day. Pollen is the protein source
 /// and honey the carbohydrate, so a spell of larvae puts a real, ongoing draw
 /// on the pollen stores (the colony's usual pollen bottleneck) as well as the
 /// honey. Eggs and capped brood aren't fed — only larvae eat.
-const NURSE_POLLEN_PER_LARVA_DAY: f32 = 0.9;
-const NURSE_HONEY_PER_LARVA_DAY: f32 = 0.6;
+const NURSE_POLLEN_PER_LARVA_DAY: f32 = 0.54;
+const NURSE_HONEY_PER_LARVA_DAY: f32 = 0.36;
 /// Pollen eaten by each adult bee per day as its own protein upkeep. Far
 /// smaller than the nurses' per-larva ration, but it applies to the whole
 /// standing population, brood or no brood, so it is the sink that keeps stored
 /// pollen from piling up without bound. Non-fatal: if the pollen runs out the
 /// adults simply go without (they can coast on honey), so this never starves
 /// the colony the way a broodless pollen famine never kills bees in reality.
-const ADULT_POLLEN_PER_BEE_DAY: f32 = 0.03;
+const ADULT_POLLEN_PER_BEE_DAY: f32 = 0.017;
 /// Demand-driven forage steering. The player's "forage aim" slider sets the
 /// resting pollen/nectar bias, but the colony pulls the *effective* split
 /// toward whichever store is emptier relative to its target buffer — matching
@@ -803,10 +813,10 @@ const HIVE_FAN_BOOST: f32 = 2.0;
 const HIVE_HEAT_FULL: f32 = 60.0;
 /// Number of home bees at which the cluster counts as "full strength" for
 /// heating — a modest cluster already holds the nest well; beyond this there is
-/// no extra benefit. Deliberately modest so that small colonies (a fresh 50-bee
-/// package or a just-split nucleus) can still keep their nest warm; a big
-/// colony simply saturates this, which is fine — extra bees don't heat harder.
-const CLUSTER_FULL: f32 = 140.0;
+/// no extra benefit. Deliberately modest so that small colonies (a bought
+/// nucleus or a just-split one) can still keep their nest warm; a big colony
+/// simply saturates this, which is fine — extra bees don't heat harder.
+const CLUSTER_FULL: f32 = 250.0;
 /// Heat shed per water carrier's load evaporated, per economy step (°C).
 const HIVE_WATER_COOL: f32 = 0.5;
 /// Brood lost per degree outside the safe band, per day.
