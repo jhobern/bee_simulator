@@ -1990,6 +1990,92 @@ fn perform_split_moves_a_frame_and_can_buy_a_queen() {
 }
 
 #[test]
+fn perform_split_slots_hangs_each_frame_in_its_chosen_slot() {
+    use crate::sim::interior::{CELL_UNITS, Cell};
+    let mut app = App::new();
+    app.current_apiary_mut().stores.boxes[0] = 1;
+    app.current_apiary_mut().stores.lids[0] = 1;
+    app.current_apiary_mut().stores.floors[0] = 1;
+    for c in app.current_hive_mut().frames[0].cells.iter_mut() {
+        *c = Cell::Honey(CELL_UNITS);
+    }
+    for c in app.current_hive_mut().frames[1].cells.iter_mut() {
+        *c = Cell::Pollen(CELL_UNITS);
+    }
+    app.current_hive_mut().recount();
+
+    // Pollen in slot 2, honey in slot 6; a repeat of frame 0 is ignored.
+    let mut slots = [None; crate::sim::interior::FRAMES_PER_BOX];
+    slots[2] = Some(1);
+    slots[6] = Some(0);
+    slots[7] = Some(0);
+    let parent = app.sel_hive;
+    app.perform_split_slots(&slots, false).expect("the split succeeds");
+
+    let child = app.current_hive();
+    assert!(child.frames[2].cells.iter().all(|c| matches!(c, Cell::Pollen(_))));
+    assert!(child.frames[6].cells.iter().all(|c| matches!(c, Cell::Honey(_))));
+    assert!(
+        child.frames[7].cells.iter().all(|c| c.is_bare()),
+        "a frame can only be hung in one slot"
+    );
+    let parent = &app.current_apiary().hives[parent];
+    assert!(parent.frames[0].cells.iter().all(|c| c.is_bare()), "the parent keeps foundation");
+    assert!(parent.frames[1].cells.iter().all(|c| c.is_bare()));
+}
+
+#[test]
+fn a_nucleus_colony_needs_woodenware_and_comes_with_bees_and_a_queen() {
+    use crate::app::ShopRow;
+    use crate::sim::{NUC_COST, NUC_FRAMES};
+
+    let mut app = App::new();
+    app.wallet = 1_000;
+    let hives_before = app.current_apiary().hives.len();
+
+    // No box, lid and floor in stores: refused, and nothing is charged.
+    assert!(app.nuc_precheck().is_err());
+    app.shop_do(ShopRow::Nuc);
+    assert_eq!(app.wallet, 1_000, "a refused nuc costs nothing");
+    assert_eq!(app.current_apiary().hives.len(), hives_before);
+
+    app.current_apiary_mut().stores.boxes[0] = 1;
+    app.current_apiary_mut().stores.lids[0] = 1;
+    app.current_apiary_mut().stores.floors[0] = 1;
+    assert!(app.nuc_precheck().is_ok());
+    app.shop_do(ShopRow::Nuc);
+
+    assert_eq!(app.wallet, 1_000 - NUC_COST, "the nuc is paid for");
+    assert_eq!(app.current_apiary().hives.len(), hives_before + 1, "a hive is added");
+    assert_eq!(app.sel_hive, hives_before, "and selected");
+    let stores = &app.current_apiary().stores;
+    assert_eq!((stores.boxes[0], stores.lids[0], stores.floors[0]), (0, 0, 0), "woodenware used");
+
+    let nuc = app.current_hive();
+    assert!(!nuc.is_queenless(), "the nuc comes with a laying queen");
+    assert!(!nuc.bees.is_empty(), "and bees");
+    assert_eq!(nuc.splittable_frames().len(), NUC_FRAMES, "and {NUC_FRAMES} drawn frames");
+    assert!(
+        nuc.frames[nuc.queen_frame].count(|c| c.is_brood()) > 0,
+        "the queen starts on brood"
+    );
+
+    // A full yard has no room for another.
+    while !app.current_apiary().is_full() {
+        let h = app.current_hive().clone();
+        app.current_apiary_mut().hives.push(h);
+    }
+    app.current_apiary_mut().stores.boxes[0] = 1;
+    app.current_apiary_mut().stores.lids[0] = 1;
+    app.current_apiary_mut().stores.floors[0] = 1;
+    let (wallet, hives) = (app.wallet, app.current_apiary().hives.len());
+    app.shop_do(ShopRow::Nuc);
+    assert_eq!(app.wallet, wallet, "a full apiary refuses the nuc");
+    assert_eq!(app.current_apiary().hives.len(), hives);
+    assert_eq!(app.current_apiary().stores.boxes[0], 1, "and keeps the woodenware");
+}
+
+#[test]
 fn apiary_can_be_placed_on_unscouted_land() {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);

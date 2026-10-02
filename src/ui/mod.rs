@@ -150,7 +150,7 @@ fn draw_shop(frame: &mut Frame, app: &App) {
     use crate::app::ShopRow;
     use crate::sim::{
         Material, BOX_COST, EXTRACTOR_COST, FLOOR_COST, HALF_BOX_COST, HONEY_PER_JAR, JAR_PACK,
-        JAR_PACK_COST, KIT_COST, LID_COST,
+        JAR_PACK_COST, KIT_COST, LID_COST, NUC_COST, NUC_FRAMES,
     };
     let area = frame.area();
     let rows = app.shop_rows();
@@ -241,6 +241,19 @@ fn draw_shop(frame: &mut Frame, app: &App) {
                     false,
                     app.wallet >= JAR_PACK_COST,
                 ),
+                ShopRow::Nuc => {
+                    let ready = app.nuc_precheck();
+                    (
+                        "Nucleus colony".into(),
+                        match ready {
+                            Ok(()) => format!("{NUC_FRAMES} frames + laying queen"),
+                            Err(why) => why.to_string(),
+                        },
+                        Some(NUC_COST),
+                        false,
+                        ready.is_ok(),
+                    )
+                }
                 ShopRow::Kit(t) => (
                     format!("{:<5} hive kit", Material::from_tier(t).name()),
                     format!(

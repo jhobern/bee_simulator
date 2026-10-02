@@ -28,6 +28,7 @@ use crate::sim::hex as sim_hex;
 use crate::app::{ShopRow, Speed, ViewMode};
 use crate::sim::MsgLevel;
 use crate::sim::time::TICKS_PER_DAY;
+use crate::sim::interior::FRAMES_PER_BOX;
 
 /// Overworld zoom limits: the hex centre-to-corner radius in pixels. The floor
 /// is deliberately tiny so the player can pull right back and frame the whole
@@ -35,6 +36,10 @@ use crate::sim::time::TICKS_PER_DAY;
 /// level-of-detail stride so that wide view stays cheap despite the huge grid.
 const MIN_ZOOM: f32 = 0.3;
 const MAX_ZOOM: f32 = 60.0;
+
+/// The stand-in hive index for the split view's nucleus box, which isn't one of
+/// the apiary's hives until the split goes ahead.
+const SPLIT_NUC: usize = usize::MAX;
 
 /// The smallest overworld zoom (hex centre-to-corner radius, in pixels) that
 /// still frames the whole `w`×`h` world within `avail`, leaving a slim ocean
@@ -165,6 +170,7 @@ fn shop_section(row: ShopRow) -> &'static str {
     match row {
         ShopRow::SellBulk | ShopRow::PackJars => "Selling the crop",
         ShopRow::BuyExtractor | ShopRow::BuyJars => "Equipment",
+        ShopRow::Nuc => "Bees",
         ShopRow::Kit(_) => "Hive kits",
         ShopRow::Box(_) | ShopRow::HalfBox(_) | ShopRow::Lid(_) | ShopRow::Floor(_) => {
             "Woodenware"
@@ -304,9 +310,9 @@ struct GuiApp {
     /// then send through isn't intercepted a second time.
     quitting: bool,
     /// The split-a-hive staging state (used by the [`GuiView::Split`] view):
-    /// which of the selected hive's frames to carry into the new nucleus, and
-    /// whether to buy it a laying queen.
-    split_take: Vec<usize>,
+    /// which of the selected hive's frames hangs in each slot of the new
+    /// nucleus box, and whether to buy it a laying queen.
+    split_slots: [Option<usize>; FRAMES_PER_BOX],
     split_buy_queen: bool,
     /// The queen's attendant bees in the comb view (pure cosmetics; see
     /// [`comb::Retinue`]).
@@ -341,7 +347,7 @@ impl GuiApp {
             log_open: false,
             quit_prompt: false,
             quitting: false,
-            split_take: Vec::new(),
+            split_slots: [None; FRAMES_PER_BOX],
             split_buy_queen: false,
             retinue: comb::Retinue::default(),
             last: Instant::now(),
@@ -397,7 +403,7 @@ impl GuiApp {
         self.view = GuiView::Overworld;
         self.shop_open = false;
         self.settings_open = false;
-        self.split_take.clear();
+        self.split_slots = [None; FRAMES_PER_BOX];
         self.split_buy_queen = false;
         let (fx, fy) = self
             .app
@@ -795,7 +801,7 @@ impl GuiApp {
             }
             GuiView::Split => {
                 ui.label("Click a frame · arrows — inspect");
-                ui.label("Drag frames into the nucleus box");
+                ui.label("Drag frames between the hive and the nucleus");
                 ui.label("Esc — cancel, back to the yard");
             }
             GuiView::Forage => {
@@ -817,7 +823,7 @@ impl GuiApp {
     /// and foragers out, queen state, brood, stores and nest temperature — so
     /// the player can read the colony's health at a glance.
     fn status_panel(&mut self, ui: &mut egui::Ui) {
-        use crate::sim::{APIARY_COST, MIN_APIARY_DIST, interior::{FRAMES_PER_BOX, MAX_BOXES}};
+        use crate::sim::{APIARY_COST, MIN_APIARY_DIST, interior::MAX_BOXES};
 
         // Buttons here only stage intent; the window flags and one-shot actions
         // are applied after the read-only borrow of `self.app` below is done
@@ -1267,7 +1273,7 @@ impl GuiApp {
             self.view = GuiView::Bench;
         }
         if open_split {
-            self.split_take.clear();
+            self.split_slots = [None; FRAMES_PER_BOX];
             self.split_buy_queen = false;
             self.view = GuiView::Split;
         }
@@ -1315,7 +1321,7 @@ impl GuiApp {
         }
         use crate::sim::{
             BOX_COST, EXTRACTOR_COST, FLOOR_COST, HALF_BOX_COST, HONEY_PER_JAR, JAR_PACK,
-            JAR_PACK_COST, KIT_COST, LID_COST, Material,
+            JAR_PACK_COST, KIT_COST, LID_COST, Material, NUC_COST, NUC_FRAMES,
         };
         let mut open = self.shop_open;
         let rows = self.app.shop_rows();
@@ -1323,6 +1329,7 @@ impl GuiApp {
         let (mc, mb, mj) = (self.app.market.comb, self.app.market.bulk, self.app.market.jar);
         let stores = self.app.current_apiary().stores.clone();
         let region = self.app.current_apiary().region().name().to_string();
+        let nuc_ready = self.app.nuc_precheck();
         let mut action: Option<ShopRow> = None;
         let mut qty = self.shop_qty;
 
@@ -1436,6 +1443,16 @@ impl GuiApp {
                                     format!("${JAR_PACK_COST}"),
                                     false,
                                     wallet >= JAR_PACK_COST,
+                                ),
+                                ShopRow::Nuc => (
+                                    "Nucleus colony".into(),
+                                    match &nuc_ready {
+                                        Ok(()) => format!("{NUC_FRAMES} frames of bees + laying queen"),
+                                        Err(why) => why.to_string(),
+                                    },
+                                    format!("${NUC_COST}"),
+                                    false,
+                                    nuc_ready.is_ok(),
                                 ),
                                 ShopRow::Kit(t) => (
                                     format!("{} hive kit", Material::from_tier(t).name()),
@@ -1651,60 +1668,130 @@ impl GuiApp {
         self.settings_open = open;
     }
 
-    /// The split-a-hive view: the parent hive as a side-on stack down the left,
-    /// a comb detail of whichever frame is being inspected in the middle, and
-    /// staging controls on the right. Clicking a frame in the stack (or moving
-    /// with the arrow keys) brings it into the detail; any drawn deep frame can
-    /// be staged for the nucleus — honey, pollen, brood, even the queen's own
-    /// frame (the queen herself stays with the parent). Drives
-    /// [`App::perform_split`].
+    /// The split-a-hive view: the parent hive and the new nucleus box stood side
+    /// by side as two side-on stacks, then a comb detail of whichever frame is
+    /// being inspected, then the split controls. Frames are dragged out of the
+    /// parent and hung in whichever nucleus slot the player likes — honey,
+    /// pollen, brood, even the queen's own frame (she stays with the parent) —
+    /// rearranged within the nucleus, or dragged back home. Nothing moves in the
+    /// sim until the split is confirmed; drives [`App::perform_split_slots`].
     fn draw_split_view(&mut self, ui: &mut egui::Ui) {
-        use crate::sim::{QUEEN_COST, interior::FRAMES_PER_BOX};
+        use crate::sim::{Hive, Material, QUEEN_COST};
 
         let full = ui.available_rect_before_wrap();
-        let stack_w = (full.width() * 0.2).clamp(120.0, 200.0);
-        let ctrl_w = (full.width() * 0.34).clamp(230.0, 300.0);
-        let stack_rect =
+        let stack_w = (full.width() * 0.17).clamp(110.0, 190.0);
+        let ctrl_w = (full.width() * 0.28).clamp(220.0, 290.0);
+        let parent_rect =
             egui::Rect::from_min_max(full.min, egui::pos2(full.left() + stack_w, full.bottom()));
+        let nuc_rect = egui::Rect::from_min_max(
+            egui::pos2(full.left() + stack_w + 6.0, full.top()),
+            egui::pos2(full.left() + 2.0 * stack_w + 6.0, full.bottom()),
+        );
         let comb_rect = egui::Rect::from_min_max(
-            egui::pos2(full.left() + stack_w, full.top()),
+            egui::pos2(nuc_rect.right(), full.top()),
             egui::pos2(full.right() - ctrl_w, full.bottom()),
         );
         let ctrl_rect =
             egui::Rect::from_min_max(egui::pos2(full.right() - ctrl_w, full.top()), full.max);
 
-        // Eligible frames (any drawn deep frame). Drop staged frames that have
+        // Eligible frames (any drawn deep frame). Send home any frame that has
         // become ineligible under the bees' feet so the confirm can't carry a
         // stale index.
         let eligible = self.app.current_hive().splittable_frames();
-        self.split_take.retain(|fi| eligible.contains(fi));
+        for slot in self.split_slots.iter_mut() {
+            if slot.is_some_and(|fi| !eligible.contains(&fi)) {
+                *slot = None;
+            }
+        }
+        let slots = self.split_slots;
+        let lifted: Vec<usize> = slots.iter().flatten().copied().collect();
+        let parent = self.app.sel_hive;
 
-        // The parent hive down the left; clicking a frame brings it into the
-        // comb detail (staged frames wear a cyan cap, the viewed frame yellow).
+        // The nucleus box as it will be hived: the parent's frames (still really
+        // in the parent until the split) hung in their chosen slots, in the
+        // cheapest woodenware in stores.
+        let nuc = {
+            let p = self.app.current_hive();
+            let mut nuc = Hive::new_split(p.pos, self.app.clock.tick);
+            for (slot, fi) in slots.iter().enumerate() {
+                if let Some(fi) = *fi
+                    && slot < nuc.frames.len()
+                {
+                    nuc.frames[slot].cells = p.frames[fi].cells.clone();
+                }
+            }
+            nuc.queen_frame = usize::MAX;
+            nuc.selected_frame =
+                slots.iter().position(|s| *s == Some(p.selected_frame)).unwrap_or(usize::MAX);
+            if let Some((bt, lt, ft)) = self.app.spare_woodenware(self.app.sel_apiary) {
+                nuc.set_box_material(0, Material::from_tier(bt));
+                nuc.lid = Material::from_tier(lt);
+                nuc.floor = Material::from_tier(ft);
+            }
+            nuc
+        };
+
+        // Split rules for a held frame: a parent frame may go into any nucleus
+        // slot (the frame already there goes home) if it has drawn comb;
+        // nucleus frames swap slots freely or go home when dropped anywhere on
+        // the parent; and parent frames still swap among themselves, but not
+        // into a slot whose frame is out in the nucleus.
+        let rule = |drag: &stack::FrameDrag, slot: stack::FrameRef| {
+            if drag.from == slot {
+                return Some((false, ""));
+            }
+            match (drag.from.hive == SPLIT_NUC, slot.hive == SPLIT_NUC) {
+                (false, true) if !eligible.contains(&drag.from.frame) => {
+                    Some((false, "bare foundation — nothing to move"))
+                }
+                (_, true) | (true, false) => Some((true, "")),
+                (false, false) if lifted.contains(&slot.frame) => {
+                    Some((false, "that frame is in the nucleus"))
+                }
+                (false, false) => None,
+            }
+        };
+
         let sub = self.sub_tick();
-        let staged = self.split_take.clone();
-        let opts = stack::StackOpts {
-            hive: self.app.sel_hive,
-            staged: Some(&staged),
-            caption: Some(format!("Hive {}", self.app.sel_hive + 1)),
+        let parent_opts = stack::StackOpts {
+            hive: parent,
+            vacant: Some(&lifted),
+            verdict: Some(&rule),
+            caption: Some(format!("Hive {}", parent + 1)),
             draggable: true,
         };
-        let stack_event = stack::draw_stack(ui, stack_rect, self.app.current_hive(), &opts);
+        let parent_event = stack::draw_stack(ui, parent_rect, self.app.current_hive(), &parent_opts);
+        let nuc_opts = stack::StackOpts {
+            hive: SPLIT_NUC,
+            vacant: None,
+            verdict: Some(&rule),
+            caption: Some("Nucleus".to_string()),
+            draggable: true,
+        };
+        let nuc_event = stack::draw_stack(ui, nuc_rect, &nuc, &nuc_opts);
         comb::draw_comb(ui, &self.app, sub, comb_rect, &mut self.retinue);
+
+        // A nucleus frame in mid-air isn't one of the apiary's hives, so the
+        // shared ghost can't find it: draw it from the preview box here.
+        if let Some(drag) = egui::DragAndDrop::payload::<stack::FrameDrag>(ui.ctx())
+            && drag.from.hive == SPLIT_NUC
+            && let Some(p) = ui.ctx().pointer_interact_pos()
+        {
+            stack::draw_frame_ghost(ui, &nuc, drag.from.frame, p);
+        }
 
         // Read-only bits for the controls, gathered before the child UI borrows.
         let ready = self.app.split_precheck();
         let wallet = self.app.wallet;
-        let hive_no = self.app.sel_hive + 1;
+        let hive_no = parent + 1;
         let sel = self.app.current_hive().selected_frame;
         let honey = self.app.current_hive().frame_honey(sel);
         let nectar = self.app.current_hive().frame_nectar(sel);
-        let sel_eligible = eligible.contains(&sel);
-        let staged_list = self.split_take.clone();
+        let sel_slot = slots.iter().position(|s| *s == Some(sel));
+        let brood: usize = nuc.frames.iter().map(|f| f.count(|c| c.is_brood())).sum();
         let mut do_split = false;
         let mut cancel = false;
-        let mut unstage: Vec<usize> = Vec::new();
-        let mut stage_drop: Option<stack::FrameDrag> = None;
+        let mut send_home = false;
 
         let builder = egui::UiBuilder::new()
             .max_rect(ctrl_rect)
@@ -1718,75 +1805,43 @@ impl GuiApp {
             );
             ui.label(
                 RichText::new(
-                    "Half the bees leave with the nucleus. Click a frame in the \
-                     stack to inspect it, then stage the frames to carry across — \
-                     honey, pollen, brood, even the queen's frame (she stays behind).",
+                    "Drag frames from the hive into the nucleus box beside it, \
+                     and arrange them there — brood in the middle, food to the \
+                     sides. Drag a frame back to return it. Half the bees go with \
+                     the nucleus; the queen stays behind.",
                 )
                 .weak(),
             );
             ui.separator();
 
-            // The frame currently in the comb detail, and its stage/unstage action.
+            // The frame currently in the comb detail.
             ui.label(RichText::new(format!("Viewing frame {}", sel + 1)).strong());
             ui.label(RichText::new(format!("{honey} honey · {nectar} nectar")).weak());
-            let staged_now = self.split_take.contains(&sel);
-            let room = self.split_take.len() < FRAMES_PER_BOX;
-            if !sel_eligible {
-                ui.label(
-                    RichText::new("Bare foundation — nothing to move.")
-                        .weak()
-                        .color(Color32::from_rgb(200, 160, 120)),
-                );
-            } else if staged_now {
-                if ui.button("➖ Remove from the split").clicked() {
-                    self.split_take.retain(|f| *f != sel);
-                }
-            } else {
-                if ui
-                    .add_enabled(room, egui::Button::new("➕ Add to the split"))
-                    .clicked()
-                {
-                    self.split_take.push(sel);
-                }
-                if !room {
-                    ui.label(RichText::new("Nucleus box full (8 frames).").weak());
-                }
+            if let Some(slot) = sel_slot {
+                ui.label(RichText::new(format!("In nucleus slot {}", slot + 1)).weak());
             }
             ui.separator();
 
-            // Everything staged, each removable in place.
+            // What the nucleus is getting.
             ui.label(
-                RichText::new(format!("Staged {}/{} frames", staged_list.len(), FRAMES_PER_BOX))
+                RichText::new(format!("Nucleus: {}/{} frames", lifted.len(), slots.len()))
                     .strong(),
             );
-            // The staged list doubles as a drop zone: a frame can be dragged
-            // straight out of the parent stack and into the nucleus box, which
-            // is how the job actually goes in the yard.
-            let (_, dropped) = ui.dnd_drop_zone::<stack::FrameDrag, _>(
-                egui::Frame::new().inner_margin(6.0),
-                |ui| {
-                    ui.set_min_size(vec2(ui.available_width(), 46.0));
-                    if staged_list.is_empty() {
-                        ui.label(
-                            RichText::new(
-                                "Nothing staged — drop frames here, or use the button above.",
-                            )
-                            .weak(),
-                        );
-                    } else {
-                        for &fi in &staged_list {
-                            ui.horizontal(|ui| {
-                                if ui.small_button("×").clicked() {
-                                    unstage.push(fi);
-                                }
-                                ui.label(format!("Frame {}", fi + 1));
-                            });
-                        }
-                    }
-                },
+            ui.label(
+                RichText::new(if lifted.is_empty() {
+                    "Empty — all foundation. Drag frames across to stock it.".to_string()
+                } else if brood == 0 {
+                    "No brood — it can't raise a queen without one.".to_string()
+                } else {
+                    format!("{brood} cells of brood")
+                })
+                .weak(),
             );
-            if let Some(drag) = dropped {
-                stage_drop = Some(*drag);
+            if ui
+                .add_enabled(!lifted.is_empty(), egui::Button::new("↩ Return all frames"))
+                .clicked()
+            {
+                send_home = true;
             }
             ui.separator();
 
@@ -1825,25 +1880,23 @@ impl GuiApp {
             }
         });
 
-        // Deferred stack/drop-zone work, now the child UI's borrows are done.
-        self.apply_stack_event(stack_event);
-        for fi in unstage {
-            self.split_take.retain(|f| *f != fi);
-        }
-        if let Some(drag) = stage_drop {
-            self.stage_dropped_frame(drag);
+        // Deferred stack work, now the child UI's borrows are done.
+        self.apply_split_event(parent_event, &eligible);
+        self.apply_split_event(nuc_event, &eligible);
+        if send_home {
+            self.split_slots = [None; FRAMES_PER_BOX];
         }
 
         if cancel {
-            self.split_take.clear();
+            self.split_slots = [None; FRAMES_PER_BOX];
             self.split_buy_queen = false;
             self.view = GuiView::Yard;
             return;
         }
         if do_split {
-            let take = std::mem::take(&mut self.split_take);
+            let slots = std::mem::replace(&mut self.split_slots, [None; FRAMES_PER_BOX]);
             let buy = self.split_buy_queen;
-            match self.app.perform_split(&take, buy) {
+            match self.app.perform_split_slots(&slots, buy) {
                 Ok(true) => self.app.set_toast("Split off a new hive with a bought laying queen"),
                 Ok(false) => self
                     .app
@@ -1855,33 +1908,51 @@ impl GuiApp {
         }
     }
 
-    /// Take a frame dropped onto the nucleus box and stage it for the split.
-    ///
-    /// The drop is only meaningful for the hive being split, and only for a
-    /// frame the bees have actually drawn out; anything else earns a toast
-    /// explaining why the nucleus won't take it.
-    fn stage_dropped_frame(&mut self, drag: stack::FrameDrag) {
-        if drag.from.hive != self.app.sel_hive {
-            self.app.set_toast("Only frames from the hive being split can go in the nucleus");
-            return;
+    /// Apply a click or drop on either stack of the split view. Moves into, out
+    /// of and within the nucleus only rearrange [`Self::split_slots`]; a frame
+    /// dragged between two parent slots is a real frame move, as anywhere else.
+    fn apply_split_event(&mut self, event: Option<stack::StackEvent>, eligible: &[usize]) {
+        let Some(event) = event else { return };
+        let lifted = |slots: &[Option<usize>], fi: usize| slots.contains(&Some(fi));
+        match event {
+            // Inspecting a nucleus frame shows it from the parent, where it
+            // still really hangs until the split goes ahead.
+            stack::StackEvent::Select(f) if f.hive == SPLIT_NUC => {
+                if let Some(Some(fi)) = self.split_slots.get(f.frame) {
+                    self.app.current_hive_mut().selected_frame = *fi;
+                }
+            }
+            stack::StackEvent::Swap { src, dst } if dst.hive == SPLIT_NUC => {
+                if dst.frame >= FRAMES_PER_BOX {
+                    return;
+                }
+                if src.hive == SPLIT_NUC {
+                    if src.frame < FRAMES_PER_BOX {
+                        self.split_slots.swap(src.frame, dst.frame);
+                    }
+                } else if src.hive != self.app.sel_hive {
+                    self.app.set_toast("Only frames from the hive being split can go in the nucleus");
+                } else if !eligible.contains(&src.frame) {
+                    self.app.set_toast("Bare foundation — nothing to move");
+                } else if !lifted(&self.split_slots, src.frame) {
+                    // Whatever frame was in the slot goes home to the parent.
+                    self.split_slots[dst.frame] = Some(src.frame);
+                }
+            }
+            stack::StackEvent::Swap { src, .. } if src.hive == SPLIT_NUC => {
+                if let Some(slot) = self.split_slots.get_mut(src.frame) {
+                    *slot = None;
+                }
+            }
+            // A parent-to-parent move can't touch a frame that is out in the
+            // nucleus, or the slot it's hung in would point at the wrong comb.
+            stack::StackEvent::Swap { src, dst }
+                if lifted(&self.split_slots, src.frame) || lifted(&self.split_slots, dst.frame) =>
+            {
+                self.app.set_toast("That frame is in the nucleus — drag it back first");
+            }
+            other => self.apply_stack_event(Some(other)),
         }
-        if self.split_take.contains(&drag.from.frame) {
-            return;
-        }
-        if !self
-            .app
-            .current_hive()
-            .splittable_frames()
-            .contains(&drag.from.frame)
-        {
-            self.app.set_toast("Bare foundation — nothing to move");
-            return;
-        }
-        if self.split_take.len() >= crate::sim::interior::FRAMES_PER_BOX {
-            self.app.set_toast("Nucleus box full (8 frames)");
-            return;
-        }
-        self.split_take.push(drag.from.frame);
     }
 
     /// Apply whatever the player just did to a hive stack: bring a clicked frame
@@ -1966,7 +2037,8 @@ impl GuiApp {
                         );
                         let opts = stack::StackOpts {
                             hive: hi,
-                            staged: None,
+                            vacant: None,
+                            verdict: None,
                             caption: Some(caption),
                             draggable: true,
                         };
@@ -1985,7 +2057,7 @@ impl GuiApp {
     /// both go back to the map over the player's first apiary.
     fn on_game_changed(&mut self) {
         self.view = GuiView::Overworld;
-        self.split_take.clear();
+        self.split_slots = [None; FRAMES_PER_BOX];
         self.split_buy_queen = false;
         let (fx, fy) = self
             .app

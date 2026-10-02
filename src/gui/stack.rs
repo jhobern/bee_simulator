@@ -3,7 +3,7 @@
 //! box lowest, higher box indices stacked above) and a lid on top, with every
 //! frame drawn as a thin vertical composition bar. Shared by the comb view and
 //! the split view so the player can always see which frame they're looking at
-//! and, in a split, which frames are staged for the new nucleus.
+//! and, in a split, which frames have been lifted out into the new nucleus.
 
 use egui::{Align2, Color32, FontId, Id, Pos2, Rect, Sense, Stroke, pos2};
 
@@ -23,7 +23,6 @@ const DRAWN: Color32 = Color32::from_rgb(92, 76, 44);
 const BARE: Color32 = Color32::from_rgb(34, 29, 22);
 const QUEEN: Color32 = Color32::from_rgb(240, 140, 200);
 const SEL_CAP: Color32 = Color32::from_rgb(240, 220, 130);
-const STAGED_CAP: Color32 = Color32::from_rgb(120, 220, 235);
 const ENTRANCE: Color32 = Color32::from_rgb(24, 17, 10);
 const PANEL: Color32 = Color32::from_rgb(30, 26, 20);
 const LABEL: Color32 = Color32::from_rgb(185, 155, 115);
@@ -64,13 +63,21 @@ pub enum StackEvent {
     Swap { src: FrameRef, dst: FrameRef },
 }
 
+/// A view's own ruling on whether a held frame may land on a slot, consulted
+/// before the stack's default rules: `Some((accept, why))` decides, `None`
+/// falls through to the default (same depth, the queen stays home).
+pub type DropRule<'a> = &'a dyn Fn(&FrameDrag, FrameRef) -> Option<(bool, &'static str)>;
+
 /// How one stack is drawn and what it will let the player do.
 pub struct StackOpts<'a> {
     /// Which hive of the selected apiary this stack shows, so a frame dragged
     /// out of it (or dropped into it) knows which colony it belongs to.
     pub hive: usize,
-    /// Frames staged for a split, drawn with a cyan cap.
-    pub staged: Option<&'a [usize]>,
+    /// Slots whose frame has been lifted out (into a split's nucleus), drawn as
+    /// an empty gap that can't be picked up but can still take a drop.
+    pub vacant: Option<&'a [usize]>,
+    /// Overrides the default drop rules, for views with rules of their own.
+    pub verdict: Option<DropRule<'a>>,
     /// A caption drawn along the top (the frame bench names every hive).
     pub caption: Option<String>,
     /// Whether frames here can be picked up and dropped. Off for a read-only
@@ -82,7 +89,7 @@ pub struct StackOpts<'a> {
 impl StackOpts<'_> {
     /// A plain interactive stack of hive `hive`, with nothing staged.
     pub fn hive(hive: usize) -> Self {
-        Self { hive, staged: None, caption: None, draggable: true }
+        Self { hive, vacant: None, verdict: None, caption: None, draggable: true }
     }
 }
 
@@ -97,8 +104,8 @@ const DROP_NO: Color32 = Color32::from_rgb(225, 110, 95);
 /// Frames can be picked up and dropped on one another to swap them over — the
 /// mouse gesture a beekeeper would make at the hive — including across two
 /// stacks drawn side by side, which is how a frame moves between colonies. The
-/// hive's own `selected_frame` gets a yellow cap, frames staged for a split a
-/// cyan one, and the queen's frame a pink dot.
+/// hive's own `selected_frame` gets a yellow cap, the queen's frame a pink dot,
+/// and a vacant slot (its frame lifted out into a split) shows as a gap.
 pub fn draw_stack(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -180,7 +187,11 @@ pub fn draw_stack(
                 pos2(sx + 1.0, box_top + 2.0),
                 pos2(sx + strip_w - 1.0, box_bottom - 2.0),
             );
-            draw_frame_strip(&painter, strip, hive, fi, opts.staged);
+            if is_vacant(opts, fi) {
+                draw_gap(&painter, strip);
+            } else {
+                draw_frame_strip(&painter, strip, hive, fi);
+            }
             frame_rects.push((fi, Rect::from_min_max(pos2(sx, box_top), pos2(sx + strip_w, box_bottom))));
         }
 
@@ -243,7 +254,8 @@ pub fn draw_stack(
     let mut refusal: Option<&'static str> = None;
     for (fi, hit) in frame_rects {
         let me = FrameRef { hive: opts.hive, frame: fi };
-        let sense = if opts.draggable {
+        let vacant = is_vacant(opts, fi);
+        let sense = if opts.draggable && !vacant {
             Sense::click_and_drag()
         } else {
             Sense::click()
@@ -255,23 +267,22 @@ pub fn draw_stack(
         if !opts.draggable {
             continue;
         }
-        resp.dnd_set_drag_payload(FrameDrag {
-            from: me,
-            rows: hive.frames[fi].rows,
-            queen: hive.queen_frame == fi,
-        });
+        if !vacant {
+            resp.dnd_set_drag_payload(FrameDrag {
+                from: me,
+                rows: hive.frames[fi].rows,
+                queen: hive.queen_frame == fi,
+            });
+        }
         if ui.ctx().is_being_dragged(resp.id) {
             // The frame is in the air: show the slot it came out of as empty.
-            painter.rect_filled(hit.shrink(1.0), 0.0, BARE);
-            painter.rect_stroke(
-                hit.shrink(1.0),
-                0.0,
-                Stroke::new(1.0, LABEL),
-                egui::StrokeKind::Inside,
-            );
+            draw_gap(&painter, hit.shrink(1.0));
         }
         if let Some(drag) = resp.dnd_hover_payload::<FrameDrag>() {
-            let (accept, why) = drop_verdict(&drag, hive, me);
+            let (accept, why) = opts
+                .verdict
+                .and_then(|rule| rule(&drag, me))
+                .unwrap_or_else(|| drop_verdict(&drag, hive, me));
             painter.rect_stroke(
                 hit,
                 0.0,
@@ -343,16 +354,24 @@ pub fn draw_dragged_frame(ui: &egui::Ui, hives: &[Hive]) {
     let Some(hive) = hives.get(drag.from.hive) else {
         return;
     };
-    if drag.from.frame >= hive.frames.len() {
+    draw_frame_ghost(ui, hive, drag.from.frame, p);
+}
+
+/// Draw frame `fi` of `hive` as a frame lifted out of its box, held at `p`.
+/// Used for the pointer's ghost while dragging, including by views whose
+/// stacks aren't hives of the apiary (a split's nucleus box).
+pub fn draw_frame_ghost(ui: &egui::Ui, hive: &Hive, fi: usize, p: Pos2) {
+    if fi >= hive.frames.len() {
         return;
     }
+    let ctx = ui.ctx();
     let ghost = Rect::from_center_size(p, egui::vec2(18.0, 62.0));
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Tooltip,
         Id::new("dragged-frame"),
     ));
     painter.rect_filled(ghost.expand(2.0), 2.0, Color32::from_black_alpha(120));
-    draw_frame_strip(&painter, ghost, hive, drag.from.frame, None);
+    draw_frame_strip(&painter, ghost, hive, fi);
     painter.rect_stroke(
         ghost,
         0.0,
@@ -363,8 +382,8 @@ pub fn draw_dragged_frame(ui: &egui::Ui, hives: &[Hive]) {
 
 /// One hanging frame as a thin vertical composition bar: stores and brood
 /// stacked from the bottom (honey → nectar → pollen → brood → drawn comb) over
-/// bare foundation, with a selection/staged cap and a queen marker.
-fn draw_frame_strip(painter: &egui::Painter, r: Rect, hive: &Hive, fi: usize, staged: Option<&[usize]>) {
+/// bare foundation, with a selection cap and a queen marker.
+fn draw_frame_strip(painter: &egui::Painter, r: Rect, hive: &Hive, fi: usize) {
     let f = &hive.frames[fi];
     let cap = f.capacity().max(1) as f32;
     let h = r.height();
@@ -396,16 +415,8 @@ fn draw_frame_strip(painter: &egui::Painter, r: Rect, hive: &Hive, fi: usize, st
         painter.circle_filled(r.center(), (r.width() * 0.34).clamp(2.0, 5.0), QUEEN);
     }
 
-    // Selection / staged cap along the top of the strip.
-    let is_staged = staged.is_some_and(|s| s.contains(&fi));
-    let is_sel = hive.selected_frame == fi;
-    let cap_col = if is_staged {
-        Some(STAGED_CAP)
-    } else if is_sel {
-        Some(SEL_CAP)
-    } else {
-        None
-    };
+    // Selection cap along the top of the strip.
+    let cap_col = (hive.selected_frame == fi).then_some(SEL_CAP);
     if let Some(col) = cap_col {
         painter.rect_filled(Rect::from_min_max(r.left_top(), pos2(r.right(), r.top() + 3.0)), 0.0, col);
     }
@@ -420,6 +431,17 @@ fn draw_frame_strip(painter: &egui::Painter, r: Rect, hive: &Hive, fi: usize, st
             if cap_col.is_some() { Color32::BLACK } else { Color32::from_rgb(150, 150, 160) },
         );
     }
+}
+
+/// Whether slot `fi` has had its frame lifted out (see [`StackOpts::vacant`]).
+fn is_vacant(opts: &StackOpts<'_>, fi: usize) -> bool {
+    opts.vacant.is_some_and(|v| v.contains(&fi))
+}
+
+/// An empty slot where a frame has been lifted out of the box.
+fn draw_gap(painter: &egui::Painter, r: Rect) {
+    painter.rect_filled(r, 0.0, BARE);
+    painter.rect_stroke(r, 0.0, Stroke::new(1.0, LABEL), egui::StrokeKind::Inside);
 }
 
 /// A solid woodenware block (stand or lid) with a darker top edge for depth.

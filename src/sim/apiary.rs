@@ -40,6 +40,14 @@ pub const KIT_COST: [u64; N_TIERS] = [kit_cost(0), kit_cost(1), kit_cost(2)];
 /// colony to rear its own (design §6.4).
 pub const QUEEN_COST: u64 = 120;
 
+/// Cost of a nucleus colony: four frames of comb, brood and stores, covered in
+/// bees, with a mated laying queen. It arrives in a travelling box, so the
+/// apiary must supply the woodenware it is hived into — a box, lid and floor,
+/// as for a split. Dearer than a queen alone, since it brings its own
+/// workforce and a running start on brood, but it takes nothing from the
+/// colonies already in the yard.
+pub const NUC_COST: u64 = 260;
+
 /// Up-front cost of buying and placing a fresh apiary onto a map tile. It comes
 /// stocked with nothing but its first starter hive; woodenware and gear are
 /// bought separately into its stores.
