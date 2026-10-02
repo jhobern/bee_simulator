@@ -351,10 +351,10 @@ impl Concern {
 /// against the low end of the confidence band, so a vague reading raises the
 /// flag early: not knowing is itself a reason to go and look.
 const LOW_STORES_DAYS: f32 = 12.0;
-/// What one bee eats a day, in honey units — `FEED_PER_BEE_DAY` in the colony
-/// model, repeated here so the dashboard can reason about stores without
-/// reaching into the simulation.
-const FOOD_PER_BEE_DAY: f32 = 0.05;
+/// What one bee eats a day, in honey units. Shared with the colony model rather
+/// than repeated, so retuning the burn rate can't leave the dashboard reckoning
+/// days of food on a stale figure.
+const FOOD_PER_BEE_DAY: f32 = crate::sim::hive::FEED_PER_BEE_DAY;
 /// Empty drawn cells below which a colony is projected to be running out of room.
 const CROWDED_CELLS: f32 = 300.0;
 /// Days after which a reading is flagged as stale regardless of what it says.

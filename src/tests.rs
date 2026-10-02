@@ -3186,12 +3186,218 @@ fn the_ledger_reports_rates_not_just_levels() {
 
 #[test]
 fn syrup_is_never_cheaper_than_the_honey_it_replaces() {
-    // Guard against an arbitrage: if feeding cost less per unit than bulk honey
-    // sells for, the optimal play would be to buy sugar and sell it as honey.
-    use crate::sim::{BULK_BASE, FEED_COST, FEED_PACK};
-    let bulk_value = FEED_PACK as f32 * BULK_BASE;
+    // Guard against an arbitrage: fed syrup comes back out of the extractor as
+    // honey, so if it cost less than that honey sells for through any outlet,
+    // the optimal play would be to strip every colony and feed it back.
+    use crate::sim::apiary::MARKET_SPREAD;
+    use crate::sim::{BULK_BASE, FEED_COST, FEED_PACK, HONEY_PER_JAR, JAR_BASE, JAR_PACK, JAR_PACK_COST};
+    let top = 1.0 + MARKET_SPREAD;
+    let bulk_value = FEED_PACK as f32 * BULK_BASE * top;
     assert!(
         FEED_COST as f32 > bulk_value,
         "syrup (${FEED_COST}) must cost more than the same weight of bulk honey (${bulk_value:.2})"
     );
+    let jars = FEED_PACK as f32 / HONEY_PER_JAR as f32;
+    let jar_net = JAR_BASE * top - JAR_PACK_COST as f32 / JAR_PACK as f32;
+    let jar_value = jars * jar_net;
+    assert!(
+        FEED_COST as f32 > jar_value,
+        "syrup (${FEED_COST}) must cost more than the same weight jarred (${jar_value:.2})"
+    );
+}
+
+#[test]
+#[ignore = "operation economics report; run with --release --ignored --nocapture"]
+fn operation_economics_report() {
+    // A year of running an operation under the standing fees, for a few sizes
+    // of operation and three ways of keeping it, across seeds. The questions it
+    // answers: does an untended operation slowly bleed money, does a worked one
+    // pay for itself, and does stripping the crop cost colonies?
+    use crate::sim::hive::FEED_PER_BEE_DAY;
+    use crate::sim::interior::MAX_BOXES;
+    use crate::sim::time::{DAYS_PER_MONTH, DAYS_PER_YEAR};
+    use crate::sim::{
+        hex, Hive, BOX_COST, EXTRACTOR_COST, FEED_COST, HONEY_PER_JAR, MIN_APIARY_DIST,
+        TICKS_PER_DAY,
+    };
+    use rand::SeedableRng;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Keeping {
+        /// Nothing at all: no supers, no harvest, no feeding.
+        Untended,
+        /// Supers, harvests monthly leaving this many days of stores, sells
+        /// through the retail round first and bulk after, feeds when short.
+        Keeper(f32),
+    }
+
+    fn run(seed: u32, yards: usize, per_yard: usize, keeping: Keeping) -> String {
+        let mut app = App::with_seed(seed);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed as u64);
+        app.wallet = 1_000_000;
+        // Extra yards on the nearest open land clear of the others.
+        let home = app.apiaries[0].pos;
+        'place: for r in MIN_APIARY_DIST..60 {
+            for pos in hex::ring(home.0, home.1, r) {
+                if app.apiaries.len() >= yards {
+                    break 'place;
+                }
+                app.cursor = pos;
+                if app.can_place_apiary_here() {
+                    app.buy_apiary();
+                }
+            }
+        }
+        for ai in 0..app.apiaries.len() {
+            while app.apiaries[ai].hives.len() < per_yard {
+                let pos = app.apiaries[ai].pos;
+                let mut h = Hive::new(pos, app.clock.tick, &mut rng);
+                h.water_source = app.world.nearest_water(pos);
+                app.apiaries[ai].hives.push(h);
+            }
+            if matches!(keeping, Keeping::Keeper(_)) {
+                app.apiaries[ai].stores.extractor = true;
+            }
+        }
+        let capital = if matches!(keeping, Keeping::Keeper(_)) {
+            EXTRACTOR_COST * app.apiaries.len() as u64
+        } else {
+            0
+        };
+        let start_cash = 1_000i64 - capital as i64;
+        app.wallet = start_cash.max(0) as u64;
+        let start_hives: usize = app.apiaries.iter().map(|a| a.hives.len()).sum();
+
+        let mut out = String::new();
+        let mut fed = 0u32;
+        let mut boxes = 0u32;
+        let mut harvested = 0u64;
+        let mut min_cash = i64::MAX;
+        let mut months = Vec::new();
+        for day in 0..DAYS_PER_YEAR {
+            for _ in 0..TICKS_PER_DAY {
+                app.tick();
+            }
+            if let Keeping::Keeper(leave_days) = keeping {
+                for ai in 0..app.apiaries.len() {
+                    for hi in 0..app.apiaries[ai].hives.len() {
+                        let h = &mut app.apiaries[ai].hives[hi];
+                        // Super ahead of the flow, paying for each box.
+                        while h.counts.bare < 400 && h.boxes() < MAX_BOXES && app.wallet >= BOX_COST[0] {
+                            if !h.add_box() {
+                                break;
+                            }
+                            app.wallet -= BOX_COST[0];
+                            boxes += 1;
+                        }
+                        // Feed anything with under a week in hand.
+                        let burn = h.population() as f32 * FEED_PER_BEE_DAY;
+                        if (h.counts.food() as f32) < burn * 7.0 && app.wallet >= FEED_COST {
+                            app.feed_hive(ai, hi);
+                            fed += 1;
+                        }
+                    }
+                }
+                if (day + 1).is_multiple_of(DAYS_PER_MONTH) {
+                    for ai in 0..app.apiaries.len() {
+                        for hi in 0..app.apiaries[ai].hives.len() {
+                            let mut taken = 0u32;
+                            let h = &mut app.apiaries[ai].hives[hi];
+                            let reserve = h.population() as f32 * FEED_PER_BEE_DAY * leave_days;
+                            for fi in 0..h.frames.len() {
+                                let on_frame: f32 = h.frames[fi]
+                                    .cells
+                                    .iter()
+                                    .map(|c| if c.is_honey() { c.amount() } else { 0.0 })
+                                    .sum();
+                                if on_frame < 1.0 || (h.counts.food() as f32 - on_frame) < reserve {
+                                    continue;
+                                }
+                                let n = h.extract_frame(fi);
+                                h.recount();
+                                taken += n;
+                            }
+                            app.apiaries[ai].stores.honey += taken;
+                            harvested += taken as u64;
+                        }
+                        // Jar what the round will take before next month,
+                        // bulk the rest.
+                        app.sel_apiary = ai;
+                        let want = (app.retail_demand() * DAYS_PER_MONTH as f32).ceil() as u32;
+                        let s = &app.apiaries[ai].stores;
+                        let need = want.saturating_sub(s.packed_jars).min(s.honey / HONEY_PER_JAR);
+                        while app.apiaries[ai].stores.jars < need {
+                            let before = app.apiaries[ai].stores.jars;
+                            app.buy_jars();
+                            if app.apiaries[ai].stores.jars == before {
+                                break;
+                            }
+                        }
+                        app.pack_jars();
+                        if app.apiaries[ai].stores.honey > 0 {
+                            app.sell_bulk_honey();
+                        }
+                    }
+                }
+            }
+            let cash = app.wallet as i64 - app.arrears as i64;
+            min_cash = min_cash.min(cash);
+            if (day + 1).is_multiple_of(DAYS_PER_MONTH) {
+                let hives: usize = app.apiaries.iter().map(|a| a.hives.len()).sum();
+                let pop: usize = app
+                    .apiaries
+                    .iter()
+                    .flat_map(|a| &a.hives)
+                    .map(|h| h.population())
+                    .sum();
+                let mon = format!("{:?}", app.clock.month());
+                months.push(format!("{}:{cash}/{hives}h/{pop}b", &mon[..3]));
+            }
+        }
+        let end_cash = app.wallet as i64 - app.arrears as i64;
+        let hives: usize = app.apiaries.iter().map(|a| a.hives.len()).sum();
+        let pop: usize = app.apiaries.iter().flat_map(|a| &a.hives).map(|h| h.population()).sum();
+        let food: u64 = app
+            .apiaries
+            .iter()
+            .flat_map(|a| &a.hives)
+            .map(|h| h.counts.food() as u64)
+            .sum();
+        out.push_str(&format!(
+            "seed {seed:3} {yards}x{per_yard} {:<14} net {:+6} (low {:6})  hives {start_hives}->{hives}  pop {pop:6}  food {food:7}  took {harvested:7}  fed {fed:3}  boxes {boxes:3}  round {:.1}\n",
+            format!("{keeping:?}"),
+            end_cash - start_cash,
+            min_cash,
+            app.retail_demand(),
+        ));
+        out.push_str(&format!("    {}\n", months.join(" ")));
+        out
+    }
+
+    let seeds = [42u32, 100, 7];
+    let configs = [(1usize, 1usize), (1, 4), (2, 4), (4, 8)];
+    let keepings = [
+        Keeping::Untended,
+        Keeping::Keeper(30.0),
+        Keeping::Keeper(10.0),
+        Keeping::Keeper(0.0),
+    ];
+    let mut jobs = Vec::new();
+    for &(y, p) in &configs {
+        for &k in &keepings {
+            for &s in &seeds {
+                jobs.push((s, y, p, k));
+            }
+        }
+    }
+    let results: Vec<String> = std::thread::scope(|scope| {
+        let handles: Vec<_> = jobs
+            .iter()
+            .map(|&(s, y, p, k)| scope.spawn(move || run(s, y, p, k)))
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for r in results {
+        print!("{r}");
+    }
 }

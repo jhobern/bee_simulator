@@ -81,11 +81,16 @@ pub const FEED_PACK: u32 = 500;
 
 /// What that syrup costs.
 ///
-/// Deliberately pitched *above* what the same weight fetches in bulk, so syrup
-/// can never be bought and resold as honey, and below what it fetches in jars,
-/// so feeding a colony that will fill those jars next season is still the right
-/// call. Retune this whenever `BULK_BASE` moves or the arbitrage opens up.
-pub const FEED_COST: u64 = 30;
+/// Pitched *above* what the same weight fetches through any outlet — bulk, or
+/// jars net of the jar, even at the top of the market's swing — because fed
+/// syrup goes into the comb and comes back out of the extractor as honey. At
+/// $30 it jarred up as ~$38, and the operations probe found stripping every
+/// colony bare and feeding it back beat leaving any stores at all, which
+/// dissolves the harvest decision entirely. Feeding is still the right call for
+/// a colony that is short: what it is worth is next season's crop, not the
+/// resale value of the syrup. Retune this whenever the prices move; the
+/// `syrup_is_never_cheaper_than_the_honey_it_replaces` test guards it.
+pub const FEED_COST: u64 = 50;
 /// Empty jars are bought a pack at a time; this many per purchase.
 pub const JAR_PACK: u32 = 10;
 /// Cost of one pack of empty jars.
@@ -129,7 +134,7 @@ pub const BULK_BASE: f32 = 0.25 / crate::sim::interior::CELL_UNITS; // $ per hon
 pub const JAR_BASE: f32 = 20.0; // $ per packed jar sold
 
 /// How far each price may drift from its base, and the size of one day's step.
-const MARKET_SPREAD: f32 = 0.25;
+pub(crate) const MARKET_SPREAD: f32 = 0.25;
 const MARKET_STEP: f32 = 0.06;
 
 /// The single, global honey market. Prices wander gently by a bounded random
