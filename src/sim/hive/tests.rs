@@ -130,6 +130,63 @@ fn store_unit_reports_full_only_when_no_comb_remains_anywhere() {
 }
 
 #[test]
+fn a_super_is_drawn_before_the_brood_box_flanks_are_finished() {
+    let mut rng = StdRng::seed_from_u64(3);
+    let mut hive = Hive::new((10, 10), 0, &mut rng);
+    assert!(hive.add_box());
+    for f in &mut hive.frames {
+        f.cells.fill(Cell::Bare);
+    }
+    hive.recount();
+    while hive.box_drawn_frac(0) < 0.8 {
+        assert!(hive.build_one());
+    }
+    let super_drawn: usize = hive.frames[FRAMES_PER_BOX..]
+        .iter()
+        .map(|f| f.count(|c| !c.is_bare()))
+        .sum();
+    assert!(
+        super_drawn > 0,
+        "builders should move up into the super rather than finish the brood box first"
+    );
+    let flank_bare = hive.frames[0].count(|c| c.is_bare()) + hive.frames[7].count(|c| c.is_bare());
+    assert!(flank_bare > 0, "the brood box's outer frames should still be unfinished");
+}
+
+#[test]
+fn house_bees_carry_nectar_off_the_brood_frames() {
+    let mut rng = StdRng::seed_from_u64(3);
+    let mut hive = Hive::new((10, 10), 0, &mut rng);
+    assert!(hive.add_box());
+    for f in &mut hive.frames {
+        f.cells.fill(Cell::Comb);
+    }
+    for &fi in &BROOD_FRAMES {
+        hive.frames[fi].cells.fill(Cell::Nectar(CELL_UNITS));
+    }
+    hive.recount();
+    let before = hive.counts.nectar;
+    let moved = hive.clear_brood_nectar(CELL_UNITS as u32 * 10);
+    assert_eq!(moved, CELL_UNITS as u32 * 10);
+    assert_eq!(hive.counts.nectar, before, "moving nectar must not create or lose any");
+    let emptied: usize = BROOD_FRAMES.iter().map(|&fi| hive.frames[fi].count(|c| c.is_comb())).sum();
+    assert_eq!(emptied, 10, "whole cells should be emptied for the queen");
+    let upstairs: usize = hive
+        .honey_store_order()
+        .into_iter()
+        .map(|fi| hive.frames[fi].count(|c| c.is_nectar()))
+        .sum();
+    assert!(upstairs > 0, "the nectar should land on the honey frames");
+
+    // With nowhere upstairs to put it, the nectar stays where it is.
+    for fi in hive.honey_store_order() {
+        hive.frames[fi].cells.fill(Cell::CappedHoney(CELL_UNITS));
+    }
+    hive.recount();
+    assert_eq!(hive.clear_brood_nectar(100), 0);
+}
+
+#[test]
 fn fresh_comb_only_grows_on_an_edge_or_against_existing_comb() {
     let mut rng = StdRng::seed_from_u64(3);
     let mut hive = Hive::new((10, 10), 0, &mut rng);

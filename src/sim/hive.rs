@@ -839,6 +839,11 @@ const BOX_BUILD_THRESHOLD: f32 = 0.6;
 /// frame inside it. The two centre frames are started first; each next frame
 /// out begins once the comb beside it hangs about this far from the top bar.
 const BUILD_OUTER_LAG: f32 = 6.0;
+/// How far (in the same reach units) each box's comb lags the box below once
+/// that box has passed `BOX_BUILD_THRESHOLD`. Bees draw upward into the warm
+/// space over the brood rather than finishing the cold outer frames below, so
+/// a super's centre is started well before the bottom box's flanks are done.
+const BUILD_BOX_LAG: f32 = 12.0;
 
 /// Cached comb-building targets for a run of [`Hive::build_one_planned`]
 /// calls: each frame's next cell and its reach, or `None` until computed.
@@ -2092,21 +2097,19 @@ impl Hive {
     /// the same way; syrup just goes into cells of its own.
     fn store_open_food(&mut self, syrup: bool) -> bool {
         let same: fn(Cell) -> bool = if syrup { Cell::is_syrup } else { Cell::is_nectar };
-        let mut spot = None;
-        for fi in self.honey_store_order() {
-            if let Some((x, y)) = self.fillable_cell(fi, same) {
-                spot = Some((fi, x, y));
-                break;
-            }
-        }
         // Overflow: the honey frames are full, so spill into any spare drawn
-        // comb anywhere in the hive (brood/pollen fringes), filling from the
-        // outside in. Only empty comb / part-full cells of the same store are
+        // comb elsewhere, filling from the outside in — the pollen frames
+        // first and the brood frames (backfilling the queen's nest) only as a
+        // last resort. Only empty comb / part-full cells of the same store are
         // used, so brood and existing stores are never disturbed.
-        if spot.is_none() {
-            spot = (0..self.frames.len())
-                .find_map(|fi| self.fillable_cell(fi, same).map(|(x, y)| (fi, x, y)));
-        }
+        let spot = self.honey_store_spot(same).or_else(|| {
+            let (brood, other): (Vec<usize>, Vec<usize>) =
+                (0..self.frames.len()).partition(|&fi| is_brood_frame(fi));
+            other
+                .into_iter()
+                .chain(brood)
+                .find_map(|fi| self.fillable_cell(fi, same).map(|(x, y)| (fi, x, y)))
+        });
         let Some((fi, x, y)) = spot else {
             return false;
         };
@@ -2122,6 +2125,50 @@ impl Hive {
             self.deposit_cell(fi, x, y, Resource::Nectar);
         }
         true
+    }
+
+    /// The cell on the honey frames to drop the next unit of a store into,
+    /// packing them in `honey_store_order`.
+    fn honey_store_spot(&self, same: fn(Cell) -> bool) -> Option<(usize, usize, usize)> {
+        self.honey_store_order()
+            .into_iter()
+            .find_map(|fi| self.fillable_cell(fi, same).map(|(x, y)| (fi, x, y)))
+    }
+
+    /// House bees carry up to `budget` units of nectar that overflowed onto
+    /// the brood frames up to free comb on the honey frames, emptying the cells
+    /// nearest the middle of the nest first so the queen gets her laying room
+    /// back. Stops when the honey frames are full. Returns the units moved.
+    pub(super) fn clear_brood_nectar(&mut self, budget: u32) -> u32 {
+        let mut moved = 0;
+        while moved < budget {
+            let mut src: Option<(usize, usize, usize, f32)> = None;
+            for fi in (0..self.frames.len()).filter(|&fi| is_brood_frame(fi)) {
+                for y in 0..self.frames[fi].rows {
+                    for x in 0..FRAME_COLS {
+                        if self.frames[fi].get(x, y).is_nectar() {
+                            let d = self.nest_dist(fi, x, y);
+                            if src.is_none_or(|(_, _, _, bd)| d < bd) {
+                                src = Some((fi, x, y, d));
+                            }
+                        }
+                    }
+                }
+            }
+            let Some((fi, x, y, _)) = src else {
+                break;
+            };
+            // Empty the whole cell before looking for the next one.
+            while moved < budget && self.frames[fi].get(x, y).is_nectar() {
+                let Some((dfi, dx, dy)) = self.honey_store_spot(Cell::is_nectar) else {
+                    return moved;
+                };
+                self.withdraw_cell(fi, x, y);
+                self.deposit_cell(dfi, dx, dy, Resource::Nectar);
+                moved += 1;
+            }
+        }
+        moved
     }
 
     /// Feed the colony `n` units of sugar syrup, returning how many fitted.
@@ -2436,6 +2483,8 @@ impl Hive {
     /// drawn. Within a box every frame's comb grows at once, but the outer ones
     /// lag the centre (see `BUILD_OUTER_LAG`), so the middle frames start first
     /// and their neighbours take up building as the comb beside them grows.
+    /// Each box up lags the one below by `BUILD_BOX_LAG`, so once a super opens
+    /// its centre is drawn alongside the lower box's outer frames.
     #[cfg(test)]
     fn build_one(&mut self) -> bool {
         self.build_one_planned(&mut BuildPlan::default())
@@ -2445,33 +2494,34 @@ impl Hive {
     /// builds so only the frame just built on is rescanned. `plan` must not
     /// outlive any other change to which cells are bare.
     fn build_one_planned(&mut self, plan: &mut BuildPlan) -> bool {
-        let boxes = self.boxes();
         plan.targets.resize(self.frames.len(), None);
-        for box_i in 0..boxes {
+        let mut best: Option<(usize, (usize, usize), f32)> = None;
+        for box_i in 0..self.boxes() {
             if box_i > 0 && self.box_drawn_frac(box_i - 1) < BOX_BUILD_THRESHOLD {
-                continue;
+                break;
             }
             let start = box_i * FRAMES_PER_BOX;
             let end = (start + FRAMES_PER_BOX).min(self.frames.len());
-            let mut best: Option<(usize, (usize, usize), f32)> = None;
             for fi in start..end {
                 let target = *plan.targets[fi].get_or_insert_with(|| self.build_target(fi));
                 if let Some((cell, d)) = target {
-                    let score = d + BUILD_OUTER_LAG * frame_outerness(fi);
+                    let score = d
+                        + BUILD_OUTER_LAG * frame_outerness(fi)
+                        + BUILD_BOX_LAG * box_i as f32;
                     if best.is_none_or(|(_, _, bs)| score < bs) {
                         best = Some((fi, cell, score));
                     }
                 }
             }
-            if let Some((fi, (x, y), _)) = best {
-                self.frames[fi].set(x, y, Cell::Comb);
-                self.counts.bare = self.counts.bare.saturating_sub(1);
-                self.counts.comb += 1;
-                plan.targets[fi] = None;
-                return true;
-            }
         }
-        false
+        let Some((fi, (x, y), _)) = best else {
+            return false;
+        };
+        self.frames[fi].set(x, y, Cell::Comb);
+        self.counts.bare = self.counts.bare.saturating_sub(1);
+        self.counts.comb += 1;
+        plan.targets[fi] = None;
+        true
     }
 
     /// Overheating kills developing brood: up to `n` cells revert to empty comb,

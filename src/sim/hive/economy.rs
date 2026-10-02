@@ -108,6 +108,15 @@ impl Hive {
             self.lay_debt = 0.0;
         }
 
+        // While the queen is laying, house bees keep her nest clear: nectar
+        // that overflowed onto the brood frames is carried up to the honey
+        // frames as room appears there, before it can ripen in place. Out of
+        // season they leave it, backfilling the nest for winter as real
+        // colonies do.
+        if laying_season {
+            self.clear_brood_nectar(((1.0 + pop / 20.0) * dt_days * 10.0) as u32);
+        }
+
         // Seal ripe cells under wax, a job the bees get to shortly after
         // ripening them. Deliberately slower than ripening so there is always a
         // visible band of open gold at the working edge of the stores rather
