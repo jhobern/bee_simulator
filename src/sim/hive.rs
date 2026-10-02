@@ -835,6 +835,20 @@ const BOX_HEAT_PENALTY: f32 = 0.35;
 /// A super isn't drawn out until the box below it is at least this fraction of
 /// comb, so builders finish the nest before running ahead into empty airspace.
 const BOX_BUILD_THRESHOLD: f32 = 0.6;
+/// How far (in display-scaled cells of comb reach) each frame's comb lags the
+/// frame inside it. The two centre frames are started first; each next frame
+/// out begins once the comb beside it hangs about this far from the top bar.
+const BUILD_OUTER_LAG: f32 = 6.0;
+
+/// Cached comb-building targets for a run of [`Hive::build_one_planned`]
+/// calls: each frame's next cell and its reach, or `None` until computed.
+#[derive(Default)]
+struct BuildPlan {
+    targets: Vec<Option<Option<BuildTarget>>>,
+}
+
+/// A bare cell to draw next and its reach from the middle of the top bar.
+type BuildTarget = ((usize, usize), f32);
 
 /// Minimum ticks between swarms so a colony can't split repeatedly.
 const SWARM_COOLDOWN: u64 = 5 * TICKS_PER_DAY;
@@ -2374,82 +2388,87 @@ impl Hive {
         }
     }
 
-    /// The next bare cell to draw comb into within `fi`: comb always attaches to
-    /// something solid, so a cell is only buildable if it lies on a frame edge
-    /// (comb hangs from the top bar and sides) or touches comb that already
-    /// exists. Of those, the one nearest the frame centre is chosen so the sheet
-    /// grows inwards and gaps get filled.
-    fn build_target(&self, fi: usize) -> Option<(usize, usize)> {
+    /// The next bare cell to draw comb into within `fi`, with its distance (in
+    /// display-scaled cells) from the middle of the top bar. Comb always
+    /// attaches to something solid: bees hang it from the top bar and extend it
+    /// from comb already drawn, so a cell is only buildable if it is in the top
+    /// row or touches existing comb. Of those, the one nearest the middle of the
+    /// top bar is chosen, so a sheet grows down from the bar as a rounded lobe
+    /// that widens to the side bars and reaches the bottom corners last.
+    fn build_target(&self, fi: usize) -> Option<BuildTarget> {
         let rows = self.frames[fi].rows;
         let frame = &self.frames[fi];
-        let (cx, cy) = self.frame_center(fi);
-        let mut best: Option<((usize, usize), f32)> = None;
+        let ax = (FRAME_COLS as f32 - 1.0) / 2.0;
+        let drawn = |x: i32, y: i32| {
+            x >= 0
+                && y >= 0
+                && (x as usize) < FRAME_COLS
+                && (y as usize) < rows
+                && !frame.get(x as usize, y as usize).is_bare()
+        };
+        let mut best: Option<BuildTarget> = None;
         for y in 0..rows {
             for x in 0..FRAME_COLS {
                 if !frame.get(x, y).is_bare() {
                     continue;
                 }
-                let on_edge = x == 0 || y == 0 || x == FRAME_COLS - 1 || y == rows - 1;
-                let buildable = on_edge || {
-                    let mut touches = false;
-                    for (dx, dy) in [
-                        (-1i32, 0i32),
-                        (1, 0),
-                        (0, -1),
-                        (0, 1),
-                        (-1, -1),
-                        (1, -1),
-                        (-1, 1),
-                        (1, 1),
-                    ] {
-                        let nx = x as i32 + dx;
-                        let ny = y as i32 + dy;
-                        if nx >= 0
-                            && ny >= 0
-                            && (nx as usize) < FRAME_COLS
-                            && (ny as usize) < rows
-                            && !frame.get(nx as usize, ny as usize).is_bare()
-                        {
-                            touches = true;
-                            break;
-                        }
-                    }
-                    touches
-                };
-                if !buildable {
+                let dx = x as f32 - ax;
+                let dy = y as f32 * 2.0;
+                let d = dx.hypot(dy);
+                if best.is_some_and(|(_, bd)| d >= bd) {
                     continue;
                 }
-                let dx = x as f32 - cx;
-                let dy = (y as f32 - cy) * 2.0;
-                let d = dx * dx + dy * dy;
-                if best.map(|(_, bd)| d < bd).unwrap_or(true) {
+                let (xi, yi) = (x as i32, y as i32);
+                let buildable = y == 0
+                    || [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)]
+                        .iter()
+                        .any(|&(ox, oy)| drawn(xi + ox, yi + oy));
+                if buildable {
                     best = Some(((x, y), d));
                 }
             }
         }
-        best.map(|(p, _)| p)
+        best
     }
 
     /// Draw one bare cell into empty comb. Builders finish the nest before
     /// running ahead: a super is only worked once the box below it is mostly
-    /// drawn, and within a box the central frames are built out first.
+    /// drawn. Within a box every frame's comb grows at once, but the outer ones
+    /// lag the centre (see `BUILD_OUTER_LAG`), so the middle frames start first
+    /// and their neighbours take up building as the comb beside them grows.
+    #[cfg(test)]
     fn build_one(&mut self) -> bool {
+        self.build_one_planned(&mut BuildPlan::default())
+    }
+
+    /// [`Hive::build_one`], reusing `plan`'s per-frame targets across a run of
+    /// builds so only the frame just built on is rescanned. `plan` must not
+    /// outlive any other change to which cells are bare.
+    fn build_one_planned(&mut self, plan: &mut BuildPlan) -> bool {
         let boxes = self.boxes();
+        plan.targets.resize(self.frames.len(), None);
         for box_i in 0..boxes {
             if box_i > 0 && self.box_drawn_frac(box_i - 1) < BOX_BUILD_THRESHOLD {
                 continue;
             }
             let start = box_i * FRAMES_PER_BOX;
             let end = (start + FRAMES_PER_BOX).min(self.frames.len());
-            let mut frames: Vec<usize> = (start..end).collect();
-            frames.sort_by(|&a, &b| frame_outerness(a).total_cmp(&frame_outerness(b)));
-            for fi in frames {
-                if let Some((x, y)) = self.build_target(fi) {
-                    self.frames[fi].set(x, y, Cell::Comb);
-                    self.counts.bare = self.counts.bare.saturating_sub(1);
-                    self.counts.comb += 1;
-                    return true;
+            let mut best: Option<(usize, (usize, usize), f32)> = None;
+            for fi in start..end {
+                let target = *plan.targets[fi].get_or_insert_with(|| self.build_target(fi));
+                if let Some((cell, d)) = target {
+                    let score = d + BUILD_OUTER_LAG * frame_outerness(fi);
+                    if best.is_none_or(|(_, _, bs)| score < bs) {
+                        best = Some((fi, cell, score));
+                    }
                 }
+            }
+            if let Some((fi, (x, y), _)) = best {
+                self.frames[fi].set(x, y, Cell::Comb);
+                self.counts.bare = self.counts.bare.saturating_sub(1);
+                self.counts.comb += 1;
+                plan.targets[fi] = None;
+                return true;
             }
         }
         false
