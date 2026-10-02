@@ -1335,11 +1335,17 @@ fn queen_walks_onto_a_cell_before_the_egg_is_revealed() {
     );
 
     // She is committed to walking onto that exact cell and won't amble off.
-    assert_eq!(hive.queen_anim.frame, sel);
-    assert_eq!(hive.queen_anim.to, (egg_col as f32, egg_row as f32));
+    let end = hive.queen_anim.end().expect("she has a planned walk");
+    assert_eq!(end.frame, sel);
+    assert_eq!(end.to, (egg_col as f32, egg_row as f32));
     assert!(
-        hive.queen_anim.lay_until >= spot.reveal_at,
+        hive.queen_anim.free_at() >= spot.reveal_at,
         "she stays put until the egg is revealed"
+    );
+    assert_eq!(
+        hive.queen_anim.at(spot.reveal_at as f32),
+        Some((sel, (egg_col as f32, egg_row as f32))),
+        "she is standing on the cell as its egg appears"
     );
 
     // The egg is laid by the queen, not a generic staged worker bee.
@@ -1348,6 +1354,115 @@ fn queen_walks_onto_a_cell_before_the_egg_is_revealed() {
             .iter()
             .all(|b| !matches!(b.job, HallJob::Working { .. })),
         "no worker bee is dispatched to a cell the queen lays herself"
+    );
+}
+
+/// A laying colony whose queen works both brood frames, watched from one of
+/// them, with pollen on hand so she never stalls.
+fn laying_colony(seed: u64) -> (Hive, StdRng) {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    for &pf in &POLLEN_FRAMES {
+        hive.frames[pf].cells.fill(Cell::Pollen(CELL_UNITS));
+    }
+    hive.recount();
+    for s in [Season::Spring, Season::Summer, Season::Autumn, Season::Winter] {
+        hive.settings.get_mut(s).egg_rate = 1.0;
+    }
+    hive.selected_frame = hive.queen_frame;
+    hive.reset_interior_anim();
+    (hive, rng)
+}
+
+#[test]
+fn queen_walks_round_the_frame_edge_instead_of_teleporting() {
+    let (mut hive, mut rng) = laying_colony(3);
+    let sel = hive.selected_frame;
+    let rows = hive.frames[sel].rows as f32;
+    let off_comb = |(x, y): (f32, f32)| {
+        x <= -0.5 || y <= -0.5 || x >= FRAME_COLS as f32 - 0.5 || y >= rows - 0.5
+    };
+    // Smoothstep easing peaks at 1.5x a leg's average pace, and she walks at
+    // up to double pace when hurrying to keep up with her laying.
+    let max_step = |dt: f32| QUEEN_SPEED * 2.0 * 1.5 * dt + 1e-3;
+    let mut prev: Option<(usize, (f32, f32))> = None;
+    let (mut left, mut returned) = (0, 0);
+    let mut clock = Clock::new();
+    for _ in 0..8000 {
+        clock.tick += 1;
+        hive.economy_step(&clock, 20.0, &mut rng);
+        hive.interior_step(&clock, 1.0, &mut rng);
+        for k in 0..4 {
+            let time = clock.tick as f32 + k as f32 * 0.25;
+            let now = hive.queen_anim.at(time).expect("queen is placed");
+            if let Some((pf, pp)) = prev {
+                if pf == now.0 {
+                    let d = (now.1.0 - pp.0).hypot((now.1.1 - pp.1) * 2.0);
+                    assert!(
+                        d <= max_step(0.25),
+                        "queen jumped {d:.2} cells on frame {pf} at {time}: {pp:?} -> {:?}",
+                        now.1
+                    );
+                } else {
+                    assert!(
+                        off_comb(pp) && off_comb(now.1),
+                        "queen switched frame {pf} -> {} while on the comb ({pp:?} -> {:?})",
+                        now.0,
+                        now.1
+                    );
+                    if pf == sel {
+                        left += 1;
+                    } else if now.0 == sel {
+                        returned += 1;
+                    }
+                }
+            }
+            prev = Some(now);
+        }
+    }
+    assert!(
+        left > 0 && returned > 0,
+        "the test should see her leave and return to the viewed face ({left}/{returned})"
+    );
+}
+
+#[test]
+fn queen_lays_each_egg_in_turn_standing_on_its_cell() {
+    let (mut hive, mut rng) = laying_colony(5);
+    let sel = hive.selected_frame;
+    let mut seen = std::collections::HashMap::new();
+    let mut clock = Clock::new();
+    for _ in 0..6000 {
+        clock.tick += 1;
+        hive.economy_step(&clock, 20.0, &mut rng);
+        hive.interior_step(&clock, 1.0, &mut rng);
+        for w in &hive.work_spots {
+            if w.frame == sel && matches!(hive.frames[sel].cells[w.idx], Cell::Egg { .. }) {
+                seen.entry(w.idx).or_insert((w.reveal_at, hive.queen_anim.clone()));
+            }
+        }
+    }
+    assert!(seen.len() > 50, "expected plenty of eggs on the viewed frame ({})", seen.len());
+    let mut under = 0;
+    let mut reveal_ticks = std::collections::HashSet::new();
+    for (&idx, (reveal_at, anim)) in &seen {
+        let cell = ((idx % FRAME_COLS) as f32, (idx / FRAME_COLS) as f32);
+        if anim.at(*reveal_at as f32) == Some((sel, cell)) {
+            under += 1;
+        }
+        reveal_ticks.insert(*reveal_at);
+    }
+    assert!(
+        under * 100 >= seen.len() * 95,
+        "eggs should appear beneath the queen ({under}/{} did)",
+        seen.len()
+    );
+    assert!(
+        reveal_ticks.len() * 100 >= seen.len() * 95,
+        "eggs should appear one at a time, not in batches ({} reveal ticks for {} eggs)",
+        reveal_ticks.len(),
+        seen.len()
     );
 }
 

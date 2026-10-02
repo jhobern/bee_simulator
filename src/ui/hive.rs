@@ -926,9 +926,23 @@ pub(super) fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_
         }
     }
 
-    // The queen.
-    if app.current_hive().queen_frame == sel {
-        let (qx, qy) = app.current_hive().queen_cell;
+    // The queen, at her animated position so she walks cell to cell (and
+    // leaves round the frame's edge) rather than jumping. Before the interior
+    // animation has placed her, fall back to her logical cell.
+    let hive = app.current_hive();
+    let queen = if hive.queen_anim.ready {
+        hive.queen_anim
+            .at(tick as f32)
+            .filter(|&(qf, (qx, qy))| {
+                qf == sel
+                    && (-0.5..FRAME_COLS as f32 - 0.5).contains(&qx)
+                    && (-0.5..frame_rows as f32 - 0.5).contains(&qy)
+            })
+            .map(|(_, (qx, qy))| (qx.round() as usize, qy.round() as usize))
+    } else {
+        (hive.queen_frame == sel).then_some(hive.queen_cell)
+    };
+    if let Some((qx, qy)) = queen {
         place_overlay(buf, (gx0, gy0), qx, qy, cell_w, '\u{265b}', QUEEN);
     }
 

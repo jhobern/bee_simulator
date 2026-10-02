@@ -135,43 +135,88 @@ pub struct WorkSpot {
     pub reveal_at: u64,
 }
 
-/// The queen's smoothly-animated position over a comb frame. She strolls the
-/// brood nest and, crucially, *walks onto* each cell she is about to lay in so
-/// the egg appears under her rather than popping up on some cell she is not on.
-/// Interior-view only; rebuilt while the hive is open and never persisted.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct QueenAnim {
-    /// The frame face her walk is drawn on (kept in step with `queen_frame`).
+/// One stretch of the queen's planned walk: she crosses frame face `frame` from
+/// `from` to `to` between `depart` and `arrive`, then stays on `to` until
+/// `until` (inspecting or laying in the cell, or out of sight while crossing to
+/// another frame face).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QueenLeg {
     pub frame: usize,
     pub from: (f32, f32),
     pub to: (f32, f32),
     pub depart: u64,
     pub arrive: u64,
-    /// While `tick < lay_until` she is committed to walking onto a cell to lay
-    /// and must not be pulled away by the idle amble.
-    pub lay_until: u64,
-    /// False until she has been placed at least once, so entering a hive (or
-    /// hopping to a new frame) snaps her onto her logical cell rather than
-    /// sliding in from a stale position.
-    pub ready: bool,
+    pub until: u64,
 }
 
-impl QueenAnim {
-    /// Interpolated frame-space position at fractional time `time` (whole tick
-    /// plus renderer sub-tick), easing smoothly between the leg's endpoints.
+impl QueenLeg {
+    /// Frame-space position at fractional time `time`, easing in and out of
+    /// each leg so she starts and stops like a walking insect rather than at a
+    /// constant glide.
     pub fn pos(&self, time: f32) -> (f32, f32) {
         let span = self.arrive.saturating_sub(self.depart).max(1) as f32;
         let t = ((time - self.depart as f32) / span).clamp(0.0, 1.0);
+        let e = t * t * (3.0 - 2.0 * t);
         (
-            self.from.0 + (self.to.0 - self.from.0) * t,
-            self.from.1 + (self.to.1 - self.from.1) * t,
+            self.from.0 + (self.to.0 - self.from.0) * e,
+            self.from.1 + (self.to.1 - self.from.1) * e,
         )
+    }
+}
+
+/// The queen's smoothly-animated walk over the comb, planned ahead as a queue of
+/// legs. She strolls the brood nest, walks onto each cell she lays in (so the
+/// egg appears under her), and reaches another frame face by walking off the
+/// edge of this one and back in on the other — never jumping. Interior-view
+/// only; rebuilt while the hive is open and never persisted.
+#[derive(Clone, Debug, Default)]
+pub struct QueenAnim {
+    /// Planned legs, oldest first; contiguous in time. Legs that have fully
+    /// played out are pruned, but the last one is always kept as her resting
+    /// place.
+    pub legs: std::collections::VecDeque<QueenLeg>,
+    /// False until she has been placed at least once, so entering a hive snaps
+    /// her onto her logical cell rather than sliding in from a stale position.
+    pub ready: bool,
+    /// Heading (radians, frame-space) of her idle stroll, kept between legs so
+    /// she meanders in gentle arcs rather than jittering back and forth.
+    pub heading: f32,
+}
+
+impl QueenAnim {
+    /// The leg she is on at fractional time `time`.
+    pub fn leg_at(&self, time: f32) -> Option<&QueenLeg> {
+        if !self.ready {
+            return None;
+        }
+        self.legs
+            .iter()
+            .find(|l| time < l.until as f32)
+            .or(self.legs.back())
+    }
+
+    /// Which frame face she is on, and where, at fractional time `time` (whole
+    /// tick plus renderer sub-tick).
+    pub fn at(&self, time: f32) -> Option<(usize, (f32, f32))> {
+        self.leg_at(time).map(|l| (l.frame, l.pos(time)))
+    }
+
+    /// The final leg of her current plan (where she will end up).
+    pub fn end(&self) -> Option<&QueenLeg> {
+        self.legs.back()
+    }
+
+    /// The tick she finishes everything planned and is free to stroll again.
+    pub fn free_at(&self) -> u64 {
+        self.legs.back().map_or(0, |l| l.until)
     }
 }
 
 /// Ticks the queen dwells on a cell after arriving before her egg is revealed
 /// there, so she is visibly settled over it as it appears.
-const QUEEN_LAY_LOITER: u64 = 8;
+const QUEEN_LAY_LOITER: u64 = 4;
+/// Her dwell per egg once she is running behind a burst of laying.
+const QUEEN_LAY_LOITER_BUSY: u64 = 2;
 
 
 /// Ticks for a bee to walk a leg between two frame-space points. Cells are about
@@ -181,6 +226,35 @@ fn leg_ticks(from: (f32, f32), to: (f32, f32)) -> u64 {
     let dy = (to.1 - from.1) * 2.0;
     let d = (dx * dx + dy * dy).sqrt();
     (d / INTERIOR_SPEED).max(5.0) as u64
+}
+
+/// The queen's walking pace, in cell-widths per tick: a little more stately
+/// than a worker's scurry.
+const QUEEN_SPEED: f32 = 0.45;
+/// How far past the comb's edge (in cells) she walks when rounding a frame's
+/// side or bottom bar on her way to another face, so she is out of view before
+/// the switch.
+const QUEEN_EDGE_OFF: f32 = 1.0;
+/// Ticks spent out of sight squeezing round the bar between two adjacent
+/// frame faces (per frame crossed).
+const QUEEN_CROSS_TICKS: u64 = 5;
+/// If her planned walk already runs this many ticks into the future, fresh eggs
+/// stop queueing their own visit and are revealed as she finishes the round,
+/// so a burst of laying can never leave her endlessly behind.
+const QUEEN_MAX_BACKLOG: u64 = 120;
+
+/// Ticks for the queen to walk between two frame-space points at `pace` times
+/// her normal speed (rows count double, as in `leg_ticks`). A zero-length leg
+/// takes no time.
+fn queen_leg_ticks(from: (f32, f32), to: (f32, f32), pace: f32) -> u64 {
+    let dx = to.0 - from.0;
+    let dy = (to.1 - from.1) * 2.0;
+    let d = (dx * dx + dy * dy).sqrt();
+    if d < 0.01 {
+        0
+    } else {
+        (d / (QUEEN_SPEED * pace)).ceil().max(2.0) as u64
+    }
 }
 
 /// Player-tunable behaviour for the colony.
@@ -527,6 +601,14 @@ const MAX_EGGS_DAY: f32 = 300.0;
 /// that a strong nest bulges across four or more frames, large enough that she
 /// still fills the central frames' cores before the flanking ones.
 const FRAME_GAP: f32 = 5.0;
+/// How strongly the queen prefers to lay near where she already stands on her
+/// current face, as nest-distance per cell of walk (carved out of the
+/// `FRAME_GAP` stay bonus). Small enough that the brood still grows as a
+/// rounded ball, large enough to break ties around its rim in her favour.
+const LAY_REACH: f32 = 0.3;
+/// Walk distance (cells) past which `LAY_REACH` stops adding up, so the pull
+/// only orders nearby cells and never stretches the brood ball out of shape.
+const LAY_REACH_MAX: f32 = 8.0;
 const BUILD_PER_BUILDER_DAY: f32 = 9.0;
 /// Nurse rations fed to each open larva per day. Pollen is the protein source
 /// and honey the carbohydrate, so a spell of larvae puts a real, ongoing draw
@@ -1775,22 +1857,33 @@ impl Hive {
     /// before she steps across to the neighbouring one, so she works a patch of
     /// comb like a real queen rather than flitting between the two symmetric
     /// brood frames on every egg (which read as her teleporting in the side-on
-    /// view). If the centre is packed she keeps moving out until she finds room,
-    /// so she is never truly space-bound while any comb is free. Needs pollen on
-    /// hand to feed the coming larva.
+    /// view). Among comparably central cells she also prefers the ones nearest
+    /// where she stands, so she works around the nest in a contiguous spiral
+    /// instead of zig-zagging across the brood ball to whichever rim cell the
+    /// scan reaches first. If the centre is packed she keeps moving out until
+    /// she finds room, so she is never truly space-bound while any comb is
+    /// free. Needs pollen on hand to feed the coming larva.
     fn lay_egg(&mut self) -> bool {
         let hi = self.queen_frame_limit();
+        let (qx, qy) = (self.queen_cell.0 as f32, self.queen_cell.1 as f32);
         let mut best: Option<(usize, usize, usize, f32)> = None;
         for fi in 0..hi {
             let rows = self.frames[fi].rows;
-            // Cells on her current frame are favoured by a frame's worth of
-            // reach, so she only crosses to another face once this one has no
-            // comparably central comb left.
-            let stay_bonus = if fi == self.queen_frame { FRAME_GAP } else { 0.0 };
+            // Cells on her current frame are favoured by up to a frame's worth
+            // of reach, so she only crosses to another face once this one has
+            // no comparably central comb left. The bonus is fullest right beside
+            // her and tapers with distance, so she lays in a contiguous spiral
+            // rather than zig-zagging to whichever rim cell the scan reaches
+            // first, without lingering on a face longer than before.
+            let here = fi == self.queen_frame;
             for y in 0..rows {
                 for x in 0..FRAME_COLS {
                     if self.frames[fi].get(x, y).is_comb() {
-                        let d = (self.nest_dist(fi, x, y) - stay_bonus).max(0.0);
+                        let mut d = self.nest_dist(fi, x, y);
+                        if here {
+                            let reach = (x as f32 - qx).hypot((y as f32 - qy) * 2.0);
+                            d -= FRAME_GAP - LAY_REACH * reach.min(LAY_REACH_MAX);
+                        }
                         if best.map(|(_, _, _, bd)| d < bd).unwrap_or(true) {
                             best = Some((fi, x, y, d));
                         }
