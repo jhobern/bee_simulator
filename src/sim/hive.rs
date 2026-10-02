@@ -463,6 +463,11 @@ pub struct Hive {
     /// interior view. See [`crate::sim::observation`].
     #[serde(default)]
     pub obs: Observation,
+    /// Whether, at the last economy step, the queen was being held back for
+    /// want of pollen — what an inspection sees as thin beebread round the
+    /// brood. Runtime only; the next step after a load sets it again.
+    #[serde(skip)]
+    pollen_short: bool,
     lay_debt: f32,
     feed_debt: f32,
     build_debt: f32,
@@ -668,6 +673,11 @@ const ADULT_POLLEN_PER_BEE_DAY: f32 = 0.03;
 /// slider and only a large imbalance saturates. `FORAGE_AUTO_STRENGTH` is how
 /// hard that imbalance pulls the split away from the slider.
 const POLLEN_TARGET_DAYS: f32 = 3.0;
+/// Food fill (a multiple of `FOOD_TARGET_DAYS`) at or below which the queen
+/// stops laying altogether; laying ramps back to full as stores reach target.
+const BROOD_FOOD_FLOOR: f32 = 0.2;
+/// Pollen fill below which an inspection reports the brood as short of pollen.
+const POLLEN_SHORT_FILL: f32 = 0.5;
 const FOOD_TARGET_DAYS: f32 = 10.0;
 const FORAGE_AUTO_STRENGTH: f32 = 0.5;
 /// Honey/nectar burned to secrete the wax for one comb cell. Drawing fresh comb
@@ -804,6 +814,7 @@ impl Hive {
             queenless_until: None,
             swarms_issued: 0,
             obs: Observation::default(),
+            pollen_short: false,
             lay_debt: 0.0,
             feed_debt: 0.0,
             build_debt: 0.0,
@@ -882,6 +893,7 @@ impl Hive {
             brood: (self.counts.eggs + self.counts.larvae + self.counts.capped) as f32,
             laying_room: self.counts.comb as f32,
             queenright: !self.is_queenless(),
+            pollen_short: self.pollen_short,
         }
     }
 
@@ -1114,6 +1126,10 @@ impl Hive {
                         c.pollen += a.round() as u32;
                         c.store_cells += 1;
                     }
+                    Cell::Syrup(a) => {
+                        c.syrup += a.round() as u32;
+                        c.store_cells += 1;
+                    }
                     Cell::Egg { .. } => c.eggs += 1,
                     Cell::Larva { .. } => c.larvae += 1,
                     Cell::Capped { .. } => c.capped += 1,
@@ -1256,6 +1272,25 @@ impl Hive {
             (larvae * NURSE_POLLEN_PER_LARVA_DAY + pop * ADULT_POLLEN_PER_BEE_DAY).max(1e-3);
         let target = (daily * POLLEN_TARGET_DAYS).max(1.0);
         self.counts.pollen as f32 / target
+    }
+
+    /// How hard the colony lets its queen lay, `0..=1`, from the stores it has
+    /// to raise the brood on.
+    ///
+    /// A real colony rations brood to what it can feed: in a dearth the nurses
+    /// feed the queen less and eat back eggs and young larvae rather than raise
+    /// brood they will starve. Without that a crowded yard booms on the spring
+    /// flow, outruns its forage, then loses its brood to pollen famine and goes
+    /// into autumn with no young bees to replace the old. Pollen is judged
+    /// against `POLLEN_TARGET_DAYS` of the current draw, so the nest grows to
+    /// what the pollen income will carry and no further; honey shuts laying
+    /// down only as stores fall toward a couple of days' burn.
+    /// Returns the pollen and honey factors separately; laying follows the
+    /// smaller.
+    fn brood_appetite(&self) -> (f32, f32) {
+        let pollen = self.pollen_fill().clamp(0.0, 1.0);
+        let food = ((self.food_fill() - BROOD_FOOD_FLOOR) / (1.0 - BROOD_FOOD_FLOOR)).clamp(0.0, 1.0);
+        (pollen, food)
     }
 
     /// How well-stocked the food store (nectar + honey) is, as a multiple of the
@@ -1760,6 +1795,7 @@ impl Hive {
             }
             Cell::Nectar(_) => self.counts.nectar = self.counts.nectar.saturating_sub(1),
             Cell::Pollen(_) => self.counts.pollen = self.counts.pollen.saturating_sub(1),
+            Cell::Syrup(_) => self.counts.syrup = self.counts.syrup.saturating_sub(1),
             _ => return,
         }
         let amt = c.amount() - 1.0;
@@ -1823,7 +1859,14 @@ impl Hive {
     /// The cell in frame `fi` to drop the next nectar unit into: the part-full
     /// nectar cell furthest from the frame centre (topped up so cells complete),
     /// else the outermost empty comb.
+    #[cfg(test)]
     fn fillable_nectar_cell(&self, fi: usize) -> Option<(usize, usize)> {
+        self.fillable_cell(fi, Cell::is_nectar)
+    }
+
+    /// As [`Hive::fillable_nectar_cell`], topping up part-full cells of
+    /// whichever store `same` picks out.
+    fn fillable_cell(&self, fi: usize, same: fn(Cell) -> bool) -> Option<(usize, usize)> {
         let rows = self.frames[fi].rows;
         let (cx, cy) = self.frame_center(fi);
         let mut best_partial: Option<((usize, usize), f32)> = None;
@@ -1834,7 +1877,7 @@ impl Hive {
                 let dx = x as f32 - cx;
                 let dy = (y as f32 - cy) * 2.0;
                 let d = dx * dx + dy * dy;
-                if c.is_nectar() && c.amount() < CELL_UNITS {
+                if same(c) && c.amount() < CELL_UNITS {
                     if best_partial.map(|(_, bd)| d > bd).unwrap_or(true) {
                         best_partial = Some(((x, y), d));
                     }
@@ -1849,30 +1892,63 @@ impl Hive {
     /// Store one unit of nectar, packing the honey frames from the outside in
     /// and only spilling into any spare comb once they are full.
     fn store_food_unit(&mut self) -> bool {
+        self.store_open_food(false)
+    }
+
+    /// Store one unit of nectar, or of fed syrup when `syrup` is set. Both pack
+    /// the same way; syrup just goes into cells of its own.
+    fn store_open_food(&mut self, syrup: bool) -> bool {
+        let same: fn(Cell) -> bool = if syrup { Cell::is_syrup } else { Cell::is_nectar };
+        let mut spot = None;
         for fi in self.honey_store_order() {
-            if let Some((x, y)) = self.fillable_nectar_cell(fi) {
-                self.deposit_cell(fi, x, y, Resource::Nectar);
-                return true;
+            if let Some((x, y)) = self.fillable_cell(fi, same) {
+                spot = Some((fi, x, y));
+                break;
             }
         }
-        // Overflow: the honey frames are full, so spill nectar into any spare
-        // drawn comb anywhere in the hive (brood/pollen fringes), filling from
-        // the outside in. Only empty comb / part-full nectar is used, so brood
-        // and existing stores are never disturbed.
-        for fi in 0..self.frames.len() {
-            if let Some((x, y)) = self.fillable_nectar_cell(fi) {
-                self.deposit_cell(fi, x, y, Resource::Nectar);
-                return true;
-            }
+        // Overflow: the honey frames are full, so spill into any spare drawn
+        // comb anywhere in the hive (brood/pollen fringes), filling from the
+        // outside in. Only empty comb / part-full cells of the same store are
+        // used, so brood and existing stores are never disturbed.
+        if spot.is_none() {
+            spot = (0..self.frames.len())
+                .find_map(|fi| self.fillable_cell(fi, same).map(|(x, y)| (fi, x, y)));
         }
-        false
+        let Some((fi, x, y)) = spot else {
+            return false;
+        };
+        if syrup {
+            let c = self.frames[fi].get(x, y);
+            if c.is_comb() {
+                self.counts.store_cells += 1;
+                self.counts.comb = self.counts.comb.saturating_sub(1);
+            }
+            self.frames[fi].set(x, y, Cell::Syrup((c.amount() + 1.0).min(CELL_UNITS)));
+            self.counts.syrup += 1;
+        } else {
+            self.deposit_cell(fi, x, y, Resource::Nectar);
+        }
+        true
+    }
+
+    /// Feed the colony `n` units of sugar syrup, returning how many fitted.
+    ///
+    /// Syrup is stored in cells of its own: the bees eat it like any open
+    /// store, but it never ripens into honey and extraction leaves it in the
+    /// comb, so what the beekeeper feeds can't be sold back as crop.
+    pub fn feed_syrup(&mut self, n: u32) -> u32 {
+        let mut placed = 0;
+        while placed < n && self.store_open_food(true) {
+            placed += 1;
+        }
+        placed
     }
 
     /// Store `n` units, returning how many were actually placed. For pollen the
     /// brood radius is computed once up front (adding pollen never grows it), so
     /// a whole delivery bands the nest without rescanning per cell.
     ///
-    /// Public so the beekeeper can put stores in directly — feeding syrup is
+    /// Public so the beekeeper can put stores in directly — a pollen patty is
     /// the same act as a forager unloading, just paid for in cash.
     pub fn store(&mut self, kind: Resource, n: u32) -> u32 {
         let mut placed = 0;
@@ -1895,14 +1971,16 @@ impl Hive {
         placed
     }
 
-    /// Consume one unit of food (nectar first, then honey). Returns success.
+    /// Consume one unit of food (open nectar or fed syrup first, then honey).
+    /// Returns success.
     fn take_food(&mut self) -> bool {
         let order = self.frame_order(FrameRole::Honey);
         for &fi in &order {
             let rows = self.frames[fi].rows;
             for y in 0..rows {
                 for x in 0..FRAME_COLS {
-                    if self.frames[fi].get(x, y).is_nectar() {
+                    let c = self.frames[fi].get(x, y);
+                    if c.is_nectar() || c.is_syrup() {
                         self.withdraw_cell(fi, x, y);
                         return true;
                     }
@@ -1942,7 +2020,7 @@ impl Hive {
                 for x in 0..FRAME_COLS {
                     let c = self.frames[fi].get(x, y);
                     let is_honey = c.is_honey();
-                    if !c.is_nectar() && !is_honey {
+                    if !c.is_nectar() && !c.is_syrup() && !is_honey {
                         continue;
                     }
                     let dx = (x as f32 - cx) + fdx;

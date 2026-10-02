@@ -14,7 +14,7 @@ use crate::sim::{Hive, Season, DAYS_PER_SEASON};
 
 use super::theme::{
     cell_style, pollen_color, pollen_legend_hues, BARE, BEE, BROOD, COMB, DRONE, HONEY, NECTAR,
-    POLLEN, QUEEN, WAGGLE,
+    POLLEN, QUEEN, SYRUP, WAGGLE,
 };
 
 pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
@@ -722,6 +722,7 @@ fn draw_frame_strip(
     let honey = f.count(|c| c.is_honey());
     let nectar = f.count(|c| c.is_nectar());
     let pollen = f.count(|c| c.is_pollen());
+    let syrup = f.count(|c| c.is_syrup());
     let brood = f.count(|c| c.is_brood());
     let comb = f.count(|c| c.is_comb());
 
@@ -735,6 +736,7 @@ fn draw_frame_strip(
         (seg(honey), HONEY),
         (seg(nectar), NECTAR),
         (seg(pollen), POLLEN),
+        (seg(syrup), SYRUP),
         (seg(brood), BROOD),
         (seg(comb), COMB),
     ];
@@ -1002,6 +1004,7 @@ fn draw_legend(buf: &mut Buffer, area: Rect, start_y: u16) {
         Cell::Egg { age: 0 },
         Cell::Larva { age: 0 },
         Cell::Capped { age: 0 },
+        Cell::Syrup(CELL_UNITS),
     ];
     let label_style = Style::default().fg(Color::Rgb(180, 180, 190));
     let max_x = area.x + area.width;

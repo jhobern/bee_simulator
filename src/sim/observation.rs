@@ -67,6 +67,10 @@ pub struct Snapshot {
     pub laying_room: f32,
     /// Whether the colony had a laying queen when it was opened.
     pub queenright: bool,
+    /// Whether the brood nest was short of pollen when it was opened — thin
+    /// beebread round the brood, the queen held back. Syrup can't fix this; a
+    /// pollen patty can.
+    pub pollen_short: bool,
 }
 
 /// One projected measurement: a value, the half-width of its confidence band,
@@ -318,6 +322,8 @@ pub enum Concern {
     Crowded,
     /// Known queenless at the last visit.
     Queenless,
+    /// The brood was short of pollen at the last visit.
+    PollenShort,
 }
 
 impl Concern {
@@ -328,6 +334,7 @@ impl Concern {
             Concern::LowStores => "stores low?",
             Concern::Crowded => "crowded?",
             Concern::Queenless => "queenless",
+            Concern::PollenShort => "pollen short",
         }
     }
 
@@ -336,9 +343,10 @@ impl Concern {
         match self {
             Concern::Queenless => 0,
             Concern::LowStores => 1,
-            Concern::Crowded => 2,
-            Concern::Unseen => 3,
-            Concern::Stale => 4,
+            Concern::PollenShort => 2,
+            Concern::Crowded => 3,
+            Concern::Unseen => 4,
+            Concern::Stale => 5,
         }
     }
 }
@@ -376,6 +384,9 @@ impl Observation {
         {
             out.push(Concern::LowStores);
         }
+        if self.last.is_some_and(|s| s.pollen_short) {
+            out.push(Concern::PollenShort);
+        }
         if let Some(low) = self.laying_room(now).low()
             && low < CROWDED_CELLS
         {
@@ -401,6 +412,7 @@ mod tests {
             brood: 400.0,
             laying_room: 900.0,
             queenright: true,
+            pollen_short: false,
         }
     }
 
@@ -559,5 +571,14 @@ mod tests {
         let (queenright, age) = obs.queenright(3 * DAY).expect("seen once");
         assert!(queenright);
         assert!((age - 3.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_visit_that_finds_the_brood_short_of_pollen_flags_it() {
+        let mut obs = Observation::default();
+        obs.inspect(Snapshot { pollen_short: true, ..snap(0, 2000.0, 9000.0) });
+        assert!(obs.concerns(DAY, 9000.0, 2000.0).contains(&Concern::PollenShort));
+        obs.inspect(snap(2 * DAY, 2000.0, 9000.0));
+        assert!(!obs.concerns(2 * DAY, 9000.0, 2000.0).contains(&Concern::PollenShort));
     }
 }

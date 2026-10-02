@@ -3185,25 +3185,29 @@ fn the_ledger_reports_rates_not_just_levels() {
 }
 
 #[test]
-fn syrup_is_never_cheaper_than_the_honey_it_replaces() {
-    // Guard against an arbitrage: fed syrup comes back out of the extractor as
-    // honey, so if it cost less than that honey sells for through any outlet,
-    // the optimal play would be to strip every colony and feed it back.
-    use crate::sim::apiary::MARKET_SPREAD;
-    use crate::sim::{BULK_BASE, FEED_COST, FEED_PACK, HONEY_PER_JAR, JAR_BASE, JAR_PACK, JAR_PACK_COST};
-    let top = 1.0 + MARKET_SPREAD;
-    let bulk_value = FEED_PACK as f32 * BULK_BASE * top;
-    assert!(
-        FEED_COST as f32 > bulk_value,
-        "syrup (${FEED_COST}) must cost more than the same weight of bulk honey (${bulk_value:.2})"
-    );
-    let jars = FEED_PACK as f32 / HONEY_PER_JAR as f32;
-    let jar_net = JAR_BASE * top - JAR_PACK_COST as f32 / JAR_PACK as f32;
-    let jar_value = jars * jar_net;
-    assert!(
-        FEED_COST as f32 > jar_value,
-        "syrup (${FEED_COST}) must cost more than the same weight jarred (${jar_value:.2})"
-    );
+fn feeding_buys_stores_and_brood_protein_but_never_crop() {
+    // Syrup and patties are the beekeeper's two ways of putting cash into a
+    // colony. Neither may come back out as sellable honey: if fed syrup could
+    // be extracted, stripping every colony and feeding it back would launder
+    // sugar into jars.
+    use crate::sim::{FEED_COST, FEED_PACK, PATTY_COST, PATTY_PACK};
+    let mut app = App::with_seed(42);
+    app.wallet = 1_000;
+    let before = app.apiaries[0].hives[0].counts;
+    app.feed_hive(0, 0);
+    let after = app.apiaries[0].hives[0].counts;
+    assert_eq!(app.wallet, 1_000 - FEED_COST);
+    assert_eq!(after.syrup - before.syrup, FEED_PACK);
+    assert_eq!(after.crop(), before.crop(), "syrup is not crop");
+
+    app.feed_patty(0, 0);
+    let patty = app.apiaries[0].hives[0].counts;
+    assert_eq!(app.wallet, 1_000 - FEED_COST - PATTY_COST);
+    assert_eq!(patty.pollen - after.pollen, PATTY_PACK);
+
+    app.wallet = 0;
+    app.feed_patty(0, 0);
+    assert_eq!(app.apiaries[0].hives[0].counts.pollen, patty.pollen, "no money, no patty");
 }
 
 #[test]
@@ -3218,7 +3222,7 @@ fn operation_economics_report() {
     use crate::sim::time::{DAYS_PER_MONTH, DAYS_PER_YEAR};
     use crate::sim::{
         hex, Hive, BOX_COST, EXTRACTOR_COST, FEED_COST, HONEY_PER_JAR, MIN_APIARY_DIST,
-        TICKS_PER_DAY,
+        PATTY_COST, TICKS_PER_DAY,
     };
     use rand::SeedableRng;
 
@@ -3227,8 +3231,9 @@ fn operation_economics_report() {
         /// Nothing at all: no supers, no harvest, no feeding.
         Untended,
         /// Supers, harvests monthly leaving this many days of stores, sells
-        /// through the retail round first and bulk after, feeds when short.
-        Keeper(f32),
+        /// through the retail round first and bulk after, feeds syrup when
+        /// short, and (if set) a pollen patty when the brood is short of pollen.
+        Keeper(f32, bool),
     }
 
     fn run(seed: u32, yards: usize, per_yard: usize, keeping: Keeping) -> String {
@@ -3255,11 +3260,11 @@ fn operation_economics_report() {
                 h.water_source = app.world.nearest_water(pos);
                 app.apiaries[ai].hives.push(h);
             }
-            if matches!(keeping, Keeping::Keeper(_)) {
+            if matches!(keeping, Keeping::Keeper(..)) {
                 app.apiaries[ai].stores.extractor = true;
             }
         }
-        let capital = if matches!(keeping, Keeping::Keeper(_)) {
+        let capital = if matches!(keeping, Keeping::Keeper(..)) {
             EXTRACTOR_COST * app.apiaries.len() as u64
         } else {
             0
@@ -3270,6 +3275,7 @@ fn operation_economics_report() {
 
         let mut out = String::new();
         let mut fed = 0u32;
+        let mut patties = 0u32;
         let mut boxes = 0u32;
         let mut harvested = 0u64;
         let mut min_cash = i64::MAX;
@@ -3278,7 +3284,7 @@ fn operation_economics_report() {
             for _ in 0..TICKS_PER_DAY {
                 app.tick();
             }
-            if let Keeping::Keeper(leave_days) = keeping {
+            if let Keeping::Keeper(leave_days, use_patties) = keeping {
                 for ai in 0..app.apiaries.len() {
                     for hi in 0..app.apiaries[ai].hives.len() {
                         let h = &mut app.apiaries[ai].hives[hi];
@@ -3295,6 +3301,11 @@ fn operation_economics_report() {
                         if (h.counts.food() as f32) < burn * 7.0 && app.wallet >= FEED_COST {
                             app.feed_hive(ai, hi);
                             fed += 1;
+                        }
+                        let h = &app.apiaries[ai].hives[hi];
+                        if use_patties && h.snapshot(0).pollen_short && app.wallet >= PATTY_COST {
+                            app.feed_patty(ai, hi);
+                            patties += 1;
                         }
                     }
                 }
@@ -3364,7 +3375,7 @@ fn operation_economics_report() {
             .map(|h| h.counts.food() as u64)
             .sum();
         out.push_str(&format!(
-            "seed {seed:3} {yards}x{per_yard} {:<14} net {:+6} (low {:6})  hives {start_hives}->{hives}  pop {pop:6}  food {food:7}  took {harvested:7}  fed {fed:3}  boxes {boxes:3}  round {:.1}\n",
+            "seed {seed:3} {yards}x{per_yard} {:<14} net {:+6} (low {:6})  hives {start_hives}->{hives}  pop {pop:6}  food {food:7}  took {harvested:7}  fed {fed:3}/{patties:3}p  boxes {boxes:3}  round {:.1}\n",
             format!("{keeping:?}"),
             end_cash - start_cash,
             min_cash,
@@ -3375,12 +3386,14 @@ fn operation_economics_report() {
     }
 
     let seeds = [42u32, 100, 7];
-    let configs = [(1usize, 1usize), (1, 4), (2, 4), (4, 8)];
+    let configs = [(1usize, 1usize), (1, 4), (1, 8), (2, 4), (4, 8)];
     let keepings = [
         Keeping::Untended,
-        Keeping::Keeper(30.0),
-        Keeping::Keeper(10.0),
-        Keeping::Keeper(0.0),
+        Keeping::Keeper(30.0, false),
+        Keeping::Keeper(10.0, false),
+        Keeping::Keeper(0.0, false),
+        Keeping::Keeper(10.0, true),
+        Keeping::Keeper(0.0, true),
     ];
     let mut jobs = Vec::new();
     for &(y, p) in &configs {

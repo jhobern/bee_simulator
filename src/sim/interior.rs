@@ -183,6 +183,11 @@ pub enum Cell {
     Egg { age: u32 },
     Larva { age: u32 },
     Capped { age: u32 },
+    /// Sugar syrup the beekeeper fed, stored as the colony's own food. Bees eat
+    /// it like any open store, but it never ripens into honey and the
+    /// extractor leaves it behind, so feeding can't come back out as crop.
+    /// Kept last so saves written before it existed still decode.
+    Syrup(f32),
 }
 
 impl Cell {
@@ -208,17 +213,24 @@ impl Cell {
     pub fn is_pollen(self) -> bool {
         matches!(self, Cell::Pollen(_))
     }
+    pub fn is_syrup(self) -> bool {
+        matches!(self, Cell::Syrup(_))
+    }
     /// A store cell (honey / nectar / pollen), whatever its fill level.
     pub fn is_store(self) -> bool {
         matches!(
             self,
-            Cell::Honey(_) | Cell::CappedHoney(_) | Cell::Nectar(_) | Cell::Pollen(_)
+            Cell::Honey(_) | Cell::CappedHoney(_) | Cell::Nectar(_) | Cell::Pollen(_) | Cell::Syrup(_)
         )
     }
     /// Units of stores this cell holds (0 for non-store cells).
     pub fn amount(self) -> f32 {
         match self {
-            Cell::Honey(a) | Cell::CappedHoney(a) | Cell::Nectar(a) | Cell::Pollen(a) => a,
+            Cell::Honey(a)
+            | Cell::CappedHoney(a)
+            | Cell::Nectar(a)
+            | Cell::Pollen(a)
+            | Cell::Syrup(a) => a,
             _ => 0.0,
         }
     }
@@ -242,6 +254,7 @@ impl Cell {
             Cell::Larva { .. } => 6,
             Cell::Capped { .. } => 7,
             Cell::CappedHoney(_) => 8,
+            Cell::Syrup(_) => 9,
         }
     }
     #[allow(dead_code)]
@@ -256,6 +269,7 @@ impl Cell {
             Cell::Egg { .. } => "egg",
             Cell::Larva { .. } => "larva",
             Cell::Capped { .. } => "capped brood",
+            Cell::Syrup(_) => "syrup",
         }
     }
 }
@@ -323,6 +337,10 @@ pub struct CombCounts {
     pub honey: u32,
     pub nectar: u32,
     pub pollen: u32,
+    /// Fed syrup, in units. Skipped by serde so the save format is unchanged;
+    /// counts are rebuilt from the frames on load.
+    #[serde(skip)]
+    pub syrup: u32,
     /// Cells currently holding any store — the cell-count companion to the unit
     /// totals above, used by the drawn/used geometry helpers.
     pub store_cells: u32,
@@ -340,8 +358,14 @@ impl CombCounts {
     pub fn used(&self) -> u32 {
         self.store_cells + self.eggs + self.larvae + self.capped
     }
-    /// Food stores on hand, in units (nectar counts toward survival too).
+    /// Food stores on hand, in units (nectar and fed syrup count toward
+    /// survival too).
     pub fn food(&self) -> u32 {
+        self.honey + self.nectar + self.syrup
+    }
+    /// The colony's own crop on the comb — honey and the nectar ripening into
+    /// it, but not fed syrup.
+    pub fn crop(&self) -> u32 {
         self.honey + self.nectar
     }
 }
