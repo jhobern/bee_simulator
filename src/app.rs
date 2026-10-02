@@ -8,10 +8,11 @@ use serde::{Deserialize, Serialize};
 use crate::sim::hex;
 use crate::sim::time::DAYS_PER_YEAR;
 use crate::sim::{
-    Apiary, BoxKind, Clock, Hive, HiveSettings, MapKind, Market, Material, Month, MsgLevel, Season,
-    Terrain, Weather, World, APIARY_COST, BOX_COST, EXTRACTOR_COST, FLOOR_COST, HALF_BOX_COST,
-    HONEY_PER_JAR, JAR_PACK, JAR_PACK_COST, JAR_SALES_PER_DAY, KIT_COST, LID_COST, MIN_APIARY_DIST,
-    N_TIERS, QUEEN_COST, TICKS_PER_DAY,
+    Apiary, BoxKind, Clock, Hive, HiveSettings, MapKind, Market, Material, Month, MsgLevel,
+    Resource, Season, Terrain, Weather, World, APIARY_COST, BOX_COST, EXTRACTOR_COST, FEED_COST,
+    FEED_PACK, FLOOR_COST, HALF_BOX_COST, HONEY_PER_JAR, JAR_PACK, JAR_PACK_COST,
+    HIVE_LEVY, KIT_COST, LID_COST, MIN_APIARY_DIST, N_TIERS, QUEEN_COST, RETAIL_BASE, RETAIL_CAP,
+    RETAIL_DECAY, RETAIL_GAIN, SITE_FEE, TICKS_PER_DAY,
 };
 
 /// Where a saved game is written to / read from. Binary format (see
@@ -162,6 +163,11 @@ pub enum ViewMode {
     Apiary,
     Hive,
     Resource,
+    /// The operation dashboard: every colony the player owns, listed by what
+    /// they *believe* is in it rather than what is true. The home screen of the
+    /// attention economy — you triage from here and spend working days on the
+    /// colonies you choose to go and open.
+    Operation,
 }
 
 const SCOUT_RANGE_MIN: f32 = 6.0;
@@ -357,6 +363,26 @@ impl ShopRow {
     }
 }
 
+/// A day's closing totals for the whole operation, kept for a week so the
+/// dashboard can report *rates* rather than levels.
+///
+/// A level tells the player what they have; a rate tells them whether they are
+/// winning. With standing fees to cover, "$41/day" is the number that actually
+/// decides whether the operation is viable, and it cannot be read off a wallet
+/// balance that only moves when honey happens to be sold.
+#[derive(Clone, Copy, Debug)]
+pub struct DayTotals {
+    pub day: u64,
+    pub cash: i64,
+    pub honey: u64,
+    pub hives: usize,
+}
+
+/// How many days of history the ledger keeps. A week smooths over the lumpiness
+/// of selling — jars trickle out a few a day, bulk goes in one lot — without
+/// lagging so far behind that a collapsing operation looks healthy.
+pub const LEDGER_DAYS: usize = 7;
+
 pub struct App {
     pub world: World,
     /// The world seed and which map this game is, kept so a save can store just
@@ -409,6 +435,29 @@ pub struct App {
     banner: Option<(MsgLevel, String, Instant)>,
     /// When true, the colony event-log overlay is shown. Runtime-only.
     pub show_log: bool,
+    /// Which apiary the beekeeper is currently standing in. Inspecting a colony
+    /// somewhere else means driving there first, which costs working time — so
+    /// where the truck is shapes what it is worth going to look at. `None`
+    /// before the first trip of the game.
+    pub truck_at: Option<usize>,
+    /// Highlighted row in the operation dashboard. Runtime-only.
+    pub op_sel: usize,
+    /// Working time spent on inspections and travel so far, in ticks. The
+    /// running cost of knowing things.
+    pub work_ticks: u64,
+    /// Fees raised that the wallet could not cover. Carried rather than
+    /// forgiven, so an operation that is running at a loss has to dig itself
+    /// out rather than quietly ignoring the bill.
+    pub arrears: u64,
+    /// The season the last fees were charged for, so the bill is raised once
+    /// per season however the clock is advanced.
+    last_billed_season: Season,
+    /// Closing totals for recent days, oldest first. Runtime-only: a rate is
+    /// meaningless across a reload anyway.
+    pub ledger: Vec<DayTotals>,
+    /// The retail round the operation has built, in jars a day on top of
+    /// [`RETAIL_BASE`]. Grows by supplying customers, slips when you don't.
+    pub retail: f32,
     /// A monotonic clock started at launch, used to animate purely-decorative
     /// motion (the apiary yard's ambient bees) smoothly at render rate rather
     /// than in choppy sim ticks. Runtime-only, never persisted.
@@ -476,9 +525,23 @@ pub struct SaveGame {
     seed: u32,
     map: MapKind,
     /// The fog-of-war overlay: one bit per tile (row-major), the only per-tile
-    /// state the player changes. Nectar/pollen levels are intentionally *not*
-    /// saved — they regrow from the regenerated map.
+    /// *terrain* state the player changes.
     explored: Vec<u8>,
+    /// Standing nectar and pollen stocks, quantised to a fraction of each
+    /// patch's capacity, for the flowering tiles in `World::flora_sites` order
+    /// (`[n0, p0, n1, p1, …]`).
+    ///
+    /// Terrain and patch *capacities* still regenerate deterministically from
+    /// the seed, but how far each patch has been drawn down does not — it is
+    /// the accumulated record of where the player's bees have been working.
+    /// Without this, every load would hand the whole island back at full bloom,
+    /// erasing the standing depletion around a well-stocked apiary (and letting
+    /// a player refresh an over-grazed yard by saving and reloading).
+    ///
+    /// Empty on saves written before forage was persisted, in which case the
+    /// regenerated levels are kept as-is.
+    #[serde(default)]
+    forage: Vec<u16>,
     apiaries: Vec<Apiary>,
     #[serde(default)]
     sel_apiary: usize,
@@ -486,6 +549,12 @@ pub struct SaveGame {
     sel_hive: usize,
     #[serde(default = "default_wallet")]
     wallet: u64,
+    /// Fees the wallet could not cover, carried between sessions like any debt.
+    #[serde(default)]
+    arrears: u64,
+    /// The retail round built up so far — hard-won, so it is persisted.
+    #[serde(default)]
+    retail: f32,
     #[serde(default)]
     market: Market,
     clock: Clock,
@@ -501,6 +570,15 @@ pub struct SaveGame {
 
 fn default_edit_season() -> Season {
     Season::Spring
+}
+
+impl SaveGame {
+    /// Drop the forage stocks, reproducing a save written before they were
+    /// persisted, so the backwards-compatibility path can be exercised.
+    #[cfg(test)]
+    pub(crate) fn clear_forage_for_test(&mut self) {
+        self.forage.clear();
+    }
 }
 
 fn default_wallet() -> u64 {
@@ -526,6 +604,50 @@ fn apply_explored(world: &mut World, bits: &[u8]) {
     for (i, t) in world.tiles.iter_mut().enumerate() {
         let byte = bits.get(i >> 3).copied().unwrap_or(0);
         t.explored = (byte >> (i & 7)) & 1 == 1;
+    }
+}
+
+/// Quantise each flowering patch's standing nectar and pollen to a fraction of
+/// its own capacity. Storing the fraction rather than the absolute level means
+/// the figures stay meaningful even though capacities are regenerated from the
+/// seed, and it halves the size against `f32` — most patches sit at or near
+/// their seasonal equilibrium, so long runs of equal values compress away to
+/// almost nothing.
+fn pack_forage(world: &World) -> Vec<u16> {
+    let q = |level: f32, max: f32| -> u16 {
+        if max <= 0.0 {
+            return 0;
+        }
+        ((level / max).clamp(0.0, 1.0) * u16::MAX as f32).round() as u16
+    };
+    let mut out = Vec::with_capacity(world.flora_sites.len() * 2);
+    for &i in &world.flora_sites {
+        match world.tiles.get(i as usize).and_then(|t| t.flowers.as_ref()) {
+            Some(f) => {
+                out.push(q(f.nectar, f.max_nectar));
+                out.push(q(f.pollen, f.max_pollen));
+            }
+            None => out.extend_from_slice(&[0, 0]),
+        }
+    }
+    out
+}
+
+/// Put saved forage levels back, as fractions of each regenerated patch's
+/// capacity. A save from before forage was persisted (or one whose flora index
+/// no longer lines up, e.g. after a world-gen change) is ignored, leaving the
+/// freshly regenerated levels in place.
+fn apply_forage(world: &mut World, packed: &[u16]) {
+    if packed.len() != world.flora_sites.len() * 2 {
+        return;
+    }
+    for (n, &i) in world.flora_sites.iter().enumerate() {
+        let Some(f) = world.tiles.get_mut(i as usize).and_then(|t| t.flowers.as_mut()) else {
+            continue;
+        };
+        let frac = |v: u16| v as f32 / u16::MAX as f32;
+        f.nectar = f.max_nectar * frac(packed[n * 2]);
+        f.pollen = f.max_pollen * frac(packed[n * 2 + 1]);
     }
 }
 
@@ -594,6 +716,13 @@ impl App {
             toast: None,
             banner: None,
             show_log: false,
+            truck_at: None,
+            op_sel: 0,
+            work_ticks: 0,
+            arrears: 0,
+            last_billed_season: clock.season(),
+            ledger: Vec::new(),
+            retail: 0.0,
             anim_start: Instant::now(),
             build_tier: 0,
             shop_mode: false,
@@ -679,10 +808,13 @@ impl App {
             seed: self.seed,
             map: self.map,
             explored: pack_explored(&self.world),
+            forage: pack_forage(&self.world),
             apiaries: self.apiaries.clone(),
             sel_apiary: self.sel_apiary,
             sel_hive: self.sel_hive,
             wallet: self.wallet,
+            arrears: self.arrears,
+            retail: self.retail,
             market: self.market,
             clock: self.clock,
             cursor: self.cursor,
@@ -703,7 +835,16 @@ impl App {
         self.seed = save.seed;
         self.map = save.map;
         self.world = World::from_seed(save.seed, save.map);
+        // Order matters: bring the flora up to the saved month *first*. A
+        // rebuilt world has never reseated, and reseating resets each swapped
+        // patch's levels — doing it afterwards would wipe the stocks we are
+        // about to restore.
+        self.world.settle_flora(save.clock.month());
         apply_explored(&mut self.world, &save.explored);
+        apply_forage(&mut self.world, &save.forage);
+        // Restored levels are wherever the bees left them, so every patch may
+        // have regrowth owing; rebuild the queue rather than trusting it.
+        self.world.wake_all_flora(save.clock.month());
         self.apiaries = save.apiaries;
         self.sel_apiary = save.sel_apiary.min(self.apiaries.len().saturating_sub(1));
         let hive_count = self
@@ -712,6 +853,8 @@ impl App {
             .map_or(0, |a| a.hives.len());
         self.sel_hive = save.sel_hive.min(hive_count.saturating_sub(1));
         self.wallet = save.wallet;
+        self.arrears = save.arrears;
+        self.retail = save.retail;
         self.market = save.market;
         for ap in &mut self.apiaries {
             for hive in &mut ap.hives {
@@ -728,6 +871,7 @@ impl App {
         self.edit_season = save.edit_season;
         self.resource_tile = None;
         self.last_autosave_season = self.clock.season();
+        self.last_billed_season = self.clock.season();
         if self.speed != Speed::Paused {
             self.last_speed = self.speed;
         }
@@ -967,12 +1111,276 @@ impl App {
         &self.apiaries[self.sel_apiary].weather
     }
 
+    /// How long it takes to open one hive, go through it and close it up
+    /// again — a third of a working day. This is the price of knowing anything,
+    /// and the whole game is built on it being scarce.
+    pub const INSPECT_TICKS: u64 = TICKS_PER_DAY / 3;
+
+    /// Driving time to the next apiary, per map tile. Sites are at least
+    /// `MIN_APIARY_DIST` apart, and the good country is a long way from the
+    /// good roads, so a remote yard costs a chunk of the day before a single
+    /// lid comes off.
+    pub const TRAVEL_TICKS_PER_TILE: f32 = 9.0;
+
+    /// Every colony in the operation, as `(apiary, hive)` indices, in dashboard
+    /// order.
+    pub fn colonies(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for (ai, ap) in self.apiaries.iter().enumerate() {
+            for hi in 0..ap.hives.len() {
+                out.push((ai, hi));
+            }
+        }
+        out
+    }
+
+    /// A short label for an apiary: its climate region, numbered when the
+    /// operation has more than one yard in the same country.
+    pub fn apiary_name(&self, ai: usize) -> String {
+        let region = self.apiaries[ai].region();
+        let same = self
+            .apiaries
+            .iter()
+            .take(ai)
+            .filter(|a| a.region() == region)
+            .count();
+        if same == 0 && self.apiaries.iter().filter(|a| a.region() == region).count() == 1 {
+            region.name().to_string()
+        } else {
+            format!("{} {}", region.name(), same + 1)
+        }
+    }
+
+    /// Working time to reach `ai` from wherever the truck is now. Zero when
+    /// already standing in that yard — the reason to do all of a site's hives
+    /// in one trip.
+    pub fn travel_ticks(&self, ai: usize) -> u64 {
+        let Some(from) = self.truck_at else {
+            return 0;
+        };
+        if from == ai {
+            return 0;
+        }
+        let (ax, ay) = self.apiaries[from].pos;
+        let (bx, by) = self.apiaries[ai].pos;
+        let d = (((bx - ax) as f32).powi(2) + ((by - ay) as f32).powi(2)).sqrt();
+        (d * Self::TRAVEL_TICKS_PER_TILE).round() as u64
+    }
+
+    /// The full working-time cost of going and opening one colony: the drive
+    /// plus the inspection itself.
+    pub fn inspect_cost(&self, ai: usize) -> u64 {
+        self.travel_ticks(ai) + Self::INSPECT_TICKS
+    }
+
+    /// Open a colony, record what is inside, and charge the time it took. The
+    /// simulation runs while the player works — a day spent driving to the west
+    /// coast is a day the Midlands hives are left to their own devices — so the
+    /// cost is paid by advancing the world, not by deducting a counter.
+    pub fn inspect(&mut self, ai: usize, hi: usize) {
+        if self.apiaries.get(ai).is_none_or(|a| a.hives.len() <= hi) {
+            return;
+        }
+        let travel = self.travel_ticks(ai);
+        let cost = travel + Self::INSPECT_TICKS;
+        self.truck_at = Some(ai);
+        self.work_ticks += cost;
+
+        // The world moves on while the beekeeper works.
+        self.advance(cost);
+        let tick = self.clock.tick;
+        self.apiaries[ai].hives[hi].inspect(tick);
+
+        let name = self.apiary_name(ai);
+        let hours = cost as f32 / TICKS_PER_DAY as f32 * 24.0;
+        if travel > 0 {
+            self.set_toast(format!(
+                "Drove to {name} and went through hive {} \u{2014} {hours:.1}h",
+                hi + 1
+            ));
+        } else {
+            self.set_toast(format!(
+                "Went through {name} hive {} \u{2014} {hours:.1}h",
+                hi + 1
+            ));
+        }
+    }
+
+    /// Run the simulation forward by `ticks`, as a block of working time. Capped
+    /// so a pathological travel distance can't lock the UI up.
+    fn advance(&mut self, ticks: u64) {
+        let n = ticks.min(TICKS_PER_DAY * 3);
+        for _ in 0..n {
+            self.tick();
+        }
+    }
+
+    /// Inspect whichever colony the dashboard cursor is on.
+    pub fn inspect_selected(&mut self) {
+        let colonies = self.colonies();
+        if let Some(&(ai, hi)) = colonies.get(self.op_sel) {
+            self.inspect(ai, hi);
+        }
+    }
+
+    /// Feed a colony sugar syrup, turning cash into stores on the comb.
+    ///
+    /// The one thing the player can actually *do* about a hive that is running
+    /// short: money buys it the days it needs to reach the next flow, or to get
+    /// through a winter it could not have stocked for on its own. It is also
+    /// what makes an inspection worth the trip — knowing a colony is light is
+    /// only useful if there is something to be done about it.
+    pub fn feed_hive(&mut self, ai: usize, hi: usize) {
+        if self.apiaries.get(ai).is_none_or(|a| a.hives.len() <= hi) {
+            return;
+        }
+        if self.wallet < FEED_COST {
+            self.set_toast(format!("Not enough money \u{2014} syrup costs ${FEED_COST}"));
+            return;
+        }
+        let placed = self.apiaries[ai].hives[hi].store(Resource::Nectar, FEED_PACK);
+        if placed == 0 {
+            self.set_toast("Nowhere to put it \u{2014} the comb is full".to_string());
+            return;
+        }
+        self.wallet -= FEED_COST;
+        self.apiaries[ai].hives[hi].note(
+            MsgLevel::Notice,
+            format!("Fed {placed} units of syrup"),
+        );
+        self.set_toast(format!("Fed {placed} units of syrup for ${FEED_COST}"));
+    }
+
+    /// Feed whichever colony the dashboard cursor is on.
+    pub fn feed_selected(&mut self) {
+        if let Some(&(ai, hi)) = self.colonies().get(self.op_sel) {
+            self.feed_hive(ai, hi);
+        }
+    }
+
+    /// Dashboard input: move the cursor, go and open a colony (`i`), feed it
+    /// (`f`), or drop into the hive interior for the one under the cursor.
+    fn on_key_operation(&mut self, key: KeyEvent) {
+        let n = self.colonies().len();
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => self.view = ViewMode::Overworld,
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.op_sel = self.op_sel.saturating_sub(1);
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if self.op_sel + 1 < n {
+                    self.op_sel += 1;
+                }
+            }
+            KeyCode::Char('i') => self.inspect_selected(),
+            KeyCode::Char('f') => self.feed_selected(),
+            KeyCode::Enter => {
+                if let Some(&(ai, hi)) = self.colonies().get(self.op_sel) {
+                    self.sel_apiary = ai;
+                    self.sel_hive = hi;
+                    self.view = ViewMode::Hive;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Take the operation's closing totals for the day and roll the oldest out
+    /// of the ledger.
+    fn record_day(&mut self) {
+        let honey: u64 = self
+            .apiaries
+            .iter()
+            .map(|a| {
+                let on_comb: u64 = a.hives.iter().map(|h| h.counts.food() as u64).sum();
+                on_comb + a.stores.honey as u64 + a.stores.packed_jars as u64 * HONEY_PER_JAR as u64
+            })
+            .sum();
+        let hives = self.apiaries.iter().map(|a| a.hives.len()).sum();
+        self.ledger.push(DayTotals {
+            day: self.clock.total_days(),
+            // Debt counts against the operation, so a player paying fees out of
+            // arrears sees the improvement rather than a flat line.
+            cash: self.wallet as i64 - self.arrears as i64,
+            honey,
+            hives,
+        });
+        if self.ledger.len() > LEDGER_DAYS {
+            self.ledger.remove(0);
+        }
+    }
+
+    /// Cash and honey earned per day over the ledger's window, and the span it
+    /// covers. `None` until there are two days to compare.
+    pub fn rates(&self) -> Option<(f32, f32, u64)> {
+        let (first, last) = (self.ledger.first()?, self.ledger.last()?);
+        let days = last.day.saturating_sub(first.day);
+        if days == 0 {
+            return None;
+        }
+        let cash = (last.cash - first.cash) as f32 / days as f32;
+        let honey = (last.honey as f64 - first.honey as f64) as f32 / days as f32;
+        Some((cash, honey, days))
+    }
+
+    /// Jars a day the operation's customers will currently take. Everything
+    /// beyond this has to go to the bulk market.
+    pub fn retail_demand(&self) -> f32 {
+        RETAIL_BASE + self.retail
+    }
+
+    /// What the operation owes each season as it currently stands.
+    pub fn season_fees(&self) -> u64 {
+        let hives: u64 = self.apiaries.iter().map(|a| a.hives.len() as u64).sum();
+        hives * HIVE_LEVY + self.apiaries.len() as u64 * SITE_FEE
+    }
+
+    /// Raise the season's fees on the whole operation: a levy on every hive and
+    /// a site fee on every yard.
+    ///
+    /// This is what makes money matter. Nothing else in the game takes cash off
+    /// the player once they are set up, so without a standing cost an operation
+    /// could sit untouched forever and honey would be worth nothing — and with
+    /// it, the choice of how much of the crop to take actually binds.
+    ///
+    /// What the wallet cannot cover is carried as [`App::arrears`] rather than
+    /// written off, so a loss-making year follows the player into the next one.
+    fn bill_season(&mut self) {
+        let hives: usize = self.apiaries.iter().map(|a| a.hives.len()).sum();
+        let yards = self.apiaries.len();
+        let due = hives as u64 * HIVE_LEVY + yards as u64 * SITE_FEE + self.arrears;
+        if due == 0 {
+            return;
+        }
+        let paid = due.min(self.wallet);
+        self.wallet -= paid;
+        self.arrears = due - paid;
+        let season = self.clock.season().name();
+        if self.arrears > 0 {
+            self.set_banner(
+                MsgLevel::Alert,
+                format!("{season} fees: paid ${paid} of ${due} \u{2014} ${} owing", self.arrears),
+            );
+        } else {
+            self.set_toast(format!(
+                "{season} fees: ${paid} for {hives} hives across {yards} yards"
+            ));
+        }
+    }
+
     pub fn tick(&mut self) {
         self.clock.advance();
+        // Fees fall due as each season turns.
+        let season = self.clock.season();
+        if season != self.last_billed_season {
+            self.last_billed_season = season;
+            self.bill_season();
+        }
         // Once per simulated day, nudge market prices and trickle out jar sales.
         if self.clock.tick.is_multiple_of(TICKS_PER_DAY) {
             self.market.drift(&mut self.rng);
             self.sell_packed_jars();
+            self.record_day();
         }
         self.world.regenerate(&self.clock);
         // The colony economy and the foraging simulation both run every tick
@@ -1027,6 +1435,60 @@ impl App {
         // banner, so it lingers on screen regardless of sim speed.
         if let Some((level, msg)) = sel_banner {
             self.set_banner(level, msg);
+        }
+        self.collect_deadouts();
+    }
+
+    /// Clear out any colony that has died, returning its woodenware to the yard.
+    ///
+    /// Losing a colony is the sharp end of the whole operation: a hive left
+    /// short of stores through a dearth, or bled down by a bad winter, is gone
+    /// and the player is down a producer until they split another. The boxes,
+    /// lid, floor and drawn comb survive — a deadout is restocked far faster
+    /// than bare woodenware is drawn out — so what a bad season costs is bees,
+    /// not capital.
+    fn collect_deadouts(&mut self) {
+        for ai in 0..self.apiaries.len() {
+            let mut hi = 0;
+            while hi < self.apiaries[ai].hives.len() {
+                if !self.apiaries[ai].hives[hi].is_dead() {
+                    hi += 1;
+                    continue;
+                }
+                let (boxes, lid, floor) = self.apiaries[ai].hives[hi].woodenware();
+                let dead = self.apiaries[ai].hives.remove(hi);
+                let stores = &mut self.apiaries[ai].stores;
+                for (deep, mat) in boxes {
+                    let slot = if deep {
+                        &mut stores.boxes[mat.tier()]
+                    } else {
+                        &mut stores.half_boxes[mat.tier()]
+                    };
+                    *slot = slot.saturating_add(1);
+                }
+                stores.lids[lid.tier()] = stores.lids[lid.tier()].saturating_add(1);
+                stores.floors[floor.tier()] = stores.floors[floor.tier()].saturating_add(1);
+
+                let name = self.apiary_name(ai);
+                self.set_banner(
+                    MsgLevel::Alert,
+                    format!("A colony has died out at {name} \u{2014} its gear is back in the yard"),
+                );
+                let _ = dead;
+                // Selections point at positions in this list, so pull them back
+                // in step rather than leaving them dangling past the end.
+                if self.sel_apiary == ai && self.sel_hive > hi {
+                    self.sel_hive -= 1;
+                }
+            }
+        }
+        let hives = self
+            .apiaries
+            .get(self.sel_apiary)
+            .map_or(0, |a| a.hives.len());
+        self.sel_hive = self.sel_hive.min(hives.saturating_sub(1));
+        if hives == 0 && self.view == ViewMode::Hive {
+            self.view = ViewMode::Apiary;
         }
     }
 
@@ -1843,7 +2305,7 @@ impl App {
     }
 
     /// Buy a pack of empty jars into the selected apiary's stores.
-    fn buy_jars(&mut self) {
+    pub fn buy_jars(&mut self) {
         if self.wallet < JAR_PACK_COST {
             self.set_toast(format!("Not enough money (need ${JAR_PACK_COST})"));
             return;
@@ -1856,7 +2318,7 @@ impl App {
 
     /// Sell all of the selected apiary's bulk (extracted) honey at once, at the
     /// current bulk price.
-    fn sell_bulk_honey(&mut self) {
+    pub fn sell_bulk_honey(&mut self) {
         let honey = self.current_apiary().stores.honey;
         if honey == 0 {
             self.set_toast("No extracted honey to sell \u{2014} extract a frame first (X)");
@@ -1869,7 +2331,7 @@ impl App {
     }
 
     /// Pack as many jars as the apiary's bulk honey and empty jars allow.
-    fn pack_jars(&mut self) {
+    pub fn pack_jars(&mut self) {
         let s = self.current_apiary().stores.clone();
         let possible = (s.honey / HONEY_PER_JAR).min(s.jars);
         if possible == 0 {
@@ -1927,17 +2389,28 @@ impl App {
     /// jar price, trickling the premium jar income into the wallet.
     fn sell_packed_jars(&mut self) {
         let price = self.market.jar;
+        // One round of customers for the whole business, drawn on wherever the
+        // jars happen to be packed.
+        let mut demand = (RETAIL_BASE + self.retail).floor() as u32;
         let mut sold = 0u32;
         let mut earned = 0u64;
         for ap in &mut self.apiaries {
-            let n = ap.stores.packed_jars.min(JAR_SALES_PER_DAY);
+            if demand == 0 {
+                break;
+            }
+            let n = ap.stores.packed_jars.min(demand);
             if n == 0 {
                 continue;
             }
             ap.stores.packed_jars -= n;
+            demand -= n;
             sold += n;
             earned += (n as f32 * price).round() as u64;
         }
+        // Supplying customers builds the round; the diminishing-returns term
+        // keeps a local trade local, so volume beyond it still has to go bulk.
+        self.retail += sold as f32 * RETAIL_GAIN * (1.0 - self.retail / RETAIL_CAP).max(0.0);
+        self.retail = (self.retail * RETAIL_DECAY).clamp(0.0, RETAIL_CAP);
         if sold > 0 {
             self.wallet += earned;
             self.set_toast(format!("Sold {sold} jar(s) of honey for ${earned}"));
@@ -2218,6 +2691,15 @@ impl App {
                 self.show_log = true;
                 return;
             }
+            // The operation dashboard is reachable from anywhere: it is the
+            // screen the player lives on once there are more colonies than
+            // they can hold in their head.
+            KeyCode::Char('o') => {
+                self.view = ViewMode::Operation;
+                let n = self.colonies().len();
+                self.op_sel = self.op_sel.min(n.saturating_sub(1));
+                return;
+            }
             KeyCode::Char('$') => {
                 self.shop_mode = true;
                 self.shop_sel = 0;
@@ -2266,6 +2748,7 @@ impl App {
             ViewMode::Overworld => self.on_key_overworld(key),
             ViewMode::Apiary => self.on_key_apiary(key),
             ViewMode::Hive => self.on_key_hive(key),
+            ViewMode::Operation => self.on_key_operation(key),
             ViewMode::Resource => {
                 if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc | KeyCode::Enter) {
                     self.view = ViewMode::Overworld;

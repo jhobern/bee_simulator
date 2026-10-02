@@ -33,8 +33,12 @@ impl Hive {
         let daylight_left = clock.ticks_until_dusk();
 
         let mut bees = std::mem::take(&mut self.bees);
-        let mut discoveries: Vec<(i32, i32)> = Vec::new();
+        // Tiles a bee laid eyes on this tick, with what was on them.
+        let mut sightings: Vec<Sighting> = Vec::new();
         let mut deposits: Vec<(Resource, u32)> = Vec::new();
+        // Scratch for the fog-of-war trail, reused across every bee rather than
+        // allocated afresh for each one on each tick.
+        let mut trail: Vec<(i32, i32)> = Vec::new();
 
         // House-bee unloading capacity: how many returning foragers can be
         // relieved of their load quickly this tick. Beyond that, foragers have
@@ -89,19 +93,38 @@ impl Hive {
                     let prev_t = tick.saturating_sub(1).saturating_sub(depart) as f32 / denom;
                     let prev = from.lerp(to, prev_t);
                     bee.pos = from.lerp(to, t);
-                    reveal_segment(world, prev, bee.pos, &mut discoveries);
+                    reveal_segment(world, prev, bee.pos, &mut trail);
                     if tick >= arrive {
                         bee.pos = to;
                         match purpose {
                             Purpose::ToFlower { tile, kind } => {
-                                let ok = world
+                                // The bee is standing on it, so this is the one
+                                // moment it learns the truth — including that
+                                // the patch it was sent to is already stripped.
+                                // Reporting that back is what stops the colony
+                                // flogging a finished patch.
+                                // Down on the blossom she can see the ground
+                                // around her, not just the tile underfoot — so
+                                // the fog lifts in a clump rather than a
+                                // single-file corridor, and the neighbouring
+                                // bloom becomes somewhere she can hop to.
+                                for (x, y) in hex::disc(tile.0, tile.1, FORAGER_SIGHT) {
+                                    world.reveal(x, y);
+                                }
+                                let seen = world
                                     .get(tile.0, tile.1)
                                     .and_then(|t| t.flowers.as_ref())
-                                    .map(|f| match kind {
-                                        Resource::Pollen => f.has_pollen(),
-                                        _ => f.has_nectar(),
-                                    })
-                                    .unwrap_or(false);
+                                    .map(|f| (f.nectar, f.pollen))
+                                    .unwrap_or((0.0, 0.0));
+                                bee.news = Some(Sighting {
+                                    tile,
+                                    nectar: seen.0,
+                                    pollen: seen.1,
+                                });
+                                let ok = match kind {
+                                    Resource::Pollen => seen.1 >= 1.0,
+                                    _ => seen.0 >= 1.0,
+                                };
                                 if ok {
                                     bee.state = BeeState::Gathering {
                                         tile,
@@ -120,6 +143,11 @@ impl Hive {
                                 };
                             }
                             Purpose::ToHive => {
+                                // Home at last: whatever she saw out there is
+                                // now the colony's to act on.
+                                if let Some(news) = bee.news.take() {
+                                    sightings.push(news);
+                                }
                                 if bee.carry_kind == Resource::Water && bee.carry >= 1.0 {
                                     // Loiter at the hive holding water until the
                                     // colony needs it to cool the nest.
@@ -145,11 +173,36 @@ impl Hive {
                                 // Standing at the frontier, a scout takes in the
                                 // ring of hexes around it — the hex disc that
                                 // replaces the old square grid's circle of tiles.
+                                //
+                                // It reports every stocked patch it can see, not
+                                // just ground nobody has crossed before. Tiles
+                                // are only ever *revealed* once, so without this
+                                // a colony could never relearn a site it had
+                                // worked out and forgotten — scouting would map
+                                // the island and then stop teaching the colony
+                                // anything.
                                 let here = hex::hex_at(bee.pos);
+                                let mut best: Option<Sighting> = None;
                                 for (x, y) in hex::disc(here.0, here.1, SCOUT_SIGHT) {
-                                    if let Some(fk) = world.reveal(x, y) {
-                                        discoveries.push(fk);
+                                    world.reveal(x, y);
+                                    if let Some(f) =
+                                        world.get(x, y).and_then(|t| t.flowers.as_ref())
+                                    {
+                                        let here = Sighting {
+                                            tile: (x, y),
+                                            nectar: f.nectar,
+                                            pollen: f.pollen,
+                                        };
+                                        // She dances one site, so it is the best
+                                        // of what she found that comes home.
+                                        let worth = f.nectar.max(f.pollen);
+                                        if best.is_none_or(|b| worth > b.nectar.max(b.pollen)) {
+                                            best = Some(here);
+                                        }
                                     }
+                                }
+                                if best.is_some() {
+                                    bee.news = best;
                                 }
                                 // Having pushed out this far, work the richest
                                 // flower it turned up before heading home. A full
@@ -197,10 +250,7 @@ impl Hive {
                         ts = 0;
                         let took = if kind == Resource::Water {
                             true // a river/lake is an effectively infinite source
-                        } else if let Some(f) = world
-                            .get_mut(tile.0, tile.1)
-                            .and_then(|t| t.flowers.as_mut())
-                        {
+                        } else if let Some(f) = world.forage_mut(tile.0, tile.1) {
                             match kind {
                                 Resource::Pollen if f.pollen >= 1.0 => {
                                     f.pollen -= 1.0;
@@ -215,6 +265,18 @@ impl Hive {
                         } else {
                             false
                         };
+                        if kind != Resource::Water {
+                            let left = world
+                                .get(tile.0, tile.1)
+                                .and_then(|t| t.flowers.as_ref())
+                                .map(|f| (f.nectar, f.pollen))
+                                .unwrap_or((0.0, 0.0));
+                            bee.news = Some(Sighting {
+                                tile,
+                                nectar: left.0,
+                                pollen: left.1,
+                            });
+                        }
                         if took {
                             bee.carry += 1.0;
                             bee.carry_kind = kind;
@@ -306,33 +368,43 @@ impl Hive {
         if placed < requested {
             self.note(MsgLevel::Notice, "Comb full \u{2014} nowhere to store forage");
         }
-        for k in discoveries {
-            if !self.known_flowers.contains(&k) {
-                self.known_flowers.push(k);
+        for news in sightings {
+            match self.known_flowers.iter_mut().find(|m| m.tile == news.tile) {
+                Some(m) => {
+                    m.nectar = news.nectar;
+                    m.pollen = news.pollen;
+                    m.seen = tick;
+                }
+                None => self.known_flowers.push(FlowerMemory {
+                    tile: news.tile,
+                    nectar: news.nectar,
+                    pollen: news.pollen,
+                    seen: tick,
+                }),
             }
         }
-        let stale: Vec<(i32, i32)> = self
-            .known_flowers
-            .iter()
-            .copied()
-            .filter(|&(x, y)| {
-                world
-                    .get(x, y)
-                    .and_then(|t| t.flowers.as_ref())
-                    .map(|f| !f.has_nectar() && !f.has_pollen())
-                    .unwrap_or(true)
-            })
-            .collect();
-        if !stale.is_empty() {
-            self.known_flowers.retain(|k| !stale.contains(k));
+        // Drop only records that can never be forage again — the tile carries
+        // no flowers at all. A patch remembered as *empty* is kept on purpose:
+        // that memory is exactly what stops the colony sending bees back, and
+        // it is only corrected when a scout goes and looks again.
+        self.known_flowers
+            .retain(|m| world.get(m.tile.0, m.tile.1).is_some_and(|t| t.flowers.is_some()));
+        // Stalest news falls out of mind first once the colony is full up.
+        if self.known_flowers.len() > MAX_KNOWN_FLOWERS {
+            self.known_flowers.sort_unstable_by_key(|m| std::cmp::Reverse(m.seen));
+            self.known_flowers.truncate(MAX_KNOWN_FLOWERS);
         }
         // Waggle-dance news goes stale: decay every patch's advertising a little
         // each step and forget patches whose recruitment has faded (or that are
         // no longer known/productive).
         if !self.flower_ads.is_empty() {
-            self.flower_ads.retain(|k, ad| {
+            let known = &self.known_flowers;
+            self.flower_ads.retain(|tile, ad| {
                 *ad *= WAGGLE_DECAY;
-                *ad > 0.05 && !stale.contains(k)
+                *ad > 0.05
+                    && known
+                        .iter()
+                        .any(|m| m.tile == *tile && (m.has_nectar() || m.has_pollen()))
             });
         }
     }
@@ -378,7 +450,7 @@ impl Hive {
             // Gatherer: go to a known flower in reach, else scout to find one.
             if !self.known_flowers.is_empty()
                 && let Some((tile, kind)) =
-                    self.choose_flower(pos, want_pollen, max_out_dist, world, rng)
+                    self.choose_flower(pos, want_pollen, max_out_dist, rng)
                 {
                     return travel(
                         pos,
@@ -405,7 +477,16 @@ impl Hive {
             let daylight_reach = ((daylight_left - CARRY_CAPACITY * GATHER_TIME as f32).max(0.0))
                 * flight_speed
                 / 2.0;
-            let scout_reach = daylight_reach.min(scout_range);
+            // How far it is worth going depends on how stuck the colony is. With
+            // good forage in mind it works the near country and leaves the
+            // horizon alone; as its known sites dry up it reaches out toward the
+            // player's full allowance. Real colonies do the same — mean foraging
+            // distance climbs as the ground around them runs out — and it makes
+            // the spread of the fog an honest read on how hard a site is being
+            // pushed.
+            let need = 1.0 - self.forage_confidence();
+            let wanted = scout_range * (SCOUT_NEAR_FRAC + (1.0 - SCOUT_NEAR_FRAC) * need);
+            let scout_reach = daylight_reach.min(wanted);
             if scout_reach < 2.0 {
                 BeeState::InHive { until: tick + 40 }
             } else {
@@ -433,12 +514,51 @@ impl Hive {
         }
     }
 
+    /// How well the colony believes it is supplied with forage: 0 when it knows
+    /// of nowhere worth going, 1 when it has plenty of stocked sites in mind.
+    ///
+    /// Read off the colony's own picture rather than the live landscape, which
+    /// is the honest signal — a colony scouts because it does not *know* where
+    /// food is, not because the map says so.
+    pub fn forage_confidence(&self) -> f32 {
+        let stocked = self
+            .known_flowers
+            .iter()
+            .filter(|m| m.has_nectar() || m.has_pollen())
+            .count();
+        (stocked as f32 / SITES_FOR_CONFIDENCE).clamp(0.0, 1.0)
+    }
+
+    /// Teach the colony about these sites as they stand right now — the record
+    /// a bee would bring home having just visited each one.
+    ///
+    /// In play this knowledge only ever arrives by flying: a forager landing on
+    /// a patch, or a scout looking around one. This is for setting up a colony
+    /// with a known starting picture.
+    pub fn learn_flowers(&mut self, world: &World, tiles: &[(i32, i32)]) {
+        let tick = self.now;
+        for &tile in tiles {
+            let (nectar, pollen) = world
+                .get(tile.0, tile.1)
+                .and_then(|t| t.flowers.as_ref())
+                .map(|f| (f.nectar, f.pollen))
+                .unwrap_or((0.0, 0.0));
+            match self.known_flowers.iter_mut().find(|m| m.tile == tile) {
+                Some(m) => {
+                    m.nectar = nectar;
+                    m.pollen = pollen;
+                    m.seen = tick;
+                }
+                None => self.known_flowers.push(FlowerMemory { tile, nectar, pollen, seen: tick }),
+            }
+        }
+    }
+
     pub(crate) fn choose_flower(
         &self,
         from: Vec2,
         want_pollen: bool,
         max_dist: f32,
-        world: &World,
         rng: &mut impl Rng,
     ) -> Option<((i32, i32), Resource)> {
         // Pick a reachable patch by a weighted random draw rather than always
@@ -449,33 +569,32 @@ impl Hive {
         // allocation-free even with hundreds of known patches.
         let mut chosen: Option<((i32, i32), Resource)> = None;
         let mut total = 0.0f32;
-        for &(x, y) in &self.known_flowers {
-            if let Some(f) = world.get(x, y).and_then(|t| t.flowers.as_ref()) {
-                let kind = if want_pollen && f.has_pollen() {
-                    Some(Resource::Pollen)
-                } else if f.has_nectar() {
-                    Some(Resource::Nectar)
-                } else if f.has_pollen() {
-                    Some(Resource::Pollen)
-                } else {
-                    None
-                };
-                if let Some(kind) = kind {
-                    let d = from.dist(Vec2::from((x, y)));
-                    if d > max_dist {
-                        continue; // too far to get home before dark
-                    }
-                    let mut weight = patch_weight(d) * load_share(f, kind);
-                    // Waggle-dance recruitment: a patch other foragers have been
-                    // dancing up is more likely to be chosen, so a rich find
-                    // draws a growing crowd.
-                    if let Some(ad) = self.flower_ads.get(&(x, y)) {
-                        weight *= 1.0 + WAGGLE_GAIN * ad;
-                    }
-                    total += weight;
-                    if rng.random::<f32>() * total < weight {
-                        chosen = Some(((x, y), kind));
-                    }
+        for m in &self.known_flowers {
+            let (x, y) = m.tile;
+            let kind = if want_pollen && m.has_pollen() {
+                Some(Resource::Pollen)
+            } else if m.has_nectar() {
+                Some(Resource::Nectar)
+            } else if m.has_pollen() {
+                Some(Resource::Pollen)
+            } else {
+                None
+            };
+            if let Some(kind) = kind {
+                let d = from.dist(Vec2::from((x, y)));
+                if d > max_dist {
+                    continue; // too far to get home before dark
+                }
+                let mut weight = patch_weight(d) * load_share(m, kind);
+                // Waggle-dance recruitment: a patch other foragers have been
+                // dancing up is more likely to be chosen, so a rich find
+                // draws a growing crowd.
+                if let Some(ad) = self.flower_ads.get(&(x, y)) {
+                    weight *= 1.0 + WAGGLE_GAIN * ad;
+                }
+                total += weight;
+                if rng.random::<f32>() * total < weight {
+                    chosen = Some(((x, y), kind));
                 }
             }
         }
@@ -499,30 +618,44 @@ impl Hive {
     ) -> Option<((i32, i32), Resource)> {
         let mut chosen: Option<((i32, i32), Resource)> = None;
         let mut total = 0.0f32;
-        for &(x, y) in &self.known_flowers {
-            let Some(f) = world.get(x, y).and_then(|t| t.flowers.as_ref()) else {
-                continue;
-            };
-            let has = match kind {
-                Resource::Pollen => f.has_pollen(),
-                _ => f.has_nectar(),
-            };
-            if !has {
-                continue;
+        let here = hex::hex_at(from);
+        let mut consider = |tile: (i32, i32), avail: f32, chosen: &mut Option<_>, total: &mut f32| {
+            if avail < 1.0 {
+                return;
             }
-            let p = Vec2::from((x, y));
+            let p = Vec2::from(tile);
             let hop = from.dist(p);
             if !(0.5..=HOP_RADIUS).contains(&hop) {
-                continue; // the just-emptied tile, or too far to be a hop
+                return; // the just-emptied tile, or too far to be a hop
             }
             if home.dist(p) > max_out_dist {
-                continue; // couldn't get home before dusk from there
+                return; // couldn't get home before dusk from there
             }
-            let weight = patch_weight(hop) * load_share(f, kind);
-            total += weight;
-            if rng.random::<f32>() * total < weight {
-                chosen = Some(((x, y), kind));
+            let weight = patch_weight(hop) * (avail / CARRY_CAPACITY).clamp(0.0, 1.0);
+            *total += weight;
+            if rng.random::<f32>() * *total < weight {
+                *chosen = Some((tile, kind));
             }
+        };
+
+        // She is standing in the field, so the blossom immediately around her is
+        // simply *visible* — she does not need the colony to have told her about
+        // it. This is what lets foragers work outward into the body of a flow
+        // rather than shuttling up and down the one-tile corridor a scout's
+        // flight line happened to cut through it.
+        for (x, y) in hex::disc(here.0, here.1, FORAGER_SIGHT) {
+            if let Some(f) = world.get(x, y).and_then(|t| t.flowers.as_ref()) {
+                let avail = if kind == Resource::Pollen { f.pollen } else { f.nectar };
+                consider((x, y), avail, &mut chosen, &mut total);
+            }
+        }
+        // Further afield she goes on what the colony knows.
+        for m in &self.known_flowers {
+            let (dx, dy) = (m.tile.0 - here.0, m.tile.1 - here.1);
+            if dx.abs() <= FORAGER_SIGHT && dy.abs() <= FORAGER_SIGHT {
+                continue; // already weighed by sight above
+            }
+            consider(m.tile, m.of(kind == Resource::Pollen), &mut chosen, &mut total);
         }
         chosen
     }
@@ -537,12 +670,8 @@ impl Hive {
 /// worked-out patch quietly fades out of the draw as it empties and the traffic
 /// shifts to whatever still has something in it — rather than every flowering
 /// tile counting the same and distance alone deciding.
-fn load_share(f: &crate::sim::world::FlowerPatch, kind: Resource) -> f32 {
-    let avail = match kind {
-        Resource::Pollen => f.pollen,
-        _ => f.nectar,
-    };
-    (avail / CARRY_CAPACITY).clamp(0.0, 1.0)
+fn load_share(m: &FlowerMemory, kind: Resource) -> f32 {
+    (m.of(kind == Resource::Pollen) / CARRY_CAPACITY).clamp(0.0, 1.0)
 }
 
 /// How much a patch `d` tiles away is favoured, before richness and dancing are
@@ -573,13 +702,11 @@ fn patch_weight(d: f32) -> f32 {
 /// draws its hexagons with, so the fog now uncovers exactly the cells the
 /// player watches the bee fly over. Deterministic: tiles are visited in a fixed
 /// order along the segment.
-fn reveal_segment(world: &mut World, a: Vec2, b: Vec2, out: &mut Vec<(i32, i32)>) {
-    let mut path = Vec::new();
-    hex::line(a, b, &mut path);
-    for (x, y) in path {
-        if let Some(fk) = world.reveal(x, y) {
-            out.push(fk);
-        }
+fn reveal_segment(world: &mut World, a: Vec2, b: Vec2, path: &mut Vec<(i32, i32)>) {
+    path.clear();
+    hex::line(a, b, path);
+    for &(x, y) in path.iter() {
+        world.reveal(x, y);
     }
 }
 
@@ -600,23 +727,65 @@ fn send_home(bee: &mut Bee, center: Vec2, tick: u64, speed: f32) {
 }
 
 fn scout_target(hive: (i32, i32), range: f32, world: &World, rng: &mut impl Rng) -> (i32, i32) {
-    let mut best = hive;
-    for _ in 0..6 {
-        let angle = rng.random_range(0.0..std::f32::consts::TAU);
-        let dist = rng.random_range(range * 0.5..range);
-        let x = ((hive.0 as f32 + angle.cos() * dist).round() as i32).clamp(0, world.w - 1);
-        let y = ((hive.1 as f32 + angle.sin() * dist).round() as i32).clamp(0, world.h - 1);
-        let tile = world.get(x, y);
-        let unexplored = tile.map(|t| !t.explored).unwrap_or(false);
-        let walkable = tile.map(|t| t.terrain != Terrain::Water).unwrap_or(false);
-        if walkable && unexplored {
-            return (x, y);
+    let mut unexplored = None;
+    let mut stocked = None;
+    let mut walkable = None;
+    for _ in 0..8 {
+        // Search the whole reachable disc, not just its outer ring. A bee out
+        // looking for food wants forage wherever it is, and good blossom on the
+        // doorstep was being flown straight over.
+        let Some((x, y)) = sample_around(hive, range * 0.1, range, world, rng) else {
+            continue;
+        };
+        let Some(tile) = world.get(x, y) else { continue };
+        if tile.terrain == Terrain::Water {
+            continue;
         }
-        if walkable {
-            best = (x, y);
+        if !tile.explored {
+            unexplored = Some((x, y));
+            break;
         }
+        if stocked.is_none()
+            && tile
+                .flowers
+                .as_ref()
+                .is_some_and(|f| f.has_nectar() || f.has_pollen())
+        {
+            stocked = Some((x, y));
+        }
+        walkable = Some((x, y));
     }
-    best
+    // Fresh ground first, then anywhere known to be in blossom, then anywhere
+    // at all. Falling straight from "unexplored" to "whatever was sampled last"
+    // meant that once the neighbourhood was mapped — which happens within
+    // days — a hungry bee's search became a blind stab at open country.
+    unexplored.or(stocked).or(walkable).unwrap_or(hive)
+}
+
+/// A random point about `hive` between `inner` and `outer` tiles out, sampled
+/// uniformly *by area*.
+///
+/// Drawing the radius uniformly instead piles targets up near the inner edge,
+/// because the ground at radius `r` grows with `r`: the outer ring covers far
+/// more country than the inner one and has to be picked proportionally more
+/// often to be searched evenly.
+fn sample_around(
+    hive: (i32, i32),
+    inner: f32,
+    outer: f32,
+    world: &World,
+    rng: &mut impl Rng,
+) -> Option<(i32, i32)> {
+    if outer <= 0.0 {
+        return None;
+    }
+    let (lo, hi) = (inner.max(0.0).min(outer), outer);
+    let u = rng.random::<f32>();
+    let dist = (lo * lo + u * (hi * hi - lo * lo)).sqrt();
+    let angle = rng.random_range(0.0..std::f32::consts::TAU);
+    let x = ((hive.0 as f32 + angle.cos() * dist).round() as i32).clamp(0, world.w - 1);
+    let y = ((hive.1 as f32 + angle.sin() * dist).round() as i32).clamp(0, world.h - 1);
+    Some((x, y))
 }
 
 /// A frontier-seeking target for dedicated scouts: sample across the reachable
@@ -624,29 +793,37 @@ fn scout_target(hive: (i32, i32), range: f32, world: &World, rng: &mut impl Rng)
 /// tile, so each trip pushes the explored edge outward instead of circling at a
 /// fixed radius. Falls back to the farthest walkable tile, then the hive.
 fn frontier_target(hive: (i32, i32), reach: f32, world: &World, rng: &mut impl Rng) -> (i32, i32) {
-    let mut best: Option<((i32, i32), i64)> = None; // farthest unexplored
-    let mut fallback: Option<((i32, i32), i64)> = None; // farthest walkable
+    let mut best: Option<((i32, i32), i64)> = None; // nearest unexplored
+    let mut spread: Option<(i32, i32)> = None; // a walkable sample, any distance
     for _ in 0..24 {
-        let angle = rng.random_range(0.0..std::f32::consts::TAU);
-        let dist = rng.random_range(reach * 0.4..reach);
-        let x = ((hive.0 as f32 + angle.cos() * dist).round() as i32).clamp(0, world.w - 1);
-        let y = ((hive.1 as f32 + angle.sin() * dist).round() as i32).clamp(0, world.h - 1);
+        let Some((x, y)) = sample_around(hive, 1.0, reach, world, rng) else {
+            continue;
+        };
         let tile = world.get(x, y);
         if !tile.map(|t| t.terrain != Terrain::Water).unwrap_or(false) {
             continue;
         }
-        let dx = (x - hive.0) as i64;
-        let dy = (y - hive.1) as i64;
-        let d2 = dx * dx + dy * dy;
         if tile.map(|t| !t.explored).unwrap_or(false) {
-            if best.is_none_or(|(_, bd)| d2 > bd) {
+            let (dx, dy) = ((x - hive.0) as i64, (y - hive.1) as i64);
+            let d2 = dx * dx + dy * dy;
+            if best.is_none_or(|(_, bd)| d2 < bd) {
                 best = Some(((x, y), d2));
             }
-        } else if fallback.is_none_or(|(_, bd)| d2 > bd) {
-            fallback = Some(((x, y), d2));
+        } else if spread.is_none() || rng.random::<f32>() < 0.25 {
+            spread = Some((x, y));
         }
     }
-    best.or(fallback).map(|(p, _)| p).unwrap_or(hive)
+    // Take the *nearest* fog, not the farthest. A short trip costs less honey
+    // and less of the day, and the ground just past the edge of what the colony
+    // knows is the ground it is most likely to actually use — so the fog fills
+    // outward in rings from the hive instead of scouts leapfrogging to the rim
+    // and leaving a ragged, unusable hole behind them. Reaching further is what
+    // `reach` is for, and that already widens as forage runs short.
+    //
+    // Once the country inside `reach` is mapped there is no frontier left, so
+    // fall back to spreading across the disc rather than parking every scout on
+    // the same outer ring re-revealing known ground.
+    best.map(|(p, _)| p).or(spread).unwrap_or(hive)
 }
 
 /// The richest flowering tile with usable forage within a small disc of
@@ -703,6 +880,7 @@ mod reveal_tests {
             on_tasmania: false,
             flora_sites: Vec::new(),
             flora_month: None,
+            active: Vec::new(),
         }
     }
 
@@ -721,12 +899,11 @@ mod reveal_tests {
     #[test]
     fn a_flight_reveals_a_connected_band_of_hexes_without_gaps() {
         let mut world = blank_world(10);
-        let mut out = Vec::new();
         // A long slanted leg across the hex grid. Sampling only the hex under
         // the bee each tick would leave holes; the trail must be continuous.
         let a = hex::center(0, 0);
         let b = hex::center(6, 5);
-        reveal_segment(&mut world, a, b, &mut out);
+        reveal_segment(&mut world, a, b, &mut Vec::new());
         let seen = explored(&world);
         assert!(seen.contains(&(0, 0)) && seen.contains(&(6, 5)));
         // Every cell the flight passes over is revealed...
@@ -748,17 +925,15 @@ mod reveal_tests {
     #[test]
     fn a_sub_hex_hop_reveals_only_its_own_tile() {
         let mut world = blank_world(4);
-        let mut out = Vec::new();
         let c = hex::center(1, 1);
-        reveal_segment(&mut world, c, Vec2::new(c.x + 0.1, c.y + 0.1), &mut out);
+        reveal_segment(&mut world, c, Vec2::new(c.x + 0.1, c.y + 0.1), &mut Vec::new());
         assert_eq!(explored(&world), vec![(1, 1)]);
     }
 
     #[test]
     fn a_flight_down_a_column_reveals_each_hex_in_order() {
         let mut world = blank_world(6);
-        let mut out = Vec::new();
-        reveal_segment(&mut world, hex::center(2, 0), hex::center(2, 4), &mut out);
+        reveal_segment(&mut world, hex::center(2, 0), hex::center(2, 4), &mut Vec::new());
         assert_eq!(explored(&world), vec![(2, 0), (2, 1), (2, 2), (2, 3), (2, 4)]);
     }
 }

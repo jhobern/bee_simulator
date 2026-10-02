@@ -142,6 +142,9 @@ struct Patch {
     /// The species in blossom here and its colour, if any tile in the block is
     /// flowering this month.
     bloom: Option<(Species, Color32)>,
+    /// Share of the block in blossom, 0..=1. One at `lod == 1`, where the cell
+    /// *is* a tile and a flowering tile is wholly in flower.
+    bloom_cover: f32,
 }
 
 /// Sample the level-of-detail cell `(cx, cy)` — the block of `lod × lod` tiles
@@ -171,7 +174,7 @@ fn sample_patch(
             let (r, g, b) = s.color();
             (s, Color32::from_rgb(r, g, b))
         });
-        return Some(Patch { fill: block.fill, bloom });
+        return Some(Patch { fill: block.fill, bloom, bloom_cover: block.bloom_cover });
     }
     let tile = world.get(cx, cy)?;
     let base = terrain_color(tile.terrain);
@@ -186,7 +189,7 @@ fn sample_patch(
             let (r, g, b) = f.species.color();
             (f.species, Color32::from_rgb(r, g, b))
         });
-    Some(Patch { fill, bloom })
+    Some(Patch { fill, bloom, bloom_cover: if bloom.is_some() { 1.0 } else { 0.0 } })
 }
 
 /// Draw the overworld. `cam` is the world-space point shown at screen centre,
@@ -302,8 +305,18 @@ pub fn draw_overworld(
                 // merged — or drawn too small to carry a mark — the species
                 // colour washes through the fill instead, so a flowering
                 // district still reads as one from across the island.
+                //
+                // How hard it washes has to follow how much of the block is
+                // actually in blossom, or the map changes colour as you zoom: a
+                // block holding one flowering tile in 256 was being tinted
+                // exactly as strongly as a field in full bloom, so country that
+                // read green tile-by-tile turned cream the moment the tiles
+                // merged. The square root keeps a small patch visible from a
+                // distance — the point of showing it at all — while letting a
+                // full field reach the same strength it has close up.
                 if let Some((_, col)) = petals.filter(|_| !detail.mark) {
-                    fill = lerp(fill, lerp(col, BLOOM, 0.35), 0.5);
+                    let wash = patch.bloom_cover.clamp(0.0, 1.0).sqrt() * 0.5;
+                    fill = lerp(fill, lerp(col, BLOOM, 0.35), wash);
                 }
                 // The coarse lattice is a hex grid in its own right — columns
                 // `lod · COL_STEP` apart, odd ones half a coarse row lower — so
@@ -548,6 +561,7 @@ mod tests {
             on_tasmania: false,
             flora_sites: Vec::new(),
             flora_month: None,
+            active: Vec::new(),
         };
         let summary = super::super::summary::MapSummary::new();
         let at = |x| sample_patch(&world, &summary, x, 0, 1, Month::January).map(|p| p.fill);

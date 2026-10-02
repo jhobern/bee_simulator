@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use crate::geometry::Vec2;
 
 use super::interior::*;
+use super::observation::{Observation, Snapshot};
 use super::time::{Season, TICKS_PER_DAY};
 
 mod economy;
@@ -61,6 +62,24 @@ pub struct Bee {
     pub carry_kind: Resource,
     pub born: u64,
     pub dies: u64,
+    /// What this bee has seen and not yet told the colony.
+    ///
+    /// A forager's news reaches the hive when *she* does — she dances it on the
+    /// comb, she does not radio it in. Until then the colony keeps acting on its
+    /// older picture, so several bees can be dispatched to a patch the first one
+    /// has already found stripped. That lag is the point: it is what the waggle
+    /// dance is for, and it is why a colony over-commits to a finished flow.
+    #[serde(default)]
+    pub news: Option<Sighting>,
+}
+
+/// One thing a bee saw with her own eyes: a site, and what was on it at the
+/// time. Carried home and folded into [`Hive::known_flowers`].
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Sighting {
+    pub tile: (i32, i32),
+    pub nectar: f32,
+    pub pollen: f32,
 }
 
 /// What a bee animated *inside* the hive view is doing. Drives its colour and
@@ -351,7 +370,24 @@ pub struct Hive {
     pub lid: Material,
     pub bees: Vec<Bee>,
     pub settings: SeasonalSettings,
-    pub known_flowers: Vec<(i32, i32)>,
+    /// What the colony *remembers* about the forage sites it knows.
+    ///
+    /// Foragers choose between these records, not between the tiles' live
+    /// contents. A patch remembered as rich stays attractive until a bee goes
+    /// and finds otherwise; one remembered as bare is left alone however much
+    /// it has since regrown, until a scout happens past and takes another look.
+    ///
+    /// That gap between the colony's map and the real landscape is what gives
+    /// scouting a permanent job. The ground keeps changing underneath the
+    /// colony — patches regrow within the day, and the seasonal reseat swaps
+    /// the flora outright every month — and the only way that news reaches the
+    /// hive is a bee flying out and seeing it. Reading the world directly
+    /// instead made every colony omniscient, and left scouts with nothing to
+    /// discover the moment the map was uncovered.
+    ///
+    /// Rebuilt continuously from foraging, so it is never persisted.
+    #[serde(skip)]
+    pub known_flowers: Vec<FlowerMemory>,
     /// Waggle-dance recruitment: transient per-patch "advertising" that builds
     /// up when a forager returns with a full load and decays over time. It
     /// nudges other foragers toward recently-productive patches in
@@ -421,6 +457,12 @@ pub struct Hive {
     /// How many swarms this colony has thrown (shown in the panel).
     #[serde(default)]
     pub swarms_issued: u32,
+    /// What the player *knows* about this colony: the last hands-on reading and
+    /// any instruments fitted. Deliberately separate from the state above, which
+    /// is the truth and is never shown to the player directly outside the
+    /// interior view. See [`crate::sim::observation`].
+    #[serde(default)]
+    pub obs: Observation,
     lay_debt: f32,
     feed_debt: f32,
     build_debt: f32,
@@ -440,6 +482,10 @@ pub struct Hive {
     /// stores can't cover the nurses' demand.
     #[serde(default)]
     brood_starve_debt: f32,
+    /// Food owed to the adult bees that the comb could not supply, carried
+    /// until it is either paid off by fresh stores or paid for in bees.
+    #[serde(default)]
+    starve_debt: f32,
     /// Fractional pollen owed as adult upkeep, carried between economy steps.
     /// Adult bees (chiefly the younger house/nurse-age bees) eat pollen for
     /// their own protein, so a standing population is a modest but constant
@@ -477,6 +523,59 @@ const HOP_RADIUS: f32 = 8.0;
 /// within this many steps is lifted out of the fog, and the richest flower
 /// among them is the one it works before heading home.
 const SCOUT_SIGHT: i32 = 3;
+/// How far a forager takes in the ground around the blossom she has landed on.
+///
+/// Without this a colony's picture of a flow is only ever as wide as the flight
+/// lines crossing it: a scout cuts a single-tile corridor through a whole field
+/// of bloom, every forager then flies straight down that corridor, and the body
+/// of the flow either side is never noticed by anyone.
+const FORAGER_SIGHT: i32 = 1;
+/// How many forage sites a colony keeps in mind at once.
+///
+/// A colony works a handful of patches at a time rather than everything it has
+/// ever flown over, and the cap keeps the per-forager choice scan short — it is
+/// walked whenever a bee picks where to go. When it overflows, the stalest news
+/// is dropped first.
+const MAX_KNOWN_FLOWERS: usize = 96;
+/// How many stocked sites a colony needs in mind before it counts itself well
+/// supplied, and stops sending scouts over the horizon.
+const SITES_FOR_CONFIDENCE: f32 = 20.0;
+/// The share of its permitted scouting range a well-supplied colony still uses.
+///
+/// Never zero: even a colony sitting on a heavy flow keeps filling in the fog
+/// close to home, because that is where it will look first when the flow ends.
+const SCOUT_NEAR_FRAC: f32 = 0.3;
+
+/// One forage site as the colony remembers it: what a bee last found there, and
+/// when. See [`Hive::known_flowers`].
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct FlowerMemory {
+    pub tile: (i32, i32),
+    /// Nectar and pollen in units, as of the last visit — not as they are now.
+    pub nectar: f32,
+    pub pollen: f32,
+    /// The tick a bee last looked.
+    pub seen: u64,
+}
+
+impl FlowerMemory {
+    pub fn has_nectar(&self) -> bool {
+        self.nectar >= 1.0
+    }
+    pub fn has_pollen(&self) -> bool {
+        self.pollen >= 1.0
+    }
+    /// Whichever of the two the forager is after.
+    pub fn of(&self, pollen: bool) -> f32 {
+        if pollen { self.pollen } else { self.nectar }
+    }
+    pub fn has(&self, kind: Resource) -> bool {
+        match kind {
+            Resource::Pollen => self.has_pollen(),
+            _ => self.has_nectar(),
+        }
+    }
+}
 /// Waggle-dance recruitment tuning. Advertising is added to a patch each time a
 /// forager fills a full load there (`WAGGLE_BOOST`), capped (`WAGGLE_MAX`) so a
 /// single bonanza can't monopolise the whole workforce, and decays a little
@@ -510,7 +609,24 @@ const LIFESPAN_MAX: u64 = 40_000;
 /// longer than the summer foragers that burn out in a few weeks. Applied to the
 /// lifespan of any bee that emerges in autumn or winter.
 const WINTER_BEE_LIFESPAN_MULT: f32 = 3.5;
-const FEED_PER_BEE_DAY: f32 = 0.05;
+/// Honey a single bee eats per day, in units.
+///
+/// Derived from what a winter has to cost rather than from a bee's appetite,
+/// because the colony is abstracted and its larder is not: `MAX_POP` is 2,800
+/// against a real colony's ~50,000, while a four-box hive still holds a
+/// realistic crop. Measured across seeds: at the old 0.05 a colony burned ~2%
+/// of its stores over winter and could be stripped bare without noticing; at
+/// 0.35 it burned 99% and even an unharvested year was marginal. Here it eats
+/// roughly a third of a good crop getting through to spring, so taking the
+/// honey is a decision with a real cost on the other side of it.
+const FEED_PER_BEE_DAY: f32 = 0.20;
+/// How long a bee lasts on an empty larder before it dies, in days.
+///
+/// Honey is not a comfort the colony can simply go without. A cluster with
+/// nothing in the comb starves within days — which is what makes taking the
+/// crop a real decision rather than a bookkeeping entry, and what a beekeeper
+/// is buying off when they feed syrup.
+const STARVE_GRACE_DAYS: f32 = 2.0;
 /// Temperature at/above which no extra food is burned for warmth.
 const COMFORT_TEMP: f32 = 18.0;
 /// Degrees below comfort that double the colony's food consumption.
@@ -687,6 +803,7 @@ impl Hive {
             last_swarm: 0,
             queenless_until: None,
             swarms_issued: 0,
+            obs: Observation::default(),
             lay_debt: 0.0,
             feed_debt: 0.0,
             build_debt: 0.0,
@@ -696,6 +813,7 @@ impl Hive {
             nurse_pollen_debt: 0.0,
             nurse_food_debt: 0.0,
             brood_starve_debt: 0.0,
+            starve_debt: 0.0,
             adult_pollen_debt: 0.0,
         }
     }
@@ -714,6 +832,7 @@ impl Hive {
                 carry_kind: Resource::Nectar,
                 born: now,
                 dies: now + lifespan,
+                news: None,
             });
         }
         hive.seed(rng);
@@ -749,6 +868,28 @@ impl Hive {
         if self.queenless_until.take().is_some() {
             self.note(MsgLevel::Notice, "A mated queen was introduced");
         }
+    }
+
+    /// Read the colony's true state — the one place the simulation's ground
+    /// truth is copied out for the player. Only an inspection may call this;
+    /// everything else the player sees is projected from an older snapshot by
+    /// [`Observation`].
+    pub fn snapshot(&self, tick: u64) -> Snapshot {
+        Snapshot {
+            tick,
+            population: self.population() as f32,
+            food: self.counts.food() as f32,
+            brood: (self.counts.eggs + self.counts.larvae + self.counts.capped) as f32,
+            laying_room: self.counts.comb as f32,
+            queenright: !self.is_queenless(),
+        }
+    }
+
+    /// Open the hive up and record what is inside. Costs the player working
+    /// time, charged by the caller.
+    pub fn inspect(&mut self, tick: u64) {
+        let snap = self.snapshot(tick);
+        self.obs.inspect(snap);
     }
 
     /// Frame indices that may be moved to a nucleus in a split: any deep frame
@@ -1340,6 +1481,34 @@ impl Hive {
         }
     }
 
+    /// Whether the colony has died out: no bees left, and no brood on the way
+    /// to replace them.
+    ///
+    /// A colony is only ever *lost*, never emptied and left running — a hive
+    /// with no bees cannot warm brood, fetch food or defend itself, so once the
+    /// last of them is gone there is no path back. Without this a starved-out
+    /// colony sat in the yard indefinitely with a queen laying into an empty
+    /// box, and a winter that ought to have cost the player a hive cost them
+    /// nothing at all.
+    pub fn is_dead(&self) -> bool {
+        self.bees.is_empty()
+            && self.counts.eggs == 0
+            && self.counts.larvae == 0
+            && self.counts.capped == 0
+    }
+
+    /// The woodenware this hive is built from, as `(deep, material)` pairs plus
+    /// its lid and floor — what the beekeeper gets back when a colony dies. The
+    /// bees are lost; the boxes, lid and floor are not, and neither is the drawn
+    /// comb in them, which is why a deadout is so much quicker to restock than a
+    /// bare box is to draw out.
+    pub fn woodenware(&self) -> (Vec<(bool, Material)>, Material, Material) {
+        let boxes = (0..self.boxes())
+            .map(|i| (self.box_kind(i) == BoxKind::Deep, self.box_material(i)))
+            .collect();
+        (boxes, self.lid, self.floor)
+    }
+
     /// The material of box `box_i` (falls back to pine if the parallel record
     /// is short, e.g. a save that predates per-box materials).
     pub fn box_material(&self, box_i: usize) -> Material {
@@ -1702,7 +1871,10 @@ impl Hive {
     /// Store `n` units, returning how many were actually placed. For pollen the
     /// brood radius is computed once up front (adding pollen never grows it), so
     /// a whole delivery bands the nest without rescanning per cell.
-    fn store(&mut self, kind: Resource, n: u32) -> u32 {
+    ///
+    /// Public so the beekeeper can put stores in directly — feeding syrup is
+    /// the same act as a forager unloading, just paid for in cash.
+    pub fn store(&mut self, kind: Resource, n: u32) -> u32 {
         let mut placed = 0;
         let pollen_r = if matches!(kind, Resource::Pollen) {
             self.brood_radius()
@@ -2050,6 +2222,20 @@ impl Hive {
             }
         }
         lost
+    }
+
+    /// Take `n` adults off the colony, nearest the end of their lives first,
+    /// returning how many were lost. Used when the larder cannot feed them.
+    fn kill_bees(&mut self, n: usize) -> usize {
+        let n = n.min(self.bees.len());
+        if n == 0 {
+            return 0;
+        }
+        // The oldest go first: a starving cluster loses the bees with the least
+        // left in them before it loses the young ones.
+        self.bees.sort_unstable_by_key(|b| b.dies);
+        self.bees.drain(0..n);
+        n
     }
 
     /// Cull `n` open larvae (starved brood), returning how many were lost.
