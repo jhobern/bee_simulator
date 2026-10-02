@@ -151,12 +151,15 @@ impl Hive {
         } else {
             self.build_debt = 0.0;
         }
+        // Feeding the builders never changes which cells are bare, so the
+        // build targets stay valid across the whole run.
+        let mut plan = BuildPlan::default();
         while self.build_debt >= 1.0 {
             if self.counts.bare == 0 || self.counts.comb >= target_empty {
                 self.build_debt = 0.0;
                 break;
             }
-            if !self.build_one() {
+            if !self.build_one_planned(&mut plan) {
                 break;
             }
             self.build_debt -= 1.0;

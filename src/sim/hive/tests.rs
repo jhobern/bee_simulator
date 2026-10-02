@@ -142,15 +142,11 @@ fn fresh_comb_only_grows_on_an_edge_or_against_existing_comb() {
     }
     hive.recount();
 
-    // A totally bare frame must seed its first cell on an edge.
-    let seed = hive
+    // A totally bare frame must seed its first cell on the top bar.
+    let (seed, _) = hive
         .build_target(3)
         .expect("a bare frame should be buildable");
-    let rows = hive.frames[3].rows;
-    assert!(
-        seed.0 == 0 || seed.1 == 0 || seed.0 == FRAME_COLS - 1 || seed.1 == rows - 1,
-        "first comb {seed:?} should start on a frame edge"
-    );
+    assert_eq!(seed.1, 0, "first comb {seed:?} should hang from the top bar");
 
     // Draw a good chunk of comb, then confirm no cell ended up stranded in
     // open space: every drawn cell touches an edge or another drawn cell.
