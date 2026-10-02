@@ -680,6 +680,17 @@ const WATER_RESERVE_CAP: usize = 24;
 // Colony tuning.
 const ECON_INTERVAL: u64 = 25;
 const MAX_POP: usize = 2800;
+/// Workers in the starter colony a new game (or a new apiary) begins with.
+const STARTER_BEES: usize = 50;
+/// Radius, in cells, of the starter colony's brood ball on each brood frame.
+const STARTER_BROOD_RADIUS: f32 = 11.0;
+/// Frames of comb, brood and stores a bought nucleus colony comes on.
+pub const NUC_FRAMES: usize = 4;
+/// Workers covering a bought nucleus colony's frames — a little under the
+/// starter colony, which is spread over more comb.
+pub const NUC_BEES: usize = 40;
+/// Radius, in cells, of a nucleus colony's brood ball on each brood frame.
+const NUC_BROOD_RADIUS: f32 = 9.0;
 const LIFESPAN_MIN: u64 = 22_000;
 const LIFESPAN_MAX: u64 = 40_000;
 /// Bees reared in autumn and winter become long-lived "winter bees" (the
@@ -912,11 +923,44 @@ impl Hive {
     }
 
     pub fn new(pos: (i32, i32), now: u64, rng: &mut impl Rng) -> Self {
-        let center: Vec2 = pos.into();
         let mut hive = Hive::empty(pos, now);
-        for i in 0..50 {
+        hive.add_starter_bees(STARTER_BEES, rng);
+        hive.seed(rng);
+        hive.recount();
+        hive
+    }
+
+    /// A bought nucleus colony: [`NUC_FRAMES`] fully drawn frames hung in the
+    /// middle of an otherwise bare deep box — two of brood ringed with pollen
+    /// and arched over with honey, flanked by a food frame either side — with
+    /// [`NUC_BEES`] workers and a mated laying queen on the brood. Smaller than
+    /// a starter colony, but queenright and laying from the day it is hived.
+    pub fn new_nucleus(pos: (i32, i32), now: u64, rng: &mut impl Rng) -> Self {
+        let mut hive = Hive::empty(pos, now);
+        hive.add_starter_bees(NUC_BEES, rng);
+        let first = BROOD_FRAMES[0] - (NUC_FRAMES - BROOD_FRAMES.len()) / 2;
+        for fi in first..first + NUC_FRAMES {
+            hive.frames[fi].cells.fill(Cell::Comb);
+            if BROOD_FRAMES.contains(&fi) {
+                hive.paint_brood_frame(fi, NUC_BROOD_RADIUS, rng);
+            } else {
+                hive.paint_food_frame(fi, rng);
+            }
+        }
+        hive.queen_frame = BROOD_FRAMES[0];
+        hive.selected_frame = BROOD_FRAMES[0];
+        hive.recount();
+        hive
+    }
+
+    /// Add `n` young adult workers to the colony, staggered so they don't all
+    /// leave the hive on the same tick.
+    fn add_starter_bees(&mut self, n: usize, rng: &mut impl Rng) {
+        let center: Vec2 = self.pos.into();
+        let now = self.now;
+        for i in 0..n {
             let lifespan = rng.random_range(LIFESPAN_MIN..LIFESPAN_MAX);
-            hive.bees.push(Bee {
+            self.bees.push(Bee {
                 pos: center,
                 state: BeeState::InHive {
                     until: now + (i as u64) * 8,
@@ -928,9 +972,6 @@ impl Hive {
                 news: None,
             });
         }
-        hive.seed(rng);
-        hive.recount();
-        hive
     }
 
     /// A fresh nucleus colony for a split: an empty deep box with no bees and no
@@ -1006,6 +1047,16 @@ impl Hive {
     /// keeps the queen. `take` entries are validated against
     /// [`Hive::splittable_frames`]; up to a boxful (8) are honoured.
     pub fn split_into(&mut self, pos: (i32, i32), now: u64, take: &[usize]) -> Hive {
+        let slots: Vec<Option<usize>> = take.iter().map(|&fi| Some(fi)).collect();
+        self.split_into_slots(pos, now, &slots)
+    }
+
+    /// [`Hive::split_into`], with each parent frame hung in a chosen slot of
+    /// the nucleus box: `slots[i]` is the parent frame that goes into nucleus
+    /// slot `i`, or `None` to leave that slot as bare foundation. Lets the
+    /// player arrange the nucleus the way a beekeeper would, brood in the
+    /// middle and food to the sides. Ineligible or repeated frames are skipped.
+    pub fn split_into_slots(&mut self, pos: (i32, i32), now: u64, slots: &[Option<usize>]) -> Hive {
         let mut child = Hive::new_split(pos, now);
         let center: Vec2 = pos.into();
 
@@ -1019,15 +1070,13 @@ impl Hive {
         }
         child.bees = moved;
 
-        // Move the chosen frames' contents across, oldest-eligible first, into
-        // the nuc's bare deep frames. Reset the vacated parent slots to bare.
+        // Move the chosen frames' contents across into their nucleus slots,
+        // resetting the vacated parent slots to bare foundation.
         let eligible = self.splittable_frames();
-        let mut dest = 0usize;
-        for &fi in take {
-            if dest >= child.frames.len() {
-                break;
-            }
-            if !eligible.contains(&fi) {
+        let mut taken = Vec::new();
+        for (dest, fi) in slots.iter().enumerate() {
+            let Some(fi) = *fi else { continue };
+            if dest >= child.frames.len() || !eligible.contains(&fi) || taken.contains(&fi) {
                 continue;
             }
             if child.frames[dest].rows != self.frames[fi].rows {
@@ -1036,7 +1085,16 @@ impl Hive {
             let len = self.frames[fi].cells.len();
             child.frames[dest].cells =
                 std::mem::replace(&mut self.frames[fi].cells, vec![Cell::Bare; len]);
-            dest += 1;
+            taken.push(fi);
+        }
+        // The nucleus raises its new queen on the brood it was given, so start
+        // its (queenless) cluster on the most brood-filled frame.
+        if let Some(fi) = (0..child.frames.len())
+            .filter(|&fi| child.frames[fi].count(|c| c.is_brood()) > 0)
+            .max_by_key(|&fi| child.frames[fi].count(|c| c.is_brood()))
+        {
+            child.queen_frame = fi;
+            child.selected_frame = fi;
         }
 
         child.recount();
@@ -1151,39 +1209,68 @@ impl Hive {
         // Brood in the centre, ringed by a little pollen and arched over with
         // honey the way a working brood frame is.
         for &fi in &BROOD_FRAMES {
-            let rows = self.frames[fi].rows;
-            for y in 0..rows {
-                for x in 0..FRAME_COLS {
-                    if !self.frames[fi].get(x, y).is_comb() {
-                        continue;
-                    }
-                    let dx = x as f32 - FRAME_COLS as f32 / 2.0;
-                    let dy = (y as f32 - rows as f32 / 2.0) * 2.0;
-                    let d = (dx * dx + dy * dy).sqrt();
-                    if d < 11.0 {
-                        let age_kind: f32 = rng.random();
-                        let cell = if age_kind < 0.34 {
-                            Cell::Egg {
-                                age: rng.random_range(0..EGG_TICKS),
-                            }
-                        } else if age_kind < 0.67 {
-                            Cell::Larva {
-                                age: rng.random_range(0..LARVA_TICKS),
-                            }
-                        } else {
-                            Cell::Capped {
-                                age: rng.random_range(0..CAPPED_TICKS),
-                            }
-                        };
-                        self.frames[fi].set(x, y, cell);
-                    } else if d < 14.0 && rng.random::<f32>() < 0.6 {
-                        self.frames[fi].set(x, y, Cell::Pollen(rng.random_range(3..=6) as f32));
-                    } else if y < rows / 3 && rng.random::<f32>() < 0.75 {
-                        // The honey arch across the top of the brood nest.
-                        self.frames[fi].set(x, y, Cell::CappedHoney(CELL_UNITS));
-                    } else if rng.random::<f32>() < 0.3 {
-                        self.frames[fi].set(x, y, Cell::Nectar(rng.random_range(2..=6) as f32));
-                    }
+            self.paint_brood_frame(fi, STARTER_BROOD_RADIUS, rng);
+        }
+    }
+
+    /// Lay a working brood frame into frame `fi`'s drawn comb: a ball of mixed
+    /// eggs, larvae and capped brood `radius` cells across, ringed by pollen
+    /// and arched over with honey, with a little nectar in the margins.
+    fn paint_brood_frame(&mut self, fi: usize, radius: f32, rng: &mut impl Rng) {
+        let rows = self.frames[fi].rows;
+        for y in 0..rows {
+            for x in 0..FRAME_COLS {
+                if !self.frames[fi].get(x, y).is_comb() {
+                    continue;
+                }
+                let dx = x as f32 - FRAME_COLS as f32 / 2.0;
+                let dy = (y as f32 - rows as f32 / 2.0) * 2.0;
+                let d = (dx * dx + dy * dy).sqrt();
+                if d < radius {
+                    let age_kind: f32 = rng.random();
+                    let cell = if age_kind < 0.34 {
+                        Cell::Egg {
+                            age: rng.random_range(0..EGG_TICKS),
+                        }
+                    } else if age_kind < 0.67 {
+                        Cell::Larva {
+                            age: rng.random_range(0..LARVA_TICKS),
+                        }
+                    } else {
+                        Cell::Capped {
+                            age: rng.random_range(0..CAPPED_TICKS),
+                        }
+                    };
+                    self.frames[fi].set(x, y, cell);
+                } else if d < radius + 3.0 && rng.random::<f32>() < 0.6 {
+                    self.frames[fi].set(x, y, Cell::Pollen(rng.random_range(3..=6) as f32));
+                } else if y < rows / 3 && rng.random::<f32>() < 0.75 {
+                    // The honey arch across the top of the brood nest.
+                    self.frames[fi].set(x, y, Cell::CappedHoney(CELL_UNITS));
+                } else if rng.random::<f32>() < 0.3 {
+                    self.frames[fi].set(x, y, Cell::Nectar(rng.random_range(2..=6) as f32));
+                }
+            }
+        }
+    }
+
+    /// Lay a nucleus food frame into frame `fi`'s drawn comb: capped honey
+    /// across the top, a band of pollen below it, and open comb at the bottom
+    /// for the queen to spread her brood into.
+    fn paint_food_frame(&mut self, fi: usize, rng: &mut impl Rng) {
+        let rows = self.frames[fi].rows;
+        for y in 0..rows {
+            for x in 0..FRAME_COLS {
+                if !self.frames[fi].get(x, y).is_comb() {
+                    continue;
+                }
+                let r: f32 = rng.random();
+                if y < rows * 2 / 5 && r < 0.85 {
+                    self.frames[fi].set(x, y, Cell::CappedHoney(CELL_UNITS));
+                } else if y < rows * 2 / 3 && r < 0.55 {
+                    self.frames[fi].set(x, y, Cell::Pollen(rng.random_range(3..=6) as f32));
+                } else if r < 0.15 {
+                    self.frames[fi].set(x, y, Cell::Nectar(rng.random_range(2..=6) as f32));
                 }
             }
         }

@@ -11,7 +11,7 @@ use crate::sim::{
     Apiary, BoxKind, Clock, Hive, HiveSettings, MapKind, Market, Material, Month, MsgLevel,
     Resource, Season, Terrain, Weather, World, APIARY_COST, BOX_COST, EXTRACTOR_COST, FEED_COST,
     FEED_PACK, FLOOR_COST, HALF_BOX_COST, HONEY_PER_JAR, JAR_PACK, JAR_PACK_COST,
-    HIVE_LEVY, KIT_COST, LID_COST, MIN_APIARY_DIST, N_TIERS, PATTY_COST, PATTY_PACK, QUEEN_COST,
+    HIVE_LEVY, KIT_COST, LID_COST, MIN_APIARY_DIST, N_TIERS, NUC_COST, NUC_FRAMES, PATTY_COST, PATTY_PACK, QUEEN_COST,
     RETAIL_BASE, RETAIL_CAP,
     RETAIL_DECAY, RETAIL_GAIN, SITE_FEE, TICKS_PER_DAY,
 };
@@ -308,6 +308,9 @@ pub enum ShopRow {
     BuyExtractor,
     /// Buy a pack of empty jars.
     BuyJars,
+    /// Buy a nucleus colony — four frames of bees with a laying queen — hived
+    /// straight into the yard on a spare box, lid and floor from its stores.
+    Nuc,
     /// Buy a complete hive kit — box, lid and floor — of the given tier in one
     /// go, at a small discount over the three pieces bought separately.
     Kit(usize),
@@ -330,6 +333,7 @@ impl ShopRow {
             ShopRow::PackJars => "packed jars".to_string(),
             ShopRow::BuyExtractor => "honey extractor".to_string(),
             ShopRow::BuyJars => format!("jars \u{00d7}{JAR_PACK}"),
+            ShopRow::Nuc => "nucleus colony".to_string(),
             ShopRow::Kit(t) => format!("{} hive kit", Material::from_tier(t).name()),
             ShopRow::Box(t) => format!("{} box", Material::from_tier(t).name()),
             ShopRow::HalfBox(t) => format!("{} half box", Material::from_tier(t).name()),
@@ -345,6 +349,7 @@ impl ShopRow {
             ShopRow::SellBulk | ShopRow::PackJars => None,
             ShopRow::BuyExtractor => Some(EXTRACTOR_COST),
             ShopRow::BuyJars => Some(JAR_PACK_COST),
+            ShopRow::Nuc => Some(NUC_COST),
             ShopRow::Kit(t) => Some(KIT_COST[t]),
             ShopRow::Box(t) => Some(BOX_COST[t]),
             ShopRow::HalfBox(t) => Some(HALF_BOX_COST[t]),
@@ -1944,24 +1949,26 @@ impl App {
         take: &[usize],
         buy_queen_requested: bool,
     ) -> Result<bool, &'static str> {
+        let slots: Vec<Option<usize>> = take.iter().map(|&fi| Some(fi)).collect();
+        self.perform_split_slots(&slots, buy_queen_requested)
+    }
+
+    /// [`perform_split`](Self::perform_split) with each parent frame hung in a
+    /// chosen slot of the nucleus box: `slots[i]` is the parent frame for
+    /// nucleus slot `i`, or `None` to leave it as foundation.
+    pub fn perform_split_slots(
+        &mut self,
+        slots: &[Option<usize>],
+        buy_queen_requested: bool,
+    ) -> Result<bool, &'static str> {
         let a = self.sel_apiary;
         if self.apiaries[a].next_slot_offset().is_none() {
             return Err("Apiary is full \u{2014} no room to split");
         }
-        let stores = &self.apiaries[a].stores;
-        let (box_t, lid_t, floor_t) = (
-            Self::lowest_tier(&stores.boxes),
-            Self::lowest_tier(&stores.lids),
-            Self::lowest_tier(&stores.floors),
-        );
-        let (Some(bt), Some(lt), Some(ft)) = (box_t, lid_t, floor_t) else {
+        let Some(kit) = self.take_hive_woodenware(a) else {
             return Err("Split needs a spare box, lid and floor");
         };
         let buy_queen = buy_queen_requested && self.wallet >= QUEEN_COST;
-
-        self.apiaries[a].stores.boxes[bt] -= 1;
-        self.apiaries[a].stores.lids[lt] -= 1;
-        self.apiaries[a].stores.floors[ft] -= 1;
         if buy_queen {
             self.wallet -= QUEEN_COST;
         }
@@ -1972,17 +1979,97 @@ impl App {
         let pos = self.apiaries[a].pos;
         let now = self.clock.tick;
         let parent = self.sel_hive;
-        let mut child = self.apiaries[a].hives[parent].split_into(pos, now, take);
-        child.water_source = self.world.nearest_water(pos);
-        child.set_box_material(0, Material::from_tier(bt));
-        child.lid = Material::from_tier(lt);
-        child.floor = Material::from_tier(ft);
+        let mut child = self.apiaries[a].hives[parent].split_into_slots(pos, now, slots);
         if buy_queen {
             child.requeen();
         }
-        self.apiaries[a].hives.push(child);
-        self.sel_hive = self.apiaries[a].hives.len() - 1;
+        self.hive_new_colony(a, child, kit);
         Ok(buy_queen)
+    }
+
+    /// Whether the selected apiary can take a bought nucleus colony right now:
+    /// room in the yard, a spare box, lid and floor to hive it in, and the
+    /// money. Returns a player-facing reason when it can't, so the shop can
+    /// grey the row out and say why.
+    pub fn nuc_precheck(&self) -> Result<(), &'static str> {
+        let a = self.sel_apiary;
+        if self.apiaries[a].is_full() {
+            return Err("apiary is full");
+        }
+        let s = &self.apiaries[a].stores;
+        let have_all = s.boxes.iter().any(|&n| n > 0)
+            && s.lids.iter().any(|&n| n > 0)
+            && s.floors.iter().any(|&n| n > 0);
+        if !have_all {
+            return Err("needs a box, lid and floor \u{2014} buy a hive kit");
+        }
+        if self.wallet < NUC_COST {
+            return Err("not enough money");
+        }
+        Ok(())
+    }
+
+    /// Buy a nucleus colony and hive it into the selected apiary's next free
+    /// yard slot, on the cheapest spare box, lid and floor in its stores — the
+    /// way to add a colony without weakening one already in the yard.
+    fn buy_nuc(&mut self) {
+        if self.wallet < NUC_COST {
+            self.set_toast(format!("Not enough money (need ${NUC_COST})"));
+            return;
+        }
+        if let Err(why) = self.nuc_precheck() {
+            self.set_toast(format!("Can't take a nucleus colony: {why}"));
+            return;
+        }
+        let a = self.sel_apiary;
+        let Some(kit) = self.take_hive_woodenware(a) else {
+            return;
+        };
+        self.wallet -= NUC_COST;
+        let hive = Hive::new_nucleus(self.apiaries[a].pos, self.clock.tick, &mut self.rng);
+        self.hive_new_colony(a, hive, kit);
+        let n = self.apiaries[a].hives.len();
+        self.set_toast(format!(
+            "Hived a nucleus colony \u{2014} {NUC_FRAMES} frames and a laying queen \u{2014} \
+             for ${NUC_COST} (hive {n})"
+        ));
+    }
+
+    /// Take the cheapest spare box, lid and floor out of apiary `a`'s stores to
+    /// house a new colony, returning their tiers, or `None` (taking nothing)
+    /// when any of the three is out of stock.
+    fn take_hive_woodenware(&mut self, a: usize) -> Option<(usize, usize, usize)> {
+        let (bt, lt, ft) = self.spare_woodenware(a)?;
+        let stores = &mut self.apiaries[a].stores;
+        stores.boxes[bt] -= 1;
+        stores.lids[lt] -= 1;
+        stores.floors[ft] -= 1;
+        Some((bt, lt, ft))
+    }
+
+    /// The tiers of the box, lid and floor a new colony in apiary `a` would be
+    /// hived in (the cheapest of each in its stores), or `None` when any of the
+    /// three is out of stock. Nothing is taken.
+    pub fn spare_woodenware(&self, a: usize) -> Option<(usize, usize, usize)> {
+        let stores = &self.apiaries[a].stores;
+        Some((
+            Self::lowest_tier(&stores.boxes)?,
+            Self::lowest_tier(&stores.lids)?,
+            Self::lowest_tier(&stores.floors)?,
+        ))
+    }
+
+    /// Fit a new colony out in the woodenware tiers `kit` (box, lid, floor),
+    /// set it down in apiary `a`'s next yard slot and select it.
+    fn hive_new_colony(&mut self, a: usize, mut hive: Hive, kit: (usize, usize, usize)) {
+        let (bt, lt, ft) = kit;
+        let pos = self.apiaries[a].pos;
+        hive.water_source = self.world.nearest_water(pos);
+        hive.set_box_material(0, Material::from_tier(bt));
+        hive.lid = Material::from_tier(lt);
+        hive.floor = Material::from_tier(ft);
+        self.apiaries[a].hives.push(hive);
+        self.sel_hive = self.apiaries[a].hives.len() - 1;
     }
 
     /// The lowest material tier with at least one piece in stock, or `None` when
@@ -2190,6 +2277,7 @@ impl App {
             rows.push(ShopRow::BuyExtractor);
         }
         rows.push(ShopRow::BuyJars);
+        rows.push(ShopRow::Nuc);
         // The kit comes first among the woodenware: it's what a split needs, and
         // buying it saves three separate trips through the list.
         for t in 0..N_TIERS {
@@ -2228,6 +2316,7 @@ impl App {
             ShopRow::PackJars => self.pack_jars(),
             ShopRow::BuyExtractor => self.buy_extractor(),
             ShopRow::BuyJars => self.buy_jars(),
+            ShopRow::Nuc => self.buy_nuc(),
             ShopRow::Kit(t) => self.buy_kit(t),
             ShopRow::Box(t) => self.buy_component(0, t),
             ShopRow::HalfBox(t) => self.buy_component(1, t),
