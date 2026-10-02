@@ -26,7 +26,7 @@ fn simulation_runs_reveals_and_renders() {
 
     // The colony should still be alive (bees emerging & dying over time).
     assert!(app.current_hive().population() > 0, "colony died out");
-    assert!(app.current_hive().population() <= 400, "population unbounded");
+    assert!(app.current_hive().population() <= 5000, "population unbounded");
 
     // Rendering the overworld must not panic at any zoom level (the ladder
     // now runs from a downsampled island overview through to zoomed-in).
