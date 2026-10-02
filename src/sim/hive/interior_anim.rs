@@ -474,36 +474,63 @@ impl Hive {
     /// Queue the queen to walk onto each freshly-laid egg cell on frame `sel` in
     /// turn — nearest first, then the nearest to that, and so on — holding each
     /// egg back until she has settled on its cell, so eggs appear one by one
-    /// beneath her instead of a whole batch popping up at once.
+    /// beneath her instead of a whole batch popping up at once. Eggs in cells
+    /// right beside where she stops are laid from that same spot, one after
+    /// another, as a real queen turns to the next cell rather than walking to it.
+    /// She strolls unhurried, quickening only as a backlog of eggs builds up.
     fn queue_queen_laying(&mut self, sel: usize, mut eggs: Vec<(usize, Cell)>, tick: u64) {
-        let mut at = self.queen_anim.end().map_or((0.0, 0.0), |l| l.to);
+        let cell_of = |i: usize| ((i % FRAME_COLS) as f32, (i / FRAME_COLS) as f32);
+        let start = self.queen_anim.end().map_or((0.0, 0.0), |l| l.to);
+        let mut at = start;
+        let mut round = Vec::with_capacity(eggs.len());
         while !eggs.is_empty() {
-            let cell_of = |i: usize| ((i % FRAME_COLS) as f32, (i / FRAME_COLS) as f32);
             let dist = |c: (f32, f32)| (c.0 - at.0).powi(2) + ((c.1 - at.1) * 2.0).powi(2);
             let k = (0..eggs.len())
                 .min_by(|&a, &b| dist(cell_of(eggs[a].0)).total_cmp(&dist(cell_of(eggs[b].0))))
                 .unwrap_or(0);
-            let (i, display) = eggs.swap_remove(k);
-            let cell = cell_of(i);
+            let egg = eggs.swap_remove(k);
+            at = cell_of(egg.0);
+            round.push(egg);
+        }
+
+        // Group the round into stops: each egg joins the current stop if its
+        // cell touches the one she is standing on.
+        let mut stops: Vec<LayStop> = Vec::new();
+        for egg in round {
+            let c = cell_of(egg.0);
+            match stops.last_mut() {
+                Some((spot, group))
+                    if (c.0 - spot.0).abs() <= 1.0 && (c.1 - spot.1).abs() <= 1.0 =>
+                {
+                    group.push(egg)
+                }
+                _ => stops.push((c, vec![egg])),
+            }
+        }
+
+        // Eggs simply wait for her, so she only quickens gradually as the
+        // backlog builds rather than sprinting after every fresh batch.
+        let behind = self.queen_anim.free_at().saturating_sub(tick);
+        let rush = (behind as f32 / QUEEN_MAX_BACKLOG as f32).min(1.0);
+        let pace = 1.0 + (QUEEN_MAX_PACE - 1.0) * rush;
+        let dwell = if rush > 0.5 { QUEEN_LAY_LOITER_BUSY } else { QUEEN_LAY_LOITER };
+
+        for (spot, group) in stops {
             let free = self.queen_anim.free_at();
-            let behind = free.saturating_sub(tick);
-            let reveal_at = if behind > QUEEN_MAX_BACKLOG {
-                // Far behind: the egg shows as she finishes her current round.
-                free
-            } else {
-                // A laying queen in full swing hurries from cell to cell and
-                // barely pauses, so she keeps up with a strong laying rate.
-                let pace = 1.0 + (behind as f32 / 40.0).min(1.0);
-                let dwell = if behind > 20 { QUEEN_LAY_LOITER_BUSY } else { QUEEN_LAY_LOITER };
-                at = cell;
-                self.plan_queen_paced(sel, cell, dwell, tick, pace) + dwell
-            };
-            self.work_spots.push(WorkSpot {
-                frame: sel,
-                idx: i,
-                display,
-                reveal_at,
+            // Far behind, the eggs show as she finishes her current round.
+            let arrive = (free.saturating_sub(tick) <= QUEEN_MAX_BACKLOG).then(|| {
+                let stay = dwell * group.len() as u64;
+                self.plan_queen_paced(sel, spot, stay, tick, pace)
             });
+            for (k, (i, display)) in group.into_iter().enumerate() {
+                let reveal_at = arrive.map_or(free, |a| a + dwell * (k as u64 + 1));
+                self.work_spots.push(WorkSpot {
+                    frame: sel,
+                    idx: i,
+                    display,
+                    reveal_at,
+                });
+            }
         }
         if self.queen_frame == sel
             && let Some(end) = self.queen_anim.end()
@@ -806,6 +833,10 @@ impl Hive {
     }
 }
 
+/// Where the queen stands to lay, and the eggs (cell index, held-back look)
+/// she lays from there in turn.
+type LayStop = ((f32, f32), Vec<(usize, Cell)>);
+
 /// How a restock spreads new resting bees over the frames: each frame's
 /// weight (drawn comb, with the brood nest favoured as the colony clusters) and,
 /// when clustering, its brood centroid.
@@ -849,9 +880,10 @@ fn unit(h: u64) -> f32 {
     (h >> 40) as f32 / (1u64 << 24) as f32
 }
 
-/// Share of each drone's rhythm spent ambling to its next spot; the rest it
-/// loafs where it sits.
-const DRONE_WALK_SHARE: f32 = 0.3;
+/// A drone's walking pace in cell-widths per tick: a lumbering amble, slower
+/// than a worker's scurry or the queen's stroll but plainly walking. Each step
+/// is walked at this pace at the end of its rhythm; the rest it loafs.
+const DRONE_SPEED: f32 = 0.3;
 /// Loaf-and-amble rhythm of a drone, in ticks (each drone picks its own length
 /// within this range so they never move in step).
 const DRONE_PERIOD: (f32, f32) = (70.0, 170.0);
@@ -873,7 +905,10 @@ impl Hive {
         let k = t.floor() as u64;
         let a = self.drone_spot(fi, seed, k)?;
         let b = self.drone_spot(fi, seed, k + 1)?;
-        let w = ((t.fract() - (1.0 - DRONE_WALK_SHARE)) / DRONE_WALK_SHARE).clamp(0.0, 1.0);
+        let d = (b.0 - a.0).hypot((b.1 - a.1) * 2.0);
+        // Smoothstep peaks at 1.5x its average, so pace the walk on that.
+        let walk = (1.5 * d / DRONE_SPEED).clamp(1.0, period * 0.5);
+        let w = ((t.fract() * period - (period - walk)) / walk).clamp(0.0, 1.0);
         let e = w * w * (3.0 - 2.0 * w);
         Some((a.0 + (b.0 - a.0) * e, a.1 + (b.1 - a.1) * e))
     }

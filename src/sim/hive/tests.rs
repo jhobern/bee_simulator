@@ -1411,8 +1411,8 @@ fn queen_walks_round_the_frame_edge_instead_of_teleporting() {
         x <= -0.5 || y <= -0.5 || x >= FRAME_COLS as f32 - 0.5 || y >= rows - 0.5
     };
     // Smoothstep easing peaks at 1.5x a leg's average pace, and she walks at
-    // up to double pace when hurrying to keep up with her laying.
-    let max_step = |dt: f32| QUEEN_SPEED * 2.0 * 1.5 * dt + 1e-3;
+    // up to `QUEEN_MAX_PACE` when hurrying to keep up with her laying.
+    let max_step = |dt: f32| QUEEN_SPEED * QUEEN_MAX_PACE * 1.5 * dt + 1e-3;
     let mut prev: Option<(usize, (f32, f32))> = None;
     let (mut left, mut returned) = (0, 0);
     let mut clock = Clock::new();
@@ -1455,7 +1455,7 @@ fn queen_walks_round_the_frame_edge_instead_of_teleporting() {
 }
 
 #[test]
-fn queen_lays_each_egg_in_turn_standing_on_its_cell() {
+fn queen_lays_each_egg_in_turn_from_where_she_stands() {
     let (mut hive, mut rng) = laying_colony(5);
     let sel = hive.selected_frame;
     let mut seen = std::collections::HashMap::new();
@@ -1475,14 +1475,19 @@ fn queen_lays_each_egg_in_turn_standing_on_its_cell() {
     let mut reveal_ticks = std::collections::HashSet::new();
     for (&idx, (reveal_at, anim)) in &seen {
         let cell = ((idx % FRAME_COLS) as f32, (idx / FRAME_COLS) as f32);
-        if anim.at(*reveal_at as f32) == Some((sel, cell)) {
+        // She lays from where she stands into that cell or one touching it.
+        if let Some((f, (qx, qy))) = anim.at(*reveal_at as f32)
+            && f == sel
+            && (qx - cell.0).abs() <= 1.0
+            && (qy - cell.1).abs() <= 1.0
+        {
             under += 1;
         }
         reveal_ticks.insert(*reveal_at);
     }
     assert!(
         under * 100 >= seen.len() * 95,
-        "eggs should appear beneath the queen ({under}/{} did)",
+        "eggs should appear beneath or beside the queen ({under}/{} did)",
         seen.len()
     );
     assert!(

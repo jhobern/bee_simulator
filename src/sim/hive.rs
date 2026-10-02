@@ -236,7 +236,10 @@ impl QueenAnim {
 /// there, so she is visibly settled over it as it appears.
 const QUEEN_LAY_LOITER: u64 = 4;
 /// Her dwell per egg once she is running behind a burst of laying.
-const QUEEN_LAY_LOITER_BUSY: u64 = 1;
+const QUEEN_LAY_LOITER_BUSY: u64 = 2;
+/// Fastest she hurries (as a multiple of `QUEEN_SPEED`) when the lay outruns
+/// her; past this, eggs wait for her rather than her breaking into a sprint.
+const QUEEN_MAX_PACE: f32 = 1.5;
 
 
 /// Ticks for a bee to walk a leg between two frame-space points. Cells are about
@@ -261,7 +264,7 @@ const QUEEN_CROSS_TICKS: u64 = 5;
 /// If her planned walk already runs this many ticks into the future, fresh eggs
 /// stop queueing their own visit and are revealed as she finishes the round,
 /// so a burst of laying can never leave her endlessly behind.
-const QUEEN_MAX_BACKLOG: u64 = 240;
+const QUEEN_MAX_BACKLOG: u64 = 600;
 
 /// Ticks for the queen to walk between two frame-space points at `pace` times
 /// her normal speed (rows count double, as in `leg_ticks`). A zero-length leg
