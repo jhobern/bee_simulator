@@ -37,6 +37,9 @@ impl Hive {
 
         // 1. Advance bees that finished their current leg; retarget or retire.
         let bees = std::mem::take(&mut self.hall_bees);
+        // Each frame's brood core, found once per tick rather than rescanned
+        // for every one of the thousands of residents finishing a step.
+        let nests = self.brood_centroids();
         let mut survivors: Vec<HallBee> = Vec::with_capacity(bees.len());
         for mut b in bees {
             if !b.arrived(tick) {
@@ -58,13 +61,13 @@ impl Hive {
                 }
                 HallJob::Leaving => {} // reached the exit — gone from the view
                 HallJob::Resident => {
-                    self.wander_resident(&mut b, tick, rng);
+                    self.wander_resident(&mut b, &nests, tick, rng);
                     survivors.push(b);
                 }
                 HallJob::Working { until } => {
                     if tick >= until {
                         // The cell is finished; melt back into the resting crowd.
-                        self.wander_resident(&mut b, tick, rng);
+                        self.wander_resident(&mut b, &nests, tick, rng);
                         b.job = HallJob::Resident;
                         survivors.push(b);
                     } else {
@@ -77,7 +80,7 @@ impl Hive {
                 }
                 HallJob::Dancing { .. } => {
                     // The dance is over; the recruiter rejoins the milling crowd.
-                    self.wander_resident(&mut b, tick, rng);
+                    self.wander_resident(&mut b, &nests, tick, rng);
                     b.job = HallJob::Resident;
                     survivors.push(b);
                 }
@@ -394,7 +397,8 @@ impl Hive {
         let fi = end.frame.min(hi - 1);
 
         let hop_to = if pull > 0.3 {
-            let target = self.nearest_brood_frame(fi).min(hi - 1);
+            let nests = self.brood_centroids();
+            let target = self.nearest_brood_frame(fi, &nests).min(hi - 1);
             let step = (target as i32 - fi as i32).signum();
             (step != 0 && rng.random::<f32>() < 0.3).then(|| (fi as i32 + step) as usize)
         } else if rng.random::<f32>() < 0.04 {
@@ -629,36 +633,58 @@ impl Hive {
         (n > 0.0).then(|| (sx / n, sy / n))
     }
 
-    /// The brood frame nearest `fi` (or `fi` itself when it is one), used to
-    /// steer a clustering bee or the queen back toward the nest.
-    fn nearest_brood_frame(&self, fi: usize) -> usize {
-        if is_brood_frame(fi) {
+    /// [`Hive::brood_centroid`] for every frame, or none at all when the box is
+    /// warm enough that the crowd isn't drawn toward the brood.
+    fn brood_centroids(&self) -> Vec<Option<(f32, f32)>> {
+        if self.cluster_pull() > 0.3 {
+            (0..self.frames.len()).map(|fi| self.brood_centroid(fi)).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The frame holding brood nearest `fi` (or `fi` itself when it does), per
+    /// [`Hive::brood_centroids`], used to steer a clustering bee or the queen back toward the nest.
+    fn nearest_brood_frame(&self, fi: usize, nests: &[Option<(f32, f32)>]) -> usize {
+        let has_brood = |f: usize| nests.get(f).is_some_and(|n| n.is_some());
+        if has_brood(fi) {
             return fi;
         }
-        BROOD_FRAMES
-            .iter()
-            .copied()
-            .filter(|&bf| bf < self.frames.len())
-            .min_by_key(|&bf| (bf as i32 - fi as i32).unsigned_abs())
+        (0..nests.len())
+            .filter(|&f| has_brood(f))
+            .min_by_key(|&f| (f as i32 - fi as i32).unsigned_abs())
             .unwrap_or(fi)
     }
 
     /// Send a resting bee off on a short new leg: usually a small step across
     /// the comb, occasionally crawling onto a neighbouring frame.
-    fn wander_resident(&self, b: &mut HallBee, tick: u64, rng: &mut impl Rng) {
+    fn wander_resident(
+        &self,
+        b: &mut HallBee,
+        nests: &[Option<(f32, f32)>],
+        tick: u64,
+        rng: &mut impl Rng,
+    ) {
         let pull = self.cluster_pull();
         let mut cx = b.to.0;
         let mut cy = b.to.1;
         // When the box is cold the colony packs tight: bees rarely leave the
         // brood frames, and any hop is toward the nest rather than a random one.
+        // Within the nest they keep shuffling between brood frames, so the
+        // cluster blankets all of it instead of piling onto its outer edge.
+        let n = self.frames.len() as i32;
+        let has_brood = |f: i32| nests.get(f as usize).is_some_and(|c| c.is_some());
+        let step: i32 = if rng.random::<bool>() { 1 } else { -1 };
         if rng.random::<f32>() < 0.06 * (1.0 - pull) {
-            let n = self.frames.len() as i32;
-            let step: i32 = if rng.random::<bool>() { 1 } else { -1 };
             b.frame = (b.frame as i32 + step).clamp(0, n - 1) as usize;
-        } else if pull > 0.3 && !is_brood_frame(b.frame) && rng.random::<f32>() < 0.4 {
-            let target = self.nearest_brood_frame(b.frame);
-            let step = (target as i32 - b.frame as i32).signum();
-            b.frame = (b.frame as i32 + step).max(0) as usize;
+        } else if pull > 0.3 && !has_brood(b.frame as i32) {
+            if rng.random::<f32>() < 0.4 {
+                let target = self.nearest_brood_frame(b.frame, nests);
+                let step = (target as i32 - b.frame as i32).signum();
+                b.frame = (b.frame as i32 + step).max(0) as usize;
+            }
+        } else if pull > 0.3 && rng.random::<f32>() < 0.1 && has_brood(b.frame as i32 + step) {
+            b.frame = (b.frame as i32 + step) as usize;
         }
         let rows = self.frames[b.frame].rows as f32;
         cx = cx.clamp(0.5, FRAME_COLS as f32 - 1.5);
@@ -669,7 +695,7 @@ impl Hive {
         );
         // Bias the step toward the brood core so the crowd draws in around it.
         if pull > 0.3
-            && let Some((bx, by)) = self.brood_centroid(b.frame) {
+            && let Some((bx, by)) = nests.get(b.frame).copied().flatten() {
                 nx = (nx + (bx - nx) * 0.5 * pull).clamp(0.5, FRAME_COLS as f32 - 1.5);
                 ny = (ny + (by - ny) * 0.5 * pull).clamp(0.5, rows - 1.5);
             }
@@ -686,7 +712,7 @@ impl Hive {
         let want = self
             .population()
             .saturating_sub(self.bees_foraging())
-            .min(MAX_RESIDENTS);
+            .min(MAX_POP);
         let have = self
             .hall_bees
             .iter()
@@ -752,7 +778,7 @@ impl Hive {
         // When clustering, sit right on or beside the brood so the nest is
         // visibly blanketed by bees.
         if pull > 0.3
-            && let Some((bx, by)) = spots.centroids[frame] {
+            && let Some((bx, by)) = spots.centroids.get(frame).copied().flatten() {
                 let spread = 4.0 - 2.5 * pull;
                 for _ in 0..8 {
                     let x = (bx + rng.random_range(-spread..spread))
@@ -796,20 +822,15 @@ impl ResidentSpots {
         let weights: Vec<f32> = (0..hive.frames.len())
             .map(|fi| {
                 let drawn = hive.frames[fi].count(|c| !c.is_bare()) as f32;
-                // Cold packs the crowd onto the brood: brood frames gain weight
-                // while the empty supers lose almost all appeal.
-                let brood = if is_brood_frame(fi) {
-                    drawn * (1.5 + pull * 8.0)
-                } else {
-                    0.0
-                };
-                drawn * (1.0 - 0.85 * pull) + brood + 0.5
+                // Cold packs the crowd onto the brood: frames gain weight for
+                // the brood they actually hold, so the cluster spreads over the
+                // whole nest, while the empty supers lose almost all appeal.
+                let brood = hive.frames[fi].count(|c| c.is_brood()) as f32;
+                drawn * (1.0 - 0.85 * pull) + brood * (2.0 + pull * 10.0) + 0.5
             })
             .collect();
         let total = weights.iter().sum();
-        let centroids = (0..hive.frames.len())
-            .map(|fi| if pull > 0.3 { hive.brood_centroid(fi) } else { None })
-            .collect();
+        let centroids = hive.brood_centroids();
         Self { pull, weights, total, centroids }
     }
 }
