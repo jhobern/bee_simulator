@@ -400,6 +400,7 @@ fn draw_help(frame: &mut Frame) {
         kv("arrows/jk", "pick a colony"),
         kv("i", "drive out and go through it (costs hours)"),
         kv("f", "feed the colony syrup"),
+        kv("p", "give it a pollen patty (brood protein)"),
         kv("Enter", "open the selected hive"),
         Line::from(""),
         Line::from(Span::styled("Comb legend", head)),
@@ -422,6 +423,8 @@ fn draw_help(frame: &mut Frame) {
             Span::styled("◦", Style::default().fg(Color::Rgb(245, 235, 200))),
             Span::styled("  capped ", dim),
             Span::styled("∩", Style::default().fg(Color::Rgb(200, 170, 120))),
+            Span::styled("  syrup ", dim),
+            Span::styled("▒", Style::default().fg(Color::Rgb(196, 210, 214))),
         ]),
     ];
     let block = Block::bordered()
@@ -567,6 +570,8 @@ fn status_line(app: &App) -> Paragraph<'static> {
                     Span::styled("go and inspect  ", dim),
                     Span::styled("f ", key),
                     Span::styled("feed  ", dim),
+                    Span::styled("p ", key),
+                    Span::styled("patty  ", dim),
                     Span::styled("Enter ", key),
                     Span::styled("open hive  ", dim),
                     Span::styled("q ", key),

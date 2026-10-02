@@ -199,6 +199,8 @@ enum PanelAction {
     OpenOperation,
     /// Feed the selected hive a pack of syrup.
     Feed,
+    /// Give the selected hive a pollen patty.
+    Patty,
     /// Open the colony-settings window.
     OpenSettings,
     /// Open the colony event-log window.
@@ -437,6 +439,7 @@ impl GuiApp {
         let mut toggle_operation = false;
         let mut op_inspect = false;
         let mut op_feed = false;
+        let mut op_patty = false;
 
         ctx.input(|i| {
             if i.key_pressed(Key::ArrowLeft) {
@@ -522,8 +525,8 @@ impl GuiApp {
             if i.key_pressed(Key::B) {
                 toggle_bench = true;
             }
-            // The operation dashboard, and its two verbs: go and inspect the
-            // colony under the cursor, or feed it.
+            // The operation dashboard, and its verbs: go and inspect the
+            // colony under the cursor, or feed it syrup or a pollen patty.
             if i.key_pressed(Key::O) {
                 toggle_operation = true;
             }
@@ -532,6 +535,9 @@ impl GuiApp {
             }
             if i.key_pressed(Key::F) {
                 op_feed = true;
+            }
+            if i.key_pressed(Key::P) {
+                op_patty = true;
             }
         });
 
@@ -617,6 +623,9 @@ impl GuiApp {
             }
             if op_feed {
                 self.app.feed_selected();
+            }
+            if op_patty {
+                self.app.patty_selected();
             }
         }
         if switch_view {
@@ -796,6 +805,7 @@ impl GuiApp {
                 ui.label("Up / Down · click — pick a colony");
                 ui.label("i — drive out and inspect (costs hours)");
                 ui.label("f — feed the colony syrup");
+                ui.label("p — give it a pollen patty");
                 ui.label("s / Enter — open the hive");
                 ui.label("O / Esc — back to the overworld");
             }
@@ -1003,6 +1013,9 @@ impl GuiApp {
         kv(ui, "Honey", format!("{} u", c.honey));
         kv(ui, "Nectar", format!("{} u", c.nectar));
         kv(ui, "Pollen", format!("{} u", c.pollen));
+        if c.syrup > 0 {
+            kv(ui, "Syrup", format!("{} u", c.syrup));
+        }
         kv(ui, "Water", format!("{}", hive.water));
         if ui
             .add_enabled(
@@ -1016,6 +1029,19 @@ impl GuiApp {
             .clicked()
         {
             action = Some(PanelAction::Feed);
+        }
+        if ui
+            .add_enabled(
+                a.wallet >= crate::sim::PATTY_COST,
+                egui::Button::new(format!("🌼 Pollen patty (${})", crate::sim::PATTY_COST)),
+            )
+            .on_hover_text(format!(
+                "Lay {} units of pollen substitute by the brood — protein syrup can't give",
+                crate::sim::PATTY_PACK
+            ))
+            .clicked()
+        {
+            action = Some(PanelAction::Patty);
         }
 
         // Comb build-out: how much of the drawn comb is in use.
@@ -1270,6 +1296,10 @@ impl GuiApp {
                 PanelAction::Feed => {
                     let (ai, hi) = (self.app.sel_apiary, self.app.sel_hive);
                     self.app.feed_hive(ai, hi);
+                }
+                PanelAction::Patty => {
+                    let (ai, hi) = (self.app.sel_apiary, self.app.sel_hive);
+                    self.app.feed_patty(ai, hi);
                 }
             }
         }
@@ -2244,6 +2274,10 @@ impl eframe::App for GuiApp {
                 Some(operation::OpAction::Feed(i)) => {
                     self.app.op_sel = i;
                     self.app.feed_selected();
+                }
+                Some(operation::OpAction::Patty(i)) => {
+                    self.app.op_sel = i;
+                    self.app.patty_selected();
                 }
                 Some(operation::OpAction::Open(i)) => self.open_colony(i),
                 None => {}

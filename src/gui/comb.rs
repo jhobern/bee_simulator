@@ -313,6 +313,7 @@ fn cell_info(x: usize, y: usize, cell: Cell) -> Vec<String> {
         Cell::CappedHoney(a) => format!("Capped honey · {:.0}% full", pct(a)),
         Cell::Nectar(a) => format!("Nectar · {:.0}% full", pct(a)),
         Cell::Pollen(a) => format!("Pollen · {:.0}% full", pct(a)),
+        Cell::Syrup(a) => format!("Fed syrup · {:.0}% full", pct(a)),
         Cell::Egg { age } => brood_line("Egg", age, EGG_TICKS, "hatch"),
         Cell::Larva { age } => brood_line("Larva", age, LARVA_TICKS, "cap"),
         Cell::Capped { age } => brood_line("Capped brood", age, CAPPED_TICKS, "emerge"),

@@ -12,7 +12,7 @@ use egui::{Color32, RichText};
 
 use crate::app::App;
 use crate::sim::observation::Concern;
-use crate::sim::{FEED_COST, TICKS_PER_DAY};
+use crate::sim::{FEED_COST, PATTY_COST, TICKS_PER_DAY};
 
 /// What the player asked the dashboard to do this frame, applied by the caller
 /// once the read-only borrow of the app is released.
@@ -23,6 +23,8 @@ pub enum OpAction {
     Inspect(usize),
     /// Feed this colony a pack of syrup.
     Feed(usize),
+    /// Give this colony a pollen patty.
+    Patty(usize),
     /// Open this colony's comb.
     Open(usize),
 }
@@ -44,6 +46,7 @@ fn concern_color(c: Concern) -> Color32 {
     match c {
         Concern::Queenless => BAD,
         Concern::LowStores => WARN,
+        Concern::PollenShort => Color32::from_rgb(232, 146, 40),
         Concern::Crowded => Color32::from_rgb(235, 190, 90),
         Concern::Unseen => Color32::from_rgb(130, 160, 220),
         Concern::Stale => Color32::from_rgb(140, 140, 150),
@@ -209,6 +212,16 @@ pub fn draw(ui: &mut egui::Ui, app: &App) -> Option<OpAction> {
                             .clicked()
                         {
                             action = Some(OpAction::Feed(i));
+                        }
+                        if ui
+                            .add_enabled(
+                                app.wallet >= PATTY_COST,
+                                egui::Button::new(format!("🌼 ${PATTY_COST}")).small(),
+                            )
+                            .on_hover_text("Give a pollen patty for the brood (p)")
+                            .clicked()
+                        {
+                            action = Some(OpAction::Patty(i));
                         }
                         if ui
                             .small_button("Open")

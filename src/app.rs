@@ -11,7 +11,8 @@ use crate::sim::{
     Apiary, BoxKind, Clock, Hive, HiveSettings, MapKind, Market, Material, Month, MsgLevel,
     Resource, Season, Terrain, Weather, World, APIARY_COST, BOX_COST, EXTRACTOR_COST, FEED_COST,
     FEED_PACK, FLOOR_COST, HALF_BOX_COST, HONEY_PER_JAR, JAR_PACK, JAR_PACK_COST,
-    HIVE_LEVY, KIT_COST, LID_COST, MIN_APIARY_DIST, N_TIERS, QUEEN_COST, RETAIL_BASE, RETAIL_CAP,
+    HIVE_LEVY, KIT_COST, LID_COST, MIN_APIARY_DIST, N_TIERS, PATTY_COST, PATTY_PACK, QUEEN_COST,
+    RETAIL_BASE, RETAIL_CAP,
     RETAIL_DECAY, RETAIL_GAIN, SITE_FEE, TICKS_PER_DAY,
 };
 
@@ -25,7 +26,7 @@ const SAVE_MAGIC: &[u8; 4] = b"BEEB";
 /// Bumped to 11 when the world became hexagonal: saves carry positions and the
 /// fog-of-war overlay in grid coordinates whose meaning (and, on the Tasmania
 /// map, whose column count) changed, so older files can't be read across.
-const SAVE_VERSION: u8 = 12;
+const SAVE_VERSION: u8 = 13;
 
 /// How many numbered save slots the menu offers, alongside the quick save and
 /// the autosave. Five is enough to keep a few seasons or a few experiments
@@ -859,6 +860,8 @@ impl App {
         for ap in &mut self.apiaries {
             for hive in &mut ap.hives {
                 hive.normalize_frames();
+                // Some tallies (fed syrup) aren't saved; rebuild them all.
+                hive.recount();
             }
         }
         self.clock = save.clock;
@@ -1238,7 +1241,7 @@ impl App {
             self.set_toast(format!("Not enough money \u{2014} syrup costs ${FEED_COST}"));
             return;
         }
-        let placed = self.apiaries[ai].hives[hi].store(Resource::Nectar, FEED_PACK);
+        let placed = self.apiaries[ai].hives[hi].feed_syrup(FEED_PACK);
         if placed == 0 {
             self.set_toast("Nowhere to put it \u{2014} the comb is full".to_string());
             return;
@@ -1251,6 +1254,37 @@ impl App {
         self.set_toast(format!("Fed {placed} units of syrup for ${FEED_COST}"));
     }
 
+    /// Put a pollen patty on a colony: cash turned into the protein its brood
+    /// needs. Syrup can carry a colony through a nectar dearth, but only pollen
+    /// lets it go on raising the bees that replace the ones dying off.
+    pub fn feed_patty(&mut self, ai: usize, hi: usize) {
+        if self.apiaries.get(ai).is_none_or(|a| a.hives.len() <= hi) {
+            return;
+        }
+        if self.wallet < PATTY_COST {
+            self.set_toast(format!("Not enough money \u{2014} a pollen patty costs ${PATTY_COST}"));
+            return;
+        }
+        let placed = self.apiaries[ai].hives[hi].store(Resource::Pollen, PATTY_PACK);
+        if placed == 0 {
+            self.set_toast("Nowhere to put it \u{2014} the comb is full".to_string());
+            return;
+        }
+        self.wallet -= PATTY_COST;
+        self.apiaries[ai].hives[hi].note(
+            MsgLevel::Notice,
+            format!("Gave a pollen patty ({placed} units)"),
+        );
+        self.set_toast(format!("Pollen patty ({placed} units) for ${PATTY_COST}"));
+    }
+
+    /// Give a pollen patty to whichever colony the dashboard cursor is on.
+    pub fn patty_selected(&mut self) {
+        if let Some(&(ai, hi)) = self.colonies().get(self.op_sel) {
+            self.feed_patty(ai, hi);
+        }
+    }
+
     /// Feed whichever colony the dashboard cursor is on.
     pub fn feed_selected(&mut self) {
         if let Some(&(ai, hi)) = self.colonies().get(self.op_sel) {
@@ -1259,7 +1293,8 @@ impl App {
     }
 
     /// Dashboard input: move the cursor, go and open a colony (`i`), feed it
-    /// (`f`), or drop into the hive interior for the one under the cursor.
+    /// syrup (`f`) or a pollen patty (`p`), or drop into the hive interior for
+    /// the one under the cursor.
     fn on_key_operation(&mut self, key: KeyEvent) {
         let n = self.colonies().len();
         match key.code {
@@ -1274,6 +1309,7 @@ impl App {
             }
             KeyCode::Char('i') => self.inspect_selected(),
             KeyCode::Char('f') => self.feed_selected(),
+            KeyCode::Char('p') => self.patty_selected(),
             KeyCode::Enter => {
                 if let Some(&(ai, hi)) = self.colonies().get(self.op_sel) {
                     self.sel_apiary = ai;
@@ -1292,7 +1328,7 @@ impl App {
             .apiaries
             .iter()
             .map(|a| {
-                let on_comb: u64 = a.hives.iter().map(|h| h.counts.food() as u64).sum();
+                let on_comb: u64 = a.hives.iter().map(|h| h.counts.crop() as u64).sum();
                 on_comb + a.stores.honey as u64 + a.stores.packed_jars as u64 * HONEY_PER_JAR as u64
             })
             .sum();

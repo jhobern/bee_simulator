@@ -1929,3 +1929,86 @@ fn a_fed_colony_stops_starving() {
         hive.population()
     );
 }
+
+#[test]
+fn fed_syrup_is_eaten_but_never_ripens_or_comes_out_in_the_extractor() {
+    let mut rng = StdRng::seed_from_u64(3);
+    let mut hive = Hive::new((0, 0), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    assert_eq!(hive.feed_syrup(600), 600);
+    assert_eq!(hive.counts.syrup, 600);
+    assert_eq!(hive.counts.food(), 600, "syrup is food");
+    assert_eq!(hive.counts.crop(), 0, "but it is not crop");
+
+    let mut clock = Clock::new();
+    for _ in 0..2000 {
+        clock.tick += 1;
+        hive.economy_step(&clock, 20.0, &mut rng);
+    }
+    hive.recount();
+    assert!(hive.counts.syrup < 600, "the bees should live on the syrup");
+    assert!(hive.counts.syrup > 0, "a day shouldn't eat the lot");
+    assert_eq!(hive.counts.honey, 0, "syrup must never ripen into honey");
+
+    let left = hive.counts.syrup;
+    let taken: u32 = (0..hive.frames.len()).map(|fi| hive.extract_frame(fi)).sum();
+    assert_eq!(taken, 0, "the extractor must leave syrup in the comb");
+    assert_eq!(hive.counts.syrup, left);
+}
+
+#[test]
+fn the_queen_holds_back_when_the_brood_would_go_short() {
+    use crate::sim::{Clock, Season};
+    // A nest with open larvae to feed, ample honey, and either a full pollen
+    // frame or a scrap of pollen. Laying should follow the pollen.
+    let eggs_laid = |pollen_units: u32, honey_full: bool| -> u32 {
+        let mut rng = StdRng::seed_from_u64(11);
+        let mut hive = Hive::new((0, 0), 0, &mut rng);
+        draw_all_comb(&mut hive);
+        let bf = BROOD_FRAMES[0];
+        let rows = hive.frames[bf].rows;
+        let mut laid = 0;
+        'lay: for y in 0..rows {
+            for x in 0..FRAME_COLS {
+                if laid >= 400 {
+                    break 'lay;
+                }
+                hive.frames[bf].set(x, y, Cell::Larva { age: 0 });
+                laid += 1;
+            }
+        }
+        if honey_full {
+            for &hf in &HONEY_FRAMES {
+                hive.frames[hf].cells.fill(Cell::CappedHoney(CELL_UNITS));
+            }
+        }
+        hive.recount();
+        hive.store(Resource::Pollen, pollen_units);
+        for s in [Season::Spring, Season::Summer, Season::Autumn, Season::Winter] {
+            let cfg = hive.settings.get_mut(s);
+            cfg.egg_rate = 1.0;
+            cfg.target_empty = 0.0;
+        }
+        let mut clock = Clock::new();
+        for _ in 0..200 {
+            clock.tick += 1;
+            hive.economy_step(&clock, 20.0, &mut rng);
+        }
+        hive.counts.eggs
+    };
+    let plenty = eggs_laid(3000, true);
+    let scrap = eggs_laid(150, true);
+    let hungry = eggs_laid(3000, false);
+    assert!(plenty > 10, "a well-provisioned queen should lay ({plenty})");
+    assert!(
+        scrap * 3 < plenty,
+        "short of pollen she should lay far less ({scrap} vs {plenty})"
+    );
+    assert!(
+        hungry * 3 < plenty,
+        "short of honey she should lay far less ({hungry} vs {plenty})"
+    );
+    let mut rng = StdRng::seed_from_u64(11);
+    let hive = Hive::new((0, 0), 0, &mut rng);
+    assert!(!hive.snapshot(0).pollen_short, "nothing has been judged yet");
+}

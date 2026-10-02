@@ -81,16 +81,24 @@ pub const FEED_PACK: u32 = 500;
 
 /// What that syrup costs.
 ///
-/// Pitched *above* what the same weight fetches through any outlet — bulk, or
-/// jars net of the jar, even at the top of the market's swing — because fed
-/// syrup goes into the comb and comes back out of the extractor as honey. At
-/// $30 it jarred up as ~$38, and the operations probe found stripping every
-/// colony bare and feeding it back beat leaving any stores at all, which
-/// dissolves the harvest decision entirely. Feeding is still the right call for
-/// a colony that is short: what it is worth is next season's crop, not the
-/// resale value of the syrup. Retune this whenever the prices move; the
-/// `syrup_is_never_cheaper_than_the_honey_it_replaces` test guards it.
-pub const FEED_COST: u64 = 50;
+/// Sugar is cheaper than honey, as it is in life: a pack costs more than the
+/// same weight fetches in bulk but less than it fetches jarred, so taking the
+/// honey and feeding sugar in its place pays when the jars are selling, at
+/// the price of the beekeeper's time. That only stays honest because fed
+/// syrup is stored as syrup ([`crate::sim::interior::Cell::Syrup`]) — the
+/// bees live on it, but it never ripens into honey and the extractor leaves
+/// it behind, so feeding can't be laundered back out as crop.
+pub const FEED_COST: u64 = 30;
+/// How much pollen substitute one patty puts into a colony, in pollen units.
+///
+/// Pollen, not honey, is what a crowded yard runs out of first: brood can't be
+/// raised without it, and syrup is only sugar. A patty is the beekeeper's
+/// answer — a few days' protein for a modest brood nest, well under a day's
+/// for a colony at full stretch, so carrying a dearth costs a run of them.
+pub const PATTY_PACK: u32 = 600;
+/// What one pollen patty costs.
+pub const PATTY_COST: u64 = 20;
+
 /// Empty jars are bought a pack at a time; this many per purchase.
 pub const JAR_PACK: u32 = 10;
 /// Cost of one pack of empty jars.

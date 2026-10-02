@@ -56,6 +56,8 @@ pub fn cell_color(cell: Cell) -> Color32 {
         ),
         Cell::Nectar(_) => lerp(COMB, Color32::from_rgb(248, 214, 92), 0.3 + 0.7 * fill),
         Cell::Pollen(_) => lerp(COMB, Color32::from_rgb(232, 146, 40), 0.4 + 0.6 * fill),
+        // Fed syrup is clear and pale, so it never reads as the colony's honey.
+        Cell::Syrup(_) => lerp(COMB, Color32::from_rgb(200, 214, 220), 0.35 + 0.65 * fill),
         Cell::Egg { .. } => Color32::from_rgb(232, 232, 214),
         Cell::Larva { .. } => Color32::from_rgb(246, 240, 198),
         Cell::Capped { .. } => Color32::from_rgb(172, 122, 70),

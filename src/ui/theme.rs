@@ -101,6 +101,8 @@ pub const WAXCAP: Color = Color::Rgb(242, 230, 198);
 /// pale-capped honey beside it.
 pub const NECTAR: Color = Color::Rgb(206, 152, 44);
 pub const POLLEN: Color = Color::Rgb(226, 142, 40);
+/// Fed sugar syrup: clear and pale, so it never reads as the colony's honey.
+pub const SYRUP: Color = Color::Rgb(196, 210, 214);
 pub const BROOD: Color = Color::Rgb(150, 120, 80);
 pub const COMB: Color = Color::Rgb(58, 46, 22);
 pub const BARE: Color = Color::Rgb(20, 17, 13);
@@ -120,6 +122,7 @@ pub fn cell_style(cell: crate::sim::interior::Cell) -> (char, Color, Color) {
         Cell::Honey(_) => (' ', Color::Reset, fill_shade(COMB, HONEY, cell.fill_frac())),
         Cell::Nectar(_) => (' ', Color::Reset, fill_shade(COMB, NECTAR, cell.fill_frac())),
         Cell::Pollen(_) => (' ', Color::Reset, fill_shade(COMB, POLLEN, cell.fill_frac())),
+        Cell::Syrup(_) => (' ', Color::Reset, fill_shade(COMB, SYRUP, cell.fill_frac())),
         Cell::Egg { .. } => ('\u{00b7}', Color::Rgb(245, 245, 245), COMB),
         Cell::Larva { .. } => ('\u{25e6}', Color::Rgb(246, 235, 200), Color::Rgb(74, 60, 30)),
         Cell::Capped { .. } => ('\u{2229}', Color::Rgb(120, 96, 60), BROOD),

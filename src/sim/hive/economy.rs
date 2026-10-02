@@ -90,8 +90,12 @@ impl Hive {
         }
 
         // Queen lays eggs (only while the colony is queenright).
+        let (pollen_ok, food_ok) = self.brood_appetite();
+        let laying_season = cfg.egg_rate > 0.0;
+        self.pollen_short = laying_season && pollen_ok < POLLEN_SHORT_FILL;
         if self.queenless_until.is_none() {
-            self.lay_debt += MAX_EGGS_DAY * cfg.egg_rate.clamp(0.0, 1.0) * dt_days;
+            let appetite = pollen_ok.min(food_ok);
+            self.lay_debt += MAX_EGGS_DAY * cfg.egg_rate.clamp(0.0, 1.0) * appetite * dt_days;
             while self.lay_debt >= 1.0 {
                 if self.lay_egg() {
                     self.lay_debt -= 1.0;
