@@ -1,0 +1,226 @@
+//! The operation dashboard for the GUI: every colony the player owns, shown as
+//! what they *believe* is in it rather than what is true.
+//!
+//! The egui counterpart of [`crate::ui::operation`]. It reads projections from
+//! the last time somebody opened the lid ([`crate::sim::observation`]), fades
+//! them as they go stale, and flags concerns derived from those projections.
+//! The only truths on screen are the columns an instrument reports (a scale
+//! weighs the stores, a counter watches the entrance), which stay bright while
+//! the rest of the row fades.
+
+use egui::{Color32, RichText};
+
+use crate::app::App;
+use crate::sim::observation::Concern;
+use crate::sim::{FEED_COST, TICKS_PER_DAY};
+
+/// What the player asked the dashboard to do this frame, applied by the caller
+/// once the read-only borrow of the app is released.
+pub enum OpAction {
+    /// Move the cursor to this row.
+    Select(usize),
+    /// Drive out and go through this colony (costs working hours).
+    Inspect(usize),
+    /// Feed this colony a pack of syrup.
+    Feed(usize),
+    /// Open this colony's comb.
+    Open(usize),
+}
+
+/// A reading's colour, fading toward the background as confidence drops.
+fn confidence_color(confidence: f32) -> Color32 {
+    let c = confidence.clamp(0.0, 1.0);
+    let v = (90.0 + 140.0 * c) as u8;
+    Color32::from_rgb(v, v, (v as f32 * 1.05).min(255.0) as u8)
+}
+
+const INSTRUMENT: Color32 = Color32::from_rgb(150, 220, 170);
+const DIM: Color32 = Color32::from_rgb(130, 130, 140);
+const BAD: Color32 = Color32::from_rgb(240, 90, 70);
+const WARN: Color32 = Color32::from_rgb(240, 150, 60);
+const GOOD: Color32 = Color32::from_rgb(150, 220, 170);
+
+fn concern_color(c: Concern) -> Color32 {
+    match c {
+        Concern::Queenless => BAD,
+        Concern::LowStores => WARN,
+        Concern::Crowded => Color32::from_rgb(235, 190, 90),
+        Concern::Unseen => Color32::from_rgb(130, 160, 220),
+        Concern::Stale => Color32::from_rgb(140, 140, 150),
+    }
+}
+
+/// A span of game-days as the beekeeper would say it.
+fn ago(days: f32) -> String {
+    if days < 1.0 {
+        "today".to_string()
+    } else if days < 2.0 {
+        "yesterday".to_string()
+    } else {
+        format!("{}d ago", days.round() as i64)
+    }
+}
+
+fn hours(ticks: u64) -> f32 {
+    ticks as f32 / TICKS_PER_DAY as f32 * 24.0
+}
+
+/// The money line for the status panel: wallet, debt, and the rates that say
+/// whether the operation is paying for itself.
+pub fn economy(ui: &mut egui::Ui, app: &App) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(format!("${}", app.wallet)).strong().color(WARN));
+        if app.arrears > 0 {
+            ui.label(RichText::new(format!("owing ${}", app.arrears)).color(BAD));
+        }
+        match app.rates() {
+            Some((cash, honey, days)) => {
+                ui.label(
+                    RichText::new(format!("{cash:+.0}/day"))
+                        .strong()
+                        .color(if cash >= 0.0 { GOOD } else { BAD }),
+                )
+                .on_hover_text(format!("Change in cash (less debt) over the last {days} days"));
+                ui.label(RichText::new(format!("honey {honey:+.0}/day")).color(DIM))
+                    .on_hover_text("Honey on the comb, in bulk and in jars, across the operation");
+            }
+            None => {
+                ui.label(RichText::new("rates pending").color(DIM));
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(format!("fees ${}/season", app.season_fees())).color(DIM))
+            .on_hover_text("Hive levy on every colony plus a site fee on every yard, due as each season turns");
+        ui.label(RichText::new(format!("round {:.0} jars/day", app.retail_demand())).color(DIM))
+            .on_hover_text("Jars a day your customers will take. Keep them supplied and it grows");
+    });
+}
+
+/// Draw the dashboard into the central panel.
+pub fn draw(ui: &mut egui::Ui, app: &App) -> Option<OpAction> {
+    let mut action = None;
+    let now = app.clock.tick;
+    let colonies = app.colonies();
+
+    ui.heading(format!(
+        "Operation — {} colonies across {} yards",
+        colonies.len(),
+        app.apiaries.len()
+    ));
+    ui.label(
+        RichText::new(
+            "What you believe is in each colony, from the last time it was opened. \
+             Readings fade as they age; only fitted instruments stay sharp.",
+        )
+        .color(DIM),
+    );
+    if let Some(&(ai, hi)) = colonies.get(app.op_sel) {
+        let travel = app.travel_ticks(ai);
+        let mut s = format!(
+            "Inspecting {} #{} costs {:.1}h",
+            app.apiary_name(ai),
+            hi + 1,
+            hours(app.inspect_cost(ai))
+        );
+        if travel > 0 {
+            s.push_str(&format!(" (+{:.1}h drive)", hours(travel)));
+        }
+        s.push_str(&format!(
+            " · {:.1} working days spent looking so far",
+            app.work_ticks as f32 / TICKS_PER_DAY as f32
+        ));
+        ui.label(RichText::new(s).color(DIM));
+    }
+    ui.separator();
+
+    egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
+        egui::Grid::new("operation_grid")
+            .striped(true)
+            .spacing([14.0, 4.0])
+            .show(ui, |ui| {
+                for h in ["Yard / hive", "Bees", "Stores", "Days", "Brood", "Seen", "Notes", ""] {
+                    ui.label(RichText::new(h).strong().color(Color32::from_rgb(180, 180, 195)));
+                }
+                ui.end_row();
+
+                for (i, &(ai, hi)) in colonies.iter().enumerate() {
+                    let hive = &app.apiaries[ai].hives[hi];
+                    let obs = &hive.obs;
+                    let conf = obs.confidence(now);
+                    let faded = confidence_color(conf);
+                    let true_food = hive.counts.food() as f32;
+                    let true_pop = hive.population() as f32;
+
+                    let name = format!("{} #{}", app.apiary_name(ai), hi + 1);
+                    if ui
+                        .selectable_label(i == app.op_sel, RichText::new(name).color(faded))
+                        .clicked()
+                    {
+                        action = Some(OpAction::Select(i));
+                    }
+
+                    let pop = obs.population_measured(now, true_pop);
+                    ui.label(
+                        RichText::new(pop.label())
+                            .color(if obs.counter { INSTRUMENT } else { faded }),
+                    );
+                    let food = obs.food_measured(now, true_food);
+                    ui.label(
+                        RichText::new(food.label())
+                            .color(if obs.scale { INSTRUMENT } else { faded }),
+                    );
+
+                    // Days of food: the figure that says whether to drive out
+                    // with syrup, in days so a nucleus and a production hive
+                    // read on the same scale.
+                    let (days, days_color) = match obs.days_of_food(now, true_food, true_pop) {
+                        Some(d) if d < 6.0 => (format!("{d:.0}d"), BAD),
+                        Some(d) if d < 12.0 => (format!("{d:.0}d"), WARN),
+                        Some(d) => (format!("{d:.0}d"), faded),
+                        None => ("?".to_string(), DIM),
+                    };
+                    ui.label(RichText::new(days).color(days_color));
+                    ui.label(RichText::new(obs.brood(now).label()).color(faded));
+                    let seen = obs.days_since(now).map(ago).unwrap_or_else(|| "never".into());
+                    ui.label(RichText::new(seen).color(DIM));
+
+                    ui.horizontal(|ui| {
+                        for c in obs.concerns(now, true_food, true_pop).iter().take(2) {
+                            ui.label(RichText::new(c.label()).color(concern_color(*c)));
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        let cost = hours(app.inspect_cost(ai));
+                        if ui
+                            .small_button(format!("🔍 {cost:.1}h"))
+                            .on_hover_text("Drive out and go through this colony (i)")
+                            .clicked()
+                        {
+                            action = Some(OpAction::Inspect(i));
+                        }
+                        if ui
+                            .add_enabled(
+                                app.wallet >= FEED_COST,
+                                egui::Button::new(format!("🥣 ${FEED_COST}")).small(),
+                            )
+                            .on_hover_text("Feed a pack of sugar syrup (f)")
+                            .clicked()
+                        {
+                            action = Some(OpAction::Feed(i));
+                        }
+                        if ui
+                            .small_button("Open")
+                            .on_hover_text("Open this hive's comb (Enter)")
+                            .clicked()
+                        {
+                            action = Some(OpAction::Open(i));
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+    });
+    action
+}

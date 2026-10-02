@@ -10,6 +10,7 @@ mod flower;
 mod forage;
 mod hex;
 mod menu;
+mod operation;
 mod overlay;
 mod overview;
 mod palette;
@@ -116,6 +117,9 @@ enum GuiView {
     /// The forage scene for the selected resource tile (reached with `s` from
     /// the overworld).
     Forage,
+    /// The operation dashboard: every colony, listed by what the player
+    /// believes is in it (reached with `o` from anywhere).
+    Operation,
 }
 
 /// How many of a shop row one click buys.
@@ -191,6 +195,10 @@ enum PanelAction {
     SwapFrame,
     /// Open the save/load/new-game menu.
     OpenMenu,
+    /// Switch to the operation dashboard.
+    OpenOperation,
+    /// Feed the selected hive a pack of syrup.
+    Feed,
     /// Open the colony-settings window.
     OpenSettings,
     /// Open the colony event-log window.
@@ -353,6 +361,7 @@ impl GuiApp {
             GuiView::Comb | GuiView::Split => ViewMode::Hive,
             GuiView::Yard | GuiView::Bench => ViewMode::Apiary,
             GuiView::Overworld | GuiView::Forage => ViewMode::Overworld,
+            GuiView::Operation => ViewMode::Operation,
         };
 
         let Some(per) = self.app.speed.tick_interval() else {
@@ -425,6 +434,9 @@ impl GuiApp {
         let mut toggle_log = false;
         let mut toggle_bench = false;
         let mut open_menu = false;
+        let mut toggle_operation = false;
+        let mut op_inspect = false;
+        let mut op_feed = false;
 
         ctx.input(|i| {
             if i.key_pressed(Key::ArrowLeft) {
@@ -510,6 +522,17 @@ impl GuiApp {
             if i.key_pressed(Key::B) {
                 toggle_bench = true;
             }
+            // The operation dashboard, and its two verbs: go and inspect the
+            // colony under the cursor, or feed it.
+            if i.key_pressed(Key::O) {
+                toggle_operation = true;
+            }
+            if i.key_pressed(Key::I) {
+                op_inspect = true;
+            }
+            if i.key_pressed(Key::F) {
+                op_feed = true;
+            }
         });
 
         // The quit prompt owns the keyboard until it is answered.
@@ -579,12 +602,29 @@ impl GuiApp {
                 other => other,
             };
         }
+        if toggle_operation {
+            self.view = if self.view == GuiView::Operation {
+                GuiView::Overworld
+            } else {
+                let n = self.app.colonies().len();
+                self.app.op_sel = self.app.op_sel.min(n.saturating_sub(1));
+                GuiView::Operation
+            };
+        }
+        if self.view == GuiView::Operation {
+            if op_inspect {
+                self.app.inspect_selected();
+            }
+            if op_feed {
+                self.app.feed_selected();
+            }
+        }
         if switch_view {
             // Tab drills toward the comb and back out to the map (the split and
             // bench views are entered from their own buttons, not the Tab cycle).
             self.view = match self.view {
                 GuiView::Overworld | GuiView::Forage | GuiView::Yard => GuiView::Comb,
-                GuiView::Comb => GuiView::Overworld,
+                GuiView::Comb | GuiView::Operation => GuiView::Overworld,
                 GuiView::Bench => GuiView::Bench,
                 GuiView::Split => GuiView::Split,
             };
@@ -617,6 +657,8 @@ impl GuiApp {
             GuiView::Forage if toggle_forage || close_forage => {
                 self.view = GuiView::Overworld;
             }
+            GuiView::Operation if toggle_forage => self.open_colony(self.app.op_sel),
+            GuiView::Operation if close_forage => self.view = GuiView::Overworld,
             _ => {}
         }
         if toggle_pause {
@@ -655,7 +697,23 @@ impl GuiApp {
                     self.app.cursor = (nx, ny);
                 }
                 GuiView::Forage => {}
+                GuiView::Operation => {
+                    let n = self.app.colonies().len();
+                    let sel = self.app.op_sel as i32 + dy;
+                    self.app.op_sel = sel.clamp(0, n.saturating_sub(1) as i32) as usize;
+                }
             }
+        }
+    }
+
+    /// Open the comb of the dashboard's `i`th colony.
+    fn open_colony(&mut self, i: usize) {
+        if let Some(&(ai, hi)) = self.app.colonies().get(i) {
+            self.app.op_sel = i;
+            self.app.sel_apiary = ai;
+            self.app.sel_hive = hi;
+            self.app.cursor = self.app.apiaries[ai].pos;
+            self.view = GuiView::Comb;
         }
     }
 
@@ -688,11 +746,13 @@ impl GuiApp {
             GuiView::Bench => "Frame bench",
             GuiView::Split => "Split hive",
             GuiView::Forage => "Forage scene",
+            GuiView::Operation => "Operation",
         };
         hdr(ui, &format!("View: {view}"));
         ui.label("Tab — switch view");
         ui.label("Space — pause/resume");
         ui.label("1–5 — speed 1×/2×/4×/8×/16×");
+        ui.label("O — operation dashboard (all colonies)");
         ui.label("L — colony log · F5/F9 — quick save/load");
         ui.label("Esc (on the map) / F10 — saves & new game");
         match self.view {
@@ -731,6 +791,13 @@ impl GuiApp {
             }
             GuiView::Forage => {
                 ui.label("Esc / s — back to the overworld");
+            }
+            GuiView::Operation => {
+                ui.label("Up / Down · click — pick a colony");
+                ui.label("i — drive out and inspect (costs hours)");
+                ui.label("f — feed the colony syrup");
+                ui.label("s / Enter — open the hive");
+                ui.label("O / Esc — back to the overworld");
             }
         }
     }
@@ -782,14 +849,19 @@ impl GuiApp {
         let bulk: u64 = a.apiaries.iter().map(|ap| ap.stores.honey as u64).sum();
         let packed: u64 = a.apiaries.iter().map(|ap| ap.stores.packed_jars as u64).sum();
 
+        // The dashboard deliberately withholds what is really in the hives, so
+        // while it is up this panel keeps to the books and leaves the truth out.
+        let on_dashboard = cur_view == GuiView::Operation;
         hdr(ui, "Colony");
         kv(ui, "Apiaries", format!("{}", a.apiaries.len()));
         kv(ui, "Hives", format!("{hives}"));
-        kv(ui, "Bees", format!("{bees}"));
-        kv(ui, "Comb honey", format!("{comb_honey} u"));
+        if !on_dashboard {
+            kv(ui, "Bees", format!("{bees}"));
+            kv(ui, "Comb honey", format!("{comb_honey} u"));
+        }
         kv(ui, "Bulk honey", format!("{bulk} u"));
         kv(ui, "Packed jars", format!("{packed}"));
-        kv(ui, "Wallet", format!("${}", a.wallet));
+        operation::economy(ui, a);
         ui.label(
             RichText::new(format!(
                 "Market  comb ${:.1} · bulk ${:.1} · jar ${:.1}",
@@ -799,6 +871,14 @@ impl GuiApp {
         );
         if ui.button("💰 Shop — buy & sell").clicked() {
             open_shop = true;
+        }
+        if !on_dashboard
+            && ui
+                .button("📋 Operation dashboard")
+                .on_hover_text("Every colony at a glance, by what you last saw in it (O)")
+                .clicked()
+        {
+            action = Some(PanelAction::OpenOperation);
         }
         ui.horizontal(|ui| {
             if ui
@@ -848,6 +928,10 @@ impl GuiApp {
             ui.label(RichText::new(hint).weak());
         }
         ui.separator();
+        if on_dashboard {
+            self.apply_panel(open_shop, false, false, action);
+            return;
+        }
 
         // --- Selected apiary ------------------------------------------------
         if let Some(ap) = a.apiaries.get(a.sel_apiary) {
@@ -920,6 +1004,19 @@ impl GuiApp {
         kv(ui, "Nectar", format!("{} u", c.nectar));
         kv(ui, "Pollen", format!("{} u", c.pollen));
         kv(ui, "Water", format!("{}", hive.water));
+        if ui
+            .add_enabled(
+                a.wallet >= crate::sim::FEED_COST,
+                egui::Button::new(format!("🥣 Feed syrup (${})", crate::sim::FEED_COST)),
+            )
+            .on_hover_text(format!(
+                "Pour in {} units of sugar syrup — buys a short colony the days it needs",
+                crate::sim::FEED_PACK
+            ))
+            .clicked()
+        {
+            action = Some(PanelAction::Feed);
+        }
 
         // Comb build-out: how much of the drawn comb is in use.
         let drawn = c.drawn();
@@ -1123,10 +1220,20 @@ impl GuiApp {
             ui.label(RichText::new(reason).weak().color(Color32::from_rgb(200, 160, 120)));
         }
 
-        // Release the read borrow above by flipping the window flags and
-        // applying any staged one-shot action last (each reuses the TUI's own
-        // economy method, so the GUI and TUI behave identically and share the
-        // same toasts/guards).
+        self.apply_panel(open_shop, open_bench, open_split, action);
+    }
+
+    /// Release the status panel's read borrow by flipping the window flags and
+    /// applying any staged one-shot action last (each reuses the TUI's own
+    /// economy method, so the GUI and TUI behave identically and share the same
+    /// toasts/guards).
+    fn apply_panel(
+        &mut self,
+        open_shop: bool,
+        open_bench: bool,
+        open_split: bool,
+        action: Option<PanelAction>,
+    ) {
         if open_shop {
             self.shop_open = true;
         }
@@ -1155,6 +1262,15 @@ impl GuiApp {
                 PanelAction::Save => self.app.save_game(),
                 PanelAction::Load => self.load_game(),
                 PanelAction::OpenMenu => self.menu.open(),
+                PanelAction::OpenOperation => {
+                    let n = self.app.colonies().len();
+                    self.app.op_sel = self.app.op_sel.min(n.saturating_sub(1));
+                    self.view = GuiView::Operation;
+                }
+                PanelAction::Feed => {
+                    let (ai, hi) = (self.app.sel_apiary, self.app.sel_hive);
+                    self.app.feed_hive(ai, hi);
+                }
             }
         }
     }
@@ -2119,6 +2235,19 @@ impl eframe::App for GuiApp {
             GuiView::Bench => self.draw_bench(ui),
             GuiView::Split => self.draw_split_view(ui),
             GuiView::Forage => forage::draw_forage(ui, &self.app, self.sub_tick()),
+            GuiView::Operation => match operation::draw(ui, &self.app) {
+                Some(operation::OpAction::Select(i)) => self.app.op_sel = i,
+                Some(operation::OpAction::Inspect(i)) => {
+                    self.app.op_sel = i;
+                    self.app.inspect_selected();
+                }
+                Some(operation::OpAction::Feed(i)) => {
+                    self.app.op_sel = i;
+                    self.app.feed_selected();
+                }
+                Some(operation::OpAction::Open(i)) => self.open_colony(i),
+                None => {}
+            },
         });
 
         // A frame in mid-air rides above every panel, so it stays visible as it
