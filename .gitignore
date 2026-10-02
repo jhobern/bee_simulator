@@ -1,5 +1,7 @@
 /target
 /bee_save.dat
+/bee_save_auto.dat
+/bee_save_*.dat
 /bee_save.json
 
 # The OpenStreetMap water layer fetched by tools/fetch_tas_water.py: a few
