@@ -171,7 +171,12 @@ const POLLEN_YIELD_SCALE: f32 = 0.6;
 /// the patch to bare and holds it there, with nothing in between. Site carrying
 /// capacity needs to be a readable, graded property, because it is what makes
 /// yard placement, crowding and competition between apiaries mean anything.
-const REGEN_FRAC: f32 = 0.03;
+///
+/// The rate sets how many colonies a site carries: at 0.1 a yard of eight
+/// hives earns its keep, while sixteen in one yard (or yards packed at minimum
+/// spacing) overgraze and need feeding to survive. At 0.03 a site carried only
+/// one or two colonies.
+const REGEN_FRAC: f32 = 0.1;
 /// How close to its seasonal target a patch has to get before it counts as
 /// arrived, as a fraction of its own capacity.
 ///
@@ -1302,8 +1307,10 @@ mod tests {
             let ceiling = after.max_nectar * after.species.bloom(october.month());
             assert!(ceiling > 0.0, "apple blossom still in bloom in October");
             let share = after.nectar / ceiling;
+            // At most the one regrowth step this call ran, not a reset.
+            let one_step = 0.25 + 0.75 * REGEN_FRAC;
             assert!(
-                (share - 0.25).abs() < 0.05,
+                (0.24..=one_step + 0.01).contains(&share),
                 "the draw-down should survive the change of month (share {share:.2})"
             );
             assert!(
