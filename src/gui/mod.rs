@@ -69,28 +69,33 @@ pub(super) fn bees_resting(app: &App, tile: (i32, i32)) -> Vec<u64> {
         .collect()
 }
 
-/// Foragers in their final approach to `tile` (gliding in from off-scene),
-/// pooled across all hives and apiaries. `sub_tick` is the renderer's fraction
-/// toward the next simulation tick, so their glide advances smoothly between
-/// ticks. See [`crate::sim::hive::Hive::bees_arriving`].
-pub(super) fn bees_arriving(app: &App, tile: (i32, i32), sub_tick: f32) -> Vec<(f32, u64)> {
+/// Foragers on their way to `tile`, pooled across all hives and apiaries, as
+/// `(seconds_left, seed)`: wall-clock seconds until each lands at the current
+/// game speed (infinite while paused). `sub_tick` is the renderer's fraction
+/// toward the next simulation tick. See [`crate::sim::hive::Hive::bees_inbound`].
+pub(super) fn bees_inbound(app: &App, tile: (i32, i32), sub_tick: f32) -> Vec<(f32, u64)> {
     let tick = app.clock.tick as f64 + sub_tick as f64;
+    let secs_per_tick = app.speed.tick_interval().map_or(f64::INFINITY, |d| d.as_secs_f64());
     app.apiaries
         .iter()
         .flat_map(|ap| ap.hives.iter())
-        .flat_map(|h| h.bees_arriving(tile, tick))
+        .flat_map(|h| h.bees_inbound(tile, tick))
+        .map(|(ticks, seed)| {
+            // Paused, a bee mid-flight never lands (∞), but one already down is.
+            let secs = if ticks <= 0.0 { 0.0 } else { ticks * secs_per_tick };
+            (secs as f32, seed)
+        })
         .collect()
 }
 
-/// Foragers that have just lifted off `tile` — heading home or hopping to a
-/// neighbouring patch — climbing out of the scene, pooled across all hives and
-/// apiaries. `sub_tick` smooths their climb between simulation ticks.
-pub(super) fn bees_departing(app: &App, tile: (i32, i32), sub_tick: f32) -> Vec<(f32, u64)> {
-    let tick = app.clock.tick as f64 + sub_tick as f64;
+/// Pollen-basket fullness (0..1) of the pollen foragers on or around `tile`,
+/// keyed by bee seed and pooled across all hives and apiaries.
+/// See [`crate::sim::hive::Hive::pollen_loads`].
+pub(super) fn pollen_loads(app: &App, tile: (i32, i32)) -> std::collections::HashMap<u64, f32> {
     app.apiaries
         .iter()
         .flat_map(|ap| ap.hives.iter())
-        .flat_map(|h| h.bees_departing(tile, tick))
+        .flat_map(|h| h.pollen_loads(tile))
         .collect()
 }
 

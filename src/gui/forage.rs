@@ -1,9 +1,13 @@
 //! The forage scene: a cartoony side-on portrait of a single overworld tile —
 //! the plant in bloom there, drawn differently for each kind of flora, or a
 //! watering hole for a water tile — with the colony's bees buzzing around its
-//! flowers (or alighting on its rocks and lily pads to drink). It is purely
+//! flowers (or alighting on its rocks and lily pads to drink), joined in season
+//! by Tasmania's native bees, hoverflies and butterflies. It is purely
 //! something nice to look at; it reads the simulation and changes nothing.
 
+mod pollinators;
+
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
 
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
@@ -38,8 +42,7 @@ fn shade(c: Color32, light: f32) -> Color32 {
 
 /// Draw the forage scene for the currently selected resource tile. `sub_tick`
 /// (0..1) is how far the wall clock has advanced toward the next simulation
-/// tick, so foragers gliding into and out of the scene move smoothly rather
-/// than hopping once per tick.
+/// tick, so inbound foragers' landing times are judged between ticks too.
 pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
     let (tx, ty) = app.resource_tile.unwrap_or(app.cursor);
     let time = ui.input(|i| i.time) as f32;
@@ -78,12 +81,33 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
         // Water tiles are worked whenever explored — foragers collect water to
         // cool the nest and dilute stores — so they too get their busy crowd.
         if blooming || terrain == Some(Terrain::Water) {
-            let resting = super::bees_resting(app, (tx, ty));
-            let arriving = super::bees_arriving(app, (tx, ty), sub_tick);
-            let departing = super::bees_departing(app, (tx, ty), sub_tick);
-            draw_bees(
-                &painter, rect, horizon, &anchors, &resting, &arriving, &departing, time,
+            // The flights in and out are timed on the wall clock by a tracker
+            // kept between frames, not by the simulation's legs.
+            let id = egui::Id::new("forage_flights");
+            let mut flights: Flights = ui.data_mut(|d| std::mem::take(d.get_temp_mut_or_default(id)));
+            flights.update(
+                (tx, ty),
+                ui.input(|i| i.time),
+                &super::bees_resting(app, (tx, ty)),
+                &super::bees_inbound(app, (tx, ty), sub_tick),
+                &super::pollen_loads(app, (tx, ty)),
             );
+            let stage = Stage::new(rect, horizon, &anchors, time, light);
+            // Native visitors only work flowers — the watering hole is left to
+            // the honeybees.
+            if blooming && let Some(patch) = patch.as_ref() {
+                let weather = app.weather();
+                let mood = pollinators::Mood {
+                    month: app.clock.month(),
+                    temp: weather.temperature(&app.clock),
+                    sky: weather.sky,
+                    light,
+                    density: patch.density,
+                };
+                pollinators::draw(&painter, &stage, &mood, seed);
+            }
+            draw_bees(&painter, &stage, &flights);
+            ui.data_mut(|d| d.insert_temp(id, flights));
         }
     }
 
@@ -177,7 +201,7 @@ fn draw_scene(
     terrain: Option<Terrain>,
     seed: u32,
     light: f32,
-) -> Vec<Pos2> {
+) -> Vec<Perch> {
     // Water isn't foraged for nectar — bees collect water here — so it gets its
     // own watering-hole scene rather than a plant, whatever (if anything) grows.
     if terrain == Some(Terrain::Water) {
@@ -213,7 +237,7 @@ fn draw_forest(
     blooming: bool,
     seed: u32,
     light: f32,
-) -> Vec<Pos2> {
+) -> Vec<Perch> {
     let ground = horizon;
     let span = rect.width().min(rect.height());
     let tint = patch
@@ -232,7 +256,7 @@ fn draw_forest(
         let bl = light * 0.7;
         draw_one_tree(
             painter, x, ground, h, cr, tint, patch, blooming, seed ^ i.wrapping_mul(1009), bl,
-            false, &mut anchors,
+            None, &mut anchors,
         );
     }
 
@@ -245,7 +269,7 @@ fn draw_forest(
         let bl = light * 0.9;
         draw_one_tree(
             painter, x, ground, h, cr, tint, patch, blooming,
-            seed.wrapping_add(i.wrapping_mul(2003)), bl, true, &mut anchors,
+            seed.wrapping_add(i.wrapping_mul(2003)), bl, Some(0.75), &mut anchors,
         );
     }
 
@@ -254,7 +278,7 @@ fn draw_forest(
     let h = rect.height() * 0.34;
     let cr = (span * 0.2).max(28.0);
     draw_one_tree(
-        painter, cx, ground, h, cr, tint, patch, blooming, seed, light, true, &mut anchors,
+        painter, cx, ground, h, cr, tint, patch, blooming, seed, light, Some(1.0), &mut anchors,
     );
 
     anchors
@@ -276,8 +300,8 @@ fn draw_one_tree(
     blooming: bool,
     seed: u32,
     light: f32,
-    bear_anchors: bool,
-    anchors: &mut Vec<Pos2>,
+    perch_scale: Option<f32>,
+    anchors: &mut Vec<Perch>,
 ) {
     let tw = (canopy_r * 0.16).max(2.0);
     let trunk_top = ground - height;
@@ -304,8 +328,8 @@ fn draw_one_tree(
             let d = rnd(seed, i + 300).sqrt() * canopy_r;
             let p = canopy + vec2(ang.cos() * d, ang.sin() * d * 0.7);
             painter.circle_filled(p, (canopy_r * 0.06).max(1.5), bloss);
-            if bear_anchors && i % 3 == 0 {
-                anchors.push(p);
+            if let Some(scale) = perch_scale.filter(|_| i % 3 == 0) {
+                anchors.push(Perch { pos: p, scale });
             }
         }
     }
@@ -321,7 +345,7 @@ fn draw_bush(
     blooming: bool,
     seed: u32,
     light: f32,
-) -> Vec<Pos2> {
+) -> Vec<Perch> {
     let cx = rect.center().x;
     let ground = horizon;
     let bw = rect.width() * 0.55;
@@ -359,7 +383,9 @@ fn draw_bush(
                 painter.circle_filled(p, (bh * 0.06).max(2.0), berry);
             } else {
                 painter.circle_filled(p, (bh * 0.05).max(2.0), bloss);
-                anchors.push(p);
+                // Blossoms low on the mound sit nearer the viewer.
+                let near = ((p.y - centre.y) / bh + 0.5).clamp(0.0, 1.0);
+                anchors.push(Perch { pos: p, scale: 0.85 + 0.25 * near });
             }
         }
     }
@@ -377,7 +403,7 @@ fn draw_rows(
     blooming: bool,
     _seed: u32,
     light: f32,
-) -> Vec<Pos2> {
+) -> Vec<Perch> {
     let bloss = patch.filter(|_| blooming).map(|p| bloom_color(p, light));
     let stem = shade(Color32::from_rgb(60, 110, 60), light);
     let nrows = 6;
@@ -399,7 +425,7 @@ fn draw_rows(
             if let Some(bloss) = bloss {
                 painter.circle_filled(top, (3.0 * scale).max(1.5), bloss);
                 if (r * 7 + c) % 3 == 0 {
-                    anchors.push(top);
+                    anchors.push(Perch { pos: top, scale: 0.55 + 0.6 * f });
                 }
             }
         }
@@ -419,7 +445,7 @@ fn draw_meadow(
     blooming: bool,
     seed: u32,
     light: f32,
-) -> Vec<Pos2> {
+) -> Vec<Perch> {
     let bloss = patch.filter(|_| blooming).map(|p| bloom_color(p, light));
     let stem = shade(Color32::from_rgb(70, 120, 64), light);
     let count = (40.0 + patch.map(|p| p.density).unwrap_or(0.5) * 80.0) as u32;
@@ -438,7 +464,7 @@ fn draw_meadow(
         if let Some(bloss) = bloss {
             painter.circle_filled(top, (2.6 * scale).max(1.5), bloss);
             if i % 3 == 0 {
-                anchors.push(top);
+                anchors.push(Perch { pos: top, scale: 0.55 + 0.6 * fy });
             }
         }
     }
@@ -463,7 +489,7 @@ fn fill_ellipse(painter: &Painter, center: Pos2, rx: f32, ry: f32, fill: Color32
 /// water here (to cool the nest and thin their stores) rather than nectar, so
 /// the perches — the rock tops and pads they alight on to drink — are what the
 /// bees work; those points are returned as the anchors.
-fn draw_water(painter: &Painter, rect: Rect, horizon: f32, seed: u32, light: f32) -> Vec<Pos2> {
+fn draw_water(painter: &Painter, rect: Rect, horizon: f32, seed: u32, light: f32) -> Vec<Perch> {
     let deep = shade(Color32::from_rgb(38, 92, 146), light);
     let shallow = shade(Color32::from_rgb(92, 156, 198), light);
     // Brighter, sky-catching water at the far shore fading to deeper foreground.
@@ -522,7 +548,7 @@ fn draw_water(painter: &Painter, rect: Rect, horizon: f32, seed: u32, light: f32
             fill_ellipse(painter, pos2(x, y + rh * 0.35), rw * 1.05, rh * 0.5, base);
             fill_ellipse(painter, pos2(x, y), rw, rh, rock);
             fill_ellipse(painter, pos2(x - rw * 0.25, y - rh * 0.25), rw * 0.4, rh * 0.35, rock_hi);
-            anchors.push(pos2(x, y - rh * 0.6));
+            anchors.push(Perch { pos: pos2(x, y - rh * 0.6), scale: 0.75 * s });
         } else {
             // A flat lily pad, sometimes bearing a little bloom to alight beside.
             let pw = 16.0 * s;
@@ -557,132 +583,293 @@ fn draw_water(painter: &Painter, rect: Rect, horizon: f32, seed: u32, light: f32
                 let bloom = shade(Color32::from_rgb(240, 236, 246), light);
                 painter.circle_filled(pos2(x - pw * 0.35, y - ph * 0.2), (2.4 * s).max(1.6), bloom);
             }
-            anchors.push(pos2(x, y - ph * 0.7));
+            anchors.push(Perch { pos: pos2(x, y - ph * 0.7), scale: 0.75 * s });
         }
     }
     anchors
 }
 
 
-/// `resting`, `arriving` and `departing` are the pooled bee sets from every
-/// hive; `time` (seconds) drives the continuous buzz and cluster wander, while
-/// `sub_tick` smooths the sim-derived arrival/departure progress between ticks.
-#[allow(clippy::too_many_arguments)]
-fn draw_bees(
-    painter: &Painter,
+/// A spot a visitor can settle on — a blossom, a rock crown, a lily pad — and
+/// how big a bee there is drawn, so bees on far trees and back rows read as
+/// smaller (and a touch dimmer) than those on the nearest flowers.
+#[derive(Clone, Copy)]
+struct Perch {
+    pos: Pos2,
+    scale: f32,
+}
+
+/// The shared stage every visitor plays on: the perches, each perch's little
+/// round of nearby perches, and the frame's clock and light.
+struct Stage {
     rect: Rect,
-    horizon: f32,
-    anchors: &[Pos2],
-    resting: &[u64],
-    arriving: &[(f32, u64)],
-    departing: &[(f32, u64)],
+    perches: Vec<Perch>,
+    routes: Vec<Vec<usize>>,
     time: f32,
-) {
-    // Where bees land, rest and lift off; fall back to a spot just above the
-    // ground if the plant somehow bears no blossoms.
-    let landing: Vec<Pos2> = if anchors.is_empty() {
-        vec![pos2(rect.center().x, horizon - 12.0)]
-    } else {
-        anchors.to_vec()
-    };
+    light: f32,
+}
 
-    // A resting bee's position: it tends its home blossom plus the two nearest,
-    // dwelling on one a while then gliding to the next, with a small buzz. All
-    // three roles key off this so a forager glides onto, works, and lifts off
-    // the very blossom it will settle on — no snapping to a fixed home flower.
-    let rest_anchor = |bseed: u64| -> Pos2 {
-        let home = (bseed as usize) % landing.len();
-        let route = nearby_blossoms(&landing, home);
-        const DWELL: f32 = 2.2; // seconds settled on one blossom
-        const GLIDE: f32 = 0.6; // seconds drifting to the next
-        let step = DWELL + GLIDE;
-        let cycle = step * route.len() as f32;
-        let phase = (bseed % 997) as f32 / 997.0 * cycle; // stagger the cluster
-        let t = (time + phase).rem_euclid(cycle);
-        let seg = (t / step).floor() as usize % route.len();
-        let into = t - seg as f32 * step;
-        let cur = landing[route[seg]];
-        let base = if into < DWELL {
-            cur
+impl Stage {
+    fn new(rect: Rect, horizon: f32, anchors: &[Perch], time: f32, light: f32) -> Self {
+        // Fall back to a spot just above the ground if the plant somehow bears
+        // no blossoms.
+        let perches = if anchors.is_empty() {
+            vec![Perch { pos: pos2(rect.center().x, horizon - 12.0), scale: 1.0 }]
         } else {
-            let nxt = landing[route[(seg + 1) % route.len()]];
-            cur + (nxt - cur) * ((into - DWELL) / GLIDE)
+            anchors.to_vec()
         };
-        let ph = (bseed & 0xffff) as f32 * 0.11;
-        base + vec2((time * 3.1 + ph).sin() * 4.5, (time * 2.4 + ph * 1.7).cos() * 3.0)
-    };
-    // A point off the top of the frame where a bee enters or leaves.
-    let sky_pt = |bseed: u64| -> Pos2 {
-        let x = rect.left() + (bseed % rect.width().max(1.0) as u64) as f32;
-        pos2(x, rect.top() - 8.0)
-    };
+        let routes = (0..perches.len()).map(|h| nearby_blossoms(&perches, h)).collect();
+        Self { rect, perches, routes, time, light }
+    }
 
-    // Residents working the patch, each simulated forager standing in for a
-    // little knot of bees (see [`BEE_CROWD`]).
-    for &bseed in resting.iter().take(90) {
-        for seed in crowd(bseed) {
-            draw_bee(painter, rest_anchor(seed), time, seed);
-        }
+    /// A point off the top of the frame where a visitor enters or leaves.
+    fn sky_pt(&self, seed: u64) -> Pos2 {
+        pos2(self.rect.left() + self.rect.width() * h(seed, 1), self.rect.top() - 12.0)
     }
-    // Foragers gliding down onto the blossom they'll work; `s` already advances
-    // smoothly between sim ticks (the caller folds in the renderer's sub-tick).
-    // The crowd fans out across the sky, each bee dropping in on its own
-    // blossom in its own time, so a returning group reads as a straggling
-    // flurry rather than a wing-to-wing formation.
-    for &(s, bseed) in arriving.iter().take(24) {
-        for seed in crowd(bseed) {
-            let a = sky_pt(seed);
-            let b = rest_anchor(seed);
-            let t = stagger(s, seed);
-            draw_bee(painter, a + (b - a) * t, time, seed);
+
+    /// Where a visitor working the patch is right now. It tends its home perch
+    /// plus the two nearest, sitting on each for its own while (`gait` sets the
+    /// range, and every bee and every perch gets a different stay) and then
+    /// hopping to the next in a little arc. Arrival, work and departure all key
+    /// off this, so a visitor lands on, works and leaves from one and the same
+    /// spot — no snapping to a fixed home flower.
+    fn wander(&self, seed: u64, gait: &Gait) -> Spot {
+        let route = &self.routes[(seed % self.perches.len() as u64) as usize];
+        let legs = route.len();
+        let mut dur = [(0.0f32, 0.0f32); 3];
+        let mut cycle = 0.0;
+        for (k, d) in dur.iter_mut().enumerate().take(legs) {
+            let a = self.perches[route[k]].pos;
+            let b = self.perches[route[(k + 1) % legs]].pos;
+            let dwell = gait.dwell.0 + (gait.dwell.1 - gait.dwell.0) * h(seed, 40 + k as u64);
+            let hop = if legs > 1 { ((a - b).length() / gait.speed).clamp(0.6, 2.5) } else { 0.0 };
+            *d = (dwell, hop);
+            cycle += dwell + hop;
         }
+        let mut t = (self.time + h(seed, 7) * cycle).rem_euclid(cycle);
+        let (mut perch, mut flying) = (self.perches[route[0]], 0.0);
+        for (k, &(dwell, hop)) in dur.iter().enumerate().take(legs) {
+            let cur = self.perches[route[k]];
+            if t < dwell {
+                perch = cur;
+                break;
+            }
+            if t < dwell + hop {
+                let nxt = self.perches[route[(k + 1) % legs]];
+                let u = (t - dwell) / hop;
+                let e = smoothstep(u);
+                flying = (std::f32::consts::PI * u).sin();
+                perch = Perch {
+                    pos: cur.pos + (nxt.pos - cur.pos) * e - vec2(0.0, 12.0 * cur.scale * flying),
+                    scale: cur.scale + (nxt.scale - cur.scale) * e,
+                };
+                break;
+            }
+            t -= dwell + hop;
+        }
+        // A settled bee only shuffles about its flower; in the air it buzzes.
+        let amp = (gait.sit_buzz + (gait.fly_buzz - gait.sit_buzz) * flying) * perch.scale;
+        let ph = h(seed, 9) * 100.0;
+        let time = self.time;
+        let buzz = vec2((time * 3.1 + ph).sin() * amp, (time * 2.4 + ph * 1.7).cos() * amp * 0.66);
+        Spot { pos: perch.pos + buzz, scale: perch.scale, flying }
     }
-    // Foragers lifting off and climbing out of the scene — homebound or hopping
-    // to the next patch. Staggered the same way, so the knot breaks up: one bee
-    // is away while another is still working its flower.
-    for &(s, bseed) in departing.iter().take(24) {
-        for seed in crowd(bseed) {
-            let a = rest_anchor(seed);
-            let b = sky_pt(seed ^ 0x5151_5151);
-            let t = stagger(s, seed);
-            draw_bee(painter, a + (b - a) * t, time, seed);
+
+    /// Where a visitor is on a flight between `sky` and the spot it works,
+    /// with `t` running from 0 (off-frame in the sky) to 1 (settled); a
+    /// departure is the same flight played backwards. The bee swoops in on a
+    /// curve, slowing as it comes, hangs a moment over its flower, then drops
+    /// onto it — rather than sliding down a straight line at constant speed.
+    /// Returns the position and the drawing scale.
+    fn approach(&self, sky: Pos2, land: Spot, t: f32, seed: u64) -> (Pos2, f32) {
+        const CRUISE: f32 = 0.72;
+        const SKY_SCALE: f32 = 1.1;
+        let hover = land.pos - vec2(0.0, 16.0 * land.scale);
+        if t < CRUISE {
+            let u = 1.0 - (1.0 - t / CRUISE).powi(2);
+            let swing = (h(seed, 11) - 0.5) * self.rect.width() * 0.25;
+            let p1 = sky + vec2(swing, (hover.y - sky.y) * 0.2);
+            let p2 = hover + vec2(swing * 0.4, -50.0 * land.scale);
+            let pos = cubic(sky, p1, p2, hover, u);
+            (pos, SKY_SCALE + (land.scale - SKY_SCALE) * u)
+        } else {
+            let v = (t - CRUISE) / (1.0 - CRUISE);
+            let ph = h(seed, 13) * TAU;
+            let time = self.time;
+            let wobble = vec2((time * 7.0 + ph).sin() * 5.0, (time * 9.0 + ph).cos() * 2.5)
+                * land.scale
+                * (std::f32::consts::PI * v).sin();
+            let drop = smoothstep(((v - 0.4) / 0.6).clamp(0.0, 1.0));
+            (hover + (land.pos - hover) * drop + wobble, land.scale)
         }
     }
 }
 
-/// How much of a flight each bee of a crowd spends waiting its turn, as a
-/// fraction of the whole trip. The simulation moves the group as one, so
-/// without this every bee in the knot would leave and land on exactly the same
-/// frame — a rigid formation that reads as one big bee rather than a flurry.
-const CROWD_STAGGER: f32 = 0.55;
-
-/// One crowd member's own progress along a flight the simulation gives as a
-/// single `s` in `0..1`.
-///
-/// Each bee is dealt a fixed slot in the window: the keenest sets off straight
-/// away and is settled by two-thirds of the way through, the last dawdles and
-/// only arrives right at the end. Clamping is what sells it — before its turn a
-/// bee is still parked off-frame in the sky, and once down it is left on its
-/// blossom (where `rest_anchor` keeps it busy) while its sisters trickle in.
-fn stagger(s: f32, seed: u64) -> f32 {
-    let lead = hash01((seed >> 13) as u32) * CROWD_STAGGER;
-    (s * (1.0 + CROWD_STAGGER) - lead).clamp(0.0, 1.0)
+/// Where a visitor working the patch is drawn this frame, and how airborne it
+/// is (0 sitting on a flower, up to 1 mid-hop between flowers).
+#[derive(Clone, Copy)]
+struct Spot {
+    pos: Pos2,
+    scale: f32,
+    flying: f32,
 }
 
-/// How many bees are drawn per simulated forager.
+/// How a kind of visitor works a patch.
+struct Gait {
+    /// Range of seconds it sits on one flower.
+    dwell: (f32, f32),
+    /// How fast it hops between flowers, in px/s.
+    speed: f32,
+    /// Jitter while sitting and while hopping, in px.
+    sit_buzz: f32,
+    fly_buzz: f32,
+}
+
+const HONEYBEE_GAIT: Gait = Gait { dwell: (1.5, 5.0), speed: 60.0, sit_buzz: 1.2, fly_buzz: 3.0 };
+
+/// Seconds one honeybee takes to fly into or out of the scene, on the wall
+/// clock — the same at every game speed and however short the sim's leg.
+const FLIGHT_SECS: f32 = 3.0;
+
+/// Seconds over which a crowd's members set off, so a group standing in for one
+/// simulated forager trickles in and out one bee at a time.
+const CROWD_SPREAD: f32 = 2.5;
+
+/// Most simulated foragers shown at once (each drawn as a crowd). Whether a
+/// forager is shown is settled when it first appears and never changes, so
+/// the cap can't make bees pop in or out.
+const MAX_SHOWN: usize = 60;
+
+/// One simulated forager's visit as the scene animates it.
+#[derive(Clone, Copy)]
+struct Visit {
+    /// Wall time its arrival flight began; `None` if it was already working the
+    /// patch when the scene opened.
+    arrive_at: Option<f64>,
+    /// Wall time it began flying out, once the simulation has it gone.
+    leave_at: Option<f64>,
+    shown: bool,
+    /// Pollen-basket fill, remembered so a homebound load doesn't vanish once
+    /// the simulation stops reporting the bee on this tile.
+    pollen: f32,
+}
+
+/// The honeybee visits on the scene's tile, kept between frames (in egui's temp
+/// data) so flights run on the wall clock rather than the simulation's legs —
+/// a sim hop to the next patch can be over in a tick, but the bee still takes
+/// its time climbing out of view.
+#[derive(Clone, Default)]
+struct Flights {
+    tile: Option<(i32, i32)>,
+    last: f64,
+    visits: HashMap<u64, Visit>,
+    shown: usize,
+}
+
+impl Flights {
+    /// Fold this frame's simulation state in: start arrival flights for bees
+    /// about to land (or that landed unseen), start departure flights for bees
+    /// the simulation no longer has here, and drop finished departures.
+    fn update(
+        &mut self,
+        tile: (i32, i32),
+        now: f64,
+        resting: &[u64],
+        inbound: &[(f32, u64)],
+        pollen: &HashMap<u64, f32>,
+    ) {
+        // A fresh look at the tile (switched tile, or reopened the scene) seats
+        // the bees already working it rather than flying them all in.
+        let fresh = self.tile != Some(tile) || now - self.last > 0.5;
+        if fresh {
+            *self = Flights { tile: Some(tile), ..Default::default() };
+        }
+        self.last = now;
+        let total = FLIGHT_SECS + CROWD_SPREAD;
+
+        let mut here = HashSet::new();
+        let mut add = |this: &mut Self, seed: u64, arrive_at: Option<f64>| {
+            here.insert(seed);
+            if let Some(v) = this.visits.get_mut(&seed) {
+                if let Some(&p) = pollen.get(&seed) {
+                    v.pollen = p;
+                }
+                return;
+            }
+            let shown = this.shown < MAX_SHOWN;
+            this.shown += shown as usize;
+            let pollen = pollen.get(&seed).copied().unwrap_or(0.0);
+            this.visits.insert(seed, Visit { arrive_at, leave_at: None, shown, pollen });
+        };
+        for &seed in resting {
+            add(self, seed, (!fresh).then_some(now));
+        }
+        // Start a landing about when the crowd's middle would touch down as the
+        // simulation lands; opening the scene catches flights already under way.
+        for &(secs, seed) in inbound {
+            if secs <= FLIGHT_SECS + CROWD_SPREAD * 0.5 {
+                let behind = if fresh { (FLIGHT_SECS + CROWD_SPREAD * 0.5 - secs) as f64 } else { 0.0 };
+                add(self, seed, Some(now - behind));
+            }
+        }
+        let mut gone = 0;
+        self.visits.retain(|seed, v| {
+            if !here.contains(seed) && v.leave_at.is_none() {
+                v.leave_at = Some(now);
+            }
+            let done = v.leave_at.is_some_and(|l| now - l > total as f64);
+            gone += (done && v.shown) as usize;
+            !done
+        });
+        self.shown -= gone;
+    }
+}
+
+fn draw_bees(painter: &Painter, stage: &Stage, flights: &Flights) {
+    let now = stage.time as f64;
+    for (&bseed, v) in flights.visits.iter().filter(|(_, v)| v.shown) {
+        for seed in crowd(bseed) {
+            // Each member sets off at its own moment within the spread.
+            let delay = (h(seed, 3) * CROWD_SPREAD) as f64;
+            let progress = |start: f64| ((now - start - delay) as f32 / FLIGHT_SECS).clamp(0.0, 1.0);
+            let arrived = v.arrive_at.map_or(1.0, progress);
+            let spot = stage.wander(seed, &HONEYBEE_GAIT);
+            let pollen = v.pollen * (0.75 + 0.25 * h(seed, 21));
+            let (p, scale) = match v.leave_at {
+                Some(l) => {
+                    let gone = progress(l);
+                    // A member that hadn't yet set off when the bee left never
+                    // landed; it just never shows.
+                    if gone >= 1.0 || v.arrive_at.is_some_and(|a| l - a < delay) {
+                        continue;
+                    }
+                    let away = seed ^ 0x5151_5151;
+                    stage.approach(stage.sky_pt(away), spot, 1.0 - gone, away)
+                }
+                None if arrived <= 0.0 => continue,
+                None if arrived < 1.0 => stage.approach(stage.sky_pt(seed), spot, arrived, seed),
+                None => (spot.pos, spot.scale),
+            };
+            draw_bee(painter, stage, p, scale, seed, pollen);
+        }
+    }
+}
+
+/// Fewest and most bees drawn per simulated forager.
 ///
 /// A tile's forage is worked by far more bees than the simulation tracks
-/// individually — a real patch in full bloom hums. Each simulated forager is
-/// therefore shown as a small knot of bees that work the same patch together:
-/// purely cosmetic, and it costs nothing in the simulation, but the scene reads
-/// as a busy field of flowers instead of a handful of dots.
-const BEE_CROWD: u64 = 5;
+/// individually, so each simulated forager is shown as a small knot of bees
+/// working the same patch. The knot's size varies forager to forager (about
+/// five on average) so the scene's head-count never steps in tidy multiples.
+const CROWD_MIN: u64 = 2;
+const CROWD_MAX: u64 = 8;
 
 /// The identity seeds of the little group standing in for one simulated bee.
 /// Every member is derived from the original seed, so the crowd is stable frame
 /// to frame while each bee picks its own blossom, phase and wing flicker.
 fn crowd(bseed: u64) -> impl Iterator<Item = u64> {
-    (0..BEE_CROWD).map(move |k| {
+    let size = CROWD_MIN + (h(bseed, 17) * (CROWD_MAX - CROWD_MIN + 1) as f32) as u64;
+    (0..size.min(CROWD_MAX)).map(move |k| {
         if k == 0 {
             bseed
         } else {
@@ -694,33 +881,134 @@ fn crowd(bseed: u64) -> impl Iterator<Item = u64> {
     })
 }
 
-/// A single bee: a little striped body with a flickering wing.
-fn draw_bee(painter: &Painter, p: Pos2, time: f32, bseed: u64) {
-    let body = Color32::from_rgb(24, 18, 8);
-    let stripe = Color32::from_rgb(250, 210, 70);
-    let wing = Color32::from_rgba_unmultiplied(230, 240, 255, 150);
-    let ph = (bseed & 0xff) as f32;
-    let flick = ((time * 22.0 + ph).sin() * 1.6).abs() + 1.4;
-    painter.circle_filled(pos2(p.x, p.y - 2.0), flick, wing);
-    painter.circle_filled(p, 3.0, body);
-    painter.circle_filled(p, 1.9, stripe);
+/// How dim a visitor drawn at `scale` is: night shading, plus a little haze
+/// pushing the far, small ones back.
+fn depth_light(stage: &Stage, scale: f32) -> f32 {
+    stage.light * (0.8 + 0.2 * scale.min(1.0))
 }
 
-/// A resting bee's little foraging round: its home blossom plus the two nearest
+/// A single honeybee: a little striped body with a flickering wing and, on a
+/// pollen forager, a pair of pollen baskets swelling with `pollen` (0..1).
+fn draw_bee(painter: &Painter, stage: &Stage, p: Pos2, scale: f32, seed: u64, pollen: f32) {
+    let light = depth_light(stage, scale);
+    let body = shade(Color32::from_rgb(24, 18, 8), light);
+    let stripe = shade(Color32::from_rgb(250, 210, 70), light);
+    let wing = Color32::from_rgba_unmultiplied(230, 240, 255, (150.0 * light.max(0.4)) as u8);
+    let ph = (seed & 0xff) as f32;
+    let flick = (((stage.time * 22.0 + ph).sin() * 1.6).abs() + 1.4) * scale;
+    painter.circle_filled(pos2(p.x, p.y - 2.0 * scale), flick, wing);
+    painter.circle_filled(p, 3.0 * scale, body);
+    painter.circle_filled(p, 1.9 * scale, stripe);
+    if pollen > 0.05 {
+        let r = (0.6 + 1.5 * pollen) * scale;
+        let col = shade(Color32::from_rgb(236, 160, 40), light);
+        painter.circle_filled(p + vec2(-1.9, 2.4) * scale, r, col);
+        painter.circle_filled(p + vec2(1.9, 2.4) * scale, r, col);
+    }
+}
+
+/// A visitor's little foraging round: its home perch plus the two nearest
 /// others, so it wanders a tight cluster rather than zipping across the scene.
-/// Falls back to just the home blossom when the patch is too sparse.
-fn nearby_blossoms(landing: &[Pos2], home: usize) -> Vec<usize> {
+/// Falls back to just the home perch when the patch is too sparse.
+fn nearby_blossoms(perches: &[Perch], home: usize) -> Vec<usize> {
     let mut route = vec![home];
-    if landing.len() <= 1 {
+    if perches.len() <= 1 {
         return route;
     }
-    let h = landing[home];
-    let mut others: Vec<usize> = (0..landing.len()).filter(|&i| i != home).collect();
+    let hp = perches[home].pos;
+    let mut others: Vec<usize> = (0..perches.len()).filter(|&i| i != home).collect();
     others.sort_by(|&a, &b| {
-        let da = (landing[a] - h).length_sq();
-        let db = (landing[b] - h).length_sq();
+        let da = (perches[a].pos - hp).length_sq();
+        let db = (perches[b].pos - hp).length_sq();
         da.total_cmp(&db)
     });
     route.extend(others.into_iter().take(2));
     route
+}
+
+/// A stable `0.0..1.0` for visitor `seed`, one independent stream per `salt`.
+fn h(seed: u64, salt: u64) -> f32 {
+    let x = seed.wrapping_add(salt.wrapping_mul(0x9E37_79B9_7F4A_7C15)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    hash01((x ^ (x >> 31) ^ (x >> 47)) as u32)
+}
+
+fn smoothstep(x: f32) -> f32 {
+    x * x * (3.0 - 2.0 * x)
+}
+
+fn cubic(p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, u: f32) -> Pos2 {
+    let v = 1.0 - u;
+    let w = [v * v * v, 3.0 * v * v * u, 3.0 * v * u * u, u * u * u];
+    pos2(
+        w[0] * p0.x + w[1] * p1.x + w[2] * p2.x + w[3] * p3.x,
+        w[0] * p0.y + w[1] * p1.y + w[2] * p2.y + w[3] * p3.y,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TILE: (i32, i32) = (3, 4);
+
+    fn update(f: &mut Flights, now: f64, resting: &[u64], inbound: &[(f32, u64)]) {
+        f.update(TILE, now, resting, inbound, &HashMap::new());
+    }
+
+    #[test]
+    fn bees_already_working_are_seated_when_the_scene_opens() {
+        let mut f = Flights::default();
+        update(&mut f, 10.0, &[1, 2], &[]);
+        assert!(f.visits.values().all(|v| v.arrive_at.is_none() && v.leave_at.is_none()));
+    }
+
+    #[test]
+    fn departure_outlives_a_sim_leg_that_is_over_in_a_frame() {
+        let mut f = Flights::default();
+        update(&mut f, 0.0, &[7], &[]);
+        // The simulation has the bee gone the very next frame…
+        update(&mut f, 0.016, &[], &[]);
+        assert_eq!(f.visits[&7].leave_at, Some(0.016));
+        // …but the scene keeps flying it out on the wall clock.
+        let total = (FLIGHT_SECS + CROWD_SPREAD) as f64;
+        let mut now = 0.016;
+        while now < total - 0.1 {
+            now += 0.1;
+            update(&mut f, now, &[], &[]);
+        }
+        assert!(f.visits.contains_key(&7));
+        while now < total + 0.2 {
+            now += 0.1;
+            update(&mut f, now, &[], &[]);
+        }
+        assert!(!f.visits.contains_key(&7));
+        assert_eq!(f.shown, 0);
+    }
+
+    #[test]
+    fn arrival_starts_only_when_the_landing_is_near() {
+        let mut f = Flights::default();
+        update(&mut f, 0.0, &[], &[]);
+        update(&mut f, 0.1, &[], &[(60.0, 9)]);
+        assert!(f.visits.is_empty());
+        update(&mut f, 0.2, &[], &[(1.0, 9)]);
+        assert_eq!(f.visits[&9].arrive_at, Some(0.2));
+        // Landing in the simulation doesn't restart or cut short the flight.
+        update(&mut f, 0.3, &[9], &[]);
+        assert_eq!(f.visits[&9].arrive_at, Some(0.2));
+    }
+
+    #[test]
+    fn the_cap_is_decided_once_per_visit() {
+        let mut f = Flights::default();
+        let many: Vec<u64> = (0..MAX_SHOWN as u64 + 5).collect();
+        update(&mut f, 0.0, &many, &[]);
+        assert_eq!(f.visits.values().filter(|v| v.shown).count(), MAX_SHOWN);
+        let hidden: Vec<u64> = f.visits.iter().filter(|(_, v)| !v.shown).map(|(s, _)| *s).collect();
+        // One shown bee leaves; the hidden ones stay hidden rather than popping in.
+        let shown_one = *f.visits.iter().find(|(_, v)| v.shown).unwrap().0;
+        let rest: Vec<u64> = many.iter().copied().filter(|&s| s != shown_one).collect();
+        update(&mut f, 0.1, &rest, &[]);
+        assert!(hidden.iter().all(|s| !f.visits[s].shown));
+    }
 }

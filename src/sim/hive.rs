@@ -1233,6 +1233,45 @@ impl Hive {
             .collect()
     }
 
+    /// Cosmetic helper for the GUI forage scene: every forager on its way to
+    /// `tile` (for nectar, pollen or water), as `(ticks_left, seed)` with the
+    /// same seed as `bees_resting`. Unlike `bees_arriving` this isn't limited to
+    /// the end of the trip, so the scene can time its own landing animation
+    /// against when the bee will really arrive. `tick` may be fractional.
+    pub fn bees_inbound(&self, tile: (i32, i32), tick: f64) -> Vec<(f64, u64)> {
+        self.bees
+            .iter()
+            .filter_map(|b| match b.state {
+                BeeState::Traveling {
+                    arrive,
+                    purpose: Purpose::ToFlower { tile: t, .. } | Purpose::ToWater { tile: t },
+                    ..
+                } if t == tile => Some(((arrive as f64 - tick).max(0.0), b.born ^ (b.dies << 1))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Cosmetic helper for the forage scene: how full the pollen baskets are
+    /// (0..1 of a full load) for every pollen-carrying bee working, landing on
+    /// or leaving `tile`, keyed by the same seed as `bees_resting`. Lets the view
+    /// draw loads swelling as a forager works and heading home packed.
+    pub fn pollen_loads(&self, tile: (i32, i32)) -> Vec<(u64, f32)> {
+        let here = Vec2::from(tile);
+        self.bees
+            .iter()
+            .filter(|b| b.carry_kind == Resource::Pollen && b.carry > 0.0)
+            .filter(|b| match b.state {
+                BeeState::Gathering { tile: t, .. } => t == tile,
+                BeeState::Traveling { from, to, .. } => {
+                    from.dist(here) <= 0.75 || to.dist(here) <= 0.75
+                }
+                _ => false,
+            })
+            .map(|b| (b.born ^ (b.dies << 1), (b.carry / CARRY_CAPACITY).clamp(0.0, 1.0)))
+            .collect()
+    }
+
     /// True when the internal nest temperature is above the brood's safe band.
     pub fn nest_overheating(&self) -> bool {
         self.hive_temp > BROOD_MAX
