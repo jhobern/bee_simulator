@@ -1,0 +1,563 @@
+//! Fog of information: what the beekeeper *knows* about a colony, as opposed to
+//! what is actually true inside it.
+//!
+//! The simulation always computes a colony's real state in full detail. This
+//! module is the lens the player sees it through. A colony is only ever read
+//! directly by opening it up — an [`Observation::inspect`] — which takes a
+//! [`Snapshot`] of the truth and costs real working time. Between visits the
+//! player gets a *projection*: the last snapshot dead-reckoned forward using the
+//! trend between the last two visits, with a confidence band that widens the
+//! longer it has been since anyone looked.
+//!
+//! Nothing here reads the colony's current state. That is the point: the number
+//! on screen is the beekeeper's belief, and it can be wrong. Opening a hive to
+//! find it is not what you expected is the core of the game.
+//!
+//! Sensors ([`Observation::scale`], [`Observation::counter`]) are the upgrade
+//! axis. They don't make a colony more productive — they make it *legible*,
+//! narrowing or eliminating the band on one measurement without a visit.
+
+use serde::{Deserialize, Serialize};
+
+use crate::sim::time::TICKS_PER_DAY;
+
+/// How fast a reading goes stale, in game-days. Confidence follows
+/// `1 / (1 + days / STALE_TAU)`, so a reading is worth half its original
+/// confidence after this long.
+pub const STALE_TAU: f32 = 5.0;
+
+/// How much of its own value a projection can drift per game-day, per measure.
+/// These set how quickly the confidence band opens up, and they are staggered
+/// deliberately: brood goes dark first (it turns over in five days end to end,
+/// `EGG_TICKS + LARVA_TICKS + CAPPED_TICKS`), then stores, and population last.
+/// So an ageing row fades one column at a time rather than all at once, and the
+/// order it fades in tells the player what they no longer know.
+const POP_DRIFT_PER_DAY: f32 = 0.05;
+const FOOD_DRIFT_PER_DAY: f32 = 0.06;
+const BROOD_DRIFT_PER_DAY: f32 = 0.10;
+
+/// A band never opens wider than this multiple of the projected value — past
+/// that the reading is reported as [`Estimate::Unknown`] instead, since a
+/// "somewhere between nothing and double" figure is not information.
+const BAND_USELESS_AT: f32 = 0.75;
+
+/// How precisely an entrance counter pins the population, as a fraction of the
+/// count. It watches flight traffic continuously, so unlike a projection it
+/// never goes stale — but it only ever sees foragers leaving and returning, so
+/// it infers colony strength rather than measuring it.
+///
+/// Simplification worth revisiting: a real counter also has a fixed calibration
+/// error per installation, so two hives would read consistently differently.
+/// Here the band is centred honestly on the true count.
+const COUNTER_PRECISION: f32 = 0.12;
+
+/// A hands-on reading of a colony's true state, taken when the player opens the
+/// hive. This is the only place the truth is ever copied out for the player.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Snapshot {
+    /// The tick this reading was taken at.
+    pub tick: u64,
+    pub population: f32,
+    /// Food stores in units (honey plus nectar).
+    pub food: f32,
+    /// Brood in cells: eggs, larvae and capped together.
+    pub brood: f32,
+    /// Empty drawn cells — the room the queen has left to lay into, and the
+    /// leading indicator of swarming.
+    pub laying_room: f32,
+    /// Whether the colony had a laying queen when it was opened.
+    pub queenright: bool,
+}
+
+/// One projected measurement: a value, the half-width of its confidence band,
+/// and how much the reading is worth (1 = just measured, 0 = worthless).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Estimate {
+    /// Never inspected, or the band has opened so wide the figure says nothing.
+    Unknown,
+    Known { value: f32, band: f32, confidence: f32 },
+}
+
+impl Estimate {
+    /// The low end of the confidence band, floored at zero.
+    pub fn low(self) -> Option<f32> {
+        match self {
+            Estimate::Unknown => None,
+            Estimate::Known { value, band, .. } => Some((value - band).max(0.0)),
+        }
+    }
+
+    /// The high end of the confidence band.
+    pub fn high(self) -> Option<f32> {
+        match self {
+            Estimate::Unknown => None,
+            Estimate::Known { value, band, .. } => Some(value + band),
+        }
+    }
+
+    pub fn value(self) -> Option<f32> {
+        match self {
+            Estimate::Unknown => None,
+            Estimate::Known { value, .. } => Some(value),
+        }
+    }
+
+    pub fn confidence(self) -> f32 {
+        match self {
+            Estimate::Unknown => 0.0,
+            Estimate::Known { confidence, .. } => confidence,
+        }
+    }
+
+    /// True when the reading is precise enough to act on without checking.
+    pub fn is_firm(self) -> bool {
+        self.confidence() >= 0.75
+    }
+
+    /// The figure as the player sees it: a bare number when it was just
+    /// measured, a `~value ±band` otherwise, or `?` when nothing is known.
+    pub fn label(self) -> String {
+        match self {
+            Estimate::Unknown => "?".to_string(),
+            Estimate::Known { value, band, .. } => {
+                if band < 1.0 {
+                    format!("{}", value.round() as i64)
+                } else {
+                    format!("~{} \u{00b1}{}", value.round() as i64, band.round() as i64)
+                }
+            }
+        }
+    }
+
+    /// Build a projection, collapsing to [`Estimate::Unknown`] once the band is
+    /// too wide to mean anything.
+    fn new(value: f32, band: f32, confidence: f32) -> Estimate {
+        let value = value.max(0.0);
+        if band > value.max(1.0) * BAND_USELESS_AT {
+            return Estimate::Unknown;
+        }
+        Estimate::Known { value, band, confidence }
+    }
+
+    /// A reading taken directly off an instrument: exact, and it never goes
+    /// stale because the instrument is still fitted.
+    fn measured(value: f32) -> Estimate {
+        Estimate::Known { value: value.max(0.0), band: 0.0, confidence: 1.0 }
+    }
+
+    /// A reading from an instrument that infers rather than measures: current,
+    /// never stale, but only good to `precision` of the value.
+    fn instrument(value: f32, precision: f32) -> Estimate {
+        let value = value.max(0.0);
+        Estimate::Known { value, band: value * precision, confidence: 0.85 }
+    }
+}
+
+/// Everything the player knows about one colony, and the instruments fitted to
+/// it. Lives on the [`Hive`](crate::sim::Hive) alongside the truth, but is only
+/// ever written by an inspection or a sensor read.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Observation {
+    /// The most recent inspection.
+    pub last: Option<Snapshot>,
+    /// The inspection before that, kept so two visits establish a *trend*. A
+    /// colony you have seen twice can be projected forward; one you have seen
+    /// once can only be assumed static, so its band opens much faster.
+    pub prev: Option<Snapshot>,
+    /// A hive scale under the floor: reports stores exactly, without a visit.
+    pub scale: bool,
+    /// An entrance counter: narrows the population band, sees nothing else.
+    pub counter: bool,
+}
+
+impl Observation {
+    /// Record a hands-on reading, pushing the previous one back to form a trend.
+    pub fn inspect(&mut self, snap: Snapshot) {
+        self.prev = self.last;
+        self.last = Some(snap);
+    }
+
+    /// Whether this colony has ever been opened.
+    pub fn seen(&self) -> bool {
+        self.last.is_some()
+    }
+
+    /// Game-days since the last inspection, or `None` if never inspected.
+    pub fn days_since(&self, now: u64) -> Option<f32> {
+        self.last
+            .map(|s| now.saturating_sub(s.tick) as f32 / TICKS_PER_DAY as f32)
+    }
+
+    /// How much the last reading is still worth, from 1 (just taken) to 0.
+    /// A colony seen only once decays faster, because there is no trend to
+    /// project along — the figure is just "what it was when I looked".
+    pub fn confidence(&self, now: u64) -> f32 {
+        let Some(days) = self.days_since(now) else {
+            return 0.0;
+        };
+        let tau = if self.prev.is_some() { STALE_TAU } else { STALE_TAU * 0.6 };
+        1.0 / (1.0 + days / tau)
+    }
+
+    /// The per-day trend for one measure, from the gap between the last two
+    /// inspections. Returns 0 when there is only one reading to go on.
+    fn rate(&self, pick: fn(&Snapshot) -> f32) -> f32 {
+        let (Some(last), Some(prev)) = (self.last, self.prev) else {
+            return 0.0;
+        };
+        let dt = last.tick.saturating_sub(prev.tick) as f32 / TICKS_PER_DAY as f32;
+        if dt < 0.5 {
+            return 0.0;
+        }
+        (pick(&last) - pick(&prev)) / dt
+    }
+
+    /// Dead-reckon one measure forward from the last snapshot along its measured
+    /// trend, widening the band by `drift` of the value per day elapsed.
+    fn project(&self, now: u64, pick: fn(&Snapshot) -> f32, drift: f32) -> Estimate {
+        let (Some(last), Some(days)) = (self.last, self.days_since(now)) else {
+            return Estimate::Unknown;
+        };
+        let value = (pick(&last) + self.rate(pick) * days).max(0.0);
+        // The band opens around the *projection*, and a projection that has run
+        // a long way from its anchor is itself suspect, so scale by whichever of
+        // the two is larger.
+        let anchor = pick(&last).max(value);
+        let band = anchor * drift * days;
+        Estimate::new(value, band, self.confidence(now))
+    }
+
+    /// Projected adult population, from the last visit alone. See
+    /// [`Observation::population_measured`] for the reading a fitted counter
+    /// gives.
+    pub fn population(&self, now: u64) -> Estimate {
+        self.project(now, |s| s.population, POP_DRIFT_PER_DAY)
+    }
+
+    /// Adult population as the player sees it, given `true_pop` from the hive's
+    /// own entrance counter.
+    ///
+    /// Instruments and inspections fail in opposite directions, which is the
+    /// point of having both: an inspection is *exact but instantly stale*, while
+    /// a counter is *imprecise but never stale*. So a wired colony always reads
+    /// roughly right, and you still have to open it to learn anything a counter
+    /// cannot see — brood, and whether there is still a queen.
+    pub fn population_measured(&self, now: u64, true_pop: f32) -> Estimate {
+        if self.counter {
+            Estimate::instrument(true_pop, COUNTER_PRECISION)
+        } else {
+            self.population(now)
+        }
+    }
+
+    /// Projected food stores, in units. A fitted scale replaces this with a
+    /// direct reading — see [`Observation::food_measured`].
+    pub fn food(&self, now: u64) -> Estimate {
+        self.project(now, |s| s.food, FOOD_DRIFT_PER_DAY)
+    }
+
+    /// Food stores as the player sees them, given `true_food` from the hive's
+    /// own scale. Passing the truth in is deliberate: a scale really does report
+    /// the current weight, and it is the only measure that works this way.
+    pub fn food_measured(&self, now: u64, true_food: f32) -> Estimate {
+        if self.scale {
+            Estimate::measured(true_food)
+        } else {
+            self.food(now)
+        }
+    }
+
+    /// Projected brood in cells.
+    pub fn brood(&self, now: u64) -> Estimate {
+        self.project(now, |s| s.brood, BROOD_DRIFT_PER_DAY)
+    }
+
+    /// Projected empty drawn cells — how much room the queen has left.
+    pub fn laying_room(&self, now: u64) -> Estimate {
+        self.project(now, |s| s.laying_room, BROOD_DRIFT_PER_DAY)
+    }
+
+    /// How many days the colony could feed itself on what the beekeeper believes
+    /// it is holding, taking the pessimistic end of both bands.
+    ///
+    /// `None` when either figure is unknown — an unmeasured colony raises no
+    /// flag at all, which is the point: the dashboard reports the beekeeper's
+    /// picture, blind spots included.
+    pub fn days_of_food(&self, now: u64, true_food: f32, true_pop: f32) -> Option<f32> {
+        let food = self.food_measured(now, true_food).low()?;
+        let pop = self.population_measured(now, true_pop).high()?;
+        let burn = pop * FOOD_PER_BEE_DAY;
+        if burn <= 0.0 {
+            return None;
+        }
+        Some(food / burn)
+    }
+
+    /// Last known queen status and how old that knowledge is. A queen can fail
+    /// or leave with a swarm at any time, so this is belief, not fact — which is
+    /// exactly why it is worth driving out to check.
+    pub fn queenright(&self, now: u64) -> Option<(bool, f32)> {
+        let last = self.last?;
+        Some((last.queenright, self.days_since(now).unwrap_or(0.0)))
+    }
+}
+
+/// A flag raised by reading the projections — never by reading the truth. These
+/// are what the player triages on, and they can be both wrong and missing: a
+/// colony nobody has looked at in a fortnight raises nothing at all, because
+/// there is nothing to raise it from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Concern {
+    /// Never opened. No idea what is in there.
+    Unseen,
+    /// The last reading is too old to act on.
+    Stale,
+    /// Projected stores are low enough to be worth a look.
+    LowStores,
+    /// Projected laying room is nearly gone — swarm risk.
+    Crowded,
+    /// Known queenless at the last visit.
+    Queenless,
+}
+
+impl Concern {
+    pub fn label(self) -> &'static str {
+        match self {
+            Concern::Unseen => "never opened",
+            Concern::Stale => "stale",
+            Concern::LowStores => "stores low?",
+            Concern::Crowded => "crowded?",
+            Concern::Queenless => "queenless",
+        }
+    }
+
+    /// Sort key for triage: the lower the number, the sooner you should go.
+    pub fn urgency(self) -> u8 {
+        match self {
+            Concern::Queenless => 0,
+            Concern::LowStores => 1,
+            Concern::Crowded => 2,
+            Concern::Unseen => 3,
+            Concern::Stale => 4,
+        }
+    }
+}
+
+/// Days of food in hand below which a colony is worth a trip.
+///
+/// Measured in *days the colony can feed itself for*, not in bare units, so the
+/// flag means the same thing for a 2,000-bee nucleus as for a 30,000-bee
+/// production hive — a big colony eats through a big store fast. Compared
+/// against the low end of the confidence band, so a vague reading raises the
+/// flag early: not knowing is itself a reason to go and look.
+const LOW_STORES_DAYS: f32 = 12.0;
+/// What one bee eats a day, in honey units — `FEED_PER_BEE_DAY` in the colony
+/// model, repeated here so the dashboard can reason about stores without
+/// reaching into the simulation.
+const FOOD_PER_BEE_DAY: f32 = 0.05;
+/// Empty drawn cells below which a colony is projected to be running out of room.
+const CROWDED_CELLS: f32 = 300.0;
+/// Days after which a reading is flagged as stale regardless of what it says.
+const STALE_DAYS: f32 = 8.0;
+
+impl Observation {
+    /// Everything worth flagging about this colony, most urgent first. Derived
+    /// purely from the projections, so it inherits all of their blind spots.
+    pub fn concerns(&self, now: u64, true_food: f32, true_pop: f32) -> Vec<Concern> {
+        let mut out = Vec::new();
+        if !self.seen() {
+            return vec![Concern::Unseen];
+        }
+        if let Some((false, _)) = self.queenright(now) {
+            out.push(Concern::Queenless);
+        }
+        if let Some(days) = self.days_of_food(now, true_food, true_pop)
+            && days < LOW_STORES_DAYS
+        {
+            out.push(Concern::LowStores);
+        }
+        if let Some(low) = self.laying_room(now).low()
+            && low < CROWDED_CELLS
+        {
+            out.push(Concern::Crowded);
+        }
+        if self.days_since(now).is_some_and(|d| d >= STALE_DAYS) {
+            out.push(Concern::Stale);
+        }
+        out.sort_by_key(|c| c.urgency());
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snap(tick: u64, population: f32, food: f32) -> Snapshot {
+        Snapshot {
+            tick,
+            population,
+            food,
+            brood: 400.0,
+            laying_room: 900.0,
+            queenright: true,
+        }
+    }
+
+    const DAY: u64 = TICKS_PER_DAY;
+
+    #[test]
+    fn an_uninspected_colony_tells_you_nothing() {
+        let obs = Observation::default();
+        assert!(!obs.seen());
+        assert_eq!(obs.population(0), Estimate::Unknown);
+        assert_eq!(obs.food(0), Estimate::Unknown);
+        assert_eq!(obs.concerns(0, 999.0, 2000.0), vec![Concern::Unseen]);
+    }
+
+    #[test]
+    fn a_fresh_reading_is_exact_and_certain() {
+        let mut obs = Observation::default();
+        obs.inspect(snap(0, 2000.0, 1500.0));
+        let pop = obs.population(0);
+        assert_eq!(pop.value(), Some(2000.0));
+        assert_eq!(pop.confidence(), 1.0);
+        assert!(pop.is_firm());
+        // No band at all the moment you close the lid.
+        assert_eq!(pop.label(), "2000");
+    }
+
+    #[test]
+    fn confidence_decays_and_the_band_opens_with_age() {
+        let mut obs = Observation::default();
+        obs.inspect(snap(0, 2000.0, 1500.0));
+
+        let mut last_conf = f32::INFINITY;
+        let mut last_band = 0.0f32;
+        for days in [1u64, 2, 3, 4] {
+            let est = obs.population(days * DAY);
+            let conf = est.confidence();
+            let band = est.high().unwrap() - est.value().unwrap();
+            assert!(conf < last_conf, "confidence should fall every day");
+            assert!(band > last_band, "the band should open every day");
+            last_conf = conf;
+            last_band = band;
+        }
+    }
+
+    #[test]
+    fn a_reading_eventually_becomes_worthless() {
+        let mut obs = Observation::default();
+        obs.inspect(snap(0, 2000.0, 1500.0));
+        // Far enough out that the band swamps the value entirely.
+        assert_eq!(obs.population(30 * DAY), Estimate::Unknown);
+    }
+
+    #[test]
+    fn two_visits_establish_a_trend_that_is_projected_forward() {
+        let mut obs = Observation::default();
+        obs.inspect(snap(0, 1000.0, 1000.0));
+        obs.inspect(snap(4 * DAY, 1400.0, 1000.0));
+        // +100 bees/day measured, so two days on it should read about 1600.
+        let est = obs.population(6 * DAY);
+        let v = est.value().expect("a trend should project");
+        assert!((v - 1600.0).abs() < 1.0, "projected {v}, expected ~1600");
+    }
+
+    #[test]
+    fn a_single_visit_holds_its_value_but_decays_faster() {
+        let mut once = Observation::default();
+        once.inspect(snap(0, 1000.0, 1000.0));
+
+        let mut twice = Observation::default();
+        twice.inspect(snap(0, 600.0, 1000.0));
+        twice.inspect(snap(4 * DAY, 1000.0, 1000.0));
+
+        // Same last reading age; the colony with a trend behind it is trusted more.
+        let a = once.confidence(6 * DAY);
+        let b = twice.confidence(6 * DAY);
+        assert!(b > a, "a trend should be worth more than a single reading");
+    }
+
+    #[test]
+    fn a_scale_reports_stores_exactly_however_stale_the_visit() {
+        let mut obs = Observation::default();
+        obs.inspect(snap(0, 2000.0, 1500.0));
+        obs.scale = true;
+        // Twenty days on, the projection would be worthless; the scale is not.
+        let est = obs.food_measured(20 * DAY, 640.0);
+        assert_eq!(est.value(), Some(640.0));
+        assert_eq!(est.confidence(), 1.0);
+        assert_eq!(est.label(), "640");
+    }
+
+    #[test]
+    fn a_counter_reports_current_strength_however_stale_the_visit() {
+        let mut plain = Observation::default();
+        plain.inspect(snap(0, 2000.0, 1500.0));
+        let mut wired = plain.clone();
+        wired.counter = true;
+
+        // Twenty days on the projection is worthless, but the counter is still
+        // watching the front door — and it tracks the colony as it is *now*,
+        // not as it was when somebody last opened it.
+        let at = 20 * DAY;
+        assert_eq!(plain.population_measured(at, 900.0), Estimate::Unknown);
+
+        let est = wired.population_measured(at, 900.0);
+        assert_eq!(est.value(), Some(900.0));
+        assert!(est.high().unwrap() > 900.0, "a counter infers, so it has a band");
+        assert!(est.is_firm(), "but it is still worth acting on");
+    }
+
+    #[test]
+    fn instruments_never_replace_opening_the_hive() {
+        let mut obs = Observation::default();
+        obs.inspect(snap(0, 2000.0, 1500.0));
+        obs.scale = true;
+        obs.counter = true;
+
+        // Every instrument fitted, and brood is still a mystery a fortnight on:
+        // nothing short of pulling frames can see it.
+        let at = 20 * DAY;
+        assert_eq!(obs.brood(at), Estimate::Unknown);
+        assert_eq!(obs.laying_room(at), Estimate::Unknown);
+        // And the queen is still only a three-week-old belief.
+        let (_, age) = obs.queenright(at).unwrap();
+        assert!(age >= 20.0);
+    }
+
+    #[test]
+    fn concerns_come_from_the_projection_not_the_truth() {
+        let mut obs = Observation::default();
+        // Looked healthy when we saw it, and we saw it just now.
+        obs.inspect(snap(0, 2000.0, 5000.0));
+        // The colony is *actually* starving, but with no scale nobody knows.
+        let concerns = obs.concerns(0, 5.0, 2000.0);
+        assert!(
+            !concerns.contains(&Concern::LowStores),
+            "an unmeasured colony can't raise a flag it has no way of seeing"
+        );
+
+        // Fit a scale and the same situation is caught immediately.
+        obs.scale = true;
+        assert!(obs.concerns(0, 5.0, 2000.0).contains(&Concern::LowStores));
+    }
+
+    #[test]
+    fn a_stale_reading_is_flagged_for_a_revisit() {
+        let mut obs = Observation::default();
+        obs.inspect(snap(0, 2000.0, 5000.0));
+        assert!(!obs.concerns(DAY, 5000.0, 2000.0).contains(&Concern::Stale));
+        assert!(obs.concerns(10 * DAY, 5000.0, 2000.0).contains(&Concern::Stale));
+    }
+
+    #[test]
+    fn queen_status_is_belief_carrying_its_own_age() {
+        let mut obs = Observation::default();
+        obs.inspect(snap(0, 2000.0, 5000.0));
+        let (queenright, age) = obs.queenright(3 * DAY).expect("seen once");
+        assert!(queenright);
+        assert!((age - 3.0).abs() < 0.01);
+    }
+}

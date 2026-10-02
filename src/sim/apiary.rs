@@ -45,6 +45,22 @@ pub const QUEEN_COST: u64 = 120;
 /// bought separately into its stores.
 pub const APIARY_COST: u64 = 250;
 
+/// Registration and biosecurity levy on every hive, charged each season.
+///
+/// Every colony you own costs something to keep whether or not it produces, so
+/// an operation has to earn its keep — which is what makes taking the crop a
+/// decision rather than an optional extra. Charged per season rather than once
+/// a year so the pressure is a steady drumbeat instead of an annual ambush.
+pub const HIVE_LEVY: u64 = 6;
+
+/// Seasonal site fee for an apiary: access, the landholder's agreement, and
+/// getting a truck up the track.
+///
+/// Charged per yard rather than per hive, so a well-stocked site carries its
+/// overhead better than a half-empty one — the first nudge toward working your
+/// sites properly instead of sprinkling colonies across the island.
+pub const SITE_FEE: u64 = 30;
+
 /// Apiaries must sit at least this many hexes apart (grid distance, so the
 /// spacing is the same in every direction), keeping their yards and the forage
 /// fields around them from overlapping into one another.
@@ -55,6 +71,21 @@ pub const MIN_APIARY_DIST: i32 = 10;
 /// selling the whole comb; extracted honey then pools in the apiary's bulk
 /// store to be sold in bulk or packed into jars (design §4).
 pub const EXTRACTOR_COST: u64 = 200;
+
+/// How much syrup one purchase delivers into a colony, in honey units.
+///
+/// Sized against the colony's own target buffer (`FOOD_TARGET_DAYS` of burn),
+/// so a feed is a meaningful top-up for a hive going into a dearth rather than
+/// a rounding error on its stores.
+pub const FEED_PACK: u32 = 500;
+
+/// What that syrup costs.
+///
+/// Deliberately pitched *above* what the same weight fetches in bulk, so syrup
+/// can never be bought and resold as honey, and below what it fetches in jars,
+/// so feeding a colony that will fill those jars next season is still the right
+/// call. Retune this whenever `BULK_BASE` moves or the arbitrage opens up.
+pub const FEED_COST: u64 = 30;
 /// Empty jars are bought a pack at a time; this many per purchase.
 pub const JAR_PACK: u32 = 10;
 /// Cost of one pack of empty jars.
@@ -63,9 +94,29 @@ pub const JAR_PACK_COST: u64 = 15;
 /// single jar. Sized so a jar still holds roughly one deep frame-row's worth of
 /// honey now that each cell carries several units rather than one.
 pub const HONEY_PER_JAR: u32 = 40 * crate::sim::interior::CELL_UNITS as u32;
-/// At most this many packed jars sell per day per apiary, so a big batch
-/// trickles out slowly rather than paying out all at once.
-pub const JAR_SALES_PER_DAY: u32 = 3;
+/// Jars a day the operation can sell before it has any reputation: gate sales
+/// and the odd box to a neighbour.
+///
+/// Retail demand belongs to the *business*, not to a bee yard — nobody buys
+/// honey at a remote site on someone's farm — and it is something the player
+/// builds rather than a fixed drip they endure. See [`RETAIL_GAIN`].
+pub const RETAIL_BASE: f32 = 3.0;
+
+/// The most jars a day a local round can ever absorb. Past this the only outlet
+/// is the bulk market, which is exactly the real choice: a boutique brand can
+/// only grow so far before volume has to go to a packer.
+pub const RETAIL_CAP: f32 = 40.0;
+
+/// How much each jar sold builds the round, before the diminishing-returns term.
+///
+/// Supplying customers steadily is what grows a retail trade, so the cap that
+/// used to be an arbitrary tax is now a progression axis: a couple of seasons of
+/// consistent supply takes an operation from gate sales to a real local brand.
+pub const RETAIL_GAIN: f32 = 0.05;
+
+/// What the round slips to each day when nothing is supplied. Customers find
+/// another beekeeper; roughly 40% of a round is lost over an unsupplied year.
+pub const RETAIL_DECAY: f32 = 0.99;
 
 /// Base market prices, in dollars. Cut comb is the premium immediate sale but
 /// destroys the drawn comb; bulk (extracted) honey pays less per unit yet keeps
@@ -73,9 +124,9 @@ pub const JAR_SALES_PER_DAY: u32 = 3;
 /// Comb/bulk are priced per honey *unit*; since a comb cell now holds
 /// `CELL_UNITS` units, the per-cell rates are divided down so a full frame is
 /// worth the same as before the cell-payload change. (Placeholder values.)
-pub const COMB_BASE: f32 = 0.30 / crate::sim::interior::CELL_UNITS; // $ per honey unit as cut comb
-pub const BULK_BASE: f32 = 0.12 / crate::sim::interior::CELL_UNITS; // $ per honey unit as liquid bulk
-pub const JAR_BASE: f32 = 10.0; // $ per packed jar sold
+pub const COMB_BASE: f32 = 0.60 / crate::sim::interior::CELL_UNITS; // $ per honey unit as cut comb
+pub const BULK_BASE: f32 = 0.25 / crate::sim::interior::CELL_UNITS; // $ per honey unit as liquid bulk
+pub const JAR_BASE: f32 = 20.0; // $ per packed jar sold
 
 /// How far each price may drift from its base, and the size of one day's step.
 const MARKET_SPREAD: f32 = 0.25;

@@ -75,6 +75,7 @@ impl Hive {
                 carry_kind: Resource::Nectar,
                 born: tick,
                 dies: tick + lifespan,
+                news: None,
             });
         }
 
@@ -185,14 +186,36 @@ impl Hive {
         // hole opens in the middle of the comb for the queen to lay into come
         // spring; the rest of the year food is drawn nectar-first as usual.
         let winter = clock.season() == Season::Winter;
+        let mut fed_fully = true;
         while self.feed_debt >= 1.0 {
             let ate = if winter { self.take_food_centre() } else { self.take_food() };
             if ate {
                 self.feed_debt -= 1.0;
             } else {
+                fed_fully = false;
+                // Nothing left in the comb. The demand does not go away: it is
+                // carried as a debt against the bees themselves, and paid in
+                // bees if fresh stores don't arrive.
                 self.note(MsgLevel::Alert, "Starving! Stores empty");
+                self.starve_debt += self.feed_debt;
                 self.feed_debt = 0.0;
                 break;
+            }
+        }
+        if self.starve_debt > 0.0 {
+            if fed_fully {
+                // Fresh stores reached the cluster, so the colony is off the
+                // hook — a fed colony stops starving at once.
+                self.starve_debt = 0.0;
+            } else {
+                let per_bee = (FEED_PER_BEE_DAY * STARVE_GRACE_DAYS).max(1e-3);
+                let toll = (self.starve_debt / per_bee).floor() as usize;
+                if toll > 0 {
+                    self.starve_debt -= toll as f32 * per_bee;
+                    if self.kill_bees(toll) > 0 {
+                        self.note(MsgLevel::Alert, "Bees are starving to death");
+                    }
+                }
             }
         }
 

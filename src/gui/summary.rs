@@ -55,10 +55,19 @@ struct Cell {
     /// coastal cell averages the land it holds rather than being dragged toward
     /// nothing by the water beside it.
     cover: u8,
-    /// A species in blossom somewhere below, if any tile the player has seen is
-    /// flowering. A block is "in bloom" if *anything* in it is, so a small
-    /// patch still announces itself from across the island.
+    /// The most widespread species in blossom below, if any tile the player has
+    /// seen is flowering.
     bloom: Option<Species>,
+    /// How much of the cell's land is actually in blossom, 0..=255.
+    ///
+    /// Kept separate from `bloom` because the two answer different questions.
+    /// Whether *anything* is flowering is what makes a small patch announce
+    /// itself from across the island; how *much* is flowering is what decides
+    /// how strongly the blossom colours the ground. Without this second number
+    /// a single flowering tile tinted its whole block exactly as hard as a
+    /// field in full bloom, so a district went cream at one zoom and green at
+    /// the next.
+    bloom_cover: u8,
 }
 
 struct Level {
@@ -85,11 +94,14 @@ pub struct Block {
     pub fill: Color32,
     /// A species in blossom within the block, if any.
     pub bloom: Option<Species>,
+    /// Share of the block's land in blossom, 0..=1 — how hard the species
+    /// colour should wash through the fill.
+    pub bloom_cover: f32,
 }
 
 /// The pyramid itself. Cheap to hold: every level together is a third again the
 /// size of the finest, and the finest is a quarter of the map's tile count at
-/// five bytes a cell.
+/// six bytes a cell.
 pub struct MapSummary {
     levels: Vec<Level>,
     /// World dimensions the pyramid was built for.
@@ -183,6 +195,8 @@ impl MapSummary {
         let s = level.cell;
         let (mut sum, mut cover) = ([0.0f32; 3], 0.0f32);
         let mut bloom = None;
+        let mut best_share = 0.0f32;
+        let mut blooming = 0.0f32;
         for ly in (y0 / s)..=((y1 - 1) / s) {
             let oy = (y1.min((ly + 1) * s) - y0.max(ly * s)) as f32;
             for lx in (x0 / s)..=((x1 - 1) / s) {
@@ -198,7 +212,12 @@ impl MapSummary {
                 sum[1] += c.g as f32 * weight;
                 sum[2] += c.b as f32 * weight;
                 cover += weight;
-                bloom = bloom.or(c.bloom);
+                let share = c.bloom_cover as f32 / 255.0;
+                blooming += share * weight;
+                if c.bloom.is_some() && (bloom.is_none() || share > best_share) {
+                    bloom = c.bloom;
+                    best_share = share;
+                }
             }
         }
         if cover <= 0.0 {
@@ -208,6 +227,7 @@ impl MapSummary {
         Some(Block {
             fill: Color32::from_rgb(f(0), f(1), f(2)),
             bloom,
+            bloom_cover: (blooming / cover).clamp(0.0, 1.0),
         })
     }
 
@@ -287,6 +307,7 @@ fn div_up(a: i32, b: i32) -> i32 {
 fn summarise_tiles(world: &World, month: Month, x: i32, y: i32) -> Cell {
     let (mut sum, mut hits) = ([0u32; 3], 0u32);
     let mut bloom = None;
+    let mut blooming = 0u32;
     for dy in 0..2 {
         for dx in 0..2 {
             let Some(tile) = world.get(x + dx, y + dy) else {
@@ -298,11 +319,14 @@ fn summarise_tiles(world: &World, month: Month, x: i32, y: i32) -> Cell {
             sum[1] += col.g() as u32;
             sum[2] += col.b() as u32;
             hits += 1;
-            if bloom.is_none() && tile.explored {
+            if tile.explored {
                 // Only tiles whose flowers are actually in blossom this month
                 // carry the bloom cue; off-season sites read bare.
                 if let Some(f) = tile.flowers.as_ref().filter(|f| f.in_bloom(month)) {
-                    bloom = Some(f.species);
+                    blooming += 1;
+                    if bloom.is_none() {
+                        bloom = Some(f.species);
+                    }
                 }
             }
         }
@@ -316,6 +340,7 @@ fn summarise_tiles(world: &World, month: Month, x: i32, y: i32) -> Cell {
         b: (sum[2] / hits) as u8,
         cover: (hits * 255 / 4) as u8,
         bloom,
+        bloom_cover: (blooming * 255 / hits) as u8,
     }
 }
 
@@ -323,6 +348,8 @@ fn summarise_tiles(world: &World, month: Month, x: i32, y: i32) -> Cell {
 fn fold(src: &Level, x: i32, y: i32) -> Cell {
     let (mut sum, mut cover) = ([0.0f32; 3], 0.0f32);
     let mut bloom = None;
+    let mut best_share = 0.0f32;
+    let mut blooming = 0.0f32;
     for dy in 0..2 {
         for dx in 0..2 {
             let Some(c) = src.get(x + dx, y + dy) else {
@@ -336,7 +363,14 @@ fn fold(src: &Level, x: i32, y: i32) -> Cell {
             sum[1] += c.g as f32 * w;
             sum[2] += c.b as f32 * w;
             cover += w;
-            bloom = bloom.or(c.bloom);
+            let share = c.bloom_cover as f32 / 255.0;
+            blooming += share * w;
+            // The species shown is the one with most of the ground under it,
+            // rather than whichever child happened to be visited first.
+            if c.bloom.is_some() && (bloom.is_none() || share > best_share) {
+                bloom = c.bloom;
+                best_share = share;
+            }
         }
     }
     if cover <= 0.0 {
@@ -352,6 +386,7 @@ fn fold(src: &Level, x: i32, y: i32) -> Cell {
         // be solid land.
         cover: (cover / 4.0 * 255.0).round().clamp(0.0, 255.0) as u8,
         bloom,
+        bloom_cover: (blooming / cover * 255.0).round().clamp(0.0, 255.0) as u8,
     }
 }
 
@@ -378,6 +413,7 @@ mod tests {
             on_tasmania: false,
             flora_sites: Vec::new(),
             flora_month: None,
+            active: Vec::new(),
         }
     }
 
@@ -521,5 +557,71 @@ mod tests {
         assert!(steps > 1, "the whole map was rebuilt in one go");
         assert!(s.block(0, 0, 4).unwrap().fill.r() > dark.r());
     }
+
+    /// A patch of apple blossom covering `blooms` of the tiles in a `w × h`
+    /// world, all of it explored.
+    fn world_in_bloom(w: i32, h: i32, blooms: usize) -> World {
+        use crate::sim::flora::Species;
+        use crate::sim::world::FlowerPatch;
+        let mut world = world(w, h);
+        for (i, t) in world.tiles.iter_mut().enumerate() {
+            t.explored = true;
+            if i < blooms {
+                t.flowers = Some(FlowerPatch {
+                    species: Species::AppleBlossom,
+                    density: 1.0,
+                    pollen_ratio: 0.5,
+                    nectar: 10.0,
+                    max_nectar: 10.0,
+                    pollen: 10.0,
+                    max_pollen: 10.0,
+                    color: (240, 240, 230),
+                    regrowing: false,
+                });
+            }
+        }
+        world.reindex_flora();
+        world
+    }
+
+    #[test]
+    fn a_block_reports_how_much_of_it_is_in_blossom() {
+        // The number the map's colour leans on. Without it a single flowering
+        // tile tinted its whole block exactly as hard as a field in full bloom,
+        // so a district read green tile-by-tile and cream once the tiles
+        // merged — the map changing colour as the player zoomed.
+        let month = Month::September;
+
+        let full = built(&world_in_bloom(16, 16, 16 * 16));
+        let b = full.block(0, 0, 16).expect("on the map");
+        assert!(b.bloom.is_some(), "a field in blossom reports its species");
+        assert!(
+            b.bloom_cover > 0.95,
+            "a block wholly in flower should read as wholly in flower ({:.3})",
+            b.bloom_cover
+        );
+
+        let sparse = built(&world_in_bloom(16, 16, 1));
+        let b = sparse.block(0, 0, 16).expect("on the map");
+        assert!(
+            b.bloom.is_some(),
+            "one flowering tile should still announce itself"
+        );
+        assert!(
+            b.bloom_cover < 0.02,
+            "but it should not claim the whole block ({:.3})",
+            b.bloom_cover
+        );
+        let _ = month;
+    }
+
+    #[test]
+    fn bloom_cover_is_zero_where_nothing_is_flowering() {
+        let bare = built(&world_in_bloom(16, 16, 0));
+        let b = bare.block(0, 0, 16).expect("on the map");
+        assert!(b.bloom.is_none());
+        assert_eq!(b.bloom_cover, 0.0);
+    }
+
 }
 

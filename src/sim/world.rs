@@ -35,6 +35,10 @@ impl Terrain {
 /// A patch of flowers sitting on a tile (meadow flowers or a flowering tree).
 /// `nectar`/`pollen` are the *currently available* units; they regenerate over
 /// time toward their maxima depending on season and daylight.
+///
+/// Regrowth is driven by a work queue rather than a sweep: a patch only costs
+/// anything while it is actually recovering (see [`World::active`]). A patch
+/// sitting at its seasonal ceiling that no bee has touched is free.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct FlowerPatch {
     /// Which plant this patch is — sets its bloom window, forage character and
@@ -50,6 +54,11 @@ pub struct FlowerPatch {
     pub max_pollen: f32,
     /// Display colour of the blossoms.
     pub color: (u8, u8, u8),
+    /// Whether this patch is in [`World::active`], i.e. away from its seasonal
+    /// target and so still being regenerated. Derived state: never saved, and
+    /// rebuilt by [`World::wake_all_flora`].
+    #[serde(skip)]
+    pub regrowing: bool,
 }
 
 impl FlowerPatch {
@@ -65,6 +74,22 @@ impl FlowerPatch {
     /// forage view can draw the tile bare (bare trees, no blossom, no bees).
     pub fn in_bloom(&self, month: Month) -> bool {
         self.species.bloom(month) > 0.0 || self.has_nectar() || self.has_pollen()
+    }
+
+    /// This patch's seasonal ceilings for `month` — what regrowth climbs toward,
+    /// and decays back to once the species is out of bloom.
+    fn targets(&self, month: Month) -> (f32, f32) {
+        let bloom = self.species.bloom(month);
+        (self.max_nectar * bloom, self.max_pollen * bloom)
+    }
+
+    /// Whether the patch is close enough to its seasonal target to come off the
+    /// regrowth queue. Callers snap it exactly onto the target when this is
+    /// true, so a rested patch compares equal to its ceiling.
+    fn at_rest(&self, month: Month) -> bool {
+        let (n, p) = self.targets(month);
+        (self.nectar - n).abs() <= self.max_nectar * REST_TOLERANCE
+            && (self.pollen - p).abs() <= self.max_pollen * REST_TOLERANCE
     }
 }
 
@@ -90,17 +115,35 @@ pub struct World {
     /// rather than the procedural island (one island-wide flora menu).
     #[serde(default)]
     pub on_tasmania: bool,
-    /// Indices into `tiles` of every flowering site, so the once-a-month
-    /// seasonal flora pass revisits just the blooming tiles instead of the
-    /// whole (multi-million-tile) grid.
+    /// Indices into `tiles` of every flowering site.
+    ///
+    /// Load-bearing, not merely an optimisation: both the monthly seasonal
+    /// reseat and the regeneration step walk this index instead of the whole
+    /// (multi-million-tile) grid, so a patch missing from it silently never
+    /// regrows. World-gen fills it in; anything that hand-builds a [`World`] or
+    /// adds flowers to a tile afterwards must call [`World::reindex_flora`].
     #[serde(default)]
     pub flora_sites: Vec<u32>,
     /// The calendar month the presented species were last reseated for; the
     /// seasonal swap only runs when this falls behind the clock.
     #[serde(default)]
     pub flora_month: Option<Month>,
+    /// Tile indices of every patch currently away from its seasonal target and
+    /// so still regenerating — the regrowth work queue.
+    ///
+    /// Regeneration walks this instead of the flowering-tile index, which on
+    /// the real Tasmania map is ~740k patches the overwhelming majority of
+    /// which are sitting at their ceiling with nothing to do. A patch joins
+    /// when a forager takes from it ([`World::forage_mut`]) and drops out again
+    /// the step it reaches its target, so the cost tracks what the bees are
+    /// actually working rather than the size of the island.
+    ///
+    /// Derived state: rebuilt on load and whenever the targets move, never
+    /// saved. Membership is mirrored by [`FlowerPatch::regrowing`] so a patch
+    /// worked every step can't be queued twice.
+    #[serde(skip)]
+    pub active: Vec<u32>,
 }
-
 /// Which map a game is playing, and everything world-gen needs to rebuild it
 /// from a seed. Saves store this (plus the seed and the fog-of-war overlay)
 /// instead of the whole tile grid — the terrain and forage are regenerated
@@ -117,17 +160,31 @@ pub enum MapKind {
 /// than pollen, so pollen is the tighter forage bottleneck (matching how a
 /// colony is usually nectar-rich but has to work for its protein).
 const POLLEN_YIELD_SCALE: f32 = 0.6;
-/// Fraction of a patch's capacity restored each regeneration step (every 25
-/// ticks), scaled by season and daylight. Making regrowth proportional to
-/// capacity means a rich nectar field replenishes far more nectar per step than
-/// a thin pollen source does pollen.
+/// Fraction of a patch's *remaining deficit* closed each regeneration step
+/// (every 25 ticks), scaled by daylight.
+///
+/// Regrowth relaxes toward the patch's current bloom ceiling rather than
+/// climbing at a flat rate, so a patch under sustained foraging settles at the
+/// level where regrowth balances the draw — the harder it is worked, the lower
+/// it sits. A flat rate makes forage pressure bang-bang instead: any draw below
+/// the rate leaves a patch essentially untouched, and any draw above it strips
+/// the patch to bare and holds it there, with nothing in between. Site carrying
+/// capacity needs to be a readable, graded property, because it is what makes
+/// yard placement, crowding and competition between apiaries mean anything.
+const REGEN_FRAC: f32 = 0.03;
+/// How close to its seasonal target a patch has to get before it counts as
+/// arrived, as a fraction of its own capacity.
+///
+/// Regrowth is asymptotic, so without a tolerance a patch would stay on the
+/// queue for hundreds of steps creeping from 99.9% to 99.99% of its ceiling —
+/// invisible in play, and exactly the work the queue exists to avoid. Half a
+/// percent of a patch's capacity is far below one bee's load.
+const REST_TOLERANCE: f32 = 0.005;
 /// How far from a starting hive site drinking water must be, in hexes at
 /// `TAS_SCALE == 1` (the caller scales it), which is comfortably inside a
 /// summer forager's round trip. Sites farther than this from water are only
 /// chosen when the search turns up nothing better anywhere.
 const WATER_REACH: i32 = 50;
-
-const REGEN_FRAC: f32 = 0.03;
 
 impl World {
     pub fn idx(&self, x: i32, y: i32) -> Option<usize> {
@@ -182,11 +239,15 @@ impl World {
         None
     }
 
-    /// Regenerate flower resources. Called every tick but only does real work on
-    /// a coarse schedule to stay cheap on large worlds. Each patch grows toward
-    /// (or, out of season, decays back to) the fraction of its capacity that its
-    /// species is currently in bloom, so the forage landscape rises and falls
-    /// with the real Tasmanian floral calendar month by month.
+    /// Regenerate flower resources. Called every tick, doing real work only on a
+    /// coarse schedule and then only on patches that actually have regrowth
+    /// owing: each grows toward (or, out of season, decays back to) the fraction
+    /// of its capacity that its species is currently in bloom.
+    ///
+    /// The work queue drains itself — a patch that reaches its target this step
+    /// drops out, and one that hasn't stays in for next time — so an island
+    /// nobody is foraging costs nothing at all, while a yard under heavy
+    /// foraging keeps exactly its own patches ticking over.
     pub fn regenerate(&mut self, clock: &Clock) {
         if !clock.tick.is_multiple_of(25) {
             return;
@@ -195,21 +256,153 @@ impl World {
         // Once the calendar month rolls over, re-pick which of each flowering
         // tile's staggered plants is on show, so a field can flower with a
         // different blossom each season (and sit bare when none of its plants
-        // are in season). This heavier pass touches only flowering tiles and
-        // runs a handful of times a year, not every step.
-        if self.flora_month != Some(month) {
-            self.reseat_seasonal_flora(month);
-            self.flora_month = Some(month);
-        }
+        // are in season). Every patch's target moves with it, so that pass also
+        // refills the work queue.
+        self.settle_flora(month);
+
         let daylight = 0.3 + 0.7 * clock.light();
         let step = REGEN_FRAC * daylight;
-        for tile in &mut self.tiles {
-            if let Some(f) = &mut tile.flowers {
-                let bloom = f.species.bloom(month);
-                f.nectar = approach(f.nectar, f.max_nectar * bloom, f.max_nectar * step);
-                f.pollen = approach(f.pollen, f.max_pollen * bloom, f.max_pollen * step);
+        // Compact in place: survivors are written back to the front of the
+        // queue and the tail is dropped, so draining costs no allocation.
+        let mut keep = 0;
+        for slot in 0..self.active.len() {
+            let i = self.active[slot];
+            let still_regrowing = match self.tiles.get_mut(i as usize).and_then(|t| t.flowers.as_mut())
+            {
+                Some(f) => {
+                    let (want_n, want_p) = f.targets(month);
+                    f.nectar = relax(f.nectar, want_n, step);
+                    f.pollen = relax(f.pollen, want_p, step);
+                    let resting = f.at_rest(month);
+                    if resting {
+                        // Snap onto the ceiling so a rested patch reads exactly
+                        // at its target rather than a hair under it.
+                        f.nectar = want_n;
+                        f.pollen = want_p;
+                    }
+                    f.regrowing = !resting;
+                    !resting
+                }
+                None => false,
+            };
+            if still_regrowing {
+                self.active[keep] = i;
+                keep += 1;
             }
         }
+        self.active.truncate(keep);
+    }
+
+    /// Queue every flowering patch unconditionally, for callers with no month in
+    /// hand — world-gen, and rebuilding the flora index. Patches are laid down
+    /// part-stocked, so they genuinely all have regrowth owing; the first few
+    /// regeneration steps settle whatever turns out not to.
+    pub fn queue_all_flora(&mut self) {
+        let (tiles, active) = (&mut self.tiles, &mut self.active);
+        active.clear();
+        for &i in &self.flora_sites {
+            if let Some(f) = tiles.get_mut(i as usize).and_then(|t| t.flowers.as_mut()) {
+                f.regrowing = true;
+                active.push(i);
+            }
+        }
+    }
+
+    /// Carry each patch's *depletion* across a change of month.
+    ///
+    /// A patch's level is really two things multiplied: the seasonal ceiling its
+    /// species offers this month, and how far bees have drawn it down below
+    /// that. Only the second is a recovery process. When the calendar moves the
+    /// ceiling, rescaling the level keeps the draw-down intact while tracking
+    /// the season exactly — so an unworked patch lands precisely on its new
+    /// ceiling and has nothing to regrow.
+    ///
+    /// Without this, every patch on the island would be off its target on the
+    /// first of every month and the regrowth queue would spend most of the year
+    /// full, which defeats the point of having one.
+    fn reflow_flora(&mut self, from: Month, to: Month) {
+        let tiles = &mut self.tiles;
+        for &i in &self.flora_sites {
+            let Some(f) = tiles.get_mut(i as usize).and_then(|t| t.flowers.as_mut()) else {
+                continue;
+            };
+            let (was_n, was_p) = (f.max_nectar * f.species.bloom(from), f.max_pollen * f.species.bloom(from));
+            let (now_n, now_p) = (f.max_nectar * f.species.bloom(to), f.max_pollen * f.species.bloom(to));
+            // A patch that wasn't blooming has no draw-down to carry, so it
+            // simply takes up its new ceiling.
+            let share = |level: f32, was: f32| if was > 0.0 { (level / was).clamp(0.0, 1.0) } else { 1.0 };
+            f.nectar = now_n * share(f.nectar, was_n);
+            f.pollen = now_p * share(f.pollen, was_p);
+        }
+    }
+
+    /// Put every flowering patch that has work to do back on the regrowth queue,
+    /// for `month`'s ceilings. Needed whenever the targets move out from under
+    /// the stored levels — a month rollover, or a save being restored.
+    ///
+    /// Patches already sitting at the new month's ceiling are left off: a
+    /// species that is out of bloom either side of the boundary, or whose bloom
+    /// barely moved, has nothing to do and shouldn't be paid for.
+    pub fn wake_all_flora(&mut self, month: Month) {
+        self.active.clear();
+        let (tiles, active) = (&mut self.tiles, &mut self.active);
+        for &i in &self.flora_sites {
+            if let Some(f) = tiles.get_mut(i as usize).and_then(|t| t.flowers.as_mut()) {
+                f.regrowing = !f.at_rest(month);
+                if f.regrowing {
+                    active.push(i);
+                }
+            }
+        }
+    }
+
+    /// Hand back a mutable handle on this tile's flowers, queueing the patch for
+    /// regrowth. This is the route by which forage *leaves* a tile, so taking
+    /// from a patch is exactly what wakes it up.
+    pub fn forage_mut(&mut self, x: i32, y: i32) -> Option<&mut FlowerPatch> {
+        let idx = self.idx(x, y)?;
+        let fresh = self.tiles[idx].flowers.as_ref().is_some_and(|f| !f.regrowing);
+        if fresh {
+            self.active.push(idx as u32);
+            if let Some(f) = self.tiles[idx].flowers.as_mut() {
+                f.regrowing = true;
+            }
+        }
+        self.tiles[idx].flowers.as_mut()
+    }
+
+    /// Rebuild [`World::flora_sites`] from the tile grid. World-gen maintains
+    /// the index as it lays the flowers down, so this is for callers that
+    /// assemble a `World` by hand or change which tiles carry a patch.
+    pub fn reindex_flora(&mut self) {
+        self.flora_sites = self
+            .tiles
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.flowers.is_some())
+            .map(|(i, _)| i as u32)
+            .collect();
+        self.queue_all_flora();
+    }
+
+    /// Bring the presented flora up to date for `month` without waiting for a
+    /// regeneration step to notice. A freshly rebuilt world has never reseated
+    /// (`flora_month` is `None`), so a save restored into mid-summer would
+    /// otherwise be holding spring's species until the next tick — and the
+    /// reseat resets patch levels, which would clobber restored forage stocks.
+    /// Loading calls this *before* putting the saved levels back.
+    pub fn settle_flora(&mut self, month: Month) {
+        if self.flora_month == Some(month) {
+            return;
+        }
+        // Carry each patch's draw-down onto the new month's ceiling before
+        // anything else, so only genuinely-foraged patches need regrowing.
+        if let Some(old) = self.flora_month {
+            self.reflow_flora(old, month);
+        }
+        self.reseat_seasonal_flora(month);
+        self.flora_month = Some(month);
+        self.wake_all_flora(month);
     }
 
     /// Swap each flowering tile to whichever of its staggered plants is most in
@@ -460,8 +653,12 @@ impl World {
             on_tasmania,
             flora_sites,
             flora_month: None,
+            active: Vec::new(),
         };
         world.place_hive(start);
+        // Patches are laid down part-stocked, so they all start with regrowth
+        // owing and belong on the queue.
+        world.queue_all_flora();
         world
     }
 
@@ -636,12 +833,17 @@ impl World {
 /// Move `cur` toward `target` by at most `rate`, without overshooting. Used to
 /// grow a patch's forage up to its current bloom cap, or decay it back down when
 /// the species falls out of season.
-fn approach(cur: f32, target: f32, rate: f32) -> f32 {
-    if cur < target {
-        (cur + rate).min(target)
-    } else {
-        (cur - rate).max(target)
-    }
+/// Close `k` of the gap between `cur` and `target`. Unlike a flat step this
+/// slows as it closes, so a patch drawn on at a steady rate `d` settles at
+/// `target - d/k` instead of either sitting at the ceiling or collapsing to
+/// bare: foraging pressure reads as a *level*, not a switch. Draw harder than
+/// `k * target` and the patch is genuinely being over-worked, and does strip.
+fn relax(cur: f32, target: f32, k: f32) -> f32 {
+    let k = k.clamp(0.0, 1.0);
+    let next = cur + (target - cur) * k;
+    // Snap the last sliver so an out-of-season patch reaches a true zero rather
+    // than trailing an asymptote forever.
+    if (target - next).abs() < 1e-3 { target } else { next }
 }
 
 /// Positional (RNG-free) result of world-gen's parallel pass 1 for one tile:
@@ -675,16 +877,30 @@ fn reseat_patch(f: &mut FlowerPatch, seed: u32, i: u32, species: Species, month:
     let p_jit = 0.85 + 0.30 * frac(&mut state);
     let max_nectar = cap * nectar_share * n_jit;
     let max_pollen = cap * pollen_share * p_jit * POLLEN_YIELD_SCALE;
+
+    // How hard this tile was being worked, measured against the outgoing
+    // plant's ceiling for the month we are moving into (the caller has already
+    // reflowed levels onto it). The new plant inherits that draw-down rather
+    // than an arbitrary fraction, so a tile nobody is foraging comes into
+    // blossom at its full seasonal offering — the swap is a change of crop, not
+    // an event a patch has to recover from — while one under pressure stays
+    // under pressure. Keeping species swaps off the regrowth queue this way is
+    // what stops a third of the year being spent re-settling the whole island.
+    let was = f.species.bloom(month);
+    let share = |level: f32, ceiling: f32| {
+        if ceiling > 0.0 { (level / ceiling).clamp(0.0, 1.0) } else { 1.0 }
+    };
+    let n_share = share(f.nectar, f.max_nectar * was);
+    let p_share = share(f.pollen, f.max_pollen * was);
+
     f.species = species;
     f.max_nectar = max_nectar;
     f.max_pollen = max_pollen;
     f.pollen_ratio = max_pollen / (max_nectar + max_pollen).max(1e-3);
     f.color = species.color();
-    // Start the new plant partway into its current bloom so it isn't dead for
-    // days after the swap; regenerate() then settles it to its bloom cap.
     let bloom = species.bloom(month);
-    f.nectar = max_nectar * bloom * 0.5;
-    f.pollen = max_pollen * bloom * 0.5;
+    f.nectar = max_nectar * bloom * n_share;
+    f.pollen = max_pollen * bloom * p_share;
 }
 
 fn make_patch(rng: &mut impl Rng, species: Species, min_d: f32, max_d: f32) -> FlowerPatch {
@@ -714,6 +930,7 @@ fn make_patch(rng: &mut impl Rng, species: Species, min_d: f32, max_d: f32) -> F
         pollen: max_pollen * rng.random_range(0.3..0.8),
         max_pollen,
         color,
+        regrowing: true,
     }
 }
 
@@ -731,7 +948,7 @@ pub fn season_flower_desc(season: Season) -> &'static str {
 mod tests {
     use super::*;
     use super::super::tasmania::tile_of_lonlat;
-    use crate::sim::time::Clock;
+    use crate::sim::time::{Clock, DAYS_PER_MONTH, TICKS_PER_DAY};
     use rand::{rngs::StdRng, SeedableRng};
 
     #[test]
@@ -759,7 +976,7 @@ mod tests {
         let make_world = || {
             let mut r = StdRng::seed_from_u64(1);
             let patch = make_patch(&mut r, Species::AppleBlossom, 0.85, 0.86);
-            World {
+            let mut w = World {
                 w: 1,
                 h: 1,
                 tiles: vec![Tile {
@@ -773,7 +990,10 @@ mod tests {
                 on_tasmania: false,
                 flora_sites: Vec::new(),
                 flora_month: None,
-            }
+                active: Vec::new(),
+            };
+            w.reindex_flora();
+            w
         };
         let mut spring = make_world();
         let mut winter = make_world();
@@ -818,6 +1038,7 @@ mod tests {
                 on_tasmania: false,
                 flora_sites: vec![0],
                 flora_month: None,
+                active: Vec::new(),
             }
         };
         // Day 16 ≈ January (midsummer), day 40 ≈ July (midwinter).
@@ -866,9 +1087,231 @@ mod tests {
             on_tasmania: false,
             flora_sites: vec![0],
             flora_month: None,
+            active: Vec::new(),
         };
         world.regenerate(&Clock { tick: 40 * TICKS_PER_DAY });
         assert!((world.tiles[0].flowers.unwrap().density - density).abs() < 1e-6);
     }
+
+    /// A hand-built single-patch world, indexed so regeneration can find it.
+    fn one_patch_world(species: Species) -> World {
+        let mut r = StdRng::seed_from_u64(7);
+        let patch = make_patch(&mut r, species, 0.85, 0.86);
+        let mut w = World {
+            w: 1,
+            h: 1,
+            tiles: vec![Tile {
+                terrain: Terrain::Meadow,
+                elevation: 0.5,
+                explored: true,
+                flowers: Some(patch),
+            }],
+            hive_pos: (0, 0),
+            seed: 1,
+            on_tasmania: false,
+            flora_sites: Vec::new(),
+            flora_month: None,
+            active: Vec::new(),
+        };
+        w.reindex_flora();
+        w
+    }
+
+    #[test]
+    fn regrowth_reaches_every_flowering_tile() {
+        // Regeneration walks `flora_sites` rather than the grid, so this is the
+        // guard on that index staying complete: strip a patch bare and it must
+        // still climb back.
+        let mut world = one_patch_world(Species::AppleBlossom);
+        assert_eq!(world.flora_sites, vec![0], "the patch must be indexed");
+
+        // Settle the species for the month first; reseating resets levels.
+        let noon = Clock { tick: TICKS_PER_DAY + 1000 };
+        world.regenerate(&noon);
+        let cap = {
+            let f = world.forage_mut(0, 0).unwrap();
+            f.nectar = 0.0;
+            f.max_nectar * f.species.bloom(noon.month())
+        };
+        assert!(cap > 0.0, "apple blossom should be in bloom in September");
+
+        for _ in 0..200 {
+            world.regenerate(&noon);
+        }
+        let now = world.tiles[0].flowers.as_ref().unwrap().nectar;
+        assert!(
+            now > cap * 0.9,
+            "a stripped patch should regrow to its bloom ceiling ({now:.2} of {cap:.2})"
+        );
+    }
+
+    #[test]
+    fn foraging_pressure_reads_as_a_level_not_a_switch() {
+        // The property the level-of-detail forager has to preserve, and the
+        // reason regrowth relaxes toward its ceiling instead of stepping at a
+        // flat rate. Heavier draw must settle a patch *proportionally* lower,
+        // so that over-stocking a yard shows up as diminishing returns rather
+        // than a cliff between "untouched" and "bare".
+        let noon = Clock { tick: TICKS_PER_DAY + 1000 };
+        let settle = |draw_frac: f32| -> f32 {
+            let mut w = one_patch_world(Species::AppleBlossom);
+            w.regenerate(&noon);
+            let ceiling = {
+                let f = w.tiles[0].flowers.as_ref().unwrap();
+                f.max_nectar * f.species.bloom(noon.month())
+            };
+            let draw = ceiling * draw_frac;
+            for _ in 0..600 {
+                w.regenerate(&noon);
+                let f = w.forage_mut(0, 0).unwrap();
+                f.nectar = (f.nectar - draw).max(0.0);
+            }
+            w.tiles[0].flowers.as_ref().unwrap().nectar / ceiling
+        };
+
+        let idle = settle(0.0);
+        let light = settle(0.005);
+        let heavy = settle(0.015);
+
+        assert!(idle > 0.95, "an unworked patch sits at its bloom ceiling");
+        assert!(
+            light < idle * 0.95,
+            "a worked patch sits measurably below an unworked one ({light:.2} vs {idle:.2})"
+        );
+        assert!(
+            heavy < light * 0.95,
+            "working it harder must push it lower still ({heavy:.2} vs {light:.2})"
+        );
+        assert!(
+            heavy > 0.0,
+            "a sustainable draw leaves the patch alive, not stripped"
+        );
+    }
+
+
+    #[test]
+    fn a_worked_patch_joins_the_regrowth_queue_and_drops_out_when_full() {
+        // The whole point of the queue: regeneration costs something only while
+        // a patch is actually recovering. Taking from one puts it back on;
+        // reaching its ceiling takes it off again.
+        let noon = Clock { tick: TICKS_PER_DAY + 1000 };
+        let mut w = one_patch_world(Species::AppleBlossom);
+
+        // Run until the landscape has settled and the queue has drained.
+        for _ in 0..400 {
+            w.regenerate(&noon);
+        }
+        assert!(
+            w.active.is_empty(),
+            "a settled island should leave nothing to regenerate"
+        );
+
+        // A forager takes a load.
+        let f = w.forage_mut(0, 0).expect("the tile has flowers");
+        f.nectar -= 5.0;
+        assert_eq!(w.active, vec![0], "taking forage should queue the patch");
+
+        // It stays queued while it climbs back, then leaves of its own accord.
+        let mut steps = 0;
+        while !w.active.is_empty() && steps < 1000 {
+            w.regenerate(&noon);
+            steps += 1;
+        }
+        assert!(steps > 1, "regrowth should take more than a single step");
+        assert!(
+            w.active.is_empty(),
+            "a patch back at its ceiling should leave the queue"
+        );
+    }
+
+    #[test]
+    fn a_patch_worked_every_step_is_queued_only_once() {
+        // Membership is mirrored on the patch so a tile under constant
+        // foraging can't be pushed onto the queue again and again.
+        let noon = Clock { tick: TICKS_PER_DAY + 1000 };
+        let mut w = one_patch_world(Species::AppleBlossom);
+        for _ in 0..100 {
+            w.regenerate(&noon);
+            let f = w.forage_mut(0, 0).unwrap();
+            f.nectar = (f.nectar - 0.1).max(0.0);
+        }
+        assert_eq!(w.active.len(), 1, "queued once, however often it is worked");
+    }
+
+    #[test]
+    fn a_month_rollover_moves_the_ceiling_without_queueing_unworked_patches() {
+        // A patch's level is its seasonal ceiling times however far bees have
+        // drawn it down. Only the draw-down is a recovery process, so when the
+        // calendar moves the ceiling an unworked patch should simply land on
+        // the new one with nothing to regrow. Otherwise every patch on the
+        // island would be off-target on the first of every month and the queue
+        // would be full most of the year.
+        let mut w = one_patch_world(Species::AppleBlossom);
+        let september = Clock { tick: TICKS_PER_DAY + 1000 };
+        for _ in 0..600 {
+            w.regenerate(&september);
+        }
+        assert!(w.active.is_empty(), "settled within the month");
+        let before = w.tiles[0].flowers.as_ref().unwrap();
+        let (species, ceiling_ratio) = (
+            before.species,
+            before.nectar / (before.max_nectar * before.species.bloom(september.month())),
+        );
+        assert!((ceiling_ratio - 1.0).abs() < 0.01, "an unworked patch sits at its ceiling");
+
+        // Four days per month, so this lands in the next one.
+        let october = Clock { tick: september.tick + TICKS_PER_DAY * DAYS_PER_MONTH };
+        assert_ne!(october.month(), september.month(), "should be a new month");
+        w.regenerate(&october);
+
+        let after = w.tiles[0].flowers.as_ref().unwrap();
+        assert!(
+            w.active.is_empty(),
+            "an unworked patch has nothing to regrow when only the season moved"
+        );
+        if after.species == species {
+            let want = after.max_nectar * after.species.bloom(october.month());
+            assert!(
+                (after.nectar - want).abs() < after.max_nectar * 0.01,
+                "and should be sitting on the new month's ceiling"
+            );
+        }
+    }
+
+    #[test]
+    fn a_month_rollover_carries_depletion_across() {
+        // The other half of the same rule: what bees took stays taken. A patch
+        // worked down to a fraction of its ceiling is still at that fraction
+        // after the season moves, and is still queued to recover.
+        let mut w = one_patch_world(Species::AppleBlossom);
+        let september = Clock { tick: TICKS_PER_DAY + 1000 };
+        for _ in 0..600 {
+            w.regenerate(&september);
+        }
+
+        // Work it down to a quarter of what it was offering.
+        let f = w.forage_mut(0, 0).unwrap();
+        f.nectar *= 0.25;
+        let species = f.species;
+
+        let october = Clock { tick: september.tick + TICKS_PER_DAY * DAYS_PER_MONTH };
+        w.regenerate(&october);
+
+        let after = w.tiles[0].flowers.as_ref().unwrap();
+        if after.species == species {
+            let ceiling = after.max_nectar * after.species.bloom(october.month());
+            assert!(ceiling > 0.0, "apple blossom still in bloom in October");
+            let share = after.nectar / ceiling;
+            assert!(
+                (share - 0.25).abs() < 0.05,
+                "the draw-down should survive the change of month (share {share:.2})"
+            );
+            assert!(
+                !w.active.is_empty(),
+                "and the patch should still be queued to recover"
+            );
+        }
+    }
+
 }
 

@@ -1,5 +1,6 @@
 mod apiary;
 mod hive;
+pub(crate) mod operation;
 pub(crate) mod overworld;
 mod panel;
 mod resource;
@@ -46,9 +47,23 @@ pub fn render(frame: &mut Frame, app: &App) {
         ViewMode::Resource => {
             resource::draw(frame, world_area, app);
         }
+        ViewMode::Operation => {
+            // The dashboard gets the full width: it is a table, and the hive
+            // side-panel would be showing the very truth this view withholds.
+            let rows =
+                Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).split(body);
+            operation::draw(frame, rows[0], app);
+            frame.render_widget(
+                Paragraph::new(operation::cost_line(app))
+                    .style(Style::default().bg(Color::Rgb(20, 20, 28))),
+                rows[1],
+            );
+        }
     }
 
-    panel::draw(frame, panel_area, app);
+    if app.view != ViewMode::Operation {
+        panel::draw(frame, panel_area, app);
+    }
     frame.render_widget(status_line(app), status);
 
     if app.quit_prompt {
@@ -325,7 +340,7 @@ fn draw_split(frame: &mut Frame, app: &App) {
 fn draw_help(frame: &mut Frame) {
     let area = frame.area();
     let w = 60.min(area.width);
-    let h = 32.min(area.height);
+    let h = 43.min(area.height);
     if w < 20 || h < 10 {
         return;
     }
@@ -360,6 +375,7 @@ fn draw_help(frame: &mut Frame) {
         kv("s", "toggle hive settings sliders"),
         kv("? ", "toggle this help"),
         kv("L", "colony event log"),
+        kv("o", "operation dashboard \u{2014} all colonies"),
         kv("q / Esc", "quit (with confirm) or leave a view"),
         Line::from(""),
         Line::from(Span::styled("Overworld", head)),
@@ -379,6 +395,12 @@ fn draw_help(frame: &mut Frame) {
         kv("t / u", "build material / fit better boxes+lid+floor"),
         kv("c / X", "sell frame as comb / extract its honey"),
         kv("m", "pick up / drop frame to swap"),
+        Line::from(""),
+        Line::from(Span::styled("Operation", head)),
+        kv("arrows/jk", "pick a colony"),
+        kv("i", "drive out and go through it (costs hours)"),
+        kv("f", "feed the colony syrup"),
+        kv("Enter", "open the selected hive"),
         Line::from(""),
         Line::from(Span::styled("Comb legend", head)),
         Line::from(vec![
@@ -535,6 +557,20 @@ fn status_line(app: &App) -> Paragraph<'static> {
                 spans.extend([
                     Span::styled(" q ", key),
                     Span::styled("back to world  ", dim),
+                ]);
+            }
+            ViewMode::Operation => {
+                spans.extend([
+                    Span::styled(" ↑↓/jk ", key),
+                    Span::styled("pick colony  ", dim),
+                    Span::styled("i ", key),
+                    Span::styled("go and inspect  ", dim),
+                    Span::styled("f ", key),
+                    Span::styled("feed  ", dim),
+                    Span::styled("Enter ", key),
+                    Span::styled("open hive  ", dim),
+                    Span::styled("q ", key),
+                    Span::styled("back to map  ", dim),
                 ]);
             }
         }

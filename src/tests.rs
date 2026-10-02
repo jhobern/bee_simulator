@@ -499,6 +499,7 @@ fn house_bees_speed_up_forager_unloading() {
                 carry_kind: Resource::Nectar,
                 born: 0,
                 dies: tick + 100_000,
+                news: None,
             })
             .collect()
     };
@@ -1095,6 +1096,7 @@ fn foragers_fan_out_across_patches_weighted_by_distance() {
         pollen: 0.0,
         max_pollen: 0.0,
         color: (200, 60, 60),
+        regrowing: false,
     };
     // Five patches at increasing distance from the hive, all richly stocked.
     let offsets = [3, 6, 10, 16, 24];
@@ -1105,12 +1107,12 @@ fn foragers_fan_out_across_patches_weighted_by_distance() {
         tiles.push((tx, ty));
     }
     let mut hive = Hive::new(world.hive_pos, 0, &mut rng);
-    hive.known_flowers = tiles.clone();
+    hive.learn_flowers(&world, &tiles);
 
     let from = Vec2::from(world.hive_pos);
     let mut counts: HashMap<(i32, i32), u32> = HashMap::new();
     for _ in 0..40_000 {
-        if let Some((tile, _)) = hive.choose_flower(from, false, 1000.0, &world, &mut rng) {
+        if let Some((tile, _)) = hive.choose_flower(from, false, 1000.0, &mut rng) {
             *counts.entry(tile).or_default() += 1;
         }
     }
@@ -2654,4 +2656,542 @@ fn buying_in_quantity_stops_when_the_money_runs_out() {
     app.shop_do_n(ShopRow::SellBulk, 5);
     assert_eq!(app.apiaries[0].stores.honey, 0, "the bulk honey went in one sale");
     assert!(app.wallet > 0, "and was paid for");
+}
+
+// ---------------------------------------------------------------------------
+// Fog of information: inspecting a colony is the only way to learn what is in
+// it, and it costs working time that the rest of the operation goes on without.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_colony_starts_out_unknown_and_an_inspection_reveals_it() {
+    use crate::sim::Concern;
+
+    let mut app = App::with_seed(100);
+    let hive = &app.apiaries[0].hives[0];
+    assert!(!hive.obs.seen(), "a new colony has never been opened");
+    assert_eq!(
+        hive.obs.concerns(app.clock.tick, 0.0, 0.0),
+        vec![Concern::Unseen]
+    );
+
+    app.inspect(0, 0);
+
+    let now = app.clock.tick;
+    let hive = &app.apiaries[0].hives[0];
+    assert!(hive.obs.seen());
+    let pop = hive.obs.population(now);
+    assert_eq!(
+        pop.value().map(|v| v as usize),
+        Some(hive.population()),
+        "a fresh inspection reads the colony exactly"
+    );
+    assert_eq!(pop.confidence(), 1.0);
+}
+
+#[test]
+fn inspecting_costs_working_time_and_the_world_moves_on() {
+    let mut app = App::with_seed(100);
+    let before = app.clock.tick;
+
+    app.inspect(0, 0);
+
+    let spent = app.clock.tick - before;
+    assert_eq!(
+        spent,
+        App::INSPECT_TICKS,
+        "an on-site inspection costs a third of a day"
+    );
+    assert_eq!(app.work_ticks, App::INSPECT_TICKS);
+    assert_eq!(app.truck_at, Some(0), "the beekeeper is now in that yard");
+}
+
+#[test]
+fn a_reading_goes_stale_and_the_belief_drifts_from_the_truth() {
+    let mut app = App::with_seed(100);
+    app.inspect(0, 0);
+    let seen_pop = app.apiaries[0].hives[0].obs.population(app.clock.tick);
+
+    // A fortnight passes with nobody looking.
+    for _ in 0..(crate::sim::TICKS_PER_DAY * 14) {
+        app.tick();
+    }
+
+    let now = app.clock.tick;
+    let hive = &app.apiaries[0].hives[0];
+    let stale = hive.obs.population(now);
+    assert!(
+        stale.confidence() < seen_pop.confidence(),
+        "a fortnight-old reading is worth less than a fresh one"
+    );
+    assert!(
+        hive.obs.days_since(now).is_some_and(|d| d >= 14.0),
+        "the reading carries its own age"
+    );
+}
+
+#[test]
+fn a_second_yard_costs_a_drive_before_a_lid_comes_off() {
+    let mut app = App::with_seed(100);
+    // Stand the beekeeper in the first yard.
+    app.inspect(0, 0);
+
+    // Plant a second apiary a long way off and inspect there instead.
+    let (x, y) = app.apiaries[0].pos;
+    let mut far = app.apiaries[0].clone();
+    far.pos = (x + 120, y);
+    app.apiaries.push(far);
+
+    let travel = app.travel_ticks(1);
+    assert!(travel > 0, "a distant yard is not free to reach");
+    assert_eq!(app.inspect_cost(1), travel + App::INSPECT_TICKS);
+
+    let before = app.clock.tick;
+    app.inspect(1, 0);
+    assert_eq!(
+        app.clock.tick - before,
+        travel + App::INSPECT_TICKS,
+        "the drive is charged in sim time alongside the inspection"
+    );
+    // Now on site, the next hive in the same yard is just the inspection.
+    assert_eq!(app.travel_ticks(1), 0);
+}
+
+#[test]
+fn a_hive_scale_reports_stores_without_a_visit() {
+    let mut app = App::with_seed(100);
+    app.inspect(0, 0);
+    for _ in 0..(crate::sim::TICKS_PER_DAY * 20) {
+        app.tick();
+    }
+
+    let now = app.clock.tick;
+    let true_food = app.apiaries[0].hives[0].counts.food() as f32;
+
+    // Without a scale a twenty-day-old reading is worthless.
+    let guess = app.apiaries[0].hives[0].obs.food_measured(now, true_food);
+    assert_eq!(guess, crate::sim::Estimate::Unknown);
+
+    // Fit one and the same colony reports its stores exactly.
+    app.apiaries[0].hives[0].obs.scale = true;
+    let measured = app.apiaries[0].hives[0].obs.food_measured(now, true_food);
+    assert_eq!(measured.value(), Some(true_food));
+}
+
+#[test]
+fn the_operation_dashboard_renders_without_reading_the_truth() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    let mut app = App::with_seed(100);
+    app.view = crate::app::ViewMode::Operation;
+
+    let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
+    // Never inspected: the table should render and say so.
+    terminal.draw(|f| crate::ui::render(f, &app)).unwrap();
+    let text: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(text.contains("never"), "an unvisited colony reads as never seen");
+
+    // After a visit the row carries real figures.
+    app.inspect(0, 0);
+    terminal.draw(|f| crate::ui::render(f, &app)).unwrap();
+    let text: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(text.contains("today"), "a fresh visit is dated today");
+}
+
+// ---------------------------------------------------------------------------
+// Forage persistence: how far the landscape has been drawn down is player-made
+// state, so it has to survive a save like any other. Without this a reload
+// hands the whole island back at full bloom, and an over-stocked yard can be
+// refreshed by saving and loading.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn forage_depletion_survives_a_save_and_load() {
+    let mut app = App::with_seed(100);
+    // Let the flora settle for the month so capacities are final.
+    for _ in 0..200 {
+        app.world.regenerate(&app.clock);
+    }
+
+    // Work a handful of patches down, as foragers would.
+    let sites: Vec<u32> = app.world.flora_sites.iter().copied().take(8).collect();
+    assert!(!sites.is_empty(), "the map should have flowering tiles");
+    let mut drawn: Vec<(u32, f32, f32)> = Vec::new();
+    for &i in &sites {
+        let f = app.world.tiles[i as usize].flowers.as_mut().unwrap();
+        f.nectar *= 0.25;
+        f.pollen *= 0.10;
+        drawn.push((i, f.nectar, f.pollen));
+    }
+
+    let encoded = app.encode_save().expect("save should encode");
+    let save = App::decode_save(&encoded).expect("save should decode");
+    let mut loaded = App::with_seed(1);
+    loaded.apply_snapshot(save);
+
+    for (i, nectar, pollen) in drawn {
+        let f = loaded.world.tiles[i as usize]
+            .flowers
+            .as_ref()
+            .expect("the patch should still be a flowering tile");
+        assert!(
+            (f.nectar - nectar).abs() < nectar.max(1.0) * 0.01,
+            "restored nectar {:.3} should match the saved {nectar:.3}",
+            f.nectar
+        );
+        assert!(
+            (f.pollen - pollen).abs() < pollen.max(1.0) * 0.01,
+            "restored pollen {:.3} should match the saved {pollen:.3}",
+            f.pollen
+        );
+    }
+}
+
+#[test]
+fn a_worked_landscape_stays_worked_across_a_reload() {
+    // The end-to-end guard: a yard that has been foraged hard holds its
+    // landscape below an untouched one, and that difference is still there
+    // after a round trip through the save file.
+    let mut app = App::with_seed(100);
+    for _ in 0..200 {
+        app.world.regenerate(&app.clock);
+    }
+
+    let sites: Vec<u32> = app.world.flora_sites.iter().copied().take(40).collect();
+    let (worked, untouched) = sites.split_at(20);
+    for &i in worked {
+        let f = app.world.tiles[i as usize].flowers.as_mut().unwrap();
+        f.nectar *= 0.2;
+    }
+
+    let total = |a: &App, group: &[u32]| -> f32 {
+        group
+            .iter()
+            .filter_map(|&i| a.world.tiles[i as usize].flowers.as_ref())
+            .map(|f| f.nectar)
+            .sum()
+    };
+    let before = (total(&app, worked), total(&app, untouched));
+    assert!(
+        before.0 < before.1,
+        "the worked group should be depleted to begin with"
+    );
+
+    let encoded = app.encode_save().expect("save should encode");
+    let save = App::decode_save(&encoded).expect("save should decode");
+    let mut loaded = App::with_seed(1);
+    loaded.apply_snapshot(save);
+
+    let after = (total(&loaded, worked), total(&loaded, untouched));
+    assert!(
+        after.0 < after.1 * 0.5,
+        "a worked landscape must stay worked after a reload ({:.1} vs {:.1})",
+        after.0,
+        after.1
+    );
+    assert!(
+        (after.0 - before.0).abs() < before.0.max(1.0) * 0.02,
+        "and at the level it was left at"
+    );
+}
+
+#[test]
+fn an_old_save_without_forage_data_still_loads() {
+    // Saves written before forage was persisted carry an empty forage vector;
+    // they should load and simply keep the regenerated levels.
+    let mut app = App::with_seed(100);
+    for _ in 0..200 {
+        app.world.regenerate(&app.clock);
+    }
+    let mut save = app.save_snapshot();
+    save.clear_forage_for_test();
+
+    let mut loaded = App::with_seed(1);
+    loaded.apply_snapshot(save);
+    let lit = loaded
+        .world
+        .flora_sites
+        .iter()
+        .filter_map(|&i| loaded.world.tiles[i as usize].flowers.as_ref())
+        .any(|f| f.nectar > 0.0);
+    assert!(lit, "an old save should still come back with a living landscape");
+}
+
+// ---------------------------------------------------------------------------
+// The winter loop: a colony that runs out can die, the beekeeper can feed one
+// that is running short, and the dashboard says which is which.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_colony_that_runs_out_of_bees_is_lost_and_its_gear_comes_back() {
+    let mut app = App::with_seed(100);
+    // A second hive, so losing one doesn't empty the yard.
+    let spare = app.apiaries[0].hives[0].clone();
+    app.apiaries[0].hives.push(spare);
+    let before_boxes: u16 = app.apiaries[0].stores.boxes.iter().sum();
+    let before_lids: u16 = app.apiaries[0].stores.lids.iter().sum();
+
+    // Wipe one colony out entirely: no bees, no brood on the way.
+    let doomed = &mut app.apiaries[0].hives[1];
+    doomed.bees.clear();
+    for f in &mut doomed.frames {
+        for c in &mut f.cells {
+            if matches!(
+                c,
+                crate::sim::interior::Cell::Egg { .. }
+                    | crate::sim::interior::Cell::Larva { .. }
+                    | crate::sim::interior::Cell::Capped { .. }
+            ) {
+                *c = crate::sim::interior::Cell::Comb;
+            }
+        }
+    }
+    doomed.recount();
+    assert!(doomed.is_dead(), "no bees and no brood is a dead colony");
+
+    app.tick();
+
+    assert_eq!(app.apiaries[0].hives.len(), 1, "the deadout is cleared away");
+    let after_boxes: u16 = app.apiaries[0].stores.boxes.iter().sum();
+    let after_lids: u16 = app.apiaries[0].stores.lids.iter().sum();
+    assert!(
+        after_boxes > before_boxes && after_lids > before_lids,
+        "its woodenware should come back to the yard"
+    );
+}
+
+#[test]
+fn a_living_colony_is_never_collected() {
+    let mut app = App::with_seed(100);
+    assert!(!app.apiaries[0].hives[0].is_dead());
+    for _ in 0..200 {
+        app.tick();
+    }
+    assert_eq!(app.apiaries[0].hives.len(), 1, "a living colony stays put");
+}
+
+#[test]
+fn brood_on_the_way_means_the_colony_is_not_dead_yet() {
+    // A colony whose last adults have died but which still has capped brood is
+    // not finished — those bees are days from emerging.
+    let mut app = App::with_seed(100);
+    app.apiaries[0].hives[0].bees.clear();
+    app.apiaries[0].hives[0].recount();
+    let capped = app.apiaries[0].hives[0].counts.capped;
+    assert!(capped > 0, "the starter colony has brood");
+    assert!(
+        !app.apiaries[0].hives[0].is_dead(),
+        "brood still to emerge is not a deadout"
+    );
+}
+
+#[test]
+fn feeding_turns_money_into_stores() {
+    use crate::sim::{FEED_COST, FEED_PACK};
+    let mut app = App::with_seed(100);
+    let before_food = app.apiaries[0].hives[0].counts.food();
+    let before_cash = app.wallet;
+
+    app.feed_hive(0, 0);
+
+    let after_food = app.apiaries[0].hives[0].counts.food();
+    assert_eq!(app.wallet, before_cash - FEED_COST, "syrup is paid for");
+    assert!(
+        after_food > before_food,
+        "and lands on the comb ({before_food} -> {after_food})"
+    );
+    assert!(
+        after_food - before_food <= FEED_PACK,
+        "never more than was bought"
+    );
+}
+
+#[test]
+fn feeding_is_refused_without_the_money() {
+    let mut app = App::with_seed(100);
+    app.wallet = 0;
+    let before = app.apiaries[0].hives[0].counts.food();
+    app.feed_hive(0, 0);
+    assert_eq!(app.wallet, 0);
+    assert_eq!(
+        app.apiaries[0].hives[0].counts.food(),
+        before,
+        "no money, no syrup"
+    );
+}
+
+#[test]
+fn the_dashboard_counts_stores_in_days_the_colony_can_live_on() {
+    let mut app = App::with_seed(100);
+    app.inspect(0, 0);
+    let now = app.clock.tick;
+    let hive = &mut app.apiaries[0].hives[0];
+    let food = hive.counts.food() as f32;
+    let pop = hive.population() as f32;
+
+    let days = hive
+        .obs
+        .days_of_food(now, food, pop)
+        .expect("a freshly inspected colony reports its stores");
+    assert!(days > 0.0, "a stocked colony has days in hand");
+
+    // Fit an entrance counter, which reports the colony's *current* strength.
+    // Ten times the bees on the same larder lasts a tenth as long.
+    hive.obs.counter = true;
+    let hungrier = hive
+        .obs
+        .days_of_food(now, food, pop * 10.0)
+        .expect("still measurable");
+    assert!(
+        hungrier < days * 0.2,
+        "a bigger colony eats through the same store far faster ({days:.1} -> {hungrier:.1})"
+    );
+}
+
+#[test]
+fn days_of_food_is_reckoned_on_belief_not_truth() {
+    // The figure the player acts on is their own picture of the colony. Without
+    // an instrument fitted, the population it divides by is the one from the
+    // last inspection — so a colony that has quietly doubled since then reads
+    // as having twice the days in hand that it really does. Finding that out is
+    // what the trip is for.
+    let mut app = App::with_seed(100);
+    app.inspect(0, 0);
+    let now = app.clock.tick;
+    let hive = &app.apiaries[0].hives[0];
+    let food = hive.counts.food() as f32;
+    let pop = hive.population() as f32;
+
+    let believed = hive.obs.days_of_food(now, food, pop).unwrap();
+    let truth_ignored = hive.obs.days_of_food(now, food, pop * 10.0).unwrap();
+    assert_eq!(
+        believed, truth_ignored,
+        "with no counter fitted the live population is not something the \
+         beekeeper can see"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Running costs and the retail round: money has to matter, and the ceiling on
+// retail has to be something the player builds rather than something they endure.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fees_fall_due_as_the_season_turns() {
+    use crate::sim::{HIVE_LEVY, SITE_FEE};
+    let mut app = App::with_seed(100);
+    let hives: u64 = app.apiaries.iter().map(|a| a.hives.len() as u64).sum();
+    let expected = hives * HIVE_LEVY + app.apiaries.len() as u64 * SITE_FEE;
+    assert_eq!(app.season_fees(), expected);
+
+    let before = app.wallet;
+    let start = app.clock.season();
+    // Run until the season turns.
+    let mut turned = false;
+    for _ in 0..(crate::sim::TICKS_PER_DAY * 20) {
+        app.tick();
+        if app.clock.season() != start {
+            turned = true;
+            break;
+        }
+    }
+    assert!(turned, "a season should turn within twenty days");
+    // Give the bill a tick to be raised.
+    app.tick();
+    assert!(
+        app.wallet < before,
+        "the season's fees should come out of the wallet ({before} -> {})",
+        app.wallet
+    );
+}
+
+#[test]
+fn unpayable_fees_are_carried_as_arrears() {
+    let mut app = App::with_seed(100);
+    app.wallet = 0;
+    let start = app.clock.season();
+    for _ in 0..(crate::sim::TICKS_PER_DAY * 20) {
+        app.tick();
+        if app.clock.season() != start {
+            break;
+        }
+    }
+    app.tick();
+    assert!(
+        app.arrears > 0,
+        "fees the wallet can't cover should follow the player, not vanish"
+    );
+}
+
+#[test]
+fn the_retail_round_grows_by_supplying_it_and_slips_when_you_dont() {
+    use crate::sim::{HONEY_PER_JAR, RETAIL_BASE, RETAIL_CAP};
+    let mut app = App::with_seed(100);
+    assert_eq!(app.retail_demand(), RETAIL_BASE, "a new business has no round");
+
+    // Keep it supplied with jars for a while.
+    for _ in 0..(crate::sim::TICKS_PER_DAY * 30) {
+        app.apiaries[0].stores.packed_jars = 200;
+        app.apiaries[0].stores.honey = HONEY_PER_JAR * 200;
+        app.tick();
+    }
+    let built = app.retail_demand();
+    assert!(
+        built > RETAIL_BASE * 1.5,
+        "steady supply should build a round ({RETAIL_BASE} -> {built})"
+    );
+    assert!(built <= RETAIL_CAP + RETAIL_BASE, "but a local round has a ceiling");
+
+    // Now stop supplying entirely.
+    for ap in &mut app.apiaries {
+        ap.stores.packed_jars = 0;
+    }
+    for _ in 0..(crate::sim::TICKS_PER_DAY * 30) {
+        app.tick();
+    }
+    assert!(
+        app.retail_demand() < built,
+        "customers drift away when there is nothing to buy ({built} -> {})",
+        app.retail_demand()
+    );
+}
+
+#[test]
+fn the_ledger_reports_rates_not_just_levels() {
+    let mut app = App::with_seed(100);
+    assert!(app.rates().is_none(), "no rate until there are two days to compare");
+    for _ in 0..(crate::sim::TICKS_PER_DAY * 4) {
+        app.tick();
+    }
+    let (_cash, _honey, days) = app.rates().expect("a few days in, rates are available");
+    assert!(days >= 1, "the window should span at least a day");
+    assert!(
+        app.ledger.len() <= crate::app::LEDGER_DAYS,
+        "the ledger keeps only its window"
+    );
+}
+
+#[test]
+fn syrup_is_never_cheaper_than_the_honey_it_replaces() {
+    // Guard against an arbitrage: if feeding cost less per unit than bulk honey
+    // sells for, the optimal play would be to buy sugar and sell it as honey.
+    use crate::sim::{BULK_BASE, FEED_COST, FEED_PACK};
+    let bulk_value = FEED_PACK as f32 * BULK_BASE;
+    assert!(
+        FEED_COST as f32 > bulk_value,
+        "syrup (${FEED_COST}) must cost more than the same weight of bulk honey (${bulk_value:.2})"
+    );
 }

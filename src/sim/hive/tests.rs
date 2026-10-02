@@ -310,10 +310,22 @@ fn forage_split_steers_toward_whichever_store_is_short() {
 
     // 1. Both stores equally well-buffered relative to their targets: the
     //    slider is followed as-is (drive ~ 0).
+    //
+    //    The two buffers are worked out from the colony's own daily burn rather
+    //    than written in as numbers, so "balanced" stays balanced if the
+    //    appetite constants are ever retuned — hard-coding them meant this test
+    //    quietly started asserting something else the moment they moved.
     hive.counts.larvae = 30;
-    hive.counts.pollen = 256;
-    hive.counts.nectar = 308;
-    hive.counts.honey = 307;
+    let (pop, larvae) = (hive.bees.len() as f32, 30.0f32);
+    let pollen_target =
+        (larvae * NURSE_POLLEN_PER_LARVA_DAY + pop * ADULT_POLLEN_PER_BEE_DAY) * POLLEN_TARGET_DAYS;
+    let food_target = (pop * FEED_PER_BEE_DAY + larvae * NURSE_HONEY_PER_LARVA_DAY) * FOOD_TARGET_DAYS;
+    // Stock both to the same multiple of their own target.
+    let buffer = 3.0f32;
+    hive.counts.pollen = (pollen_target * buffer).round() as u32;
+    let food = (food_target * buffer).round() as u32;
+    hive.counts.nectar = food / 2;
+    hive.counts.honey = food - food / 2;
     let balanced = hive.effective_pollen_ratio(season);
     assert!(
         (balanced - 0.4).abs() < 0.05,
@@ -379,6 +391,7 @@ fn advertised_patches_recruit_more_foragers() {
         pollen: 0.0,
         max_pollen: 0.0,
         color: (240, 220, 90),
+        regrowing: true,
     };
     let mut tiles = Vec::with_capacity(11 * 11);
     for _ in 0..(11 * 11) {
@@ -389,12 +402,12 @@ fn advertised_patches_recruit_more_foragers() {
             flowers: None,
         });
     }
-    let mut world = World { w: 11, h: 11, tiles, hive_pos: (5, 5), seed: 0, on_tasmania: false, flora_sites: Vec::new(), flora_month: None };
+    let mut world = World { w: 11, h: 11, tiles, hive_pos: (5, 5), seed: 0, on_tasmania: false, flora_sites: Vec::new(), flora_month: None, active: Vec::new() };
     let advertised = (1, 5);
     let plain = (9, 5);
     world.get_mut(advertised.0, advertised.1).unwrap().flowers = Some(nectar_patch());
     world.get_mut(plain.0, plain.1).unwrap().flowers = Some(nectar_patch());
-    hive.known_flowers = vec![advertised, plain];
+    hive.learn_flowers(&world, &[advertised, plain]);
 
     let from = Vec2::from((5, 5));
     assert!(
@@ -405,7 +418,7 @@ fn advertised_patches_recruit_more_foragers() {
     let sample = |hive: &Hive, rng: &mut StdRng| -> (u32, u32) {
         let (mut adv, mut pln) = (0u32, 0u32);
         for _ in 0..4000 {
-            if let Some((tile, _)) = hive.choose_flower(from, false, 100.0, &world, rng) {
+            if let Some((tile, _)) = hive.choose_flower(from, false, 100.0, rng) {
                 if tile == advertised {
                     adv += 1;
                 } else if tile == plain {
@@ -644,7 +657,7 @@ fn heavy_rain_recalls_foragers_but_light_rain_lets_them_shelter() {
                 flowers: None,
             });
         }
-        World { w: 11, h: 11, tiles, hive_pos: (5, 5), seed: 0, on_tasmania: false, flora_sites: Vec::new(), flora_month: None }
+        World { w: 11, h: 11, tiles, hive_pos: (5, 5), seed: 0, on_tasmania: false, flora_sites: Vec::new(), flora_month: None, active: Vec::new() }
     };
     // Midday, so daylight-gated shelter behaviour is in effect (a bee
     // shelters through light rain by day; only at dusk would it head home).
@@ -661,6 +674,7 @@ fn heavy_rain_recalls_foragers_but_light_rain_lets_them_shelter() {
         carry_kind: Resource::Nectar,
         born: 0,
         dies: 100_000,
+        news: None,
     });
     let mut world = bare_world();
     hive.forage_step(&clock, &mut world, 1.0, 1.0, 1.0, RainKind::Heavy, &mut rng);
@@ -685,6 +699,7 @@ fn heavy_rain_recalls_foragers_but_light_rain_lets_them_shelter() {
         carry_kind: Resource::Nectar,
         born: 0,
         dies: 100_000,
+        news: None,
     });
     let mut world = bare_world();
     hive.forage_step(&clock, &mut world, 1.0, 1.0, 1.0, RainKind::Light, &mut rng);
@@ -724,6 +739,7 @@ fn a_forager_hops_to_a_nearby_patch_when_its_blossom_runs_dry() {
                 pollen: 0.0,
                 max_pollen: 5.0,
                 color: (255, 200, 0),
+                regrowing: true,
             })
         } else {
             None
@@ -735,8 +751,8 @@ fn a_forager_hops_to_a_nearby_patch_when_its_blossom_runs_dry() {
             flowers,
         });
     }
-    let mut world = World { w: 11, h: 11, tiles, hive_pos: (5, 5), seed: 0, on_tasmania: false, flora_sites: Vec::new(), flora_month: None };
-    hive.known_flowers = vec![empty, full];
+    let mut world = World { w: 11, h: 11, tiles, hive_pos: (5, 5), seed: 0, on_tasmania: false, flora_sites: Vec::new(), flora_month: None, active: Vec::new() };
+    hive.learn_flowers(&world, &[empty, full]);
 
     hive.bees.push(Bee {
         pos: Vec2::from(empty),
@@ -749,6 +765,7 @@ fn a_forager_hops_to_a_nearby_patch_when_its_blossom_runs_dry() {
         carry_kind: Resource::Nectar,
         born: 0,
         dies: 100_000,
+        news: None,
     });
 
     let clock = Clock { tick: TICKS_PER_DAY / 2 };
@@ -792,6 +809,7 @@ fn a_forager_heads_home_when_no_nearby_patch_has_forage() {
                 pollen: 0.0,
                 max_pollen: 5.0,
                 color: (255, 200, 0),
+                regrowing: true,
             })
         } else {
             None
@@ -803,8 +821,8 @@ fn a_forager_heads_home_when_no_nearby_patch_has_forage() {
             flowers,
         });
     }
-    let mut world = World { w: 11, h: 11, tiles, hive_pos: (5, 5), seed: 0, on_tasmania: false, flora_sites: Vec::new(), flora_month: None };
-    hive.known_flowers = vec![empty];
+    let mut world = World { w: 11, h: 11, tiles, hive_pos: (5, 5), seed: 0, on_tasmania: false, flora_sites: Vec::new(), flora_month: None, active: Vec::new() };
+    hive.learn_flowers(&world, &[empty]);
 
     hive.bees.push(Bee {
         pos: Vec2::from(empty),
@@ -817,6 +835,7 @@ fn a_forager_heads_home_when_no_nearby_patch_has_forage() {
         carry_kind: Resource::Nectar,
         born: 0,
         dies: 100_000,
+        news: None,
     });
 
     let clock = Clock { tick: TICKS_PER_DAY / 2 };
@@ -857,6 +876,7 @@ fn foragers_animate_into_and_out_of_the_resource_scene() {
         carry_kind: Resource::Nectar,
         born: 1,
         dies: 20_000,
+        news: None,
     });
     // A departing forager 20 ticks after lift-off from the same flower.
     hive.bees.push(Bee {
@@ -872,6 +892,7 @@ fn foragers_animate_into_and_out_of_the_resource_scene() {
         carry_kind: Resource::Nectar,
         born: 2,
         dies: 20_000,
+        news: None,
     });
     // A forager bound for the tile but still far off — outside the window.
     hive.bees.push(Bee {
@@ -890,6 +911,7 @@ fn foragers_animate_into_and_out_of_the_resource_scene() {
         carry_kind: Resource::Nectar,
         born: 3,
         dies: 20_000,
+        news: None,
     });
 
     let arriving = hive.bees_arriving(tile, now as f64);
@@ -930,6 +952,7 @@ fn a_forager_hopping_to_the_next_patch_still_flies_out_of_the_scene() {
         carry_kind: Resource::Nectar,
         born: 7,
         dies: 20_000,
+        news: None,
     });
 
     let departing = hive.bees_departing(tile, now as f64);
@@ -1416,6 +1439,7 @@ fn clover_with(nectar: f32) -> crate::sim::world::FlowerPatch {
         pollen: 0.0,
         max_pollen: 0.0,
         color: (240, 220, 90),
+        regrowing: true,
     }
 }
 
@@ -1440,6 +1464,7 @@ fn bare_world(n: i32) -> crate::sim::world::World {
         on_tasmania: false,
         flora_sites: Vec::new(),
         flora_month: None,
+        active: Vec::new(),
     }
 }
 
@@ -1455,12 +1480,12 @@ fn foragers_pass_over_a_worked_out_patch_for_a_stocked_one() {
     let (thin, full) = ((6, 10), (14, 10));
     world.get_mut(thin.0, thin.1).unwrap().flowers = Some(clover_with(1.0));
     world.get_mut(full.0, full.1).unwrap().flowers = Some(clover_with(100.0));
-    hive.known_flowers = vec![thin, full];
+    hive.learn_flowers(&world, &[thin, full]);
 
     let from = Vec2::from((10, 10));
     let (mut thin_n, mut full_n) = (0u32, 0u32);
     for _ in 0..4000 {
-        match hive.choose_flower(from, false, 100.0, &world, &mut rng) {
+        match hive.choose_flower(from, false, 100.0, &mut rng) {
             Some((t, _)) if t == thin => thin_n += 1,
             Some((t, _)) if t == full => full_n += 1,
             _ => {}
@@ -1485,19 +1510,19 @@ fn foragers_work_the_doorstep_before_the_far_side_of_the_map() {
     // forage: there are simply many more distant tiles than near ones.
     let near = (22, 20);
     world.get_mut(near.0, near.1).unwrap().flowers = Some(clover_with(100.0));
-    hive.known_flowers = vec![near];
+    hive.learn_flowers(&world, &[near]);
     let mut far = Vec::new();
     for y in 10..30 {
         let p = (38, y);
         world.get_mut(p.0, p.1).unwrap().flowers = Some(clover_with(100.0));
-        hive.known_flowers.push(p);
+        hive.learn_flowers(&world, &[p]);
         far.push(p);
     }
 
     let from = Vec2::from((20, 20));
     let (mut near_n, mut far_n) = (0u32, 0u32);
     for _ in 0..4000 {
-        match hive.choose_flower(from, false, 100.0, &world, &mut rng) {
+        match hive.choose_flower(from, false, 100.0, &mut rng) {
             Some((t, _)) if t == near => near_n += 1,
             Some((t, _)) if far.contains(&t) => far_n += 1,
             _ => {}
@@ -1552,4 +1577,355 @@ fn scouts_stay_within_the_colonys_scout_range() {
         }
     }
     assert!(flew > 0, "some bees should have set out to scout");
+}
+
+// ---------------------------------------------------------------------------
+// A colony forages on what it *remembers*, not on the live landscape. That gap
+// is what keeps scouting worth doing for the whole game rather than the first
+// week: the ground keeps changing, and only a bee going to look can tell the
+// hive about it.
+// ---------------------------------------------------------------------------
+
+/// A small world with one flowering tile at `patch`, holding `nectar` units.
+fn one_patch_world(patch: (i32, i32), nectar: f32) -> crate::sim::world::World {
+    use crate::sim::world::{FlowerPatch, Terrain, Tile, World};
+    let mut tiles = Vec::with_capacity(11 * 11);
+    for i in 0..(11 * 11) {
+        let (x, y) = (i % 11, i / 11);
+        let flowers = if (x, y) == patch {
+            Some(FlowerPatch {
+                species: crate::sim::flora::Species::WhiteClover,
+                density: 1.0,
+                pollen_ratio: 0.0,
+                nectar,
+                max_nectar: 20.0,
+                pollen: 0.0,
+                max_pollen: 20.0,
+                color: (255, 200, 0),
+                regrowing: true,
+            })
+        } else {
+            None
+        };
+        tiles.push(Tile { terrain: Terrain::Grass, elevation: 0.5, explored: true, flowers });
+    }
+    World {
+        w: 11,
+        h: 11,
+        tiles,
+        hive_pos: (5, 5),
+        seed: 0,
+        on_tasmania: false,
+        flora_sites: Vec::new(),
+        flora_month: None,
+        active: Vec::new(),
+    }
+}
+
+#[test]
+fn a_colony_learns_only_when_the_bee_gets_home() {
+    // News travels at bee speed. A forager who lands on a stripped patch knows
+    // at once, but the colony carries on believing its older picture until she
+    // is back on the comb to dance it — which is why several bees can be sent
+    // to a flow that the first one already found finished.
+    let mut rng = StdRng::seed_from_u64(11);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    hive.bees.clear();
+    let patch = (3, 5);
+    let mut world = one_patch_world(patch, 20.0);
+    hive.learn_flowers(&world, &[patch]);
+    assert!(hive.known_flowers[0].has_nectar(), "learned it while it was stocked");
+
+    // Somebody else strips it bare. The colony has no way of knowing.
+    world.forage_mut(patch.0, patch.1).unwrap().nectar = 0.0;
+
+    hive.bees.push(Bee {
+        pos: Vec2::from(patch),
+        state: BeeState::Traveling {
+            from: Vec2::from(patch),
+            to: Vec2::from(patch),
+            depart: 0,
+            arrive: 0,
+            purpose: Purpose::ToFlower { tile: patch, kind: Resource::Nectar },
+        },
+        carry: 0.0,
+        carry_kind: Resource::Nectar,
+        born: 0,
+        dies: 100_000,
+        news: None,
+    });
+
+    // She lands and sees the truth...
+    let clock = Clock { tick: TICKS_PER_DAY / 2 };
+    hive.forage_step(&clock, &mut world, 1.0, 1.0, 1.0, RainKind::None, &mut rng);
+    assert!(
+        hive.bees[0].news.is_some(),
+        "the bee is carrying what she found"
+    );
+    assert!(
+        hive.known_flowers[0].has_nectar(),
+        "but the colony is still acting on its old picture"
+    );
+
+    // ...and the colony only learns it once she is home.
+    let mut told = false;
+    for i in 1..400u64 {
+        let clock = Clock { tick: TICKS_PER_DAY / 2 + i };
+        hive.forage_step(&clock, &mut world, 1.0, 1.0, 1.0, RainKind::None, &mut rng);
+        if !hive.known_flowers[0].has_nectar() {
+            told = true;
+            break;
+        }
+    }
+    assert!(told, "a returning forager should bring the bad news home");
+}
+
+#[test]
+fn regrowth_goes_unnoticed_until_a_bee_looks_again() {
+    let mut rng = StdRng::seed_from_u64(12);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    hive.bees.clear();
+    let patch = (3, 5);
+    let mut world = one_patch_world(patch, 0.0);
+    hive.learn_flowers(&world, &[patch]);
+    assert!(!hive.known_flowers[0].has_nectar(), "learned it while it was bare");
+
+    // It refills. Nobody is there to see it.
+    world.forage_mut(patch.0, patch.1).unwrap().nectar = 20.0;
+
+    let clock = Clock { tick: TICKS_PER_DAY / 2 };
+    for _ in 0..50 {
+        hive.forage_step(&clock, &mut world, 1.0, 1.0, 1.0, RainKind::None, &mut rng);
+    }
+    assert!(
+        !hive.known_flowers[0].has_nectar(),
+        "with no bee going to look, the colony's picture stays out of date"
+    );
+
+    // Send a scout out to it and let her get home again.
+    hive.bees.push(Bee {
+        pos: Vec2::from(patch),
+        state: BeeState::Traveling {
+            from: Vec2::from(patch),
+            to: Vec2::from(patch),
+            depart: 0,
+            arrive: 0,
+            purpose: Purpose::Scout,
+        },
+        carry: 0.0,
+        carry_kind: Resource::Nectar,
+        born: 0,
+        dies: 100_000,
+        news: None,
+    });
+    let mut told = false;
+    for i in 0..600u64 {
+        let clock = Clock { tick: TICKS_PER_DAY / 2 + i };
+        hive.forage_step(&clock, &mut world, 1.0, 1.0, 1.0, RainKind::None, &mut rng);
+        if hive.known_flowers.iter().any(|m| m.tile == patch && m.has_nectar()) {
+            told = true;
+            break;
+        }
+    }
+    assert!(told, "a scout who looked and came home should refresh the picture");
+}
+
+#[test]
+fn scouting_still_teaches_the_colony_on_ground_it_has_already_mapped() {
+    // The reason this matters: a tile is only ever lifted out of the fog once.
+    // If scouts only reported *newly revealed* ground they would go quiet the
+    // moment the map was uncovered, and the colony could never relearn a site.
+    let mut rng = StdRng::seed_from_u64(13);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    hive.bees.clear();
+    let patch = (3, 5);
+    let mut world = one_patch_world(patch, 20.0);
+    for t in &mut world.tiles {
+        t.explored = true;
+    }
+    assert!(hive.known_flowers.is_empty(), "the colony starts knowing nothing");
+
+    hive.bees.push(Bee {
+        pos: Vec2::from(patch),
+        state: BeeState::Traveling {
+            from: Vec2::from(patch),
+            to: Vec2::from(patch),
+            depart: 0,
+            arrive: 0,
+            purpose: Purpose::Scout,
+        },
+        carry: 0.0,
+        carry_kind: Resource::Nectar,
+        born: 0,
+        dies: 100_000,
+        news: None,
+    });
+    let mut told = false;
+    for i in 0..600u64 {
+        let clock = Clock { tick: TICKS_PER_DAY / 2 + i };
+        hive.forage_step(&clock, &mut world, 1.0, 1.0, 1.0, RainKind::None, &mut rng);
+        if hive.known_flowers.iter().any(|m| m.tile == patch && m.has_nectar()) {
+            told = true;
+            break;
+        }
+    }
+    assert!(told, "a scout on fully-explored ground should still find the colony forage");
+}
+
+#[test]
+fn landing_on_a_flower_opens_up_the_ground_around_it() {
+    // A scout's flight line cuts a single-tile corridor through a field of
+    // bloom. If that were all a colony ever saw of it, foragers would shuttle
+    // up and down the corridor and never work the flow either side of it.
+    use crate::sim::world::{FlowerPatch, Terrain, Tile, World};
+    let mut rng = StdRng::seed_from_u64(14);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    hive.bees.clear();
+    let patch = (3, 5);
+
+    // A whole field in bloom, all of it still fogged.
+    let mut tiles = Vec::with_capacity(11 * 11);
+    for _ in 0..(11 * 11) {
+        tiles.push(Tile {
+            terrain: Terrain::Grass,
+            elevation: 0.5,
+            explored: false,
+            flowers: Some(FlowerPatch {
+                species: crate::sim::flora::Species::WhiteClover,
+                density: 1.0,
+                pollen_ratio: 0.0,
+                nectar: 20.0,
+                max_nectar: 20.0,
+                pollen: 0.0,
+                max_pollen: 20.0,
+                color: (255, 200, 0),
+                regrowing: true,
+            }),
+        });
+    }
+    let mut world = World {
+        w: 11,
+        h: 11,
+        tiles,
+        hive_pos: (5, 5),
+        seed: 0,
+        on_tasmania: false,
+        flora_sites: Vec::new(),
+        flora_month: None,
+        active: Vec::new(),
+    };
+
+    hive.bees.push(Bee {
+        pos: Vec2::from(patch),
+        state: BeeState::Traveling {
+            from: Vec2::from(patch),
+            to: Vec2::from(patch),
+            depart: 0,
+            arrive: 0,
+            purpose: Purpose::ToFlower { tile: patch, kind: Resource::Nectar },
+        },
+        carry: 0.0,
+        carry_kind: Resource::Nectar,
+        born: 0,
+        dies: 100_000,
+        news: None,
+    });
+    let clock = Clock { tick: TICKS_PER_DAY / 2 };
+    hive.forage_step(&clock, &mut world, 1.0, 1.0, 1.0, RainKind::None, &mut rng);
+
+    let neighbours = crate::sim::hex::disc(patch.0, patch.1, 1);
+    let opened = neighbours
+        .iter()
+        .filter(|&&(x, y)| world.get(x, y).is_some_and(|t| t.explored))
+        .count();
+    assert!(
+        opened >= neighbours.len(),
+        "landing should lift the fog off the blossom around her, not just underfoot          ({opened} of {} tiles)",
+        neighbours.len()
+    );
+}
+
+
+#[test]
+fn an_empty_larder_costs_the_colony_bees() {
+    // Honey is not a comfort a colony can go without. Unmet demand used to be
+    // written off, so a hive stripped of every last unit carried on regardless
+    // and nothing the beekeeper did with the crop could ever hurt it.
+    let mut rng = StdRng::seed_from_u64(5);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+
+    // Strip the comb of every scrap of food, and of the brood that would
+    // otherwise emerge to replace the losses.
+    for f in &mut hive.frames {
+        for c in &mut f.cells {
+            if matches!(
+                c,
+                Cell::Honey(_)
+                    | Cell::CappedHoney(_)
+                    | Cell::Nectar(_)
+                    | Cell::Egg { .. }
+                    | Cell::Larva { .. }
+                    | Cell::Capped { .. }
+            ) {
+                *c = Cell::Comb;
+            }
+        }
+    }
+    hive.recount();
+    assert_eq!(hive.counts.food(), 0, "nothing left to eat");
+    let before = hive.population();
+    assert!(before > 0);
+
+    // Keep the queen from laying so the population can only fall.
+    for s in [Season::Spring, Season::Summer, Season::Autumn, Season::Winter] {
+        hive.settings.get_mut(s).egg_rate = 0.0;
+    }
+
+    let mut clock = Clock { tick: TICKS_PER_DAY * 2 };
+    for _ in 0..(TICKS_PER_DAY * 3) {
+        clock.advance();
+        hive.economy_step(&clock, 15.0, &mut rng);
+    }
+
+    assert!(
+        hive.population() < before,
+        "a colony with an empty larder should lose bees ({before} -> {})",
+        hive.population()
+    );
+}
+
+#[test]
+fn a_fed_colony_stops_starving() {
+    // The other half: syrup arriving is meant to actually save them, so the
+    // debt owed against the bees clears the moment the cluster can eat again.
+    let mut rng = StdRng::seed_from_u64(6);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    for f in &mut hive.frames {
+        for c in &mut f.cells {
+            if matches!(c, Cell::Honey(_) | Cell::CappedHoney(_) | Cell::Nectar(_)) {
+                *c = Cell::Comb;
+            }
+        }
+    }
+    hive.recount();
+
+    let mut clock = Clock { tick: TICKS_PER_DAY * 2 };
+    for _ in 0..TICKS_PER_DAY {
+        clock.advance();
+        hive.economy_step(&clock, 15.0, &mut rng);
+    }
+    let starved_to = hive.population();
+
+    // Feed it, then run the same stretch again.
+    hive.store(Resource::Nectar, 4000);
+    assert!(hive.counts.food() > 0, "the syrup is on the comb");
+    for _ in 0..TICKS_PER_DAY {
+        clock.advance();
+        hive.economy_step(&clock, 15.0, &mut rng);
+    }
+    assert!(
+        hive.population() >= starved_to,
+        "a fed colony should stop losing bees ({starved_to} -> {})",
+        hive.population()
+    );
 }
