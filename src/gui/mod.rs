@@ -1736,7 +1736,7 @@ impl GuiApp {
         // nucleus frames swap slots freely or go home when dropped anywhere on
         // the parent; and parent frames still swap among themselves, but not
         // into a slot whose frame is out in the nucleus.
-        let rule = |drag: &stack::FrameDrag, slot: stack::FrameRef| {
+        let rule = |drag: &stack::FrameDrag, slot: crate::app::FrameRef| {
             if drag.from == slot {
                 return Some((false, ""));
             }
