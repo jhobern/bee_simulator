@@ -1668,3 +1668,43 @@ fn scouts_stay_within_the_colonys_scout_range() {
     }
     assert!(flew > 0, "some bees should have set out to scout");
 }
+
+#[test]
+fn drones_loaf_on_drawn_comb_and_amble_without_jumping() {
+    let (mut hive, _) = laying_colony(7);
+    let sel = hive.selected_frame;
+    // Leave the left third of the frame bare: drones must never settle there.
+    let rows = hive.frames[sel].rows;
+    for y in 0..rows {
+        for x in 0..FRAME_COLS / 3 {
+            hive.frames[sel].set(x, y, Cell::Bare);
+        }
+    }
+    let mut worst = 0.0f32;
+    let mut resting = 0;
+    for i in 0..5 {
+        let mut prev = hive.drone_pos(sel, i, 0.0).unwrap();
+        for step in 1..=8000 {
+            let p = hive.drone_pos(sel, i, step as f32 * 0.5).unwrap();
+            let d = (p.0 - prev.0).hypot((p.1 - prev.1) * 2.0);
+            worst = worst.max(d * 2.0);
+            if d == 0.0 {
+                resting += 1;
+                let (x, y) = (p.0 as usize, p.1 as usize);
+                assert_eq!((x as f32, y as f32), p, "resting drone off a cell centre");
+                assert!(
+                    !hive.frames[sel].get(x, y).is_bare(),
+                    "drone resting on bare"
+                );
+            }
+            prev = p;
+        }
+    }
+    assert!(worst < 1.5, "drone moved {worst} cells in one tick");
+    assert!(
+        resting > 5 * 8000 / 2,
+        "drones should mostly loaf: {resting}"
+    );
+    hive.frames[sel].cells.fill(Cell::Bare);
+    assert_eq!(hive.drone_pos(sel, 0, 100.0), None);
+}

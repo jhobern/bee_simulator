@@ -780,3 +780,70 @@ impl Hive {
         ))
     }
 }
+
+/// SplitMix64 finaliser: a cheap, well-mixed hash so cosmetic crowd motion can
+/// be derived statelessly from a seed and an epoch.
+fn mix(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// A hash mapped onto `0.0..1.0`.
+fn unit(h: u64) -> f32 {
+    (h >> 40) as f32 / (1u64 << 24) as f32
+}
+
+/// Share of each drone's rhythm spent ambling to its next spot; the rest it
+/// loafs where it sits.
+const DRONE_WALK_SHARE: f32 = 0.3;
+/// Loaf-and-amble rhythm of a drone, in ticks (each drone picks its own length
+/// within this range so they never move in step).
+const DRONE_PERIOD: (f32, f32) = (70.0, 170.0);
+/// Steps a drone takes drifting from one favourite haunt on the comb to the
+/// next, so it shuffles a few cells at a time rather than crossing the frame.
+const DRONE_ROAM_STEPS: u64 = 6;
+
+impl Hive {
+    /// Where loafing drone `i` sits on frame `fi` at fractional time `time`
+    /// (whole tick plus renderer sub-tick), or `None` if the frame has no drawn
+    /// comb for it to sit on. Drones are pure cosmetics, so this is derived
+    /// statelessly from a per-drone seed: each one loafs on a drawn cell for a
+    /// spell, then lumbers a few cells to the next, drifting slowly between
+    /// haunts. Shared by the GUI and terminal views so both agree.
+    pub fn drone_pos(&self, fi: usize, i: usize, time: f32) -> Option<(f32, f32)> {
+        let seed = mix(((fi as u64) << 32) ^ (i as u64) ^ 0xD20E_0000);
+        let period = DRONE_PERIOD.0 + unit(mix(seed ^ 1)) * (DRONE_PERIOD.1 - DRONE_PERIOD.0);
+        let t = time.max(0.0) / period + unit(mix(seed ^ 2)) * DRONE_ROAM_STEPS as f32;
+        let k = t.floor() as u64;
+        let a = self.drone_spot(fi, seed, k)?;
+        let b = self.drone_spot(fi, seed, k + 1)?;
+        let w = ((t.fract() - (1.0 - DRONE_WALK_SHARE)) / DRONE_WALK_SHARE).clamp(0.0, 1.0);
+        let e = w * w * (3.0 - 2.0 * w);
+        Some((a.0 + (b.0 - a.0) * e, a.1 + (b.1 - a.1) * e))
+    }
+
+    /// The drawn cell drone `seed` loafs on during step `k`: a point drifting
+    /// between two hashed haunts, jostled a little, snapped onto drawn comb.
+    fn drone_spot(&self, fi: usize, seed: u64, k: u64) -> Option<(f32, f32)> {
+        let rows = self.frames[fi].rows as f32;
+        let haunt = |j: u64| {
+            let h = mix(seed ^ j.wrapping_mul(0xA24B_AED4_963E_E407));
+            (
+                1.0 + unit(h) * (FRAME_COLS as f32 - 3.0),
+                1.0 + unit(mix(h)) * (rows - 3.0).max(0.0),
+            )
+        };
+        let j = k / DRONE_ROAM_STEPS;
+        let s = (k % DRONE_ROAM_STEPS) as f32 / DRONE_ROAM_STEPS as f32;
+        let (h0, h1) = (haunt(j), haunt(j + 1));
+        let jh = mix(seed ^ k.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ 7);
+        let near = (
+            h0.0 + (h1.0 - h0.0) * s + (unit(jh) - 0.5) * 3.0,
+            h0.1 + (h1.1 - h0.1) * s + (unit(mix(jh)) - 0.5) * 1.5,
+        );
+        self.nearest_drawn(fi, near)
+            .map(|(x, y)| (x as f32, y as f32))
+    }
+}
