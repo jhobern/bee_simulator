@@ -134,12 +134,9 @@ impl HallBee {
 
 /// Interior walking speed, in cell-widths per tick, used to pace a bee's leg.
 const INTERIOR_SPEED: f32 = 0.6;
-/// Most resting house bees to animate at once (a packed brood box at night):
-/// enough for a strong colony to visibly blanket its brood frames.
-const MAX_RESIDENTS: usize = 2000;
 /// Most resting bees added to the interior view per tick, so a full hive eases
 /// in over a second or so rather than popping into existence.
-const RESIDENT_SPAWN_PER_TICK: usize = 96;
+const RESIDENT_SPAWN_PER_TICK: usize = 240;
 /// Ticks a worker loiters on a cell once it arrives, before the job "completes"
 /// and the cell's new contents are revealed.
 const WORK_LOITER: u64 = 36;
