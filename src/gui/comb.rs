@@ -185,8 +185,15 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect, 
     // The queen, larger and unmistakable, on her current frame — drawn at her
     // smoothly-animated position so she strolls the brood nest and, when laying,
     // walks onto the very cell the egg is about to appear in.
-    if hive.queen_anim.ready && hive.queen_anim.frame == sel {
-        let (qx, qy) = hive.queen_anim.pos(time);
+    // She reaches another frame face by walking off this one round its edge,
+    // so she (and her court) fade out as they leave the comb and fade back in
+    // on arrival rather than blinking out.
+    let queen = hive
+        .queen_anim
+        .at(time)
+        .filter(|&(qf, _)| qf == sel)
+        .map(|(_, p)| p);
+    if let Some((qx, qy)) = queen {
 
         // A small retinue of attendant workers gathers around the queen like a
         // real court. Each holds a persistent position that eases toward a
@@ -239,15 +246,22 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect, 
             let p = &mut retinue.pos[i];
             p.0 += (tx - p.0) * a;
             p.1 += (ty - p.1) * a;
-            let ax = p.0.clamp(0.0, cols as f32 - 1.0);
-            let ay = p.1.clamp(0.0, rows as f32 - 1.0);
-            let ac = comb_point(origin, size, ax, ay);
-            creature(&painter, ac, size * 0.3, size * 0.19, RING, BEE);
+            let vis = edge_fade(p.0, p.1, cols, rows);
+            if vis > 0.0 {
+                let ac = comb_point(origin, size, p.0, p.1);
+                let (ring, body) = (RING.gamma_multiply(vis), BEE.gamma_multiply(vis));
+                creature(&painter, ac, size * 0.3, size * 0.19, ring, body);
+            }
         }
 
-        let c = comb_point(origin, size, qx, qy);
-        creature(&painter, c, size * 0.52, size * 0.4, RING, QUEEN);
-        painter.circle_filled(c, (size * 0.14).max(1.0), Color32::from_rgb(255, 236, 170));
+        let vis = edge_fade(qx, qy, cols, rows);
+        if vis > 0.0 {
+            let c = comb_point(origin, size, qx, qy);
+            let (ring, body) = (RING.gamma_multiply(vis), QUEEN.gamma_multiply(vis));
+            creature(&painter, c, size * 0.52, size * 0.4, ring, body);
+            let dot = Color32::from_rgb(255, 236, 170).gamma_multiply(vis);
+            painter.circle_filled(c, (size * 0.14).max(1.0), dot);
+        }
     } else {
         // She is off this frame; forget the court so it re-seeds on her when she
         // returns rather than streaking across the comb.
@@ -288,6 +302,15 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect, 
 fn creature(painter: &egui::Painter, c: Pos2, ring_r: f32, body_r: f32, ring: Color32, body: Color32) {
     painter.circle_filled(c, ring_r.max(2.0), ring);
     painter.circle_filled(c, body_r.max(1.2), body);
+}
+
+/// How visible a creature at frame-space `(x, y)` is: fully opaque over the
+/// comb, fading to nothing half a cell past its edge (where the queen slips
+/// round a bar onto another frame face).
+fn edge_fade(x: f32, y: f32, cols: usize, rows: usize) -> f32 {
+    let out_x = (-0.5 - x).max(x - (cols as f32 - 0.5)).max(0.0);
+    let out_y = (-0.5 - y).max(y - (rows as f32 - 0.5)).max(0.0);
+    (1.0 - out_x.max(out_y) / 0.5).clamp(0.0, 1.0)
 }
 
 /// Seasonal share of the drone population loafing on the comb, 0..=1: they
