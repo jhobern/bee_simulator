@@ -25,9 +25,6 @@ const DRONE: Color32 = Color32::from_rgb(70, 58, 44);
 const RING: Color32 = Color32::from_rgb(24, 18, 8);
 /// Most drones ever loafing on one frame, at the high-summer peak.
 const DRONE_MAX: u32 = 5;
-/// How sharply the marginal drone fades in or out as the season changes the
-/// count: it is fully solid once 1/this of the way through its share.
-const DRONE_FADE_SHARPNESS: f32 = 10.0;
 
 /// How many attendant workers form the queen's court in the comb view.
 const ATTENDANTS: usize = 6;
@@ -265,22 +262,18 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect, 
     // Drones: the fat, dark males loaf on drawn comb through the warm months,
     // most numerous in high summer and gone by winter. Each sits on a cell for
     // a spell, then lumbers a few cells to the next (see `Hive::drone_pos`).
-    // As the season shifts their number, the marginal drone fades in or out
-    // over the day rather than popping.
+    // Each dot is one whole drone, so the count (rounded like the terminal
+    // view's) steps up and down with the season.
     let df = drone_factor(
         app.clock.season(),
         app.clock.day_of_season(),
         DAYS_PER_SEASON,
     );
-    let drones = DRONE_MAX as f32 * df;
-    for i in 0..drones.ceil() as usize {
-        // The count shifts over days, so fade across only the first sliver of
-        // each drone's share; a slow fade leaves a ghostly half-drone for days.
-        let alpha = ((drones - i as f32) * DRONE_FADE_SHARPNESS).clamp(0.0, 1.0);
+    let drones = (DRONE_MAX as f32 * df).round() as usize;
+    for i in 0..drones {
         if let Some((dx, dy)) = hive.drone_pos(sel, i, time) {
             let c = comb_point(origin, size, dx, dy);
-            let (ring, body) = (RING.gamma_multiply(alpha), DRONE.gamma_multiply(alpha));
-            creature(&painter, c, size * 0.44, size * 0.32, ring, body);
+            creature(&painter, c, size * 0.44, size * 0.32, RING, DRONE);
         }
     }
 
