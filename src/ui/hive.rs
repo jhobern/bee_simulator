@@ -866,32 +866,21 @@ pub(super) fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_
 
     // Drones: the fat, dark males loaf on the comb through the warm months,
     // most numerous in high summer and steadily evicted as autumn closes in
-    // (none survive into winter). Purely cosmetic — each is hashed to a slow,
-    // drifting position and only ever shown sitting on drawn comb.
+    // (none survive into winter). Purely cosmetic — each sits on a drawn cell
+    // for a spell, then lumbers a few cells to the next (see
+    // `Hive::drone_pos`, shared with the GUI).
     let tick = app.clock.tick;
-    let df = drone_factor(app.clock.season(), app.clock.day_of_season(), DAYS_PER_SEASON);
+    let df = drone_factor(
+        app.clock.season(),
+        app.clock.day_of_season(),
+        DAYS_PER_SEASON,
+    );
     let n_drones = (DRONE_MAX as f32 * df).round() as usize;
     for i in 0..n_drones {
-        let seed = (sel as u64)
-            .wrapping_mul(0x9E37_79B1)
-            .wrapping_add(i as u64 * 0x85EB_CA77);
-        let bcx = (seed % FRAME_COLS as u64) as f32;
-        let bcy = ((seed / FRAME_COLS as u64) % frame_rows as u64) as f32;
-        let t = tick as f32;
-        let ph = i as f32 * 1.7;
-        // A gentle Lissajous wander around the home cell. The angular rates are
-        // per sim-tick, so — like the foragers — the drift keeps pace with the
-        // game speed. Tuned to be visible loafing, not frantic flitting: the
-        // old rates (~0.004) nudged the position by <0.01 cell/tick, so the
-        // floored cell almost never changed and the drones looked frozen.
-        let dx = (t * 0.09 + ph).sin() * 2.2;
-        let dy = (t * 0.07 + ph * 1.3).cos() * 1.3;
-        let cx = (bcx + dx).clamp(0.0, FRAME_COLS as f32 - 1.0) as usize;
-        let cy = (bcy + dy).clamp(0.0, frame_rows as f32 - 1.0) as usize;
-        if matches!(f.get(cx, cy), Cell::Bare) {
-            continue; // never float over bare, undrawn foundation
+        if let Some((dx, dy)) = app.current_hive().drone_pos(sel, i, tick as f32) {
+            let (cx, cy) = (dx.round() as usize, dy.round() as usize);
+            place_overlay(buf, (gx0, gy0), cx, cy, cell_w, '\u{25cf}', DRONE); // ●
         }
-        place_overlay(buf, (gx0, gy0), cx, cy, cell_w, '\u{25cf}', DRONE); // ●
     }
 
     // Bees currently crawling over this frame (residents milling about plus any
