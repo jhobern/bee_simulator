@@ -11,21 +11,29 @@ impl Hive {
         let tick = clock.tick;
         let sel = self.selected_frame;
 
-        // Make sure the queen's animated position is live and on her current
-        // frame before anything else: on a fresh entry, or when her logical
-        // frame has changed, snap her onto her cell. A frame change is a hard
-        // cut to another comb face (fine to be instant since it is a different
-        // piece of comb); moves within one frame always slide (see walk_queen),
-        // so she never jumps from cell to cell on the same comb.
-        if !self.queen_anim.ready || self.queen_anim.frame != self.queen_frame {
-            self.snap_queen();
+        // Make sure the queen's animated walk is live before anything else: on
+        // a fresh entry (or if a frame she was planned on has been removed)
+        // snap her onto her logical cell. Otherwise she always walks — even to
+        // another frame face, which she reaches by rounding the frame's edge
+        // (see `plan_queen`) rather than jumping there.
+        if !self.queen_anim.ready
+            || self.queen_anim.legs.iter().any(|l| l.frame >= self.frames.len())
+        {
+            self.snap_queen(tick);
+        }
+        while self.queen_anim.legs.len() > 1 && self.queen_anim.legs[0].until <= tick {
+            self.queen_anim.legs.pop_front();
         }
 
         // 0. Detect freshly built/filled cells on the viewed frame and dispatch
         //    a worker to walk over and loiter on each one before it is revealed,
         //    so building and filling look like real jobs rather than pop into
-        //    place.
+        //    place. New eggs queue the queen herself to walk onto each in turn.
         self.stage_work(sel, tick, rng);
+
+        // The colony may have moved her logically (laid on a frame face that
+        // isn't being viewed, or an excluder pushed her down): walk her there.
+        self.sync_queen(tick);
 
         // 1. Advance bees that finished their current leg; retarget or retire.
         let bees = std::mem::take(&mut self.hall_bees);
@@ -214,97 +222,291 @@ impl Hive {
             }
         }
 
-        // 6. Amble the queen. When the box is warm she wanders the brood nest
-        //    freely; when it turns cold she is drawn into the cluster, ambling
-        //    over the brood core and no longer strolling off to distant frames.
-        //    She only sets off on a fresh stroll once her last walk has finished
-        //    and she is not busy walking onto a cell to lay, so egg-laying walks
-        //    (staged in `stage_work`) always play out uninterrupted.
-        let pull = self.cluster_pull();
-        let idle = tick >= self.queen_anim.lay_until && tick >= self.queen_anim.arrive;
-        if idle && tick.is_multiple_of(3) {
-            let qrows = self.frames[self.queen_frame].rows;
-            let (cx, cy) = self.queen_cell;
-            let mut qx = cx as f32 + rng.random_range(-1.0..=1.0);
-            let mut qy = cy as f32 + rng.random_range(-1.0..=1.0);
-            if pull > 0.3
-                && let Some((bx, by)) = self.brood_centroid(self.queen_frame) {
-                    qx += (bx - qx) * 0.5 * pull;
-                    qy += (by - qy) * 0.5 * pull;
-                }
-            let qx = (qx.round() as i32).clamp(1, FRAME_COLS as i32 - 2);
-            let qy = (qy.round() as i32).clamp(1, qrows as i32 - 2);
-            // Slide there rather than snapping. Cell centres are at integer
-            // (col, row) in comb-point space (see `comb_point`).
-            self.walk_queen(self.queen_frame, (qx as f32, qy as f32), tick, 0);
-        }
-        // Occasionally she strolls to a neighbouring frame, but never crosses a
-        // queen excluder. In the cold she instead edges back toward the brood
-        // nest and stays put once she is on it. Held off while she is laying.
-        if idle && tick.is_multiple_of(30) {
-            let hi = self.queen_frame_limit();
-            let nf = if pull > 0.3 {
-                let target = self
-                    .nearest_brood_frame(self.queen_frame)
-                    .min(hi.saturating_sub(1));
-                let step = (target as i32 - self.queen_frame as i32).signum();
-                (self.queen_frame as i32 + step).clamp(0, hi as i32 - 1) as usize
-            } else {
-                let step: i32 = rng.random_range(-1..=1);
-                (self.queen_frame as i32 + step).clamp(0, hi as i32 - 1) as usize
-            };
-            if nf != self.queen_frame {
-                self.queen_frame = nf;
-                // A new frame face is a hard cut in this side-on view, so place
-                // her afresh on it rather than sliding across the gap.
-                self.snap_queen();
-            }
+        // 6. Amble the queen, but only once she has finished everything already
+        //    planned, so egg-laying walks always play out uninterrupted.
+        if tick >= self.queen_anim.free_at() {
+            self.amble_queen(tick, rng);
         }
     }
 
-    /// Snap the queen's animated position onto her current logical cell/frame
-    /// with no walk (used on entry and after she hops to a new frame face).
-    fn snap_queen(&mut self) {
+    /// Place the queen on her logical cell/frame with no walk (used on entry).
+    fn snap_queen(&mut self, tick: u64) {
         let qrows = self.frames[self.queen_frame].rows.max(1);
-        let to = (
+        let at = (
             (self.queen_cell.0 as f32).min(FRAME_COLS as f32 - 1.0),
             (self.queen_cell.1 as f32).min(qrows as f32 - 1.0),
         );
-        self.queen_anim = QueenAnim {
+        self.queen_anim.legs.clear();
+        self.queen_anim.legs.push_back(QueenLeg {
             frame: self.queen_frame,
-            from: to,
-            to,
-            depart: 0,
-            arrive: 0,
-            lay_until: 0,
-            ready: true,
-        };
+            from: at,
+            to: at,
+            depart: tick,
+            arrive: tick,
+            until: tick,
+        });
+        self.queen_anim.ready = true;
     }
 
-    /// Start the queen walking from where she is now to frame-space cell `to` on
-    /// `frame`, arriving after a paced leg; returns the arrival tick. `lay_extra`
-    /// keeps her committed (unavailable to the amble) for that many ticks past
-    /// arrival, so she settles over a cell she is about to lay in. Crossing to a
-    /// different frame face snaps her there first (no sliding across the gap).
-    fn walk_queen(&mut self, frame: usize, to: (f32, f32), tick: u64, lay_extra: u64) -> u64 {
-        let from = if self.queen_anim.ready && self.queen_anim.frame == frame {
-            self.queen_anim.pos(tick as f32)
-        } else {
-            to
+    /// If the queen's logical position (moved by the economy laying on a frame
+    /// face that isn't being viewed, or by an excluder) differs from where her
+    /// planned walk ends, plan a walk there. She first works through any eggs
+    /// already queued for her: once the brood nest is packed the economy
+    /// scatters eggs over neighbouring faces step by step, and chasing each
+    /// switch would have her shuttling off and back onto the viewed face
+    /// until she fell hopelessly behind.
+    fn sync_queen(&mut self, tick: u64) {
+        if tick < self.queen_anim.free_at() {
+            return;
+        }
+        let Some(end) = self.queen_anim.end().copied() else {
+            return;
         };
-        let arrive = tick + leg_ticks(from, to);
-        self.queen_anim = QueenAnim {
+        let at = (end.to.0.round() as usize, end.to.1.round() as usize);
+        if end.frame == self.queen_frame && at == self.queen_cell {
+            return;
+        }
+        let rows = self.frames[self.queen_frame].rows;
+        self.queen_cell = (
+            self.queen_cell.0.min(FRAME_COLS - 1),
+            self.queen_cell.1.min(rows.saturating_sub(1)),
+        );
+        let to = (self.queen_cell.0 as f32, self.queen_cell.1 as f32);
+        self.plan_queen(self.queen_frame, to, QUEEN_LAY_LOITER, tick);
+    }
+
+    /// Queue the queen to walk from the end of her current plan to cell `to` on
+    /// `frame` and stay there `dwell` ticks; returns the tick she arrives. A
+    /// different frame face is reached by walking off this one round its
+    /// nearest bar and back in on the other (see `frame_crossing`), so she
+    /// never jumps.
+    fn plan_queen(&mut self, frame: usize, to: (f32, f32), dwell: u64, tick: u64) -> u64 {
+        self.plan_queen_paced(frame, to, dwell, tick, 1.0)
+    }
+
+    /// `plan_queen` at `pace` times her normal walking speed.
+    fn plan_queen_paced(
+        &mut self,
+        frame: usize,
+        to: (f32, f32),
+        dwell: u64,
+        tick: u64,
+        pace: f32,
+    ) -> u64 {
+        let (f0, p0, mut t) = match self.queen_anim.end() {
+            Some(l) => (l.frame, l.to, l.until.max(tick)),
+            None => (frame, to, tick),
+        };
+        let mut start = p0;
+        if f0 != frame {
+            let (exit, entry) = self.frame_crossing(f0, p0, frame, to);
+            let arrive = t + queen_leg_ticks(p0, exit, pace);
+            let hops = (frame as i64 - f0 as i64).unsigned_abs().clamp(1, 4);
+            let until = arrive + QUEEN_CROSS_TICKS * hops;
+            self.queen_anim.legs.push_back(QueenLeg {
+                frame: f0,
+                from: p0,
+                to: exit,
+                depart: t,
+                arrive,
+                until,
+            });
+            t = until;
+            start = entry;
+        }
+        let arrive = t + queen_leg_ticks(start, to, pace);
+        self.queen_anim.legs.push_back(QueenLeg {
             frame,
-            from,
+            from: start,
             to,
-            depart: tick,
+            depart: t,
             arrive,
-            lay_until: if lay_extra > 0 { arrive + lay_extra } else { 0 },
-            ready: true,
-        };
-        self.queen_frame = frame;
-        self.queen_cell = (to.0 as usize, to.1 as usize);
+            until: arrive + dwell,
+        });
         arrive
+    }
+
+    /// Where the queen leaves frame `f0` (walking from `p`) and where she
+    /// reappears on frame `f1` (heading for `q`) when changing faces. Within a
+    /// box she rounds whichever side, bottom or top bar gives the shortest walk
+    /// (the frames hang aligned, so she reappears at the same edge spot); to
+    /// climb into the box above she leaves over the top bar and comes up from
+    /// the bottom of the frame above, and the reverse going down. Both points
+    /// sit just off the comb so the switch happens out of sight.
+    fn frame_crossing(
+        &self,
+        f0: usize,
+        p: (f32, f32),
+        f1: usize,
+        q: (f32, f32),
+    ) -> ((f32, f32), (f32, f32)) {
+        let off = QUEEN_EDGE_OFF;
+        let r0 = self.frames[f0].rows as f32;
+        let r1 = self.frames[f1].rows as f32;
+        let (b0, b1) = (frame_box(f0), frame_box(f1));
+        if b0 != b1 {
+            let (exit_y, entry_y, d0, d1) = if b1 > b0 {
+                (-off, r1 - 1.0 + off, p.1 + off, r1 - 1.0 + off - q.1)
+            } else {
+                (r0 - 1.0 + off, -off, r0 - 1.0 + off - p.1, q.1 + off)
+            };
+            let x = p.0 + (q.0 - p.0) * d0 / (d0 + d1).max(0.01);
+            return ((x, exit_y), (x, entry_y));
+        }
+        // The shortest walk from `p` to `q` that touches an edge line is the
+        // straight line from `p` to `q` mirrored across that line. Worked in
+        // display-scaled space, where rows count double.
+        let (px, py) = (p.0, p.1 * 2.0);
+        let (qx, qy) = (q.0, q.1 * 2.0);
+        let mut best: Option<(f32, (f32, f32))> = None;
+        for lx in [-off, FRAME_COLS as f32 - 1.0 + off] {
+            let rx = 2.0 * lx - qx;
+            let y = py + (qy - py) * (lx - px) / (rx - px);
+            let cost = (rx - px).hypot(qy - py);
+            if best.is_none_or(|(c, _)| cost < c) {
+                best = Some((cost, (lx, y / 2.0)));
+            }
+        }
+        for ly in [-off * 2.0, (r0 - 1.0 + off) * 2.0] {
+            let ry = 2.0 * ly - qy;
+            let x = px + (qx - px) * (ly - py) / (ry - py);
+            let cost = (qx - px).hypot(ry - py);
+            if best.is_none_or(|(c, _)| cost < c) {
+                best = Some((cost, (x, ly / 2.0)));
+            }
+        }
+        let pt = best.map_or(p, |(_, pt)| pt);
+        (pt, pt)
+    }
+
+    /// Send the idle queen on a short stroll: a few cells along a gently
+    /// wandering heading over drawn comb, then a pause to inspect cells, like a
+    /// real queen patrolling the brood nest. When the box is cold she is drawn
+    /// into the cluster over the brood. Now and then (or, when cold, to rejoin
+    /// the brood nest) she rounds the frame's edge onto a neighbouring face.
+    /// Never crosses a queen excluder.
+    fn amble_queen(&mut self, tick: u64, rng: &mut impl Rng) {
+        let Some(end) = self.queen_anim.end().copied() else {
+            return;
+        };
+        let pull = self.cluster_pull();
+        let hi = self.queen_frame_limit();
+        let fi = end.frame.min(hi - 1);
+
+        let hop_to = if pull > 0.3 {
+            let target = self.nearest_brood_frame(fi).min(hi - 1);
+            let step = (target as i32 - fi as i32).signum();
+            (step != 0 && rng.random::<f32>() < 0.3).then(|| (fi as i32 + step) as usize)
+        } else if rng.random::<f32>() < 0.04 {
+            let step: i32 = if rng.random::<bool>() { 1 } else { -1 };
+            let nf = (fi as i32 + step).clamp(0, hi as i32 - 1) as usize;
+            (nf != fi).then_some(nf)
+        } else {
+            None
+        };
+        if let Some(nf) = hop_to
+            && let Some(cell) = self.nearest_drawn(nf, end.to)
+        {
+            let pause = rng.random_range(4..=12);
+            self.plan_queen(nf, (cell.0 as f32, cell.1 as f32), pause, tick);
+            self.queen_frame = nf;
+            self.queen_cell = cell;
+            return;
+        }
+
+        let rows = self.frames[fi].rows;
+        let (cx, cy) = end.to;
+        let nest = self.brood_centroid(fi);
+        let w = if pull > 0.3 { 0.5 * pull } else { 0.08 };
+        let mut heading = self.queen_anim.heading + rng.random_range(-0.9..0.9);
+        let mut target = None;
+        for _ in 0..6 {
+            let len = rng.random_range(1.5..4.0);
+            let mut tx = cx + heading.cos() * len;
+            let mut ty = cy + heading.sin() * len * 0.5;
+            if let Some((bx, by)) = nest {
+                tx += (bx - tx) * w;
+                ty += (by - ty) * w;
+            }
+            let ix = (tx.round() as i32).clamp(1, FRAME_COLS as i32 - 2) as usize;
+            let iy = (ty.round() as i32).clamp(1, rows as i32 - 2) as usize;
+            if (ix as f32, iy as f32) != (cx, cy) && !self.frames[fi].get(ix, iy).is_bare() {
+                target = Some((ix, iy));
+                break;
+            }
+            // Blocked by the frame's edge or undrawn foundation: turn away.
+            heading += std::f32::consts::PI * rng.random_range(0.5..1.5);
+        }
+        self.queen_anim.heading = heading;
+        let (ix, iy) = target.unwrap_or((
+            (cx.round() as usize).min(FRAME_COLS - 1),
+            (cy.round() as usize).min(rows - 1),
+        ));
+        let pause = rng.random_range(4..=14);
+        self.plan_queen(fi, (ix as f32, iy as f32), pause, tick);
+        self.queen_frame = fi;
+        self.queen_cell = (ix, iy);
+    }
+
+    /// The drawn (non-bare) cell on frame `fi` nearest `near`, if any.
+    fn nearest_drawn(&self, fi: usize, near: (f32, f32)) -> Option<(usize, usize)> {
+        let rows = self.frames[fi].rows;
+        let mut best: Option<((usize, usize), f32)> = None;
+        for y in 0..rows {
+            for x in 0..FRAME_COLS {
+                if !self.frames[fi].get(x, y).is_bare() {
+                    let dx = x as f32 - near.0;
+                    let dy = (y as f32 - near.1) * 2.0;
+                    let d = dx * dx + dy * dy;
+                    if best.is_none_or(|(_, bd)| d < bd) {
+                        best = Some(((x, y), d));
+                    }
+                }
+            }
+        }
+        best.map(|(c, _)| c)
+    }
+
+    /// Queue the queen to walk onto each freshly-laid egg cell on frame `sel` in
+    /// turn — nearest first, then the nearest to that, and so on — holding each
+    /// egg back until she has settled on its cell, so eggs appear one by one
+    /// beneath her instead of a whole batch popping up at once.
+    fn queue_queen_laying(&mut self, sel: usize, mut eggs: Vec<(usize, Cell)>, tick: u64) {
+        let mut at = self.queen_anim.end().map_or((0.0, 0.0), |l| l.to);
+        while !eggs.is_empty() {
+            let cell_of = |i: usize| ((i % FRAME_COLS) as f32, (i / FRAME_COLS) as f32);
+            let dist = |c: (f32, f32)| (c.0 - at.0).powi(2) + ((c.1 - at.1) * 2.0).powi(2);
+            let k = (0..eggs.len())
+                .min_by(|&a, &b| dist(cell_of(eggs[a].0)).total_cmp(&dist(cell_of(eggs[b].0))))
+                .unwrap_or(0);
+            let (i, display) = eggs.swap_remove(k);
+            let cell = cell_of(i);
+            let free = self.queen_anim.free_at();
+            let behind = free.saturating_sub(tick);
+            let reveal_at = if behind > QUEEN_MAX_BACKLOG {
+                // Far behind: the egg shows as she finishes her current round.
+                free
+            } else {
+                // A laying queen in full swing hurries from cell to cell and
+                // barely pauses, so she keeps up with a strong laying rate.
+                let pace = 1.0 + (behind as f32 / 40.0).min(1.0);
+                let dwell = if behind > 20 { QUEEN_LAY_LOITER_BUSY } else { QUEEN_LAY_LOITER };
+                at = cell;
+                self.plan_queen_paced(sel, cell, dwell, tick, pace) + dwell
+            };
+            self.work_spots.push(WorkSpot {
+                frame: sel,
+                idx: i,
+                display,
+                reveal_at,
+            });
+        }
+        if self.queen_frame == sel
+            && let Some(end) = self.queen_anim.end()
+            && end.frame == sel
+        {
+            self.queen_cell = (end.to.0.round() as usize, end.to.1.round() as usize);
+        }
     }
 
     /// Compare the viewed frame against the last snapshot and, for each cell
@@ -322,10 +524,9 @@ impl Hive {
         }
         let rows = self.frames[sel].rows;
         let mut staged = 0;
-        // Reveal tick shared by every egg the queen lays this pass: she walks
-        // onto the first (nearest) new egg cell and they all appear as she
-        // settles, so brood never pops up on a cell she is not on.
-        let mut egg_reveal: Option<u64> = None;
+        // Eggs laid on this frame since the last look: the queen walks onto
+        // each in turn (see `queue_queen_laying`) and each appears beneath her.
+        let mut new_eggs: Vec<(usize, Cell)> = Vec::new();
         for i in 0..len {
             let old = self.snap[i];
             let new = self.frames[sel].cells[i];
@@ -335,25 +536,8 @@ impl Hive {
             let is_new_egg =
                 matches!(new, Cell::Egg { .. }) && !matches!(old, Cell::Egg { .. });
             if is_new_egg {
-                // The queen herself lays this cell: walk her onto it (once) and
-                // hold the egg back until she has arrived and settled there.
                 if self.work_spots.iter().all(|w| w.idx != i) {
-                    let cell = ((i % FRAME_COLS) as f32, (i / FRAME_COLS) as f32);
-                    let reveal_at = match egg_reveal {
-                        Some(r) => r,
-                        None => {
-                            let arrive = self.walk_queen(sel, cell, tick, QUEEN_LAY_LOITER);
-                            let r = arrive + QUEEN_LAY_LOITER;
-                            egg_reveal = Some(r);
-                            r
-                        }
-                    };
-                    self.work_spots.push(WorkSpot {
-                        frame: sel,
-                        idx: i,
-                        display: old,
-                        reveal_at,
-                    });
+                    new_eggs.push((i, old));
                 }
                 self.snap[i] = new;
                 continue;
@@ -386,6 +570,9 @@ impl Hive {
                 staged += 1;
             }
             self.snap[i] = new;
+        }
+        if !new_eggs.is_empty() {
+            self.queue_queen_laying(sel, new_eggs, tick);
         }
     }
 
@@ -598,5 +785,72 @@ impl Hive {
             frame,
             (rng.random_range(0..FRAME_COLS), rng.random_range(0..rows)),
         ))
+    }
+}
+
+/// SplitMix64 finaliser: a cheap, well-mixed hash so cosmetic crowd motion can
+/// be derived statelessly from a seed and an epoch.
+fn mix(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// A hash mapped onto `0.0..1.0`.
+fn unit(h: u64) -> f32 {
+    (h >> 40) as f32 / (1u64 << 24) as f32
+}
+
+/// Share of each drone's rhythm spent ambling to its next spot; the rest it
+/// loafs where it sits.
+const DRONE_WALK_SHARE: f32 = 0.3;
+/// Loaf-and-amble rhythm of a drone, in ticks (each drone picks its own length
+/// within this range so they never move in step).
+const DRONE_PERIOD: (f32, f32) = (70.0, 170.0);
+/// Steps a drone takes drifting from one favourite haunt on the comb to the
+/// next, so it shuffles a few cells at a time rather than crossing the frame.
+const DRONE_ROAM_STEPS: u64 = 6;
+
+impl Hive {
+    /// Where loafing drone `i` sits on frame `fi` at fractional time `time`
+    /// (whole tick plus renderer sub-tick), or `None` if the frame has no drawn
+    /// comb for it to sit on. Drones are pure cosmetics, so this is derived
+    /// statelessly from a per-drone seed: each one loafs on a drawn cell for a
+    /// spell, then lumbers a few cells to the next, drifting slowly between
+    /// haunts. Shared by the GUI and terminal views so both agree.
+    pub fn drone_pos(&self, fi: usize, i: usize, time: f32) -> Option<(f32, f32)> {
+        let seed = mix(((fi as u64) << 32) ^ (i as u64) ^ 0xD20E_0000);
+        let period = DRONE_PERIOD.0 + unit(mix(seed ^ 1)) * (DRONE_PERIOD.1 - DRONE_PERIOD.0);
+        let t = time.max(0.0) / period + unit(mix(seed ^ 2)) * DRONE_ROAM_STEPS as f32;
+        let k = t.floor() as u64;
+        let a = self.drone_spot(fi, seed, k)?;
+        let b = self.drone_spot(fi, seed, k + 1)?;
+        let w = ((t.fract() - (1.0 - DRONE_WALK_SHARE)) / DRONE_WALK_SHARE).clamp(0.0, 1.0);
+        let e = w * w * (3.0 - 2.0 * w);
+        Some((a.0 + (b.0 - a.0) * e, a.1 + (b.1 - a.1) * e))
+    }
+
+    /// The drawn cell drone `seed` loafs on during step `k`: a point drifting
+    /// between two hashed haunts, jostled a little, snapped onto drawn comb.
+    fn drone_spot(&self, fi: usize, seed: u64, k: u64) -> Option<(f32, f32)> {
+        let rows = self.frames[fi].rows as f32;
+        let haunt = |j: u64| {
+            let h = mix(seed ^ j.wrapping_mul(0xA24B_AED4_963E_E407));
+            (
+                1.0 + unit(h) * (FRAME_COLS as f32 - 3.0),
+                1.0 + unit(mix(h)) * (rows - 3.0).max(0.0),
+            )
+        };
+        let j = k / DRONE_ROAM_STEPS;
+        let s = (k % DRONE_ROAM_STEPS) as f32 / DRONE_ROAM_STEPS as f32;
+        let (h0, h1) = (haunt(j), haunt(j + 1));
+        let jh = mix(seed ^ k.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ 7);
+        let near = (
+            h0.0 + (h1.0 - h0.0) * s + (unit(jh) - 0.5) * 3.0,
+            h0.1 + (h1.1 - h0.1) * s + (unit(mix(jh)) - 0.5) * 1.5,
+        );
+        self.nearest_drawn(fi, near)
+            .map(|(x, y)| (x as f32, y as f32))
     }
 }
