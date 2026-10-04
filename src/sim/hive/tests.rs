@@ -1508,6 +1508,29 @@ fn queen_walks_round_the_frame_edge_instead_of_teleporting() {
 }
 
 #[test]
+fn a_cell_awaiting_the_queen_shows_empty_not_its_old_brood() {
+    let (mut hive, mut rng) = laying_colony(5);
+    let sel = hive.selected_frame;
+    let (x, y) = (FRAME_COLS - 2, hive.frames[sel].rows - 2);
+    hive.frames[sel].set(x, y, Cell::Capped { age: CAPPED_TICKS - 1 });
+    let mut clock = Clock::new();
+    clock.tick += 1;
+    hive.interior_step(&clock, 1.0, &mut rng);
+    assert!(matches!(hive.shown_cell(sel, x, y), Cell::Capped { .. }));
+
+    // The bee emerges and the queen lays there before the view looks again.
+    hive.frames[sel].set(x, y, Cell::Egg { age: 0 });
+    clock.tick += 1;
+    hive.interior_step(&clock, 1.0, &mut rng);
+    let idx = y * FRAME_COLS + x;
+    assert!(
+        hive.work_spots.iter().any(|w| w.frame == sel && w.idx == idx),
+        "the egg should wait for the queen to reach it"
+    );
+    assert_eq!(hive.shown_cell(sel, x, y), Cell::Comb, "the emerged cell should show empty");
+}
+
+#[test]
 fn queen_lays_each_egg_in_turn_from_where_she_stands() {
     let (mut hive, mut rng) = laying_colony(5);
     let sel = hive.selected_frame;

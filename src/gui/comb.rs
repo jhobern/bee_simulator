@@ -223,13 +223,7 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect, 
             // A cell being built, filled or laid keeps its old look until the
             // bee (or, for a new egg, the queen) working it has walked over and
             // settled — mirroring the terminal view — so nothing pops into place.
-            let idx = y * cols + x;
-            let cell = hive
-                .work_spots
-                .iter()
-                .find(|w| w.frame == sel && w.idx == idx)
-                .map(|w| w.display)
-                .unwrap_or_else(|| frame.get(x, y));
+            let cell = hive.shown_cell(sel, x, y);
             let c = cell_color(cell);
             let center = offset_center(origin, size, x, y);
             // Bare cells are drawn faintly so drawn comb stands out.
@@ -377,7 +371,7 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect, 
         let col = (((p.x - origin.x - (row % 2) as f32 * (w * 0.5) - w * 0.5) / w).round() as i32)
             .clamp(0, cols as i32 - 1) as usize;
         if offset_center(origin, size, col, row).distance(p) <= size * 1.1 {
-            overlay::info_box(&painter, p, rect, &cell_info(col, row, frame.get(col, row)));
+            overlay::info_box(&painter, p, rect, &cell_info(col, row, hive.shown_cell(hive.selected_frame, col, row)));
         }
     }
 }
