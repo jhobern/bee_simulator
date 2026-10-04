@@ -837,16 +837,9 @@ pub(super) fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_
 
     for y in 0..frame_rows {
         for x in 0..FRAME_COLS {
-            let idx = y * FRAME_COLS + x;
             // A cell being built/filled keeps its old look until the worker on
             // it has finished loitering (see WorkSpot).
-            let shown = app
-                .current_hive()
-                .work_spots
-                .iter()
-                .find(|w| w.frame == sel && w.idx == idx)
-                .map(|w| w.display)
-                .unwrap_or_else(|| f.get(x, y));
+            let shown = app.current_hive().shown_cell(sel, x, y);
             let (ch, fg, bg) = cell_style(shown);
             // Stored pollen ("bee bread") is drawn in a patchwork of natural
             // hues keyed to cell position, so a pollen frame reads as the most

@@ -567,8 +567,11 @@ impl Hive {
             let is_new_egg =
                 matches!(new, Cell::Egg { .. }) && !matches!(old, Cell::Egg { .. });
             if is_new_egg {
+                // She only lays in empty comb, so until she gets there the cell
+                // shows empty — whatever was in it (a bee that just emerged,
+                // stores eaten) has already gone.
                 if self.work_spots.iter().all(|w| w.idx != i) {
-                    new_eggs.push((i, old));
+                    new_eggs.push((i, Cell::Comb));
                 }
                 self.snap[i] = new;
                 continue;
@@ -605,6 +608,16 @@ impl Hive {
         if !new_eggs.is_empty() {
             self.queue_queen_laying(sel, new_eggs, tick);
         }
+    }
+
+    /// What the interior view shows for cell `(x, y)` of frame `fi`: the held
+    /// look of a pending [`WorkSpot`] there, else the cell itself.
+    pub fn shown_cell(&self, fi: usize, x: usize, y: usize) -> Cell {
+        let idx = y * FRAME_COLS + x;
+        self.work_spots
+            .iter()
+            .find(|w| w.frame == fi && w.idx == idx)
+            .map_or_else(|| self.frames[fi].get(x, y), |w| w.display)
     }
 
     /// Whether a cell change is one a worker bee visibly works at (building
