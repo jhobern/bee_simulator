@@ -690,7 +690,13 @@ const MAX_POP: usize = 5000;
 /// about a tenth of a strong colony, the size of a real nucleus.
 const STARTER_BEES: usize = 500;
 /// Radius, in cells, of the starter colony's brood ball on each brood frame.
-const STARTER_BROOD_RADIUS: f32 = 11.0;
+const STARTER_BROOD_RADIUS: f32 = 13.0;
+/// Frames of drawn comb the starter colony comes on, centred in the box; the
+/// rest are bare foundation for it to grow into.
+const STARTER_DRAWN_FRAMES: usize = 6;
+/// How quickly the starter colony's drawn comb shrinks from the centre frames
+/// outward, per frame, so the outer drawn frames are only mostly drawn.
+const STARTER_COMB_FALLOFF: f32 = 0.12;
 /// Frames of comb, brood and stores a bought nucleus colony comes on.
 pub const NUC_FRAMES: usize = 4;
 /// Workers covering a bought nucleus colony's frames — half the starter
@@ -790,6 +796,11 @@ const FORAGE_AUTO_STRENGTH: f32 = 0.5;
 /// than its own wax in honey over its life), which starved the colony faster
 /// than it could build up.
 const FOOD_PER_COMB: f32 = 4.0;
+/// Days of the colony's adult ration that builders leave in the comb. Wax is
+/// made from a nectar flow or plentiful stores; bees don't draw comb out of
+/// their last few days of food, so a hungry colony stops building rather than
+/// starving itself.
+const BUILD_RESERVE_DAYS: f32 = 10.0;
 const HALL_CAP: usize = 14;
 /// The temperature the colony regulates the brood nest toward (°C).
 const BROOD_IDEAL: f32 = 35.0;
@@ -1171,16 +1182,15 @@ impl Hive {
     /// petering out toward the walls, with stores and brood laid into it.
     fn seed(&mut self, rng: &mut impl Rng) {
         // Bees draw comb outward from the cluster, so the centre frames are
-        // fully worked while the outermost pair is still bare foundation with
-        // room to grow into.
+        // fully worked, the next ones out mostly so, and the outermost pair is
+        // still bare foundation with room to grow into.
         let centre = (NUM_FRAMES - 1) as f32 / 2.0;
         for fi in 0..NUM_FRAMES {
-            let development = 1.0 - 0.30 * (fi as f32 - centre).abs();
-            // A barely-touched frame reads better as clean foundation than as a
-            // scatter of stray cells.
-            if development < 0.1 {
+            let off = (fi as f32 - centre).abs();
+            if off > STARTER_DRAWN_FRAMES as f32 / 2.0 {
                 continue;
             }
+            let development = 1.0 - STARTER_COMB_FALLOFF * off;
             let rows = self.frames[fi].rows;
             let cx = FRAME_COLS as f32 / 2.0;
             for y in 0..rows {
@@ -1212,7 +1222,7 @@ impl Hive {
                 for x in 0..FRAME_COLS {
                     if self.frames[fi].get(x, y).is_comb() {
                         let r: f32 = rng.random();
-                        if y < rows / 2 && r < 0.7 {
+                        if y < rows * 3 / 4 && r < 0.85 {
                             self.frames[fi].set(x, y, Cell::CappedHoney(CELL_UNITS));
                         } else if r < 0.35 {
                             self.frames[fi]

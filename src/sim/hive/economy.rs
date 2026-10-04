@@ -150,10 +150,13 @@ impl Hive {
         // only works toward the season's target of empty drawn comb: once that
         // many cells are already empty and waiting, they stop so no honey is
         // wasted on comb the colony doesn't need, and instead spend their time
-        // receiving forage. Idle building banks no effort for later.
+        // receiving forage. Nor do they draw comb out of the colony's last
+        // `BUILD_RESERVE_DAYS` of food. Idle building banks no effort for later.
         let total_cells: f32 = self.frames.iter().map(|f| f.capacity()).sum::<usize>() as f32;
         let target_empty = (cfg.target_empty.clamp(0.0, 1.0) * total_cells) as u32;
-        let want_build = self.counts.bare > 0 && self.counts.comb < target_empty;
+        let reserve = (pop * FEED_PER_BEE_DAY * BUILD_RESERVE_DAYS) as u32;
+        let want_build =
+            self.counts.bare > 0 && self.counts.comb < target_empty && self.counts.food() > reserve;
         if want_build {
             let builders = pop * cfg.house_frac();
             self.build_debt += builders * BUILD_PER_BUILDER_DAY * dt_days;
@@ -164,7 +167,10 @@ impl Hive {
         // build targets stay valid across the whole run.
         let mut plan = BuildPlan::default();
         while self.build_debt >= 1.0 {
-            if self.counts.bare == 0 || self.counts.comb >= target_empty {
+            if self.counts.bare == 0
+                || self.counts.comb >= target_empty
+                || self.counts.food() <= reserve
+            {
                 self.build_debt = 0.0;
                 break;
             }
