@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<!--
+  The web build of the egui front-end. Build and serve it with trunk:
+      trunk serve --release
+  then open http://127.0.0.1:8080. The terminal front-end is native-only.
+-->
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Bee Simulator</title>
+    <link data-trunk rel="rust" data-bin="gui" data-cargo-no-default-features data-cargo-features="gui" />
+    <style>
+        html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #14161e; }
+        #bee_canvas { display: block; width: 100%; height: 100%; }
+    </style>
+</head>
+<body>
+    <canvas id="bee_canvas"></canvas>
+</body>
+</html>

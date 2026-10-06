@@ -8,7 +8,9 @@
 
 pub mod app;
 pub mod geometry;
+pub mod keys;
 pub mod sim;
+#[cfg(feature = "tui")]
 pub mod ui;
 
 #[cfg(feature = "gui")]
@@ -16,5 +18,6 @@ pub mod gui;
 
 pub use app::App;
 
-#[cfg(test)]
+// The app-level tests drive the game through terminal key events.
+#[cfg(all(test, feature = "tui"))]
 mod tests;

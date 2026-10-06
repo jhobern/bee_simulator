@@ -19,7 +19,10 @@ mod summary;
 mod world;
 mod yard;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+// std's `Instant` panics in the browser; `web_time` is std's own on native.
+use web_time::Instant;
 
 use egui::{Color32, Key, RichText, Vec2, vec2};
 
@@ -319,11 +322,21 @@ struct GuiApp {
     retinue: comb::Retinue,
     last: Instant,
     acc: Duration,
+    /// The `App::worldgen_count` last reported, so each new world's
+    /// generation time is logged once.
+    reported_worldgen: u32,
+    /// Whether the first frame has been reported yet (startup timing).
+    first_frame_done: bool,
 }
 
 impl GuiApp {
     fn new() -> Self {
+        let started = Instant::now();
         let mut app = App::new();
+        dev_log(&format!(
+            "Startup: new game built in {:.0} ms",
+            started.elapsed().as_secs_f64() * 1000.0
+        ));
         app.running = true;
         app.speed = Speed::X1;
         // Start the camera centred on the first apiary (fall back to the hive).
@@ -352,6 +365,29 @@ impl GuiApp {
             retinue: comb::Retinue::default(),
             last: Instant::now(),
             acc: Duration::ZERO,
+            reported_worldgen: 0,
+            first_frame_done: false,
+        }
+    }
+
+    /// Log (and toast) how long each newly generated world took to build,
+    /// and, once, how long the first frame took to arrive.
+    fn report_timings(&mut self) {
+        if self.reported_worldgen != self.app.worldgen_count {
+            self.reported_worldgen = self.app.worldgen_count;
+            let msg = format!(
+                "World generated in {:.0} ms ({}\u{d7}{} tiles)",
+                self.app.worldgen_ms, self.app.world.w, self.app.world.h
+            );
+            dev_log(&msg);
+            self.app.set_toast(msg);
+        }
+        if !self.first_frame_done {
+            self.first_frame_done = true;
+            #[cfg(target_arch = "wasm32")]
+            if let Some(perf) = web_sys::window().and_then(|w| w.performance()) {
+                dev_log(&format!("Startup: first frame {:.0} ms after page load", perf.now()));
+            }
         }
     }
 
@@ -2237,6 +2273,7 @@ impl eframe::App for GuiApp {
             self.quit_prompt = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+        self.report_timings();
         self.handle_input(ctx);
         self.drive();
         // Keep animating even when the pointer is idle.
@@ -2380,7 +2417,17 @@ impl eframe::App for GuiApp {
     }
 }
 
+/// A diagnostic line for the developer: the browser console on the web, stderr
+/// natively.
+fn dev_log(msg: &str) {
+    #[cfg(target_arch = "wasm32")]
+    web_sys::console::log_1(&msg.into());
+    #[cfg(not(target_arch = "wasm32"))]
+    eprintln!("{msg}");
+}
+
 /// Launch the graphical front-end. Entry point for the `gui` binary.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run() -> eframe::Result {
     let options = eframe::NativeOptions::default();
     eframe::run_native(
@@ -2388,6 +2435,31 @@ pub fn run() -> eframe::Result {
         options,
         Box::new(|_cc| Ok(Box::new(GuiApp::new()))),
     )
+}
+
+/// Launch the graphical front-end in the browser, on the page's `#bee_canvas`
+/// (see `index.html`). Entry point for the `gui` binary on wasm32.
+#[cfg(target_arch = "wasm32")]
+pub fn run_web() {
+    use wasm_bindgen::JsCast;
+
+    let canvas = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id("bee_canvas"))
+        .and_then(|e| e.dyn_into::<web_sys::HtmlCanvasElement>().ok())
+        .expect("index.html should have a <canvas id=\"bee_canvas\">");
+    wasm_bindgen_futures::spawn_local(async move {
+        let started = eframe::WebRunner::new()
+            .start(
+                canvas,
+                eframe::WebOptions::default(),
+                Box::new(|_cc| Ok(Box::new(GuiApp::new()))),
+            )
+            .await;
+        if let Err(e) = started {
+            dev_log(&format!("Failed to start the GUI: {e:?}"));
+        }
+    });
 }
 
 #[cfg(test)]

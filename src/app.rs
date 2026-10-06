@@ -1,10 +1,13 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+// std's `Instant` panics in the browser; `web_time` is std's own on native.
+use web_time::Instant;
 
 use rand::rngs::StdRng;
 use rand::SeedableRng;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use serde::{Deserialize, Serialize};
 
+use crate::keys::{KeyCode, KeyEvent, KeyEventKind};
 use crate::sim::hex;
 use crate::sim::time::DAYS_PER_YEAR;
 use crate::sim::{
@@ -468,6 +471,11 @@ pub struct App {
     /// motion (the apiary yard's ambient bees) smoothly at render rate rather
     /// than in choppy sim ticks. Runtime-only, never persisted.
     anim_start: Instant,
+    /// Wall-clock milliseconds the most recent world (re)generation took, and a
+    /// count bumped each time one happens, so a front-end can report each new
+    /// world once. Runtime-only, never persisted.
+    pub worldgen_ms: f64,
+    pub worldgen_count: u32,
     /// The material tier (0=Pine, 1=Cedar, 2=Poly) the next box the player
     /// builds will use, cycled in the hive view. Runtime-only UI preference.
     build_tier: usize,
@@ -687,10 +695,12 @@ impl App {
     /// make.
     pub fn with_seed_map(seed: u32, map: MapKind) -> Self {
         let mut rng = StdRng::seed_from_u64(seed as u64);
+        let started = Instant::now();
         let world = match map {
             MapKind::Procedural { w, h } => World::generate(w, h, seed, &mut rng),
             MapKind::Tasmania => World::tasmania(seed, &mut rng),
         };
+        let worldgen_ms = started.elapsed().as_secs_f64() * 1000.0;
         let clock = Clock::new();
         let mut hive = Hive::new(world.hive_pos, clock.tick, &mut rng);
         hive.water_source = world.nearest_water(world.hive_pos);
@@ -730,6 +740,8 @@ impl App {
             ledger: Vec::new(),
             retail: 0.0,
             anim_start: Instant::now(),
+            worldgen_ms,
+            worldgen_count: 1,
             build_tier: 0,
             shop_mode: false,
             shop_sel: 0,
@@ -840,12 +852,15 @@ impl App {
     pub fn apply_snapshot(&mut self, save: SaveGame) {
         self.seed = save.seed;
         self.map = save.map;
+        let started = Instant::now();
         self.world = World::from_seed(save.seed, save.map);
         // Order matters: bring the flora up to the saved month *first*. A
         // rebuilt world has never reseated, and reseating resets each swapped
         // patch's levels — doing it afterwards would wipe the stocks we are
         // about to restore.
         self.world.settle_flora(save.clock.month());
+        self.worldgen_ms = started.elapsed().as_secs_f64() * 1000.0;
+        self.worldgen_count += 1;
         apply_explored(&mut self.world, &save.explored);
         apply_forage(&mut self.world, &save.forage);
         // Restored levels are wherever the bees left them, so every patch may
@@ -1537,7 +1552,10 @@ impl App {
         // cursor by a whole cell's worth per press — otherwise it moves within
         // the same visible cell and appears not to move at all. Columns are
         // narrower than rows are tall, so the two axes step differently.
+        #[cfg(feature = "tui")]
         let (step_x, step_y) = crate::ui::overworld::zoom_step(self.zoom);
+        #[cfg(not(feature = "tui"))]
+        let (step_x, step_y) = (1, 1);
         self.cursor.0 = (self.cursor.0 + dx * step_x).clamp(0, self.world.w - 1);
         self.cursor.1 = (self.cursor.1 + dy * step_y).clamp(0, self.world.h - 1);
     }
@@ -1562,7 +1580,11 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => self.move_cursor(0, -1),
             KeyCode::Down | KeyCode::Char('j') => self.move_cursor(0, 1),
             KeyCode::Char('+') | KeyCode::Char('=') => {
-                self.zoom = (self.zoom + 1).min(crate::ui::overworld::ZOOM_MAX)
+                #[cfg(feature = "tui")]
+                let max = crate::ui::overworld::ZOOM_MAX;
+                #[cfg(not(feature = "tui"))]
+                let max = u16::MAX;
+                self.zoom = (self.zoom + 1).min(max)
             }
             KeyCode::Char('-') | KeyCode::Char('_') => self.zoom = self.zoom.saturating_sub(1),
             KeyCode::Enter => {
