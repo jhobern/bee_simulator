@@ -319,7 +319,8 @@ impl GameMenu {
 
 /// A seed from the clock, matching how [`App::new`] picks one.
 fn random_seed() -> u32 {
-    use std::time::{SystemTime, UNIX_EPOCH};
+    // std's clock panics in the browser; `web_time` is std's own on native.
+    use web_time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.subsec_nanos() ^ d.as_secs() as u32)

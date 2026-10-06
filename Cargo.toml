@@ -10,18 +10,37 @@ egui = { version = "0.35.0", optional = true }
 flate2 = "1.1.9"
 noise = "0.9.0"
 rand = "0.10.2"
-ratatui = "0.30.2"
+ratatui = { version = "0.30.2", optional = true }
 rayon = "1.11"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
+web-time = "1"
 
 [features]
+# The terminal front-end. On by default; the web build turns it off because
+# crossterm cannot target the browser.
+default = ["tui"]
+tui = ["dep:ratatui"]
 gui = ["dep:eframe", "dep:egui"]
+
+# The terminal front-end: cargo run
+[[bin]]
+name = "bee_simulator"
+path = "src/main.rs"
+required-features = ["tui"]
 
 # The experimental graphical front-end. Kept behind a feature so the default
 # terminal build and the test suite don't pull in the (heavy) egui/eframe stack.
 # Run it with: cargo run --bin gui --features gui
+# It is also the web entry point: `trunk serve` builds it for wasm32 with
+# `--no-default-features --features gui` (see index.html).
 [[bin]]
 name = "gui"
 path = "src/bin/gui.rs"
 required-features = ["gui"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+wasm-bindgen = "0.2.129"
+wasm-bindgen-futures = "0.4.79"
+web-sys = { version = "0.3.106", features = ["Window", "Document", "HtmlCanvasElement", "Element", "console", "Performance"] }
