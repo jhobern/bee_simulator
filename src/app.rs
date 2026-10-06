@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::time::Duration;
 
 // std's `Instant` panics in the browser; `web_time` is std's own on native.
@@ -8,7 +9,9 @@ use rand::SeedableRng;
 use serde::{Deserialize, Serialize};
 
 use crate::keys::{KeyCode, KeyEvent, KeyEventKind};
+use crate::sim::flora::Species;
 use crate::sim::hex;
+use crate::storage;
 use crate::sim::time::DAYS_PER_YEAR;
 use crate::sim::{
     Apiary, BoxKind, Clock, Hive, HiveSettings, MapKind, Market, Material, Month, MsgLevel,
@@ -29,7 +32,8 @@ const SAVE_MAGIC: &[u8; 4] = b"BEEB";
 /// Bumped to 11 when the world became hexagonal: saves carry positions and the
 /// fog-of-war overlay in grid coordinates whose meaning (and, on the Tasmania
 /// map, whose column count) changed, so older files can't be read across.
-const SAVE_VERSION: u8 = 13;
+/// Bumped to 14 when forage levels shrank from two bytes to one.
+const SAVE_VERSION: u8 = 14;
 
 /// How many numbered save slots the menu offers, alongside the quick save and
 /// the autosave. Five is enough to keep a few seasons or a few experiments
@@ -476,6 +480,9 @@ pub struct App {
     /// world once. Runtime-only, never persisted.
     pub worldgen_ms: f64,
     pub worldgen_count: u32,
+    /// The game tick at the last save or load, so leaving can warn when
+    /// there's progress a save doesn't have. Runtime-only, never persisted.
+    last_saved_tick: u64,
     /// The material tier (0=Pine, 1=Cedar, 2=Poly) the next box the player
     /// builds will use, cycled in the hive view. Runtime-only UI preference.
     build_tier: usize,
@@ -555,7 +562,7 @@ pub struct SaveGame {
     /// Empty on saves written before forage was persisted, in which case the
     /// regenerated levels are kept as-is.
     #[serde(default)]
-    forage: Vec<u16>,
+    forage: Vec<u8>,
     apiaries: Vec<Apiary>,
     #[serde(default)]
     sel_apiary: usize,
@@ -621,25 +628,41 @@ fn apply_explored(world: &mut World, bits: &[u8]) {
     }
 }
 
-/// Quantise each flowering patch's standing nectar and pollen to a fraction of
-/// its own capacity. Storing the fraction rather than the absolute level means
-/// the figures stay meaningful even though capacities are regenerated from the
-/// seed, and it halves the size against `f32` — most patches sit at or near
-/// their seasonal equilibrium, so long runs of equal values compress away to
-/// almost nothing.
-fn pack_forage(world: &World) -> Vec<u16> {
-    let q = |level: f32, max: f32| -> u16 {
+/// The byte that stands for a patch exactly at its seasonal target in
+/// [`pack_forage`]. Codes above it leave room for a patch still settling down
+/// from a richer month, up to 1.275× its target.
+const FORAGE_AT_TARGET: f32 = 200.0;
+
+/// What a patch's saved level is measured against: its seasonal target for
+/// `month`, or its full capacity while it is out of bloom and the target is
+/// nothing. Both are regenerated from the seed, so the load sees the same one.
+fn forage_scale(level_max: f32, species: Species, month: Month) -> f32 {
+    let target = level_max * species.bloom(month);
+    if target > level_max * 1e-3 { target } else { level_max }
+}
+
+/// Quantise each flowering patch's standing nectar and pollen, one byte each,
+/// as a fraction of its seasonal target (see [`forage_scale`]). With ~730 000
+/// patches on the Tasmania map these dominate the save, so the encoding is
+/// chosen to compress: an untouched patch sits exactly on its target and so
+/// always encodes as [`FORAGE_AT_TARGET`], and the island's long runs of them
+/// shrink to almost nothing. Only the patches bees have worked cost anything,
+/// to a precision of half a percent of the target.
+fn pack_forage(world: &World, month: Month) -> Vec<u8> {
+    let q = |level: f32, max: f32, species: Species| -> u8 {
         if max <= 0.0 {
             return 0;
         }
-        ((level / max).clamp(0.0, 1.0) * u16::MAX as f32).round() as u16
+        (level / forage_scale(max, species, month) * FORAGE_AT_TARGET)
+            .round()
+            .clamp(0.0, u8::MAX as f32) as u8
     };
     let mut out = Vec::with_capacity(world.flora_sites.len() * 2);
     for &i in &world.flora_sites {
         match world.tiles.get(i as usize).and_then(|t| t.flowers.as_ref()) {
             Some(f) => {
-                out.push(q(f.nectar, f.max_nectar));
-                out.push(q(f.pollen, f.max_pollen));
+                out.push(q(f.nectar, f.max_nectar, f.species));
+                out.push(q(f.pollen, f.max_pollen, f.species));
             }
             None => out.extend_from_slice(&[0, 0]),
         }
@@ -647,11 +670,11 @@ fn pack_forage(world: &World) -> Vec<u16> {
     out
 }
 
-/// Put saved forage levels back, as fractions of each regenerated patch's
-/// capacity. A save from before forage was persisted (or one whose flora index
+/// Put saved forage levels back against each regenerated patch's target for
+/// `month`. A save from before forage was persisted (or one whose flora index
 /// no longer lines up, e.g. after a world-gen change) is ignored, leaving the
 /// freshly regenerated levels in place.
-fn apply_forage(world: &mut World, packed: &[u16]) {
+fn apply_forage(world: &mut World, packed: &[u8], month: Month) {
     if packed.len() != world.flora_sites.len() * 2 {
         return;
     }
@@ -659,9 +682,11 @@ fn apply_forage(world: &mut World, packed: &[u16]) {
         let Some(f) = world.tiles.get_mut(i as usize).and_then(|t| t.flowers.as_mut()) else {
             continue;
         };
-        let frac = |v: u16| v as f32 / u16::MAX as f32;
-        f.nectar = f.max_nectar * frac(packed[n * 2]);
-        f.pollen = f.max_pollen * frac(packed[n * 2 + 1]);
+        let level = |code: u8, max: f32| {
+            code as f32 / FORAGE_AT_TARGET * forage_scale(max, f.species, month)
+        };
+        f.nectar = level(packed[n * 2], f.max_nectar);
+        f.pollen = level(packed[n * 2 + 1], f.max_pollen);
     }
 }
 
@@ -742,6 +767,7 @@ impl App {
             anim_start: Instant::now(),
             worldgen_ms,
             worldgen_count: 1,
+            last_saved_tick: clock.tick,
             build_tier: 0,
             shop_mode: false,
             shop_sel: 0,
@@ -826,7 +852,10 @@ impl App {
             seed: self.seed,
             map: self.map,
             explored: pack_explored(&self.world),
-            forage: pack_forage(&self.world),
+            forage: pack_forage(
+                &self.world,
+                self.world.flora_month.unwrap_or(self.clock.month()),
+            ),
             apiaries: self.apiaries.clone(),
             sel_apiary: self.sel_apiary,
             sel_hive: self.sel_hive,
@@ -862,7 +891,7 @@ impl App {
         self.worldgen_ms = started.elapsed().as_secs_f64() * 1000.0;
         self.worldgen_count += 1;
         apply_explored(&mut self.world, &save.explored);
-        apply_forage(&mut self.world, &save.forage);
+        apply_forage(&mut self.world, &save.forage, save.clock.month());
         // Restored levels are wherever the bees left them, so every patch may
         // have regrowth owing; rebuild the queue rather than trusting it.
         self.world.wake_all_flora(save.clock.month());
@@ -897,6 +926,29 @@ impl App {
         self.last_billed_season = self.clock.season();
         if self.speed != Speed::Paused {
             self.last_speed = self.speed;
+        }
+        self.mark_saved();
+    }
+
+    /// Note that a save now holds everything up to this moment.
+    fn mark_saved(&mut self) {
+        self.last_saved_tick = self.clock.tick;
+    }
+
+    /// Whether time has moved on since the last save or load, so quitting now
+    /// would lose something. Purchases made while paused straight after a
+    /// save don't count; that's rare enough not to nag about.
+    pub fn has_unsaved_progress(&self) -> bool {
+        self.clock.tick != self.last_saved_tick
+    }
+
+    /// Where the quick save lives, for the toasts: a file natively, the
+    /// browser on the web. `prep` is the preposition ("to", "from").
+    fn save_place(prep: &str) -> String {
+        if cfg!(target_arch = "wasm32") {
+            format!("{prep} this browser")
+        } else {
+            format!("{prep} {SAVE_PATH}")
         }
     }
 
@@ -945,16 +997,20 @@ impl App {
     fn write_save(&mut self, ok_msg: String) {
         let result = self
             .encode_save()
-            .and_then(|bytes| std::fs::write(SAVE_PATH, bytes).map_err(|e| e.to_string()));
+            .and_then(|bytes| storage::write(Path::new(SAVE_PATH), &bytes).map_err(|e| e.to_string()));
         match result {
-            Ok(()) => self.set_toast(ok_msg),
+            Ok(()) => {
+                self.mark_saved();
+                storage::ask_to_keep_saves();
+                self.set_toast(ok_msg);
+            }
             Err(e) => self.set_toast(format!("Save failed: {e}")),
         }
     }
 
     /// Serialise the game to `SAVE_PATH` (player-initiated save).
     pub fn save_game(&mut self) {
-        self.write_save(format!("Game saved to {SAVE_PATH}"));
+        self.write_save(format!("Game saved {}", Self::save_place("to")));
     }
 
     /// Autosave triggered when the season rolls over. It has its own slot, so
@@ -964,9 +1020,12 @@ impl App {
         let path = SaveSlot::Auto.path();
         match self
             .encode_save()
-            .and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string()))
+            .and_then(|bytes| storage::write(&path, &bytes).map_err(|e| e.to_string()))
         {
-            Ok(()) => self.set_toast("Autosaved \u{2014} new season".to_string()),
+            Ok(()) => {
+                self.mark_saved();
+                self.set_toast("Autosaved \u{2014} new season".to_string())
+            }
             Err(e) => self.set_toast(format!("Autosave failed: {e}")),
         }
     }
@@ -993,9 +1052,11 @@ impl App {
         let path = slot.path_in(dir);
         match self
             .encode_save()
-            .and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string()))
+            .and_then(|bytes| storage::write(&path, &bytes).map_err(|e| e.to_string()))
         {
             Ok(()) => {
+                self.mark_saved();
+                storage::ask_to_keep_saves();
                 self.set_toast(format!("Saved to {}", slot.label().to_lowercase()));
                 true
             }
@@ -1015,7 +1076,7 @@ impl App {
 
     /// As [`load_from_slot`](Self::load_from_slot), with the slots under `dir`.
     pub fn load_from_slot_in(&mut self, slot: SaveSlot, dir: &std::path::Path) -> bool {
-        let parsed = std::fs::read(slot.path_in(dir))
+        let parsed = storage::read(&slot.path_in(dir))
             .map_err(|e| e.to_string())
             .and_then(|bytes| Self::decode_save(&bytes));
         match parsed {
@@ -1038,7 +1099,7 @@ impl App {
 
     /// As [`delete_slot`](Self::delete_slot), with the slots under `dir`.
     pub fn delete_slot_in(&mut self, slot: SaveSlot, dir: &std::path::Path) {
-        match std::fs::remove_file(slot.path_in(dir)) {
+        match storage::remove(&slot.path_in(dir)) {
             Ok(()) => self.set_toast(format!("Cleared {}", slot.label().to_lowercase())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => self.set_toast(format!("Couldn't clear the slot: {e}")),
@@ -1058,7 +1119,7 @@ impl App {
             .into_iter()
             .map(|slot| SlotInfo {
                 slot,
-                state: match std::fs::read(slot.path_in(dir)) {
+                state: match storage::read(&slot.path_in(dir)) {
                     Ok(bytes) => Some(Self::decode_save(&bytes).map(|s| Self::summarise(&s))),
                     Err(_) => None,
                 },
@@ -1102,13 +1163,13 @@ impl App {
 
     /// Restore the game from `SAVE_PATH`, if it exists and parses.
     pub fn load_game(&mut self) {
-        let parsed = std::fs::read(SAVE_PATH)
+        let parsed = storage::read(Path::new(SAVE_PATH))
             .map_err(|e| e.to_string())
             .and_then(|bytes| Self::decode_save(&bytes));
         match parsed {
             Ok(save) => {
                 self.apply_snapshot(save);
-                self.set_toast(format!("Game loaded from {SAVE_PATH}"));
+                self.set_toast(format!("Game loaded {}", Self::save_place("from")));
             }
             Err(e) => self.set_toast(format!("Load failed: {e}")),
         }
