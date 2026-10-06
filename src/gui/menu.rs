@@ -93,7 +93,11 @@ impl GameMenu {
                     if ui.button("Keep playing").clicked() {
                         close = true;
                     }
-                    if ui.button("\u{1F6AA} Quit the game").clicked() {
+                    // A web page can't close its own tab; leaving is the
+                    // browser's job, with its own unsaved-progress warning.
+                    if !cfg!(target_arch = "wasm32")
+                        && ui.button("\u{1F6AA} Quit the game").clicked()
+                    {
                         action = MenuAction::Quit;
                         close = true;
                     }

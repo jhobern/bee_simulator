@@ -2928,18 +2928,25 @@ fn forage_depletion_survives_a_save_and_load() {
     let mut loaded = App::with_seed(1);
     loaded.apply_snapshot(save);
 
+    // Levels are saved in steps of 1/200 of the patch's seasonal target (or
+    // of its capacity out of season); a restored level is within half a step.
+    let month = loaded.clock.month();
     for (i, nectar, pollen) in drawn {
         let f = loaded.world.tiles[i as usize]
             .flowers
             .as_ref()
             .expect("the patch should still be a flowering tile");
+        let half_step = |max: f32| {
+            let target = max * f.species.bloom(month);
+            (if target > max * 1e-3 { target } else { max }) / 400.0 + 1e-4
+        };
         assert!(
-            (f.nectar - nectar).abs() < nectar.max(1.0) * 0.01,
+            (f.nectar - nectar).abs() <= half_step(f.max_nectar),
             "restored nectar {:.3} should match the saved {nectar:.3}",
             f.nectar
         );
         assert!(
-            (f.pollen - pollen).abs() < pollen.max(1.0) * 0.01,
+            (f.pollen - pollen).abs() <= half_step(f.max_pollen),
             "restored pollen {:.3} should match the saved {pollen:.3}",
             f.pollen
         );

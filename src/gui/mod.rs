@@ -24,7 +24,7 @@ use std::time::Duration;
 // std's `Instant` panics in the browser; `web_time` is std's own on native.
 use web_time::Instant;
 
-use egui::{Color32, Key, RichText, Vec2, vec2};
+use egui::{Color32, Key, Modifiers, RichText, Vec2, vec2};
 
 use crate::App;
 use crate::sim::hex as sim_hex;
@@ -473,8 +473,15 @@ impl GuiApp {
         let mut hex_move: Option<HexDir> = None;
         let mut toggle_forage = false;
         let mut close_forage = false;
-        let mut save = false;
-        let mut load = false;
+        // Ctrl+S / Ctrl+O quick save/load, consumed first so the plain S and O
+        // bindings below don't fire too. They are the only quick-save keys in
+        // the browser, where F5 reloads the page (eframe rightly lets it).
+        let (mut save, mut load) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::COMMAND, Key::S),
+                i.consume_key(Modifiers::COMMAND, Key::O),
+            )
+        });
         let mut toggle_log = false;
         let mut toggle_bench = false;
         let mut open_menu = false;
@@ -550,10 +557,10 @@ impl GuiApp {
                 self.world_size = (self.world_size / 1.15).clamp(self.min_zoom, MAX_ZOOM);
             }
             // Save/load and the colony log, matching the TUI's F5/F9/L.
-            if i.key_pressed(Key::F5) {
+            if !cfg!(target_arch = "wasm32") && i.key_pressed(Key::F5) {
                 save = true;
             }
-            if i.key_pressed(Key::F9) {
+            if !cfg!(target_arch = "wasm32") && i.key_pressed(Key::F9) {
                 load = true;
             }
             if i.key_pressed(Key::L) {
@@ -804,7 +811,7 @@ impl GuiApp {
         ui.label("Space — pause/resume");
         ui.label("1–5 — speed 1×/2×/4×/8×/16×");
         ui.label("O — operation dashboard (all colonies)");
-        ui.label("L — colony log · F5/F9 — quick save/load");
+        ui.label(format!("L — colony log · {QUICK_SAVE_KEYS} — quick save/load"));
         ui.label("Esc (on the map) / F10 — saves & new game");
         match self.view {
             GuiView::Overworld => {
@@ -940,12 +947,12 @@ impl GuiApp {
             {
                 action = Some(PanelAction::OpenLog);
             }
-            if ui.button("💾 Save").on_hover_text("Save to bee_save.dat (F5)").clicked() {
+            if ui.button("💾 Save").on_hover_text(QUICK_SAVE_HINT).clicked() {
                 action = Some(PanelAction::Save);
             }
             if ui
                 .button("📂 Load")
-                .on_hover_text("Restore the quick save, discarding this run (F9)")
+                .on_hover_text(QUICK_LOAD_HINT)
                 .clicked()
             {
                 action = Some(PanelAction::Load);
@@ -2274,6 +2281,14 @@ impl eframe::App for GuiApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         self.report_timings();
+        if let Some(failed) = crate::storage::take_failure() {
+            self.app.set_toast(failed);
+        }
+        #[cfg(target_arch = "wasm32")]
+        UNSAVED.store(
+            self.app.has_unsaved_progress() || crate::storage::writes_pending(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.handle_input(ctx);
         self.drive();
         // Keep animating even when the pointer is idle.
@@ -2417,6 +2432,24 @@ impl eframe::App for GuiApp {
     }
 }
 
+/// The quick save/load keys, as the help panel shows them. The browser has
+/// only Ctrl+S/Ctrl+O, as F5 there reloads the page.
+const QUICK_SAVE_KEYS: &str = if cfg!(target_arch = "wasm32") {
+    "Ctrl+S/Ctrl+O"
+} else {
+    "F5/F9"
+};
+const QUICK_SAVE_HINT: &str = if cfg!(target_arch = "wasm32") {
+    "Save in this browser (Ctrl+S)"
+} else {
+    "Save to bee_save.dat (F5)"
+};
+const QUICK_LOAD_HINT: &str = if cfg!(target_arch = "wasm32") {
+    "Restore the quick save, discarding this run (Ctrl+O)"
+} else {
+    "Restore the quick save, discarding this run (F9)"
+};
+
 /// A diagnostic line for the developer: the browser console on the web, stderr
 /// natively.
 fn dev_log(msg: &str) {
@@ -2437,11 +2470,43 @@ pub fn run() -> eframe::Result {
     )
 }
 
+/// Whether the game has progress no save holds, refreshed every frame, so the
+/// page's `beforeunload` handler can ask before the tab is closed or reloaded.
+#[cfg(target_arch = "wasm32")]
+static UNSAVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Have the browser ask "leave this page?" when there's unsaved progress: the
+/// web stand-in for the native save-before-quitting prompt. Browsers only show
+/// it once the player has interacted with the page, and use their own wording.
+#[cfg(target_arch = "wasm32")]
+fn warn_before_leaving(window: &web_sys::Window) {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::closure::Closure;
+
+    let on_leave = Closure::<dyn FnMut(web_sys::Event)>::new(|e: web_sys::Event| {
+        if UNSAVED.load(std::sync::atomic::Ordering::Relaxed) {
+            e.prevent_default();
+            // Older browsers read the warning from `returnValue` instead.
+            if let Some(e) = e.dyn_ref::<web_sys::BeforeUnloadEvent>() {
+                e.set_return_value("unsaved");
+            }
+        }
+    });
+    let _ = window
+        .add_event_listener_with_callback("beforeunload", on_leave.as_ref().unchecked_ref());
+    // The handler lives as long as the page does.
+    on_leave.forget();
+}
+
 /// Launch the graphical front-end in the browser, on the page's `#bee_canvas`
 /// (see `index.html`). Entry point for the `gui` binary on wasm32.
 #[cfg(target_arch = "wasm32")]
 pub fn run_web() {
     use wasm_bindgen::JsCast;
+
+    if let Some(window) = web_sys::window() {
+        warn_before_leaving(&window);
+    }
 
     let canvas = web_sys::window()
         .and_then(|w| w.document())
@@ -2449,6 +2514,9 @@ pub fn run_web() {
         .and_then(|e| e.dyn_into::<web_sys::HtmlCanvasElement>().ok())
         .expect("index.html should have a <canvas id=\"bee_canvas\">");
     wasm_bindgen_futures::spawn_local(async move {
+        // The save menu and the quick load read saves synchronously, so have
+        // them all in memory before the game can ask.
+        crate::storage::open().await;
         let started = eframe::WebRunner::new()
             .start(
                 canvas,

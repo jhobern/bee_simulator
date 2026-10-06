@@ -465,6 +465,7 @@ dependencies = [
  "egui",
  "flate2",
  "getrandom 0.4.3",
+ "js-sys",
  "noise",
  "rand 0.10.2",
  "ratatui",
