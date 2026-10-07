@@ -7,12 +7,13 @@
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 
-use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Stroke, pos2, vec2};
+use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
 
 use crate::App;
 use crate::geometry::hash01;
 use crate::sim::interior::{BoxKind, Material};
 
+use super::bee;
 use super::overlay;
 use super::palette::lerp;
 
@@ -22,7 +23,13 @@ const SKY_TOP: Color32 = Color32::from_rgb(96, 150, 206);
 const SKY_HORIZON: Color32 = Color32::from_rgb(158, 198, 226);
 const GROUND: Color32 = Color32::from_rgb(74, 108, 54);
 const GROUND_DK: Color32 = Color32::from_rgb(58, 90, 44);
+/// What an unlit face of something in the yard turns toward.
+const SHADE: Color32 = Color32::from_rgb(40, 44, 60);
 const NIGHT: Color32 = Color32::from_rgb(14, 17, 30);
+
+/// Seconds of yard-time one simulation tick stands for, chosen so that bees fly
+/// at 1x speed at about the pace they used to on the wall clock.
+const TICK_SECONDS: f32 = 0.2;
 
 /// Stack proportions, in "box units" (a deep box is two units tall, a shallow
 /// super one); the shared unit pixel height is chosen so the tallest hive fills
@@ -56,11 +63,13 @@ pub(super) fn wood_colors(m: Material) -> (Color32, Color32) {
 }
 
 /// The apiary yard scene for the selected apiary. Returns the index of a hive
-/// the player clicked, if any (so the caller can open its comb). `sub_tick` is
-/// unused for now (the ambient motion is driven by wall-clock time) but kept for
-/// signature parity with the other views.
-pub fn draw_yard(ui: &mut egui::Ui, app: &App, _sub_tick: f32) -> Option<usize> {
-    let time = ui.input(|i| i.time) as f32;
+/// the player clicked, if any (so the caller can open its comb).
+pub fn draw_yard(ui: &mut egui::Ui, app: &App, sub_tick: f32) -> Option<usize> {
+    // The yard runs on the simulation's own clock rather than the wall clock,
+    // so its bees fly at the speed the game is being played at and stand still
+    // when it is paused. Animating on wall time meant a paused yard was still
+    // busy with traffic, which read as the pause not having taken.
+    let time = (app.clock.tick as f64 + sub_tick as f64) as f32 * TICK_SECONDS;
     let avail = ui.available_size();
     let (resp, painter) = ui.allocate_painter(avail, Sense::click());
     let rect = painter.clip_rect();
@@ -96,7 +105,18 @@ pub fn draw_yard(ui: &mut egui::Ui, app: &App, _sub_tick: f32) -> Option<usize> 
     let slot_w = rect.width() / n as f32;
     let bw = (slot_w * 0.5).clamp(14.0, uh * 3.4);
 
-    // Ambient bees are drawn first so the hives sit in front of them.
+    // The yard is a flat painting, so a bee is only ever in front of the
+    // woodwork or behind it, and which one has to be decided per bee rather
+    // than for the whole crowd at once. Drawing every bee first — as this used
+    // to — means any bee at hive height is swallowed by the box she is working,
+    // so foragers hovering off the entrance board vanished into the front of
+    // the stack. Above the stack there is nothing to hide behind and the order
+    // does not matter; below it, she can only be between the viewer and the
+    // woodwork, because the one other possibility is that she is inside it.
+    let mut behind: Vec<Flyer> = Vec::new();
+    let mut in_front: Vec<Flyer> = Vec::new();
+    let traffic_id = egui::Id::new("yard_traffic");
+    let mut traffic: Traffic = ui.data_mut(|d| std::mem::take(d.get_temp_mut_or_default(traffic_id)));
     for (hi, hive) in apiary.hives.iter().enumerate() {
         let cx = rect.left() + (hi as f32 + 0.5) * slot_w;
         let stack_top_gap = BASE_UNITS * uh; // entrance sits on the bottom box
@@ -104,19 +124,66 @@ pub fn draw_yard(ui: &mut egui::Ui, app: &App, _sub_tick: f32) -> Option<usize> 
         let ey = horizon - stack_top_gap - 2.0;
         let rmax = (horizon - rect.top()) * 1.05;
         let clear = bw / 2.0 + 6.0;
-        let shown = bee_count(hive.bees_foraging());
-        for j in 0..shown {
+        // Bees are sized off the hive they work, so a yard of tall stacks does
+        // not end up with outsized insects buzzing around it.
+        //
+        // A worker is about 12 mm against a 500 mm box, so life size here would
+        // be a bee a fortieth of the hive's width — a couple of pixels, far too
+        // small to be worth drawing. These are deliberately larger than life so
+        // that a bee still looks like a bee, but only about half as far over as
+        // they were: at a radius of 0.13 the hive's width a bee spanned better
+        // than a quarter of the box she lived in, which read as a swarm of
+        // bumblebees rather than a hive's traffic.
+        let bee_r = (bw * 0.08).clamp(2.6, 5.2);
+        // The top of the lid: everything below this line is woodwork.
+        let stack_top = horizon
+            - (BASE_UNITS
+                + LID_UNITS
+                + (0..hive.boxes()).map(|bi| box_units(hive.box_kind(bi))).sum::<f32>())
+                * uh;
+        let (out, home) = hive.bees_in_flight();
+        let want = bee_count(hive.bees_foraging());
+        let lanes = traffic.lanes(hi);
+        for (j, lane) in lanes.iter_mut().enumerate() {
             let ha = |k: u32| hash01(hi as i32, j as i32, k);
             let speed = 0.05 + ha(4) * 0.08;
-            let u = (time * speed + ha(3)).fract();
+            let turns = time * speed + ha(3);
+            let u = turns.fract();
+            // A bee is only ever re-cast at the top of her loop, where she is
+            // sitting on the entrance board. Deciding every frame instead — as
+            // this did, by simply drawing `0..shown` — means that when the
+            // colony's foraging count ticks down the highest-numbered bee stops
+            // being drawn wherever she happens to be, and a bee halfway across
+            // the sky winks out. Casting at the wrap costs one float per bee and
+            // makes a vanishing mid-flight impossible.
+            let fly = step(lane, u, || {
+                let n = (turns.max(0.0) as u32) % 64;
+                cast(j, want, out, home, hash01(hi as i32, j as i32, 600 + n))
+            });
+            if !fly {
+                continue;
+            }
             let Some((dx, dy)) = bee_offset(u, ha(1), ha(2), ha(5), rmax, clear) else {
                 continue;
             };
-            draw_bee(&painter, pos2(ex + dx, ey + dy), time, (hi * 97 + j) as u64, light);
+            // Which way she is pointing has to come from which way she is
+            // going. It used to be a coin flip fixed per bee, so half the yard
+            // flew backwards — and every bee flew backwards on one of her two
+            // legs, since she leaves on one side of the hive and comes back on
+            // the other.
+            let face = bee_facing(u, ha(1), ha(2), ha(5), rmax, clear);
+            let at = pos2(ex + dx, ey + dy);
+            let flyer = Flyer { at, r: bee_r, seed: (hi * 97 + j) as u64, face };
+            if at.y > stack_top { &mut in_front } else { &mut behind }.push(flyer);
         }
     }
+    ui.data_mut(|d| d.insert_temp(traffic_id, traffic));
 
-    // Hives (front) + number labels.
+    for b in &behind {
+        draw_bee(&painter, b.at, b.r, time, b.seed, light, b.face);
+    }
+
+    // Hives + number labels.
     for (hi, hive) in apiary.hives.iter().enumerate() {
         let cx = rect.left() + (hi as f32 + 0.5) * slot_w;
         draw_hive_stack(&painter, cx, horizon, bw, uh, hive, light);
@@ -152,6 +219,10 @@ pub fn draw_yard(ui: &mut egui::Ui, app: &App, _sub_tick: f32) -> Option<usize> 
         }
     }
 
+    for b in &in_front {
+        draw_bee(&painter, b.at, b.r, time, b.seed, light, b.face);
+    }
+
     // The yard's own local weather, drawn over the scene like the terminal
     // apiary view does, but under the title so the caption stays legible.
     overlay::precip(&painter, rect, app.weather().sky, time as f64);
@@ -166,6 +237,15 @@ pub fn draw_yard(ui: &mut egui::Ui, app: &App, _sub_tick: f32) -> Option<usize> 
         }
     }
     None
+}
+
+/// One ambient bee, held back until the scene knows whether she passes in
+/// front of the woodwork or behind it.
+struct Flyer {
+    at: Pos2,
+    r: f32,
+    seed: u64,
+    face: f32,
 }
 
 fn apiary_name(app: &App) -> String {
@@ -271,16 +351,58 @@ fn draw_hive_stack(
     ));
 }
 
-/// A little two-tone bee dot with a flickering wing.
-fn draw_bee(painter: &Painter, p: Pos2, time: f32, seed: u64, light: f32) {
-    let body = dim(Color32::from_rgb(30, 22, 10), light);
-    let stripe = dim(Color32::from_rgb(250, 210, 70), light);
-    let wing = Color32::from_rgba_unmultiplied(230, 240, 255, 130);
-    let ph = (seed & 0xff) as f32;
-    let flick = ((time * 20.0 + ph).sin() * 1.2).abs() + 1.0;
-    painter.circle_filled(pos2(p.x, p.y - 1.6), flick, wing);
-    painter.circle_filled(p, 2.2, body);
-    painter.circle_filled(p, 1.3, stripe);
+/// One of the yard's ambient bees, drawn with the same art as the forage scene
+/// and the comb. `size` is the radius of room it has to fill.
+/// Which way an ambient bee is pointing at loop phase `u`: `1` facing right,
+/// `-1` facing left. A flying animal faces where it is going, so this is read
+/// off the path itself by looking a little further along it rather than being
+/// decided per bee — which is what used to have half the yard flying backwards.
+fn bee_facing(u: f32, r_ang: f32, r_ang2: f32, r_wob: f32, rmax: f32, clear: f32) -> f32 {
+    // Far enough ahead to span a weave on the long arcs, so she holds her
+    // course through one rather than spinning round at every wobble — but much
+    // shorter over the landing spiral, which is a real turn she has to follow.
+    let look = if u < 0.78 { 0.05 } else { 0.01 };
+    let at = |u: f32| bee_offset(u, r_ang, r_ang2, r_wob, rmax, clear).map(|(x, _)| x);
+    let here = match at(u) {
+        Some(x) => x,
+        None => return 1.0,
+    };
+    let ahead = at(u + look)
+        .map(|x| x - here)
+        // At the top of the climb the next sample is off the board, so fall
+        // back on where she has just come from.
+        .or_else(|| at(u - look).map(|x| here - x))
+        .unwrap_or(0.0);
+    if ahead >= 0.0 { 1.0 } else { -1.0 }
+}
+
+fn draw_bee(painter: &Painter, p: Pos2, size: f32, time: f32, seed: u64, light: f32, face: f32) {
+    // The yard's light has no direction to it, so the bee is modelled only by
+    // its own parts rather than by which way it is turned.
+    let lit = |c: Color32, n: f32| dim(lerp(SHADE, c, 0.55 + 0.45 * n.clamp(0.0, 1.0)), light);
+    bee::draw(
+        painter,
+        p,
+        bee::scale_for(size),
+        &bee::Bee {
+            lit: &lit,
+            light,
+            key_side: 0.0,
+            pose: bee::Pose::Side { dir: face },
+            beat: time + (seed & 0xff) as f32,
+            pollen: 0.0,
+            // In the air, so the wings are doing their work.
+            wing: 1.0,
+            // Airborne, so the legs hang still rather than stepping.
+            walk: 0.0,
+            // Her legs are not on the ground, so there is no gait to keep.
+            gait: 0.0,
+            // Nothing to feed on in mid-air, so her tongue is folded away.
+            tongue: 0.0,
+            coat: bee::Coat::WORKER,
+            long: 1.0,
+        },
+    );
 }
 
 fn draw_sky(painter: &Painter, rect: Rect, horizon: f32, light: f32) {
@@ -322,18 +444,123 @@ fn draw_ground(painter: &Painter, rect: Rect, horizon: f32, light: f32) {
 
 /// How many ambient bees to buzz around a hive foraging `foraging` real bees; a
 /// gentle square-root curve keeps a busy hive looking busier without clutter.
+///
+/// This counts *slots*, not bees on screen. Each slot flies one leg per loop
+/// and is off the board for the rest of it, so only about half of them are
+/// visible at any moment — hence the multiplier being roughly twice what it
+/// was when every ambient bee flew a full round trip.
 fn bee_count(foraging: usize) -> usize {
     if foraging == 0 {
         return 0;
     }
-    ((foraging as f32).sqrt() * 1.2).round().clamp(1.0, 28.0) as usize
+    ((foraging as f32).sqrt() * 2.4).round().clamp(1.0, POOL as f32) as usize
+}
+
+/// How much of a bee's loop each leg takes up, matching the phase windows in
+/// [`bee_offset`]. Used to even out the two legs: a departure is on screen for
+/// slightly less of a loop than an arrival, so casting an equal number of each
+/// would show slightly fewer departures than the colony actually has.
+const OUT_SPAN: f32 = 0.42;
+const HOME_SPAN: f32 = 0.50;
+
+/// Which leg of the trip an ambient bee is flying this time round.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum Leg {
+    /// Sitting this loop out: the colony has fewer bees on the wing than the
+    /// yard has slots for.
+    #[default]
+    Idle,
+    Out,
+    Home,
+}
+
+/// Ambient bee slots per hive. Fixed, so that a slot keeps its identity — and
+/// so its flight — when the colony's foraging count moves.
+const POOL: usize = 48;
+
+/// The yard's ambient traffic, carried between frames in egui's temp store.
+///
+/// Only two things are remembered per slot, and only so that neither can change
+/// while a bee is in the air: which leg she set off on, and the phase she was
+/// at last frame (so her wrap back to the entrance can be spotted).
+#[derive(Clone, Default)]
+struct Traffic {
+    hives: Vec<Vec<(Leg, Option<f32>)>>,
+}
+
+impl Traffic {
+    fn lanes(&mut self, hi: usize) -> &mut Vec<(Leg, Option<f32>)> {
+        if self.hives.len() <= hi {
+            self.hives.resize(hi + 1, Vec::new());
+        }
+        let lanes = &mut self.hives[hi];
+        lanes.resize(POOL, (Leg::Idle, None));
+        lanes
+    }
+}
+
+/// Advance one ambient slot to phase `u`, re-casting its leg with `pick` if the
+/// bee has just wrapped back round to the entrance, and say whether she is on
+/// the board right now.
+///
+/// Each bee flies a single leg per loop rather than a full round trip, so the
+/// mix of departures and arrivals on screen can follow the colony's own.
+fn step(lane: &mut (Leg, Option<f32>), u: f32, pick: impl FnOnce() -> Leg) -> bool {
+    if lane.1.is_none_or(|last| u < last) {
+        lane.0 = pick();
+    }
+    lane.1 = Some(u);
+    match lane.0 {
+        Leg::Idle => false,
+        Leg::Out => u < OUT_SPAN,
+        Leg::Home => u >= HOME_SPAN,
+    }
+}
+
+/// Pick the leg slot `j` flies next, given that the yard wants `want` slots
+/// busy and the colony has `out` bees outbound and `home` bees homebound.
+///
+/// Following the colony's own split is the whole point. The yard used to fly
+/// every bee out and back on a fixed loop, which shows a near-constant 46%
+/// departures no matter the hour — so at dusk, when the real colony has
+/// stopped sending anyone out and the sky should be full of bees coming home,
+/// it still streamed foragers out over the fence.
+fn cast(j: usize, want: usize, out: usize, home: usize, r: f32) -> Leg {
+    if j >= want || out + home == 0 {
+        return Leg::Idle;
+    }
+    let o = out as f32 * HOME_SPAN;
+    let h = home as f32 * OUT_SPAN;
+    if r * (o + h) < o {
+        Leg::Out
+    } else {
+        Leg::Home
+    }
+}
+
+/// A point on the quadratic Bézier through `p0`, `p1`, `p2` at `d`, together
+/// with the unit normal to the curve there — so a wandering wobble can be laid
+/// *across* the flight path instead of along it.
+fn bez(p0: Vec2, p1: Vec2, p2: Vec2, d: f32) -> (Vec2, Vec2) {
+    let m = 1.0 - d;
+    let p = p0 * (m * m) + p1 * (2.0 * m * d) + p2 * (d * d);
+    let t = (p1 - p0) * (2.0 * m) + (p2 - p1) * (2.0 * d);
+    (p, vec2(-t.y, t.x) / t.length().max(1e-3))
 }
 
 /// The screen-space offset (in pixels) of an ambient bee from its hive entrance
-/// at loop phase `u` in `0..1`, ported from the terminal yard view. Returns
-/// `None` while the bee is off past the top of the scene (the pause between
-/// leaving and returning). Bees skim sideways out of the entrance before
-/// climbing, fan out with a wandering wiggle, and spiral back in to land.
+/// at loop phase `u` in `0..1`. Returns `None` while the bee is off past the
+/// top of the scene (the pause between leaving and returning).
+///
+/// Each leg is a Bézier arc. An earlier version drove the sideways spread and
+/// the climb from the *same* eased parameter, which fixes the ratio between
+/// them: every bee then flew out along a dead straight ray, with only a few
+/// pixels of wiggle laid over it, and the yard looked like a firework. Bending
+/// the path needs the two axes to advance at genuinely different rates, which
+/// is what the middle control point buys. A departing forager now leaves the
+/// board almost horizontally, banks upward and drifts back over the hive; a
+/// returning one comes down a long glide that flattens out over the entrance
+/// before she spirals in to land.
 fn bee_offset(
     u: f32,
     r_ang: f32,
@@ -342,36 +569,362 @@ fn bee_offset(
     rmax: f32,
     clear: f32,
 ) -> Option<(f32, f32)> {
+    // Nothing returned from here may put a bee below the entrance board. Below
+    // it is the stand and then the ground, and a bee drawn down there reads as
+    // crawling about on the grass instead of working the hive — so every path
+    // in this function is held at or above `0`, and a wobble that would push
+    // one under is flattened rather than allowed through.
+    let board = |p: (f32, f32)| (p.0, p.1.min(0.0));
     let ss = |x: f32| x * x * (3.0 - 2.0 * x);
     let side_out = if r_ang < 0.5 { -1.0 } else { 1.0 };
     let side_in = if r_ang2 < 0.5 { -1.0 } else { 1.0 };
+    // Only one bit of each angle hash went into choosing a side; the rest still
+    // varies how far this particular bee swings out and where she crosses the
+    // top, so no two trace the same arc.
+    let vo = (r_ang * 2.0).fract();
+    let vi = (r_ang2 * 2.0).fract();
     let reach_x = rmax * 0.45;
-    let wob = 3.0 + r_wob * 6.0;
+    let wob = 4.0 + r_wob * 9.0;
     let wobn = 2.0 + (r_wob * 3.0).floor();
     let phase = r_ang * TAU;
 
     if u < 0.42 {
         let d = u / 0.42;
-        let skim = ss((d / 0.30).min(1.0));
-        let climb = ss(((d - 0.20) / 0.80).max(0.0));
-        let wiggle = climb * ((d * wobn * TAU + phase).sin()) * wob;
-        let dx = side_out * (clear * skim + reach_x * climb) + wiggle;
-        let dy = -rmax * climb + skim * (1.0 - skim) * 3.0;
-        Some((dx, dy))
+        let (p, n) = bez(
+            vec2(side_out * clear * 0.35, 0.0),
+            vec2(side_out * (clear + reach_x * (1.0 + vo * 0.8)), -rmax * 0.12),
+            vec2(side_out * reach_x * (0.30 + vo * 0.5), -rmax),
+            d,
+        );
+        // The wander fades in off the board and back out at altitude, where a
+        // forager settles into a line of flight.
+        let swell = (d * 2.4).min(1.0) * (1.0 - d * 0.35);
+        let w = n * ((d * wobn * TAU + phase).sin() * wob * swell);
+        let lift = ss((d / 0.18).min(1.0));
+        Some(board((p.x + w.x, p.y + w.y + lift * (1.0 - lift) * 4.0)))
     } else if u < 0.50 {
         None
     } else if u < 0.80 {
         let d = (u - 0.50) / 0.30;
-        let fall = ss(d);
-        let wiggle = (1.0 - fall) * ((d * wobn * TAU + phase).sin()) * wob;
-        let dx = side_in * (clear + reach_x * (1.0 - fall)) + wiggle;
-        let dy = -rmax * (1.0 - fall);
-        Some((dx, dy))
+        let (p, n) = bez(
+            vec2(side_in * reach_x * (0.30 + vi * 0.5), -rmax),
+            vec2(side_in * (clear + reach_x * (1.0 + vi * 0.7)), -rmax * 0.12),
+            vec2(side_in * clear * 0.6, 0.0),
+            d,
+        );
+        let w = n * ((d * wobn * TAU + phase).sin() * wob * (1.0 - ss(d)));
+        Some(board((p.x + w.x, p.y + w.y)))
     } else {
+        // The landing spiral, tightening onto the entrance board.
+        //
+        // The ellipse is lifted clear of the board rather than centred on it.
+        // Centred, half of every circuit went *below* the entrance — which is
+        // the hive stand and then the lawn, so a bee on finals dropped through
+        // the floor and circled over the grass before popping back up to land.
+        // Sitting the loop on top of the board instead gives the approach a
+        // real shape: she comes in high, swings round in front of the entrance
+        // and settles onto it.
         let d = (u - 0.80) / 0.20;
         let loops = 2.0;
         let a = side_in * FRAC_PI_2 + TAU * loops * d;
         let r = clear * (1.0 - ss(d));
-        Some((a.cos() * r, a.sin() * r * 0.6 - 1.0))
+        let rise = r * 0.45;
+        Some(board((a.cos() * r, a.sin() * rise - rise - 1.0)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Run `frames` of the ambient loop for one hive, returning for each frame
+    /// the slots on the board with the leg and phase they are flying.
+    /// `traffic_at` supplies the colony's (foraging, outbound, homebound)
+    /// counts for that frame.
+    fn fly(
+        frames: usize,
+        traffic_at: impl Fn(usize) -> (usize, usize, usize),
+    ) -> Vec<Vec<(usize, Leg, f32)>> {
+        let phase = |j: usize, f: usize| {
+            let speed = 0.05 + hash01(0, j as i32, 4) * 0.08;
+            f as f32 * 0.25 * speed + hash01(0, j as i32, 3)
+        };
+        let mut traffic = Traffic::default();
+        let mut seen = Vec::new();
+        for f in 0..frames {
+            let (foraging, out, home) = traffic_at(f);
+            let want = bee_count(foraging);
+            let lanes = traffic.lanes(0);
+            let mut up = Vec::new();
+            for j in 0..POOL {
+                let turns = phase(j, f);
+                let u = turns.fract();
+                if step(&mut lanes[j], u, || {
+                    let n = (turns.max(0.0) as u32) % 64;
+                    cast(j, want, out, home, hash01(0, j as i32, 600 + n))
+                }) {
+                    up.push((j, lanes[j].0, u));
+                }
+            }
+            seen.push(up);
+        }
+        seen
+    }
+
+    /// The complaint that started this: at the end of the day the yard streamed
+    /// bees *out* over the fence, when the real colony has long since stopped
+    /// sending any and the sky should be thick with foragers coming home.
+    ///
+    /// The old loop flew every bee out and back regardless of the hour, so 46%
+    /// of the bees on screen were always departing.
+    #[test]
+    fn at_dusk_the_yard_flies_its_bees_home() {
+        // Dusk: nobody outbound, forty bees racing the light home.
+        let out = (0..400)
+            .filter(|&k| cast(0, 8, 0, 40, hash01(0, k, 7)) == Leg::Out)
+            .count();
+        assert_eq!(out, 0, "{out} bees were sent out at dusk; none should have been");
+    }
+
+    /// And the converse, so the fix is a mix rather than a blanket "always
+    /// inbound": on a morning with the colony streaming out, so should the yard.
+    #[test]
+    fn at_dawn_the_yard_flies_its_bees_out() {
+        let home = (0..400)
+            .filter(|&k| cast(0, 8, 40, 0, hash01(0, k, 7)) == Leg::Home)
+            .count();
+        assert_eq!(home, 0, "{home} bees came home at dawn; none should have");
+    }
+
+    /// An even split of real traffic should put an even split on the *screen* —
+    /// which is not the same as an even split of slots, since a departure is on
+    /// the board for less of a loop than an arrival.
+    #[test]
+    fn an_even_split_of_traffic_looks_even() {
+        let (mut out, mut home) = (0.0f32, 0.0f32);
+        for k in 0..2000 {
+            match cast(0, 8, 30, 30, hash01(0, k, 11)) {
+                Leg::Out => out += OUT_SPAN,
+                Leg::Home => home += HOME_SPAN,
+                Leg::Idle => unreachable!("slot 0 is wanted and sixty bees are flying"),
+            }
+        }
+        let share = out / (out + home);
+        assert!(
+            (share - 0.5).abs() < 0.04,
+            "half the real traffic was outbound but {:.0}% of the bees on screen were",
+            share * 100.0
+        );
+    }
+
+    /// The other half of the complaint: "I also saw some bees just disappear
+    /// mid flight".
+    ///
+    /// Ambient bees used to be drawn as `0..bee_count(foraging)`, so as the
+    /// day's foraging wound down and that count ticked lower the top slot
+    /// stopped being drawn wherever it happened to be, and a bee crossing the
+    /// sky simply winked out. A slot may now only be stood down at the wrap,
+    /// with the bee back on the entrance board.
+    #[test]
+    fn no_bee_vanishes_while_she_is_in_the_air() {
+        // Dusk: the afternoon's foraging falls away to nothing.
+        let frames = 800;
+        let seen = fly(frames, |f| {
+            let left = 400 - (400 * f) / frames;
+            (left, left / 8, left - left / 8)
+        });
+
+        for f in 1..frames {
+            for &(j, leg, was) in &seen[f - 1] {
+                if seen[f].iter().any(|&(k, _, _)| k == j) {
+                    continue;
+                }
+                let now = seen[f]
+                    .iter()
+                    .find(|&&(k, _, _)| k == j)
+                    .map_or_else(
+                        || {
+                            let speed = 0.05 + hash01(0, j as i32, 4) * 0.08;
+                            (f as f32 * 0.25 * speed + hash01(0, j as i32, 3)).fract()
+                        },
+                        |&(_, _, u)| u,
+                    );
+                // Leaving the board is only ever allowed two ways: she wrapped
+                // round to the entrance, or she flew off the end of an outbound
+                // leg. A homebound bee is drawn right up to her wrap, so she can
+                // never drop out mid-flight at all.
+                let wrapped = now < was;
+                let flew_off = leg == Leg::Out && now >= OUT_SPAN;
+                assert!(
+                    wrapped || flew_off,
+                    "bee {j} was drawn on the {leg:?} leg at phase {was:.3} on frame {}, \
+                     and was gone at {now:.3} on frame {f} without finishing it",
+                    f - 1
+                );
+            }
+        }
+    }
+
+    /// The pool is fixed and the colony's traffic is not, so the yard has to
+    /// stay busy when the colony is busy and empty out when it is not.
+    #[test]
+    fn the_yard_empties_when_the_colony_stops_flying() {
+        let seen = fly(200, |f| if f < 100 { (400, 25, 25) } else { (0, 0, 0) });
+        assert!(
+            seen[99].len() >= 10,
+            "only {} bees over a hive with 400 foragers",
+            seen[99].len()
+        );
+        assert!(
+            seen[199].is_empty(),
+            "{} bees still flying over a hive with none out",
+            seen[199].len()
+        );
+    }
+
+    /// How far the outbound leg of one bee's loop bows away from the straight
+    /// line between its endpoints, as a fraction of that line's length. Zero is
+    /// a ray; a quarter is a generous arc.
+    fn bow(r_ang: f32, r_ang2: f32, r_wob: f32) -> f32 {
+        let (rmax, clear) = (300.0, 20.0);
+        let path: Vec<_> = (0..=40)
+            .filter_map(|i| bee_offset(0.02 + 0.38 * (i as f32 / 40.0), r_ang, r_ang2, r_wob, rmax, clear))
+            .collect();
+        let (a, b) = (path[0], path[path.len() - 1]);
+        let (cx, cy) = (b.0 - a.0, b.1 - a.1);
+        let len = cx.hypot(cy);
+        path.iter()
+            .map(|p| ((p.0 - a.0) * cy - (p.1 - a.1) * cx).abs() / (len * len))
+            .fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn a_bee_leaves_the_hive_along_a_curve_not_a_ray() {
+        // The flight path used to drive its sideways spread and its climb from
+        // one eased parameter, which fixes the ratio between them: the bee made
+        // a single sharp turn as it cleared the board and then flew dead
+        // straight. Comparing the bearing at each end of the leg does *not*
+        // catch that — the one turn is enough to satisfy it. What separates an
+        // arc from a ray is how far the middle of the path bows off the chord:
+        // the old flight measured 0.048 for every bee, the arc measures 0.23
+        // and up.
+        for (a, b, w) in [(0.2, 0.7, 0.1), (0.8, 0.3, 0.9), (0.55, 0.95, 0.5)] {
+            let bow = bow(a, b, w);
+            assert!(bow > 0.15, "the bee flew out almost straight: bow {bow:.3}");
+        }
+    }
+
+    #[test]
+    fn two_bees_do_not_fly_the_same_path() {
+        // Same side of the hive, different hash: the arcs must still differ, or
+        // the yard shows two columns of bees in lockstep.
+        let (rmax, clear) = (300.0, 20.0);
+        let far = (0..30)
+            .filter_map(|i| {
+                let u = 0.05 + 0.3 * (i as f32 / 30.0);
+                let p = bee_offset(u, 0.60, 0.7, 0.2, rmax, clear)?;
+                let q = bee_offset(u, 0.95, 0.7, 0.2, rmax, clear)?;
+                Some((p.0 - q.0).abs() + (p.1 - q.1).abs())
+            })
+            .fold(0.0f32, f32::max);
+        assert!(far > 20.0, "two bees on the same side flew together: {far:.1}px apart at most");
+    }
+
+    /// A bee faces the way she is flying. This used to be a coin flip fixed per
+    /// bee, which meant half the yard flew backwards out of the entrance — and
+    /// every bee flew backwards on one of her two legs, since she leaves on one
+    /// side of the hive and returns on the other.
+    ///
+    /// What is checked is her *line of flight*, not her instantaneous heading:
+    /// a forager weaves as she goes, and she should hold her course through a
+    /// weave rather than spinning round at every wobble.
+    #[test]
+    fn no_ambient_bee_flies_below_the_entrance_board() {
+        // Everything below the board is the hive stand and then the lawn. A
+        // bee drawn down there is no longer working the hive — she reads as
+        // wandering about on the grass in front of it — and because the yard
+        // paints the woodwork over its traffic she also disappears into the
+        // bottom box on the way past.
+        let (rmax, clear) = (420.0, 26.0);
+        let mut lowest = f32::NEG_INFINITY;
+        for b in 0..64 {
+            let (ra, rb, rw) = (
+                hash01(0, b, 1),
+                hash01(0, b, 2),
+                hash01(0, b, 5),
+            );
+            for k in 0..=400 {
+                let u = k as f32 / 400.0;
+                if let Some((_, dy)) = bee_offset(u, ra, rb, rw, rmax, clear) {
+                    lowest = lowest.max(dy);
+                }
+            }
+        }
+        assert!(lowest <= 0.0, "a bee reached {lowest}px below the entrance board");
+    }
+
+    #[test]
+    fn a_landing_bee_comes_down_onto_the_board_rather_than_up_to_it() {
+        // The spiral has to sit on top of the entrance, so she is descending
+        // as she arrives. Centred on the board instead, she spent half of each
+        // circuit underneath it and finished by rising onto it from below.
+        let (rmax, clear) = (420.0, 26.0);
+        let at = |u: f32| bee_offset(u, 0.8, 0.8, 0.5, rmax, clear).unwrap().1;
+        let entry = at(0.81);
+        assert!(entry < -1.0, "she should join the spiral above the board, not at {entry}");
+        assert!(
+            at(0.99) > entry,
+            "she should be settling onto the board by the end of the spiral"
+        );
+    }
+
+    #[test]
+    fn a_bee_faces_the_way_she_is_flying() {
+        let (rmax, clear) = (300.0, 20.0);
+        // A window wide enough to span a weave, so what is compared is where
+        // she is actually getting to rather than which way the wobble has her
+        // leaning at this instant.
+        const SPAN: f32 = 0.05;
+        for (a, b, w) in [(0.2, 0.7, 0.1), (0.8, 0.3, 0.9), (0.55, 0.95, 0.5), (0.95, 0.2, 0.3)] {
+            let mut backwards = 0;
+            let mut checked = 0;
+            let mut faces = (false, false);
+            for i in 0..=200 {
+                let u = i as f32 / 200.0;
+                let face = bee_facing(u, a, b, w, rmax, clear);
+                faces.0 |= face > 0.0;
+                faces.1 |= face < 0.0;
+                // The landing spiral is a genuine loop, so she sweeps round
+                // through every heading there; only judge the two flight legs.
+                if !(0.02..0.75).contains(&u) {
+                    continue;
+                }
+                let (Some((x0, _)), Some((x1, _))) = (
+                    bee_offset(u, a, b, w, rmax, clear),
+                    bee_offset(u + SPAN, a, b, w, rmax, clear),
+                ) else {
+                    continue;
+                };
+                // Ignore the top of the arc, where she turns round and is
+                // barely crossing the scene at all.
+                if (x1 - x0).abs() < 4.0 {
+                    continue;
+                }
+                checked += 1;
+                backwards += ((x1 - x0).signum() != face) as i32;
+            }
+            assert!(checked > 40, "not enough of the flight was sampled: {checked}");
+            assert_eq!(
+                backwards, 0,
+                "bee ({a}, {b}, {w}) flew backwards for {backwards} of {checked} samples"
+            );
+            // Out on one side of the hive and back on the other, so every bee
+            // must turn round somewhere — a bee that only ever faces one way is
+            // the old fixed coin flip.
+            assert!(
+                faces.0 && faces.1,
+                "bee ({a}, {b}, {w}) never turned round over her whole loop"
+            );
+        }
     }
 }

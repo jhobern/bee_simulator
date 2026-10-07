@@ -7,8 +7,8 @@ use ratatui::style::{Color, Modifier, Style};
 use crate::app::App;
 use crate::geometry::hash01;
 
-use super::hive::{draw_hive_stack, StackOpts};
-use super::theme::{braille_bit, braille_char, night_shade, BEE};
+use super::hive::{StackOpts, draw_hive_stack};
+use super::theme::{BEE, braille_bit, braille_char, night_shade};
 
 /// Base sky/ground colours; [`night_shade`] dims them for the time of day.
 const SKY: Color = Color::Rgb(122, 170, 214);
@@ -179,7 +179,14 @@ fn bee_count(foraging: usize) -> usize {
 /// with a wandering wiggle, and on the way home they drop back to the entrance
 /// from the side and loop a couple of times before settling in. `clear` is how
 /// far to the side (past the hive's edge) a bee reaches before climbing.
-fn bee_offset(u: f32, r_ang: f32, r_ang2: f32, r_wob: f32, rmax: f32, clear: f32) -> Option<(f32, f32)> {
+fn bee_offset(
+    u: f32,
+    r_ang: f32,
+    r_ang2: f32,
+    r_wob: f32,
+    rmax: f32,
+    clear: f32,
+) -> Option<(f32, f32)> {
     let ss = |x: f32| x * x * (3.0 - 2.0 * x); // smoothstep
     let side_out = if r_ang < 0.5 { -1.0 } else { 1.0 };
     let side_in = if r_ang2 < 0.5 { -1.0 } else { 1.0 };

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::f32::consts::PI;
+use std::f32::consts::{FRAC_PI_2, PI};
 
 use rand::RngExt;
 
@@ -178,7 +178,9 @@ impl Default for Clock {
 impl Clock {
     pub fn new() -> Self {
         // Start a little after dawn so the first thing the player sees is daytime.
-        Clock { tick: (TICKS_PER_DAY as f32 * 0.30) as u64 }
+        Clock {
+            tick: (TICKS_PER_DAY as f32 * 0.30) as u64,
+        }
     }
 
     pub fn advance(&mut self) {
@@ -273,6 +275,33 @@ impl Clock {
             let into = if t >= ss { t - ss } else { t + (1.0 - ss) };
             -(PI * (into / night_len)).sin()
         }
+    }
+
+    /// Where the sun stands on the compass, in radians clockwise from north.
+    ///
+    /// Tasmania is in the southern hemisphere, so the sun rises in the east
+    /// (`+π/2`), crosses *north* at solar noon (`0`) and sets in the west
+    /// (`-π/2`). A forager reads this angle off the sky and a dancer repeats it
+    /// on the comb, measured from straight up (see [`Hive::dance`]), which is
+    /// why the same dance means different things at nine in the morning and
+    /// four in the afternoon.
+    ///
+    /// Through the night the sweep simply continues round the back of the
+    /// compass; nothing dances in the dark, so the value is only ever a
+    /// continuation rather than a claim about where the sun really is.
+    pub fn sun_azimuth(&self) -> f32 {
+        let t = self.time_of_day();
+        let (sr, ss) = self.sun_times();
+        let p = self.photoperiod();
+        let phase = if t > sr && t < ss {
+            (t - sr) / p
+        } else {
+            // Carry on round at the same rate through the dark hours.
+            let night_len = (1.0 - p).max(1e-3);
+            let into = if t >= ss { t - ss } else { t + (1.0 - ss) };
+            1.0 + into / night_len
+        };
+        FRAC_PI_2 - phase * PI
     }
 
     /// 0.0 at night .. 1.0 at noon. Ambient light level.
@@ -430,7 +459,13 @@ pub struct Climate {
 
 impl Default for Climate {
     fn default() -> Self {
-        Climate { temp_delta: 0.0, wet: 1.0, wind: 1.0, snow: 1.0, sun: 1.0 }
+        Climate {
+            temp_delta: 0.0,
+            wet: 1.0,
+            wind: 1.0,
+            snow: 1.0,
+            sun: 1.0,
+        }
     }
 }
 
@@ -454,7 +489,12 @@ impl Default for Weather {
 
 impl Weather {
     pub fn new() -> Self {
-        Weather { sky: Sky::Clear, temp_offset: 0.0, temp_delta: 0.0, next_change: 0 }
+        Weather {
+            sky: Sky::Clear,
+            temp_offset: 0.0,
+            temp_delta: 0.0,
+            next_change: 0,
+        }
     }
 
     pub fn update(&mut self, clock: &Clock, climate: &Climate, rng: &mut impl rand::Rng) {
@@ -578,8 +618,8 @@ mod tests {
 
     #[test]
     fn opening_days_are_always_fair_then_can_turn_foul() {
-        use rand::rngs::StdRng;
         use rand::SeedableRng;
+        use rand::rngs::StdRng;
 
         let climate = Climate::default();
         // Across the whole opening grace window and many seeds the sky must stay
@@ -600,7 +640,9 @@ mod tests {
         // Once the grace window has passed, foul weather is possible again.
         // Sample an autumn day (rain-prone, well past the grace window) many
         // times; a fresh `Weather` re-rolls immediately (`next_change` == 0).
-        let autumn = Clock { tick: 26 * TICKS_PER_DAY };
+        let autumn = Clock {
+            tick: 26 * TICKS_PER_DAY,
+        };
         assert_eq!(autumn.season(), Season::Autumn);
         let mut rng: StdRng = StdRng::seed_from_u64(0);
         let foul_seen = (0..1000).any(|_| {
@@ -608,14 +650,19 @@ mod tests {
             w.update(&autumn, &climate, &mut rng);
             !matches!(w.sky, Sky::Clear | Sky::Cloudy)
         });
-        assert!(foul_seen, "foul weather should be possible after the grace window");
+        assert!(
+            foul_seen,
+            "foul weather should be possible after the grace window"
+        );
     }
 
     #[test]
     fn monthly_base_temperature_is_smooth_and_anchored() {
         // A month's base temperature is reached at its midpoint; September (the
         // year-start month) sits at day-of-year 2.0.
-        let sep_mid = Clock { tick: 2 * TICKS_PER_DAY };
+        let sep_mid = Clock {
+            tick: 2 * TICKS_PER_DAY,
+        };
         assert_eq!(sep_mid.month(), Month::September);
         assert!(
             (sep_mid.blended_base_temp() - Month::September.base_temp()).abs() < 0.01,
@@ -623,8 +670,14 @@ mod tests {
         );
 
         // No overnight snap at a month boundary (September→October, day 4)...
-        let before = Clock { tick: 4 * TICKS_PER_DAY - 1 }.blended_base_temp();
-        let after = Clock { tick: 4 * TICKS_PER_DAY + 1 }.blended_base_temp();
+        let before = Clock {
+            tick: 4 * TICKS_PER_DAY - 1,
+        }
+        .blended_base_temp();
+        let after = Clock {
+            tick: 4 * TICKS_PER_DAY + 1,
+        }
+        .blended_base_temp();
         assert!(
             (before - after).abs() < 0.1,
             "temperature must not jump at a month boundary ({before} vs {after})"
@@ -641,8 +694,12 @@ mod tests {
 
         // The curve tracks the seasons: deep summer (January) is far warmer
         // than deep winter (July).
-        let jan = Clock { tick: 18 * TICKS_PER_DAY };
-        let jul = Clock { tick: 42 * TICKS_PER_DAY };
+        let jan = Clock {
+            tick: 18 * TICKS_PER_DAY,
+        };
+        let jul = Clock {
+            tick: 42 * TICKS_PER_DAY,
+        };
         assert_eq!(jan.month(), Month::January);
         assert_eq!(jul.month(), Month::July);
         assert!(
@@ -662,7 +719,9 @@ mod tests {
         // Each month is DAYS_PER_MONTH days; the year rolls Sep→…→Aug and the
         // derived season always agrees with the month's own season.
         for d in 0..DAYS_PER_YEAR {
-            let c = Clock { tick: d * TICKS_PER_DAY + TICKS_PER_DAY / 2 };
+            let c = Clock {
+                tick: d * TICKS_PER_DAY + TICKS_PER_DAY / 2,
+            };
             assert_eq!(
                 c.season(),
                 c.month().season(),
@@ -670,7 +729,9 @@ mod tests {
             );
         }
         // Three months in (Sep+3) we reach December / summer.
-        let dec = Clock { tick: 12 * TICKS_PER_DAY };
+        let dec = Clock {
+            tick: 12 * TICKS_PER_DAY,
+        };
         assert_eq!(dec.month(), Month::December);
         assert_eq!(dec.season(), Season::Summer);
     }
@@ -723,6 +784,52 @@ mod tests {
         // After dusk there is no daylight left.
         let night = clock_at(season, 0.95);
         assert_eq!(night.ticks_until_dusk(), 0.0);
+    }
+
+    #[test]
+    fn the_sun_crosses_north_at_noon_and_swings_east_to_west() {
+        // Tasmania is in the southern hemisphere, so the midday sun stands in
+        // the north. A dancing bee takes her bearings off this, so getting it
+        // backwards would send every recruit the wrong way.
+        let season = 1; // summer
+        let noon = clock_at(season, 0.5);
+        assert!(
+            noon.sun_azimuth().abs() < 0.01,
+            "the midday sun should stand due north: {}",
+            noon.sun_azimuth()
+        );
+
+        let (sr, ss) = noon.sun_times();
+        // The sweep carries on unwrapped through the night, so compare these as
+        // compass directions rather than as raw angles.
+        let wrap = |a: f32| (a + PI).rem_euclid(2.0 * PI) - PI;
+        let dawn = wrap(clock_at(season, sr + 0.002).sun_azimuth());
+        let dusk = wrap(clock_at(season, ss - 0.002).sun_azimuth());
+        assert!(
+            (dawn - FRAC_PI_2).abs() < 0.05,
+            "it should rise in the east: {dawn}"
+        );
+        assert!(
+            (dusk + FRAC_PI_2).abs() < 0.05,
+            "and set in the west: {dusk}"
+        );
+
+        // It only ever moves one way round through the day. Ticks are coarse, so
+        // judge by the clock's own notion of daylight rather than by the
+        // fractional times, which can quantise back over the boundary.
+        let mut last = f32::INFINITY;
+        let mut seen = 0;
+        for i in 0..=40 {
+            let c = clock_at(season, sr + (ss - sr) * (i as f32 / 40.0));
+            if c.light() <= 0.0 {
+                continue;
+            }
+            let a = c.sun_azimuth();
+            assert!(a <= last, "the sun went backwards: {a} after {last}");
+            last = a;
+            seen += 1;
+        }
+        assert!(seen > 30, "too little of the day was sampled: {seen}");
     }
 
     #[test]

@@ -1,0 +1,694 @@
+# Bee Simulator — Roadmap
+
+Plans for growing the simulator into an incremental beekeeping-business game.
+This is a working document. It records the decisions already made, fleshes out
+how each feature could work, and lists the questions that are still open.
+
+---
+
+## 1. Guiding principles
+
+- **The player's attention is the scarce resource. Honey is the score.**
+  - You can't watch every hive. Every action takes in-game time, and a keeper
+    has to be physically at the apiary to do it.
+  - The game keeps running while you plan. An attentive, quick player who
+    keeps every keeper's queue full, reacts to alerts quickly and routes well
+    should get clearly more out of the same game-time than a slow one.
+  - Growth means turning attention into more output: instruments, staff,
+    standing orders and good routing.
+- **No artificial action budget.** There is no weekly "run sheet" or action
+  counter. The player starts every action (or queues it). Actions cost time,
+  and the world keeps running while they happen.
+- **Automation helps, but doesn't replace the player.** Standing orders (§9)
+  are deliberately blunter than manual commands: they're slower to react, act
+  on stale beliefs and can't do complex jobs. A hands-on player always does
+  better.
+- **No prestige reset.** The operation grows continuously. Long-term goals
+  come from contracts, milestones and harder country.
+- **No offline progress.** The world only moves while the game is running.
+- **TUI/GUI parity.** Every feature ships in both front-ends (`src/ui/` and
+  `src/gui/`). Interactions may differ, but neither front-end should lack a
+  capability the other has. Both need fast keyboard paths for queueing (see
+  §4), because input speed is part of the game.
+- **Bees stay real where they're watched.** Full agent simulation is kept for
+  hives being viewed. Everything else can use a cheaper model, as long as its
+  results stay statistically faithful (§3).
+- **Balance comes later.** The numbers in this document are starting points.
+
+---
+
+## 2. What exists today
+
+The incremental-game foundations came in with 0b3f8ca (simulation) and e34c9b8
+(GUI port).
+
+| Area | Today | Where |
+|---|---|---|
+| Fog of information | An inspection gives an exact snapshot, which then goes stale. Estimates widen (`STALE_TAU` 5 days) and drift along a trend from the last two visits. Concerns: Queenless, LowStores, Crowded, Unseen, Stale. | `src/sim/observation.rs` |
+| Instruments | `Observation::scale` and `::counter` flags exist and affect estimates, but can only be set in tests. | `src/sim/observation.rs` |
+| Inspection cost | `INSPECT_TICKS` is ⅓ day, plus a drive of 9 ticks per tile from `truck_at`. The world **fast-forwards** by the total cost. | `src/app.rs` (~1125–1215) |
+| Economy | Hiveware tiers, queen ($120), nuc ($260), apiary ($250), per-hive levy, site fee, arrears, ledger, extractor, syrup and pollen patties, jars and a retail market. | `src/sim/apiary.rs` |
+| Colony death | Starvation and queenlessness; syrup feeding as the fix for low stores. | `src/sim/hive/economy.rs` |
+| Swarming | Half the bees leave and simply disappear. | `src/sim/hive/economy.rs` (~430) |
+| Forage | Persistent per-tile forage with deficit-proportional regrowth and an active-set queue. | `src/sim/world.rs`, `src/sim/flora.rs` |
+| Speeds | Paused, 1×–16×. 1× is 200 ms per tick; a day is 2000 ticks and a year is 48 days, so 16× is about 20 minutes per game-year. | `src/app.rs` `enum Speed` |
+
+---
+
+## 3. Level of detail (LOD) and faster speeds — *build first*
+
+**Why first:** today every hive runs `economy_step` plus full bee agents on
+every tick. A 30-hive operation at 64× won't hold frame rate. Almost every
+later feature (more hives, wild colonies, migration, longer play) depends on
+fixing this.
+
+### Design
+
+**Two fidelity tiers per colony:**
+- **Detailed:** the current agent model. Used for any hive open in the
+  interior view, and optionally for every hive at the apiary shown on the map.
+- **Aggregate:** no individual foragers.
+  - Each tick (or every N ticks), the hive's foragers are split across its
+    `known_flowers`, weighted by `flower_ads × yield / trip_time`.
+  - Each share depletes nectar and pollen from the real forage tiles, so
+    depletion and competition still happen.
+  - Where several hives (including wild ones, §12) use the same tile, it is
+    split in proportion to the forager effort each one applies.
+  - The comb interior keeps running through `economy_step`, which is already
+    a whole-colony model. Only the foraging agents are replaced.
+
+**Switching tiers:**
+- Aggregate → detailed: spawn agents from the hive's counts, with foragers
+  placed out in the field along their allocated routes.
+- Detailed → aggregate: fold the agents back into counts.
+- Neither switch may create or destroy bees, nectar or pollen.
+
+**Rejected:** "super-bees" (one agent standing in for k bees). Rounding at
+small colony sizes caused a measurable bias.
+
+**Calibration harness:** a test runs the same seeded colony in both tiers over
+a season. It asserts that income, population and stores stay within a
+tolerance (e.g. ±10%). Run it in CI so later tuning can't silently push the two
+models apart.
+
+**New speeds:** add `X64` and `X256`.
+- Above 16×, the interior and map animation can drop to sampled frames.
+- At 256×, every hive that isn't being viewed runs in the aggregate tier.
+
+**Loose end:** at the start of a new game, flora patches settle, which costs
+about 570 ms over the first three days. Either pre-settle during generation,
+or run regrowth less often for tiles far from any hive.
+
+### UI
+- The speed selector gains 64× and 256× in both front-ends.
+- An optional debug readout shows each hive's tier.
+
+### Map bees and the fog in the aggregate tier
+Today the overworld shows real forager and scout agents flying out from each
+apiary, and those scouts are what lift the fog of war (`Tile::explored`). An
+aggregate hive has no individual bees, which raises two problems:
+- **What the map draws.** Without agents, an aggregate apiary would have no
+  bees in flight on the map.
+- **What lifts the fog.** Without scouts, an aggregate hive would stop
+  pushing back the fog.
+
+Options:
+1. **Detailed for whatever is on screen.** Any apiary inside the visible map
+   area runs its hives in the detailed tier, so the bees you see are real.
+   - Faithful, but the CPU cost depends on where you look: zoomed out over
+     30 hives could be slow.
+2. **Aggregate everywhere except open interiors; cosmetic map bees.** The map
+   draws decorative bees along each hive's current forage allocation (the
+   right flowers, in the right numbers), but they don't affect anything.
+   - Cheapest, and the map still looks alive.
+3. **Hybrid.** Use detailed for on-screen apiaries when zoomed in and at ≤16×;
+   otherwise use aggregate with cosmetic bees.
+
+In every option, the aggregate model also needs a **scouting term**: each
+day, an aggregate hive reveals fog at a rate set by its scout count, using the
+same "nearest fog first" rule as `scout_target`.
+
+**Status: parked.** No decision yet on the options above, the new speed
+tiers, or how the two tiers should behave. Revisit before starting §3.
+
+---
+
+## 4. Keepers, job queues and the player's attention
+
+This replaces the run sheet and the current "fast-forward on inspect"
+behaviour. It is the core of the new design: staff, migration, wild-colony
+capture and contracts all build on it.
+
+### Keepers
+- **Keepers are entities.** Each has a location (an apiary, base, or on the
+  road) and a **job queue**.
+- **You start with one keeper (yourself) and one vehicle.**
+- **To act at an apiary, a keeper must be there.** There are two ways:
+  - **Drive there.** Time is proportional to distance, as `travel_ticks` does
+    today.
+  - **Use a keeper already stationed there.** They can start immediately.
+- **Time passes while keepers work.** A keeper is *busy* until a job finishes,
+  and the game keeps running at the chosen speed. Results arrive when the job
+  completes; an inspection snapshot reflects the hive at completion time.
+- **Work hours:** keepers work in daylight only. Jobs pause at dusk and resume
+  the next morning. A long drive can end with an overnight stay. Shorter winter
+  days mean less work gets done.
+
+### Job queues
+- **Each keeper has an ordered queue.** Example: *inspect hive 1 → inspect
+  hive 2 → inspect hive 3 → feed hive 2 → drive to Midlands → inspect hive 1*.
+- **Queueing never pauses the game.** While one keeper works through the
+  hives in one apiary, the player switches focus to another apiary or keeper
+  and keeps queueing there.
+- **Implicit travel:** queueing a job at another apiary inserts the drive
+  automatically. The queue shows the drive as its own step with an ETA.
+- **Editing:** jobs that haven't started can be reordered, removed or have
+  others inserted before them. Cancelling the running job loses the progress
+  made on it; the drive, if any, still counts.
+- **Conditional follow-ups (later upgrade):** a job can queue a follow-up that
+  depends on its own result. Examples:
+  - "Inspect hive 2; if it's Crowded, add a super."
+  - "If it's Queenless, give it a frame of eggs."
+  These make a long queue smarter, but they act only on what the keeper sees,
+  and can only be set up by the player.
+- **Queue length:** unlimited, but every job is planned against the hive as
+  it was last seen. A long queue built from stale information can waste time,
+  for example feeding a hive that has already died.
+
+### Treating attention as a resource
+The goal is that a more attentive, faster player sees real gains.
+- **Idle keepers waste time.** A keeper with an empty queue does nothing
+  (unless standing orders apply, §9) and still draws wages.
+  - The UI highlights idle keepers and how long they've been idle.
+  - The operation summary tracks **keeper utilisation %** as a KPI.
+- **Things that need a reaction have short windows:**
+  - A hanging swarm stays 1–3 days (§12).
+  - Robbing collapses a weak hive within days (§10).
+  - A queenless colony can only raise a new queen while it still has young
+    larvae.
+  - Contract deadlines (§13).
+  Reacting quickly turns these into gains; missing them costs.
+- **Results are worth more the sooner you act on them.** When an inspection
+  finishes, its findings appear as an actionable notification ("Hive 3:
+  Crowded — add super?"). Queueing the fix from the notification is one key
+  or click. The keeper is often still on site, so acting immediately saves a
+  return drive.
+- **Fast input paths:**
+  - Keyboard shortcuts: select keeper, then target, then action.
+  - Multi-select ("inspect all hives in this apiary"; "feed every hive flagged
+    LowStores here").
+  - Repeat-last-action.
+  - A command bar in the TUI.
+  These should make an expert player much faster than menu-clicking.
+- **No auto-pause by default.** Optional "pause on alert" settings exist as an
+  accessibility and comfort option. Using them costs nothing; they just stop
+  the clock.
+- **"Skip to next completion"** is available when *every* keeper is busy.
+  That way a single-keeper game isn't tedious, but skipping can't hide an idle
+  keeper.
+
+### Data sketch
+```rust
+struct Keeper {
+    name: String,
+    skill: Skill,               // §9
+    at: KeeperLoc,              // Apiary(usize) | Base | Driving { from, to, arrive_tick }
+    queue: VecDeque<QueuedJob>,
+    current: Option<(QueuedJob, u64 /* done_tick */)>,
+    idle_since: Option<u64>,
+    vehicle: Option<VehicleId>,  // §8
+    wage_per_day: u64,           // 0 for the owner
+    orders: Vec<StandingOrder>,  // §9
+}
+struct QueuedJob { job: Job, then: Option<Conditional> }
+enum Job {
+    Drive(usize), Inspect(usize, usize), Feed(..), AddBox(..), Split(..),
+    Harvest(..), PlaceBait(..), CaptureSwarm(..), CutOut(..), Requeen(..),
+    Move(..), InstallInstrument(..), Explore((i32, i32)),
+}
+```
+`App::truck_at` and `work_ticks` turn into a `Vec<Keeper>`. The current
+`inspect()` stops calling `advance(cost)` and enqueues a job instead.
+
+### UI (both front-ends)
+- **Map:** keeper markers at apiaries or on the road, each with a progress bar
+  for its current job and a badge showing queue length. Idle keepers are
+  visibly flagged.
+- **Keeper panel:** each keeper's location, current job, queue (with ETAs)
+  and utilisation. Jobs can be reordered or removed in place.
+- **Apiary view:** "queue for [keeper]" actions on each hive, plus
+  multi-select.
+- **Notifications:** completed jobs, along with any one-press follow-up action.
+
+### Harvesting and selling
+- **Harvest is one keeper job.** Taking off the supers, extracting and packing
+  into jars happen together. The job's duration scales with the number of
+  frames, and its result is finished jars (plus any bulk or comb honey).
+  - Packing uses jar packs from stock. If there aren't enough jars, the rest
+    goes to bulk.
+  - The harvest job replaces today's separate extract and pack steps.
+- **Selling is instant** and takes no keeper time.
+
+### Open question
+- Should a keeper's day have travel limits (e.g. no driving after dark), or
+  is driving allowed at any time?
+
+---
+
+## 5. Instruments shop (scales and counters)
+
+`Observation` already models what these tell you; they just need to be
+purchasable. Installing an instrument is a keeper job on site.
+
+| Instrument | Effect | Notes |
+|---|---|---|
+| **Hive scale** | Reports stores (weight) exactly and never goes stale. | Fitted per hive. |
+| **Entrance counter** | Narrows the population band and shows forager traffic. | Per hive. A sudden drop flags queen failure or robbing. |
+| **Temperature/humidity probe** (new) | Shows whether brood is present (the brood nest sits at about 35 °C) and gives a rough brood-area band. | Per box. Brood is something no instrument shows today. |
+| **Acoustic monitor** (new, later tier) | Picks up the queenless "roar" and pre-swarm piping, raising Queenless or SwarmRisk concerns early. | Pricier; can give false positives. |
+| **Apiary gateway** (new) | Without one, readings are only collected when a keeper visits. With one, every instrument at the apiary reports live. | One per apiary, plus a small daily running cost. |
+
+- **Rough costs:** scale ≈ $150, counter ≈ $80, probe ≈ $40, acoustic ≈ $200,
+  gateway ≈ $120.
+- **Optional:** instruments break and report stale data until a keeper
+  services them.
+- **UI:** a shop entry; instrument icons on the dashboard row; estimate bands
+  visibly narrow.
+- **Alerts:** instrument alerts feed the same actionable notifications as
+  §4, so instruments turn attention into faster reactions.
+
+---
+
+## 6. More information upgrades
+
+These are attention multipliers that aren't hardware.
+
+- **Record keeping (operation upgrade):** each inspection stores a history
+  per colony: population, stores, brood, temper, and whether the queen was
+  seen. This unlocks:
+  - dashboard trend sparklines;
+  - better projections (three data points give curvature, not just a slope);
+  - queen age and lineage tracking, which genetics needs (§11).
+- **Quick check vs full inspection:**
+  - A quick check takes about ⅓ day and records only stores and population.
+  - A full inspection takes about ½ day and also records the brood pattern,
+    queen sighting and queen cells.
+  - Both go in a keeper's queue. Choosing between them is an attention and
+    time trade-off.
+- **Queen marking:** a marked queen is spotted much more reliably, so "queen
+  seen" can be trusted.
+- **Apiary notebook:** free-text or tag notes per hive, shown on the dashboard.
+- **Seasonal forecast:** a paid preview of next month's flows by region
+  (ties into §8).
+
+---
+
+## 7. Honey by flower source (varietal honey)
+
+Leatherwood commands a premium. Purity depends on where a hive sits and when
+its honey is harvested.
+
+### Decision: a per-box blend
+- **Each box keeps its own honey blend:** the amount of honey from each flower
+  species, stored as a short vector.
+  - When nectar is stored in a box, it adds to that box's blend under the
+    species it came from.
+  - When honey is eaten or moved, it is taken from the blend in proportion.
+  - Nectar moved between boxes (e.g. `clear_brood_nectar` moving it up from
+    brood frames) carries its blend with it.
+- **Why per box:** it rewards the real-world tactic of putting a fresh super
+  on just before a flow and pulling it off just after. It is cheap, and fits
+  the aggregate LOD tier.
+- **Considered and rejected:**
+  - Per-cell provenance: too costly, and complicates nectar movement.
+  - A per-hive blend: can't separate early-season honey from a late
+    leatherwood flow.
+
+### Variety threshold
+- A box's honey is sold as a variety only if **at least a set percentage** of
+  it comes from that species. Start at 70%, in line with `LANDMARK_PURITY`.
+  The threshold can be set per species, e.g. stricter for Leatherwood.
+- Below the threshold, the honey is sold as "Wildflower / blend".
+- Each box is graded separately at harvest. One hive can yield a box of
+  Leatherwood and a box of blend.
+- Price multipliers:
+
+  | Honey | Multiplier |
+  |---|---|
+  | Leatherwood | ×2.5 |
+  | Blue Gum, Lavender | ×1.5 |
+  | Clover | ×1.2 |
+  | Blend | ×1.0 |
+
+- Each variety has its own retail demand curve.
+
+### UI
+- The hive view shows each box's blend (e.g. "Leatherwood 78%"), and whether
+  it currently qualifies as a variety. Inspections reveal this.
+- Harvest results list the jars by variety.
+- Inventory is listed by variety.
+
+---
+
+## 8. Flow calendar and migration
+
+### Flow calendar
+- A per-region chart of bloom timing and strength.
+- It is learned by keeping hives in a region for a season, or bought through
+  the forecast (§6).
+- **Winter mortality** becomes a KPI: the % of colonies lost each winter,
+  tracked year on year.
+
+### Migration
+Move hives between apiaries to chase flows (e.g. Midlands clover in spring,
+then west-coast leatherwood in Jan–Feb).
+
+**Moving a hive:**
+1. Close it up at dusk, once the foragers are home.
+2. Load it.
+3. Drive overnight.
+4. Unload it at the new site.
+
+- On the first day after a move, the bees reorient and forage less.
+- Moving during the day loses the foragers that are out.
+- The move is one keeper job with several stages, sitting in the queue like
+  any other.
+
+**Vehicles:**
+
+| Vehicle | Capacity | Notes |
+|---|---|---|
+| Ute | 2 hives | |
+| Truck | 8 hives | |
+| Truck + forklift | 24 hives | Loads faster. |
+
+- Each vehicle has a purchase price and a per-km running cost, and is assigned
+  to a keeper.
+
+**Temporary sites:** a cheaper seasonal rental that covers only the flow
+months; the hives must be moved out afterwards.
+
+**Data:** a `Hive` moves between `Apiary::hives` vectors, and its
+`known_flowers` are reset.
+
+### UI
+- A calendar view.
+- A move action: choose the hives, a vehicle and a destination.
+- The map shows the route and an ETA.
+
+---
+
+## 9. Staff
+
+### Hiring
+Hire keepers (§4) from a candidate list that refreshes over time.
+
+**Skill** (junior, experienced or expert) affects:
+- **Speed:** job durations ×1.5 for juniors, ×1.0 for experienced, ×0.8 for
+  experts.
+- **Accuracy:** juniors produce noisier snapshots, can misread queen status
+  ("thought I saw her"), and miss some swarm cells.
+- **Mistakes:** juniors have a small chance of squashing the queen or leaving
+  a hive badly closed (a robbing trigger, §10).
+
+**Wages** are paid per day out of the ledger.
+
+**Stationing:** a keeper can be based at an apiary, so they are already on
+site when commanded.
+
+**Skill growth:** skill grows with jobs done. A promoted keeper asks for a
+raise.
+
+### Standing orders
+Simple rules a keeper follows when their queue is empty.
+- Each order has a priority and a cost cap. Examples:
+  - feed if estimated stores fall below X;
+  - add a super if the hive is Crowded;
+  - inspect any hive that has gone Stale;
+  - harvest supers that are ≥ 80% capped;
+  - place bait hives in swarm season.
+- Orders act on the keeper's **own beliefs**, not the truth, so a junior's
+  misreads lead to poor decisions.
+- **Deliberately weaker than the player:**
+  - Orders are only checked periodically (e.g. each morning).
+  - They only cover simple single-hive jobs: no splits, requeening, moves or
+    captures.
+  - Manual queue jobs always take precedence.
+  - This keeps an attentive player ahead (§1).
+
+### UI
+- Staff roster and hire screen.
+- An order editor (rule + threshold + priority).
+- A per-keeper activity log.
+
+Staff never quit. Firing them is the player's choice.
+
+---
+
+## 10. Hazards
+
+In scope: **queen failure** and **robbing** now, **varroa** later.
+
+### Queen failure
+Builds on the existing queenless handling (`QUEENLESS_TICKS`).
+
+**Ageing:** a queen's laying declines after her second year, and her chance
+of failing rises each year.
+
+**Failure modes:**
+- **Sudden death.** The colony goes queenless. If young larvae are present, it
+  raises emergency cells; otherwise laying workers eventually take over.
+- **Drone-laying queen.** All capped brood is drone brood.
+- **Supersedure.** The colony replaces her itself, with a short gap in laying.
+
+**Signals:**
+- An inspection (plus record keeping) shows brood gaps, a drone-only pattern
+  or queen cells.
+- An acoustic monitor catches the queenless roar.
+- A counter shows forager decline weeks later.
+
+**Fixes:**
+- Requeen.
+- Combine the colony with a strong one.
+- Give it a frame of eggs so it can raise its own queen.
+
+### Robbing
+Robbing emerges from conditions rather than being a dice roll.
+
+**Triggers:**
+- A dearth (no nearby flow).
+- A weak or queenless colony close to strong ones, including wild colonies
+  (§12).
+- Exposed honey: sloppy extraction, spilled syrup, or a hive left badly closed.
+
+**Effects:**
+- The robbing foragers transfer honey from the weak hive to their own.
+- The defenders lose bees fighting.
+- A weak colony can collapse within days.
+- A counter shows a traffic spike; a scale shows a rapid weight drop.
+
+**Mitigations:**
+- An entrance reducer (cheap, per hive).
+- Robbing screens.
+- Feeding at dusk or inside the hive.
+- Careful placement of nucs.
+
+### Varroa (deferred; only via cheap mainland queens)
+Tasmania has no varroa, so it isn't an ambient threat.
+
+**Later hook:** a mainland supplier sells queens at a fraction of the local
+price.
+- Each purchase carries a small, clearly stated chance of introducing varroa.
+
+**If varroa gets in:**
+- Mites breed in capped brood.
+- They spread by drifting, robbing and swarms to nearby apiaries and wild
+  colonies.
+- Untreated colonies die within 1–2 years. This would be devastating.
+- Detection needs sugar-shake or alcohol-wash monitoring, which is a keeper
+  job.
+- Treatment costs money and keeper time, and some treatments can't be used
+  while honey supers are on.
+
+**Intent:** a clear risk/reward choice, not a random punishment.
+
+---
+
+## 11. Genetics
+
+### Phase 1 — bought graded queens
+Suppliers sell queen grades, e.g. Standard ($120) and Select ($250).
+
+Grades differ in the mean and spread of three hidden traits:
+- **Temper:** gentle colonies make jobs faster; hot ones slow every job. This
+  ties directly into keeper time (§4).
+- **Productivity:** laying rate and/or forager efficiency.
+- **Hardiness:** winter survival and food efficiency, plus disease resistance
+  if varroa is ever added.
+
+Traits are revealed gradually through record keeping (§6).
+
+Later, the mainland supplier (§10) offers cheaper queens with higher trait
+variance and the varroa risk.
+
+### Phase 2 — breeding your own
+- **Unlock:** record keeping plus a "queen rearing" upgrade.
+- **Rearing:** choose a breeder colony. A rearing job produces N virgin queens
+  per batch over about two game-weeks.
+- **Mating:** a virgin's traits mix her mother's with the local drone pool.
+  The drone pool is the average of all colonies within mating range,
+  **including wild colonies** (§12).
+- **Risk:** queens can be lost on their mating flights.
+- **Surplus:** extra queens can be sold.
+
+### Data
+- `Queen { age, traits: [f32; 3], lineage: Option<QueenId>, marked: bool }`
+  lives on `Hive`.
+- After a split or a swarm, the daughter colony inherits a queen from the same
+  line.
+
+---
+
+## 12. Wild colonies (swarms on the map)
+
+### Lifecycle
+1. **Swarm issued.** Any colony's swarm (yours or a wild colony's) forms a
+   **swarm cluster** on the map near its parent. It hangs there for 1–3 days.
+2. **Swarm moves in.** If not caught, it moves into a bait hive within range
+   (if available), or a random suitable cavity within a few tiles.
+3. **Wild colony.** Once established, it:
+   - forages and competes for forage;
+   - grows and stores honey;
+   - can die over winter;
+   - throws swarms of its own;
+   - joins the local drone pool (§11);
+   - can rob or be robbed (§10).
+
+### Light simulation
+Wild colonies are never inspected and their comb is never seen.
+- **State:** a handful of numbers: population, stores, a brood estimate, the
+  queen's age and traits, and cavity size.
+- **Foraging:** uses the aggregate forager model (§3), so it depletes the same
+  forage tiles as your hives.
+- **Update rate:** once a day, not every tick.
+- **Population cap:** a per-region cavity limit stops the map filling up.
+- **New games:** a few wild colonies already exist.
+
+### Capture (all three methods)
+
+| Method | Cost | Window | Notes |
+|---|---|---|---|
+| **Catch a hanging swarm** | Cheap: a box plus keeper time. | 1–3 days | You have to notice it and get a keeper there in time. A prime reward for attentive play. |
+| **Bait hive / swarm trap** | A box plus a placement job. | Passive | Each bait hive has a chance per swarm in range. Needs periodic checks. |
+| **Cut-out** | Expensive: equipment, plus a day or more of keeper time, with risk to the queen. | Any time | Salvages comb, brood and honey. The colony is stressed for weeks afterwards. |
+
+A captured swarm becomes a normal hive with its queen's traits, but no comb.
+
+### Discovery
+A wild colony (or hanging swarm) appears on the map only when **both**:
+- its tile has been cleared from the fog of war (`Tile::explored`); and
+- the colony has been **seen**.
+
+A colony counts as seen when:
+- one of your scout bees passes within a short range of it (aggregate hives,
+  §3, roll for this as part of their scouting term); or
+- a keeper is working at an apiary within a few tiles of it; or
+- a keeper **explores** the area (below).
+
+**Explore job:** a keeper job aimed at a map tile or area.
+- The keeper drives there, then searches on foot for a set time.
+- The search clears fog within a radius and reveals any wild colonies and
+  hanging swarms in it.
+- It costs keeper time like any other job, so it competes with hive work. It
+  is also the way to scout a new apiary site before buying it.
+
+**Once seen:**
+- A wild colony stays on the map, but what you know about it goes stale like
+  any other estimate. It may have died or swarmed since.
+- Seeing it again refreshes the marker.
+- Your own colonies' swarms are seen automatically if a keeper is at that
+  apiary while the swarm hangs. Otherwise, you only learn that the hive
+  swarmed at its next inspection or from an instrument (§5).
+
+### UI
+- **Map markers:** hanging swarms, discovered wild colonies and bait hives.
+  Each marker shows how long ago it was seen.
+- **Actions:** explore and capture are in the keeper command and queue menus.
+- **Alerts:** a newly seen hanging swarm is a time-limited, actionable
+  notification.
+
+---
+
+## 13. Contracts and milestones
+
+These give direction without a prestige reset.
+
+### Contracts
+Contracts arrive over time and expire. Examples:
+- Deliver 200 kg of leatherwood by the end of March.
+- Pollination: place 10 strong hives at an orchard during apple blossom.
+- Supply 5 mated queens by November.
+
+Each has a reward and a reputation gain. Failing one costs reputation.
+
+### Reputation
+Reputation gates better contracts, better staff candidates and premium retail
+pricing.
+
+### Milestones
+One-time goals that unlock shop items and regions. Examples:
+- first 1,000 jars;
+- 10 colonies through one winter with no losses;
+- first varietal honey sold;
+- 50 hives under management.
+
+### Unlockable regions
+Distant country (e.g. remote leatherwood forest) is unlocked through
+milestones or permits.
+
+### UI
+- A contracts board, a milestone list and a reputation meter.
+
+---
+
+## 14. Suggested build order
+
+1. **LOD + 64×/256× speeds** (§3). Needed for performance.
+2. **Keepers, job queues and attention** (§4). Changes how actions cost time.
+3. **Instruments shop** (§5) and **record keeping** (§6).
+4. **Queen failure + robbing** (§10).
+5. **Wild colonies** (§12).
+6. **Staff + standing orders** (§9).
+7. **Genetics phase 1** (§11), then **varietal honey** (§7), then the
+   **flow calendar + migration** (§8).
+8. **Contracts / milestones** (§13).
+9. **Genetics phase 2**, then **varroa via mainland queens**.
+
+### Smaller deferred items
+- Taper seasonal laying (`egg_rate` per season) when balancing population.
+- Fix the flora settle cost at new-game start (§3).
+- Balance pass on costs and income once keepers and staff exist.
+
+---
+
+## 15. Decisions so far
+
+| Topic | Decision |
+|---|---|
+| Action budget | None. Actions take time, and the player triggers or queues each one. |
+| Player attention | A resource. Faster, more attentive play yields more; idle keepers and missed windows cost. |
+| Job queues | Per keeper, editable. Queue at one apiary, then switch focus and keep queueing elsewhere. Travel is inserted automatically. |
+| Time while working | Keepers are busy and the game keeps running. No auto-pause by default. |
+| Being on site | A keeper must drive there or already be stationed there. |
+| Staff autonomy | Simple standing orders, based on each keeper's own beliefs and weaker than manual play. |
+| Simulation speed & LOD behaviour | **Parked.** Undecided: 64×/256× speeds, map bees and fog clearing in the aggregate tier (§3). |
+| Staff quitting | Never; only the player can let staff go. |
+| Harvest & selling | Harvest is one keeper job: remove supers, extract, pack jars. Selling is instant. |
+| Staff skill | Varies; affects speed, accuracy and mistakes. |
+| Varietal tracking | Blend per box. A box is a variety only if at least a set % (start at 70%) comes from that species (§7). |
+| Hazards | Queen failure and robbing now. Varroa later, only through cheap mainland queens. |
+| Genetics | Buy graded queens first, breed your own later. |
+| Prestige | No prestige reset. |
+| Offline progress | No. |
+| Front-ends | Full TUI/GUI parity, including fast keyboard queueing. |
+| Wild colonies | Light simulation that competes for forage. Your own swarms become wild too. Capture by catching swarms, bait hives or cut-outs. Shown only once their tile is explored and they've been seen, by scouts, nearby keepers or an Explore job. |

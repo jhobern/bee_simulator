@@ -5,6 +5,7 @@
 //! tick loop as `main.rs`, then renders it with hexagons instead of characters.
 //! No simulation logic lives here.
 
+mod bee;
 mod comb;
 mod flower;
 mod forage;
@@ -16,6 +17,8 @@ mod overview;
 mod palette;
 mod stack;
 mod summary;
+mod terrain;
+mod wax;
 mod world;
 mod yard;
 
@@ -27,11 +30,11 @@ use web_time::Instant;
 use egui::{Color32, Key, Modifiers, RichText, Vec2, vec2};
 
 use crate::App;
-use crate::sim::hex as sim_hex;
 use crate::app::{ShopRow, Speed, ViewMode};
 use crate::sim::MsgLevel;
-use crate::sim::time::TICKS_PER_DAY;
+use crate::sim::hex as sim_hex;
 use crate::sim::interior::FRAMES_PER_BOX;
+use crate::sim::time::TICKS_PER_DAY;
 
 /// Overworld zoom limits: the hex centre-to-corner radius in pixels. The floor
 /// is deliberately tiny so the player can pull right back and frame the whole
@@ -84,14 +87,21 @@ pub(super) fn bees_resting(app: &App, tile: (i32, i32)) -> Vec<u64> {
 /// toward the next simulation tick. See [`crate::sim::hive::Hive::bees_inbound`].
 pub(super) fn bees_inbound(app: &App, tile: (i32, i32), sub_tick: f32) -> Vec<(f32, u64)> {
     let tick = app.clock.tick as f64 + sub_tick as f64;
-    let secs_per_tick = app.speed.tick_interval().map_or(f64::INFINITY, |d| d.as_secs_f64());
+    let secs_per_tick = app
+        .speed
+        .tick_interval()
+        .map_or(f64::INFINITY, |d| d.as_secs_f64());
     app.apiaries
         .iter()
         .flat_map(|ap| ap.hives.iter())
         .flat_map(|h| h.bees_inbound(tile, tick))
         .map(|(ticks, seed)| {
             // Paused, a bee mid-flight never lands (∞), but one already down is.
-            let secs = if ticks <= 0.0 { 0.0 } else { ticks * secs_per_tick };
+            let secs = if ticks <= 0.0 {
+                0.0
+            } else {
+                ticks * secs_per_tick
+            };
             (secs as f32, seed)
         })
         .collect()
@@ -175,9 +185,7 @@ fn shop_section(row: ShopRow) -> &'static str {
         ShopRow::BuyExtractor | ShopRow::BuyJars => "Equipment",
         ShopRow::Nuc => "Bees",
         ShopRow::Kit(_) => "Hive kits",
-        ShopRow::Box(_) | ShopRow::HalfBox(_) | ShopRow::Lid(_) | ShopRow::Floor(_) => {
-            "Woodenware"
-        }
+        ShopRow::Box(_) | ShopRow::HalfBox(_) | ShopRow::Lid(_) | ShopRow::Floor(_) => "Woodenware",
     }
 }
 
@@ -274,6 +282,21 @@ fn msg_style(level: MsgLevel) -> (Color32, char) {
     }
 }
 
+/// The camera position that frames tile `(x, y)` in the middle of the overworld.
+///
+/// The camera lives in the simulation's continuous hex world space, so a tile
+/// has to be converted with [`sim_hex::center`] exactly as the drawing code
+/// does. The three places that seat the camera each used to do their own
+/// `(x + 0.5, y + 0.5)` instead — the square-grid convention this map was built
+/// on before it went hexagonal. Columns are only `COL_STEP` (≈0.866) apart in
+/// world space, so that drifted east by about 0.134 of a tile per column: a hive
+/// a hundred columns in was framed nearly fourteen tiles from where you were
+/// looking, which is why a new game never opened centred on your first hive.
+fn cam_on(x: i32, y: i32) -> Vec2 {
+    let c = sim_hex::center(x, y);
+    vec2(c.x, c.y)
+}
+
 /// The eframe application: the simulation plus GUI-only view state.
 struct GuiApp {
     app: App,
@@ -317,11 +340,11 @@ struct GuiApp {
     /// nucleus box, and whether to buy it a laying queen.
     split_slots: [Option<usize>; FRAMES_PER_BOX],
     split_buy_queen: bool,
-    /// The queen's attendant bees in the comb view (pure cosmetics; see
-    /// [`comb::Retinue`]).
-    retinue: comb::Retinue,
     last: Instant,
     acc: Duration,
+    /// The last sub-tick fraction worked out while running. Held across a pause
+    /// so paused motion freezes where it stands; see [`Self::sub_tick`].
+    sub: f32,
     /// The `App::worldgen_count` last reported, so each new world's
     /// generation time is logged once.
     reported_worldgen: u32,
@@ -350,7 +373,7 @@ impl GuiApp {
             view: GuiView::Overworld,
             world_size: 12.0,
             min_zoom: MIN_ZOOM,
-            cam: vec2(fx as f32 + 0.5, fy as f32 + 0.5),
+            cam: cam_on(fx, fy),
             overview: overview::MapOverview::new(),
             summary: summary::MapSummary::new(),
             menu: menu::GameMenu::default(),
@@ -362,9 +385,9 @@ impl GuiApp {
             quitting: false,
             split_slots: [None; FRAMES_PER_BOX],
             split_buy_queen: false,
-            retinue: comb::Retinue::default(),
             last: Instant::now(),
             acc: Duration::ZERO,
+            sub: 0.0,
             reported_worldgen: 0,
             first_frame_done: false,
         }
@@ -386,7 +409,10 @@ impl GuiApp {
             self.first_frame_done = true;
             #[cfg(target_arch = "wasm32")]
             if let Some(perf) = web_sys::window().and_then(|w| w.performance()) {
-                dev_log(&format!("Startup: first frame {:.0} ms after page load", perf.now()));
+                dev_log(&format!(
+                    "Startup: first frame {:.0} ms after page load",
+                    perf.now()
+                ));
             }
         }
     }
@@ -394,7 +420,20 @@ impl GuiApp {
     /// Advance the simulation by wall-clock time, mirroring `main.rs`'s loop:
     /// step at the current speed's cadence, capped per frame so a hitch can't
     /// spiral into a flood of catch-up ticks.
+    ///
+    /// The cap matters more than it looks. Opening the comb view builds the
+    /// hall's whole crowd in one go, which makes that frame a long one; the
+    /// time it took used to go straight into the accumulator and get spent as
+    /// *simulated* time on the next frame, so the hive visibly ran fast for a
+    /// moment every single time you looked inside it. A frame that overran is
+    /// not time the colony lived through, so it is dropped rather than caught
+    /// up on.
     fn drive(&mut self) {
+        /// Most ticks one frame may run. Enough that the fastest speed still
+        /// keeps up on a slow display (12.5 ms a tick against a 60 ms frame),
+        /// but far too few to spend a hitch's worth of backlog.
+        const MAX_CATCH_UP: u32 = 5;
+
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(self.last);
         self.last = now;
@@ -409,11 +448,14 @@ impl GuiApp {
         };
 
         let Some(per) = self.app.speed.tick_interval() else {
+            // Paused: `self.sub` keeps whatever it last held, so everything the
+            // renderer interpolates stops where it stands instead of being
+            // yanked back to the last whole tick.
             return;
         };
-        self.acc += elapsed;
+        self.acc += elapsed.min(per * MAX_CATCH_UP);
         let mut steps = 0;
-        while self.acc >= per && steps < 16 {
+        while self.acc >= per && steps < MAX_CATCH_UP {
             self.app.tick();
             self.acc -= per;
             steps += 1;
@@ -422,6 +464,7 @@ impl GuiApp {
         if self.acc > per {
             self.acc = Duration::ZERO;
         }
+        self.sub = (self.acc.as_secs_f64() / per.as_secs_f64()).clamp(0.0, 1.0) as f32;
         // Autosave once when a new season rolls over, exactly as `main.rs` does
         // for the terminal build (kept out of `tick()` so it can't race).
         if self.app.should_autosave() {
@@ -447,20 +490,20 @@ impl GuiApp {
             .get(self.app.sel_apiary)
             .map(|a| a.pos)
             .unwrap_or(self.app.cursor);
-        self.cam = vec2(fx as f32 + 0.5, fy as f32 + 0.5);
+        self.cam = cam_on(fx, fy);
         self.acc = Duration::ZERO;
+        self.sub = 0.0;
     }
 
     /// How far (0..1) the wall clock has advanced from the last simulation tick
     /// toward the next, so the renderer can interpolate motion smoothly between
-    /// ticks. Zero when paused (no next tick is scheduled).
+    /// ticks.
+    ///
+    /// Pausing *holds* the last value rather than returning zero. Zeroing it
+    /// rewound every interpolated bee to the last whole tick, so pausing made
+    /// the whole yard and comb visibly jump backwards.
     fn sub_tick(&self) -> f32 {
-        match self.app.speed.tick_interval() {
-            Some(per) if !per.is_zero() => {
-                (self.acc.as_secs_f64() / per.as_secs_f64()).clamp(0.0, 1.0) as f32
-            }
-            _ => 0.0,
-        }
+        self.sub
     }
 
     /// Read keyboard shortcuts. GUI input drives the public `App` state directly
@@ -619,7 +662,8 @@ impl GuiApp {
             }
             return;
         }
-        let modal = if self.shop_open {            Some(&mut self.shop_open)
+        let modal = if self.shop_open {
+            Some(&mut self.shop_open)
         } else if self.settings_open {
             Some(&mut self.settings_open)
         } else if self.log_open {
@@ -693,7 +737,12 @@ impl GuiApp {
         // forage scene or yard they (and Esc) return outward.
         match self.view {
             GuiView::Overworld if toggle_forage => {
-                if let Some(ai) = self.app.apiaries.iter().position(|a| a.pos == self.app.cursor) {
+                if let Some(ai) = self
+                    .app
+                    .apiaries
+                    .iter()
+                    .position(|a| a.pos == self.app.cursor)
+                {
                     self.app.sel_apiary = ai;
                     let hives = self.app.apiaries[ai].hives.len();
                     self.app.sel_hive = self.app.sel_hive.min(hives.saturating_sub(1));
@@ -726,7 +775,9 @@ impl GuiApp {
             self.app.speed = s;
         }
 
-        if self.view == GuiView::Overworld && let Some(dir) = hex_move {
+        if self.view == GuiView::Overworld
+            && let Some(dir) = hex_move
+        {
             let (nx, ny) = hex_step(self.app.cursor.0, self.app.cursor.1, dir);
             self.app.cursor = (
                 nx.clamp(0, self.app.world.w - 1),
@@ -778,7 +829,11 @@ impl GuiApp {
     fn hud(&mut self, ui: &mut egui::Ui) {
         let a = &self.app;
         let hdr = |ui: &mut egui::Ui, s: &str| {
-            ui.label(RichText::new(s).strong().color(Color32::from_rgb(240, 210, 120)));
+            ui.label(
+                RichText::new(s)
+                    .strong()
+                    .color(Color32::from_rgb(240, 210, 120)),
+            );
         };
 
         hdr(ui, "🐝 Bee Simulator");
@@ -793,7 +848,10 @@ impl GuiApp {
         ));
         ui.label(format!("Year day {}", clock.day_of_year() + 1));
         let (hh, mm) = clock.hhmm();
-        ui.label(format!("Time {hh:02}:{mm:02} · daylight {:.0}%", clock.light() * 100.0));
+        ui.label(format!(
+            "Time {hh:02}:{mm:02} · daylight {:.0}%",
+            clock.light() * 100.0
+        ));
         ui.label(format!("Speed: {}", a.speed.label()));
         ui.separator();
 
@@ -811,7 +869,9 @@ impl GuiApp {
         ui.label("Space — pause/resume");
         ui.label("1–5 — speed 1×/2×/4×/8×/16×");
         ui.label("O — operation dashboard (all colonies)");
-        ui.label(format!("L — colony log · {QUICK_SAVE_KEYS} — quick save/load"));
+        ui.label(format!(
+            "L — colony log · {QUICK_SAVE_KEYS} — quick save/load"
+        ));
         ui.label("Esc (on the map) / F10 — saves & new game");
         match self.view {
             GuiView::Overworld => {
@@ -838,7 +898,9 @@ impl GuiApp {
             }
             GuiView::Bench => {
                 ui.label("Drag a frame onto another slot to swap");
+                ui.label("Drag a box by its label to restack it");
                 ui.label("Works across hives — same depth only");
+                ui.label("The selected frame is drawn below");
                 ui.label("Left / Right — select hive");
                 ui.label("b / Esc — back to the apiary yard");
             }
@@ -881,7 +943,11 @@ impl GuiApp {
         let can_buy_apiary = self.app.can_place_apiary_here();
         let a = &self.app;
         let hdr = |ui: &mut egui::Ui, s: &str| {
-            ui.label(RichText::new(s).strong().color(Color32::from_rgb(240, 210, 120)));
+            ui.label(
+                RichText::new(s)
+                    .strong()
+                    .color(Color32::from_rgb(240, 210, 120)),
+            );
         };
         // A "label: value" row with the value emphasised.
         let kv = |ui: &mut egui::Ui, k: &str, v: String| {
@@ -906,7 +972,11 @@ impl GuiApp {
             .map(|h| h.counts.honey as u64)
             .sum();
         let bulk: u64 = a.apiaries.iter().map(|ap| ap.stores.honey as u64).sum();
-        let packed: u64 = a.apiaries.iter().map(|ap| ap.stores.packed_jars as u64).sum();
+        let packed: u64 = a
+            .apiaries
+            .iter()
+            .map(|ap| ap.stores.packed_jars as u64)
+            .sum();
 
         // The dashboard deliberately withholds what is really in the hives, so
         // while it is up this panel keeps to the books and leaves the truth out.
@@ -947,7 +1017,11 @@ impl GuiApp {
             {
                 action = Some(PanelAction::OpenLog);
             }
-            if ui.button("💾 Save").on_hover_text(QUICK_SAVE_HINT).clicked() {
+            if ui
+                .button("💾 Save")
+                .on_hover_text(QUICK_SAVE_HINT)
+                .clicked()
+            {
                 action = Some(PanelAction::Save);
             }
             if ui
@@ -978,7 +1052,9 @@ impl GuiApp {
                 action = Some(PanelAction::BuyApiary);
             }
             let hint = if !can_buy_apiary {
-                format!("Move the cursor onto open, empty land ≥{MIN_APIARY_DIST} tiles from other yards")
+                format!(
+                    "Move the cursor onto open, empty land ≥{MIN_APIARY_DIST} tiles from other yards"
+                )
             } else if !afford {
                 format!("Need ${APIARY_COST} to buy an apiary")
             } else {
@@ -998,12 +1074,23 @@ impl GuiApp {
             hdr(ui, &format!("Apiary · {}", ap.region().name()));
             kv(ui, "At tile", format!("({}, {})", ap.pos.0, ap.pos.1));
             let temp = ap.weather.temperature(&a.clock);
-            kv(ui, "Weather", format!("{} · {:.0}°C", ap.weather.sky.name(), temp));
-            kv(ui, "Hives", format!("{} · {} bees", ap.hives.len(), yard_pop));
+            kv(
+                ui,
+                "Weather",
+                format!("{} · {:.0}°C", ap.weather.sky.name(), temp),
+            );
+            kv(
+                ui,
+                "Hives",
+                format!("{} · {} bees", ap.hives.len(), yard_pop),
+            );
             kv(
                 ui,
                 "Jars",
-                format!("{} empty · {} packed", ap.stores.jars, ap.stores.packed_jars),
+                format!(
+                    "{} empty · {} packed",
+                    ap.stores.jars, ap.stores.packed_jars
+                ),
             );
             // Woodenware and consumables on hand, shown while standing in the
             // yard so the player can see what a split or expansion has to work
@@ -1012,12 +1099,21 @@ impl GuiApp {
                 let s = &ap.stores;
                 hdr(ui, "Supplies");
                 kv(ui, "Bulk honey", format!("{} u", s.honey));
-                let tiers = |arr: &[u16]| format!("{} pine · {} cedar · {} poly", arr[0], arr[1], arr[2]);
+                let tiers =
+                    |arr: &[u16]| format!("{} pine · {} cedar · {} poly", arr[0], arr[1], arr[2]);
                 kv(ui, "Boxes", tiers(&s.boxes));
                 kv(ui, "Half boxes", tiers(&s.half_boxes));
                 kv(ui, "Lids", tiers(&s.lids));
                 kv(ui, "Floors", tiers(&s.floors));
-                kv(ui, "Extractor", if s.extractor { "yes".into() } else { "no".into() });
+                kv(
+                    ui,
+                    "Extractor",
+                    if s.extractor {
+                        "yes".into()
+                    } else {
+                        "no".into()
+                    },
+                );
             }
             ui.separator();
         }
@@ -1032,7 +1128,11 @@ impl GuiApp {
 
         let pop = hive.population();
         let out = hive.bees_foraging();
-        let out_frac = if pop > 0 { out as f32 / pop as f32 } else { 0.0 };
+        let out_frac = if pop > 0 {
+            out as f32 / pop as f32
+        } else {
+            0.0
+        };
         kv(ui, "Population", format!("{pop}"));
         ui.add(
             egui::ProgressBar::new(out_frac)
@@ -1043,10 +1143,17 @@ impl GuiApp {
         // Queen state.
         if hive.is_queenless() {
             let msg = match hive.queenless_remaining(a.clock.tick) {
-                Some(t) => format!("Queenless · requeens in {:.1}d", t as f32 / TICKS_PER_DAY as f32),
+                Some(t) => format!(
+                    "Queenless · requeens in {:.1}d",
+                    t as f32 / TICKS_PER_DAY as f32
+                ),
                 None => "Queenless".to_string(),
             };
-            ui.label(RichText::new(msg).strong().color(Color32::from_rgb(240, 130, 110)));
+            ui.label(
+                RichText::new(msg)
+                    .strong()
+                    .color(Color32::from_rgb(240, 130, 110)),
+            );
         } else {
             ui.label(
                 RichText::new(format!("Queen laying (frame {})", hive.queen_frame + 1))
@@ -1061,7 +1168,11 @@ impl GuiApp {
         );
         kv(ui, "Honey", format!("{} u", c.honey));
         kv(ui, "Nectar", format!("{} u", c.nectar));
-        kv(ui, "Pollen", format!("{} u", c.pollen));
+        kv(
+            ui,
+            "Pollen",
+            format!("{} u · {} bee bread", c.pollen, c.bread),
+        );
         if c.syrup > 0 {
             kv(ui, "Syrup", format!("{} u", c.syrup));
         }
@@ -1096,7 +1207,11 @@ impl GuiApp {
         // Comb build-out: how much of the drawn comb is in use.
         let drawn = c.drawn();
         let used = c.used();
-        let comb_frac = if drawn > 0 { used as f32 / drawn as f32 } else { 0.0 };
+        let comb_frac = if drawn > 0 {
+            used as f32 / drawn as f32
+        } else {
+            0.0
+        };
         ui.add(
             egui::ProgressBar::new(comb_frac)
                 .desired_width(228.0)
@@ -1226,7 +1341,9 @@ impl GuiApp {
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(has_extractor && capped > 0, egui::Button::new("🍯 Extract"))
-                        .on_hover_text("Spin this frame's honey into the bulk store, keeping the comb")
+                        .on_hover_text(
+                            "Spin this frame's honey into the bulk store, keeping the comb",
+                        )
                         .clicked()
                     {
                         action = Some(PanelAction::Extract);
@@ -1240,9 +1357,7 @@ impl GuiApp {
                     }
                 });
                 if !has_extractor {
-                    ui.label(
-                        RichText::new("Buy an extractor at the shop to spin frames").weak(),
-                    );
+                    ui.label(RichText::new("Buy an extractor at the shop to spin frames").weak());
                 }
 
                 // Frame relocation: pick up the selected frame, then select
@@ -1287,12 +1402,17 @@ impl GuiApp {
         {
             open_bench = true;
         }
-        let split_btn = ui.add_enabled(split_ready.is_ok(), egui::Button::new("🐝 Split this hive"));
+        let split_btn =
+            ui.add_enabled(split_ready.is_ok(), egui::Button::new("🐝 Split this hive"));
         if split_btn.clicked() {
             open_split = true;
         }
         if let Err(reason) = split_ready {
-            ui.label(RichText::new(reason).weak().color(Color32::from_rgb(200, 160, 120)));
+            ui.label(
+                RichText::new(reason)
+                    .weak()
+                    .color(Color32::from_rgb(200, 160, 120)),
+            );
         }
 
         self.apply_panel(open_shop, open_bench, open_split, action);
@@ -1369,7 +1489,11 @@ impl GuiApp {
         let mut open = self.shop_open;
         let rows = self.app.shop_rows();
         let wallet = self.app.wallet;
-        let (mc, mb, mj) = (self.app.market.comb, self.app.market.bulk, self.app.market.jar);
+        let (mc, mb, mj) = (
+            self.app.market.comb,
+            self.app.market.bulk,
+            self.app.market.jar,
+        );
         let stores = self.app.current_apiary().stores.clone();
         let region = self.app.current_apiary().region().name().to_string();
         let nuc_ready = self.app.nuc_precheck();
@@ -1393,8 +1517,10 @@ impl GuiApp {
                     );
                 });
                 ui.label(
-                    RichText::new(format!("Market  comb ${mc:.2} · bulk ${mb:.2} · jar ${mj:.2}"))
-                        .color(Color32::from_rgb(220, 200, 120)),
+                    RichText::new(format!(
+                        "Market  comb ${mc:.2} · bulk ${mb:.2} · jar ${mj:.2}"
+                    ))
+                    .color(Color32::from_rgb(220, 200, 120)),
                 );
                 ui.label(
                     RichText::new(format!(
@@ -1402,7 +1528,11 @@ impl GuiApp {
                         stores.honey,
                         stores.jars,
                         stores.packed_jars,
-                        if stores.extractor { " · ✔ extractor" } else { "" }
+                        if stores.extractor {
+                            " · ✔ extractor"
+                        } else {
+                            ""
+                        }
                     ))
                     .weak(),
                 );
@@ -1420,6 +1550,24 @@ impl GuiApp {
                 });
                 ui.separator();
 
+                // The two text columns are pinned to fixed widths: otherwise a
+                // row whose detail line changes length (the nucleus row's
+                // reason text shortens the moment a hive kit is in stores)
+                // would resize the column and slide every buy button sideways
+                // out from under the pointer.
+                const NAME_W: f32 = 130.0;
+                const DETAIL_W: f32 = 210.0;
+                fn fixed_label(ui: &mut egui::Ui, w: f32, text: RichText) {
+                    ui.allocate_ui_with_layout(
+                        vec2(w, 0.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_width(w);
+                            ui.add(egui::Label::new(text).wrap());
+                        },
+                    );
+                }
+
                 egui::Grid::new("shop_grid")
                     .num_columns(3)
                     .spacing([10.0, 6.0])
@@ -1433,12 +1581,14 @@ impl GuiApp {
                             let this_section = shop_section(*row);
                             if section != Some(this_section) {
                                 section = Some(this_section);
-                                ui.label(
+                                fixed_label(
+                                    ui,
+                                    NAME_W,
                                     RichText::new(this_section)
                                         .strong()
                                         .color(Color32::from_rgb(240, 210, 120)),
                                 );
-                                ui.label("");
+                                fixed_label(ui, DETAIL_W, RichText::new(""));
                                 ui.label("");
                                 ui.end_row();
                             }
@@ -1490,7 +1640,9 @@ impl GuiApp {
                                 ShopRow::Nuc => (
                                     "Nucleus colony".into(),
                                     match &nuc_ready {
-                                        Ok(()) => format!("{NUC_FRAMES} frames of bees + laying queen"),
+                                        Ok(()) => {
+                                            format!("{NUC_FRAMES} frames of bees + laying queen")
+                                        }
                                         Err(why) => why.to_string(),
                                     },
                                     format!("${NUC_COST}"),
@@ -1550,8 +1702,8 @@ impl GuiApp {
                                 Some(c) if stacked => format!("{n}× ${}", c * n as u64),
                                 _ => btn,
                             };
-                            ui.label(RichText::new(name).color(name_col));
-                            ui.label(RichText::new(detail).weak());
+                            fixed_label(ui, NAME_W, RichText::new(name).color(name_col));
+                            fixed_label(ui, DETAIL_W, RichText::new(detail).weak());
                             if ui
                                 .add_enabled(enabled, egui::Button::new(btn_label))
                                 .clicked()
@@ -1594,7 +1746,12 @@ impl GuiApp {
         let mut s = *self.app.current_hive().settings.get(edit_season);
         let house = s.house_frac();
 
-        let seasons = [Season::Spring, Season::Summer, Season::Autumn, Season::Winter];
+        let seasons = [
+            Season::Spring,
+            Season::Summer,
+            Season::Autumn,
+            Season::Winter,
+        ];
         let mut new_season: Option<Season> = None;
         let mut role_change: Option<(SettingField, f32)> = None;
         let mut plain_change = false;
@@ -1648,7 +1805,9 @@ impl GuiApp {
                     plain_change = true;
                 }
                 if ui
-                    .add(egui::Slider::new(&mut s.target_empty, 0.0..=1.0).text("Empty comb target"))
+                    .add(
+                        egui::Slider::new(&mut s.target_empty, 0.0..=1.0).text("Empty comb target"),
+                    )
                     .changed()
                 {
                     plain_change = true;
@@ -1764,8 +1923,10 @@ impl GuiApp {
                 }
             }
             nuc.queen_frame = usize::MAX;
-            nuc.selected_frame =
-                slots.iter().position(|s| *s == Some(p.selected_frame)).unwrap_or(usize::MAX);
+            nuc.selected_frame = slots
+                .iter()
+                .position(|s| *s == Some(p.selected_frame))
+                .unwrap_or(usize::MAX);
             if let Some((bt, lt, ft)) = self.app.spare_woodenware(self.app.sel_apiary) {
                 nuc.set_box_material(0, Material::from_tier(bt));
                 nuc.lid = Material::from_tier(lt);
@@ -1803,7 +1964,8 @@ impl GuiApp {
             caption: Some(format!("Hive {}", parent + 1)),
             draggable: true,
         };
-        let parent_event = stack::draw_stack(ui, parent_rect, self.app.current_hive(), &parent_opts);
+        let parent_event =
+            stack::draw_stack(ui, parent_rect, self.app.current_hive(), &parent_opts);
         let nuc_opts = stack::StackOpts {
             hive: SPLIT_NUC,
             vacant: None,
@@ -1812,7 +1974,7 @@ impl GuiApp {
             draggable: true,
         };
         let nuc_event = stack::draw_stack(ui, nuc_rect, &nuc, &nuc_opts);
-        comb::draw_comb(ui, &self.app, sub, comb_rect, &mut self.retinue);
+        comb::draw_comb(ui, &self.app, sub, comb_rect);
 
         // A nucleus frame in mid-air isn't one of the apiary's hives, so the
         // shared ghost can't find it: draw it from the preview box here.
@@ -1867,8 +2029,7 @@ impl GuiApp {
 
             // What the nucleus is getting.
             ui.label(
-                RichText::new(format!("Nucleus: {}/{} frames", lifted.len(), slots.len()))
-                    .strong(),
+                RichText::new(format!("Nucleus: {}/{} frames", lifted.len(), slots.len())).strong(),
             );
             ui.label(
                 RichText::new(if lifted.is_empty() {
@@ -1940,7 +2101,9 @@ impl GuiApp {
             let slots = std::mem::replace(&mut self.split_slots, [None; FRAMES_PER_BOX]);
             let buy = self.split_buy_queen;
             match self.app.perform_split_slots(&slots, buy) {
-                Ok(true) => self.app.set_toast("Split off a new hive with a bought laying queen"),
+                Ok(true) => self
+                    .app
+                    .set_toast("Split off a new hive with a bought laying queen"),
                 Ok(false) => self
                     .app
                     .set_toast("Split off a queenless nucleus — a queen comes in ~half a season"),
@@ -1974,7 +2137,8 @@ impl GuiApp {
                         self.split_slots.swap(src.frame, dst.frame);
                     }
                 } else if src.hive != self.app.sel_hive {
-                    self.app.set_toast("Only frames from the hive being split can go in the nucleus");
+                    self.app
+                        .set_toast("Only frames from the hive being split can go in the nucleus");
                 } else if !eligible.contains(&src.frame) {
                     self.app.set_toast("Bare foundation — nothing to move");
                 } else if !lifted(&self.split_slots, src.frame) {
@@ -1992,7 +2156,8 @@ impl GuiApp {
             stack::StackEvent::Swap { src, dst }
                 if lifted(&self.split_slots, src.frame) || lifted(&self.split_slots, dst.frame) =>
             {
-                self.app.set_toast("That frame is in the nucleus — drag it back first");
+                self.app
+                    .set_toast("That frame is in the nucleus — drag it back first");
             }
             other => self.apply_stack_event(Some(other)),
         }
@@ -2019,6 +2184,16 @@ impl GuiApp {
             }
             Some(stack::StackEvent::Swap { src, dst }) => match self.app.move_frame(src, dst) {
                 Ok(msg) if !msg.is_empty() => self.app.set_toast(msg),
+                Ok(_) => {}
+                Err(why) => self.app.set_toast(why),
+            },
+            Some(stack::StackEvent::MoveBox { src, dst }) => match self.app.move_box(src, dst) {
+                Ok(msg) if !msg.is_empty() => {
+                    self.app.sel_hive = dst
+                        .hive
+                        .min(self.app.current_apiary().hives.len().saturating_sub(1));
+                    self.app.set_toast(msg);
+                }
                 Ok(_) => {}
                 Err(why) => self.app.set_toast(why),
             },
@@ -2050,8 +2225,9 @@ impl GuiApp {
             );
             ui.label(
                 RichText::new(
-                    "Drag a frame onto another slot to swap the two \u{2014} within a hive or \
-                     across to its neighbour. Same depth only, and the queen stays home.",
+                    "Drag a frame onto another slot to swap the two, or a box by its label to \
+                     restack it \u{2014} within a hive or across to its neighbour. The frame you \
+                     click is drawn below.",
                 )
                 .weak(),
             );
@@ -2060,12 +2236,22 @@ impl GuiApp {
         // Hives get a readable column each and scroll sideways once the yard
         // outgrows the window, rather than being squeezed to slivers.
         let avail = ui.available_rect_before_wrap();
+        // The lower half of the bench is given to the frame under the cursor's
+        // last click, drawn cell for cell: a strip of colour down a stack says
+        // how full a frame is, but not whether that brood is worth carrying
+        // across, which is the whole reason for picking it up.
+        let preview_h = if avail.height() > 320.0 {
+            (avail.height() * 0.42).clamp(140.0, 360.0)
+        } else {
+            0.0
+        };
         let col_w = (avail.width() / n as f32).clamp(130.0, 280.0);
-        let col_h = (avail.height() - 6.0).max(80.0);
+        let col_h = (avail.height() - preview_h - 6.0).max(80.0);
         let sel = self.app.sel_hive;
         let mut event = None;
         egui::ScrollArea::horizontal()
             .id_salt("bench")
+            .max_height(col_h)
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     let app = &self.app;
@@ -2092,6 +2278,29 @@ impl GuiApp {
                 });
             });
         self.apply_stack_event(event);
+
+        // The selected frame, full size, under the stacks. Stack clicks set the
+        // selection (see `apply_stack_event`), so this always shows the frame
+        // the player last reached for.
+        let rest = ui.available_rect_before_wrap();
+        if preview_h > 0.0 && rest.height() > 60.0 {
+            let hive = self.app.current_hive();
+            let caption = format!(
+                "Hive {} \u{00b7} frame {} of {}",
+                self.app.sel_hive + 1,
+                hive.selected_frame + 1,
+                hive.frames.len()
+            );
+            comb::draw_comb(ui, &self.app, self.sub_tick(), rest);
+            // Over the comb's own "Frame n/m" label, which hive it came out of.
+            ui.painter().text(
+                rest.right_top() + vec2(-8.0, 6.0),
+                egui::Align2::RIGHT_TOP,
+                caption,
+                egui::FontId::proportional(12.0),
+                Color32::from_rgb(200, 175, 130),
+            );
+        }
     }
 
     /// Settle the view after the game underneath has been swapped out — loaded
@@ -2108,7 +2317,7 @@ impl GuiApp {
             .first()
             .map(|a| a.pos)
             .unwrap_or(self.app.world.hive_pos);
-        self.cam = vec2(fx as f32 + 0.5, fy as f32 + 0.5);
+        self.cam = cam_on(fx, fy);
         self.world_size = 12.0;
     }
 
@@ -2184,7 +2393,12 @@ impl GuiApp {
         let pad = vec2(14.0, 7.0);
         let bg = egui::Rect::from_center_size(anchor, galley.size() + pad * 2.0);
         painter.rect_filled(bg, 6.0, Color32::from_rgba_unmultiplied(24, 20, 16, 230));
-        painter.rect_stroke(bg, 6.0, egui::Stroke::new(1.5, color), egui::StrokeKind::Middle);
+        painter.rect_stroke(
+            bg,
+            6.0,
+            egui::Stroke::new(1.5, color),
+            egui::StrokeKind::Middle,
+        );
         painter.galley(bg.min + pad, galley, color);
     }
 
@@ -2226,22 +2440,24 @@ impl GuiApp {
                     );
                     return;
                 }
-                egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
-                    for (tick, level, text) in &entries {
-                        let c = Clock { tick: *tick };
-                        let (hh, mm) = c.hhmm();
-                        let stamp = format!(
-                            "{} {} {hh:02}:{mm:02}",
-                            c.month().short(),
-                            c.day_of_month() + 1
-                        );
-                        let (color, icon) = msg_style(*level);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("{stamp:<13}")).weak().monospace());
-                            ui.label(RichText::new(format!("{icon} {text}")).color(color));
-                        });
-                    }
-                });
+                egui::ScrollArea::vertical()
+                    .max_height(340.0)
+                    .show(ui, |ui| {
+                        for (tick, level, text) in &entries {
+                            let c = Clock { tick: *tick };
+                            let (hh, mm) = c.hhmm();
+                            let stamp = format!(
+                                "{} {} {hh:02}:{mm:02}",
+                                c.month().short(),
+                                c.day_of_month() + 1
+                            );
+                            let (color, icon) = msg_style(*level);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("{stamp:<13}")).weak().monospace());
+                                ui.label(RichText::new(format!("{icon} {text}")).color(color));
+                            });
+                        }
+                    });
             });
         self.log_open = open;
     }
@@ -2334,7 +2550,9 @@ impl eframe::App for GuiApp {
 
                 // Scroll to zoom, keeping the tile under the pointer fixed.
                 let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-                if scroll != 0.0 && let Some(pivot) = out.hover_pos {
+                if scroll != 0.0
+                    && let Some(pivot) = out.hover_pos
+                {
                     let new =
                         (self.world_size * (scroll * 0.004).exp()).clamp(self.min_zoom, MAX_ZOOM);
                     (self.cam, self.world_size) = view.zoomed(pivot, new);
@@ -2376,14 +2594,18 @@ impl eframe::App for GuiApp {
                 // view; clicking a frame there selects it. The rest is the comb.
                 let full = ui.available_rect_before_wrap();
                 let stack_w = (full.width() * 0.22).clamp(120.0, 200.0);
-                let stack_rect =
-                    egui::Rect::from_min_max(full.min, egui::pos2(full.left() + stack_w, full.bottom()));
-                let comb_rect =
-                    egui::Rect::from_min_max(egui::pos2(full.left() + stack_w, full.top()), full.max);
+                let stack_rect = egui::Rect::from_min_max(
+                    full.min,
+                    egui::pos2(full.left() + stack_w, full.bottom()),
+                );
+                let comb_rect = egui::Rect::from_min_max(
+                    egui::pos2(full.left() + stack_w, full.top()),
+                    full.max,
+                );
                 let sub = self.sub_tick();
                 let opts = stack::StackOpts::hive(self.app.sel_hive);
                 let ev = stack::draw_stack(ui, stack_rect, self.app.current_hive(), &opts);
-                comb::draw_comb(ui, &self.app, sub, comb_rect, &mut self.retinue);
+                comb::draw_comb(ui, &self.app, sub, comb_rect);
                 self.apply_stack_event(ev);
             }
             GuiView::Bench => self.draw_bench(ui),
@@ -2462,7 +2684,18 @@ fn dev_log(msg: &str) {
 /// Launch the graphical front-end. Entry point for the `gui` binary.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run() -> eframe::Result {
-    let options = eframe::NativeOptions::default();
+    // eframe restores the window's last size and position itself once the
+    // `persistence` feature is on (`persist_window` defaults to true). The
+    // inner size below is only the fall-back for a first run on a machine with
+    // nothing stored yet — a comb frame is a wide thing and the side panel
+    // wants room, so a tall narrow default is the wrong shape for this game.
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Bee Simulator")
+            .with_inner_size([1600.0, 1000.0])
+            .with_min_inner_size([900.0, 600.0]),
+        ..Default::default()
+    };
     eframe::run_native(
         "Bee Simulator",
         options,
@@ -2492,8 +2725,8 @@ fn warn_before_leaving(window: &web_sys::Window) {
             }
         }
     });
-    let _ = window
-        .add_event_listener_with_callback("beforeunload", on_leave.as_ref().unchecked_ref());
+    let _ =
+        window.add_event_listener_with_callback("beforeunload", on_leave.as_ref().unchecked_ref());
     // The handler lives as long as the page does.
     on_leave.forget();
 }
@@ -2533,6 +2766,26 @@ pub fn run_web() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Seating the camera on a tile actually frames *that* tile.
+    ///
+    /// The camera lives in continuous hex world space, so the only honest check
+    /// is to ask the simulation which tile the camera is standing on and get
+    /// the one we asked for back. The square-grid `(x + 0.5, y + 0.5)` this
+    /// replaced drifts east with the column — it lands on the right tile only
+    /// near the first column — so a new game opened well off to the side of the
+    /// player's first hive.
+    #[test]
+    fn the_camera_frames_the_tile_it_is_seated_on() {
+        for &(x, y) in &[(0, 0), (1, 1), (2, 7), (37, 12), (100, 60), (255, 199)] {
+            let cam = cam_on(x, y);
+            assert_eq!(
+                sim_hex::hex_at(crate::geometry::Vec2::new(cam.x, cam.y)),
+                (x, y),
+                "camera seated on {x},{y} frames another tile"
+            );
+        }
+    }
 
     /// The quantity buttons never promise more than the wallet can pay for, and
     /// rows that sell rather than buy always act exactly once.

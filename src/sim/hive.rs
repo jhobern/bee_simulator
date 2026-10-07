@@ -2,6 +2,7 @@ use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
 
 use crate::geometry::Vec2;
+use crate::pollen;
 
 use super::interior::*;
 use super::observation::{Observation, Snapshot};
@@ -97,46 +98,352 @@ pub enum HallJob {
     /// there until the job completes at the given tick.
     Working { until: u64 },
     /// A returned forager performing a waggle dance on the comb near the
-    /// entrance to recruit nestmates, looping a figure-eight until `until`.
-    Dancing { until: u64 },
+    /// entrance to recruit nestmates. She dances the patch at `tile` until
+    /// `until`; see [`Hive::dance`] for how that becomes a figure-eight.
+    Dancing { until: u64, tile: (i32, i32) },
+}
+
+/// A waggle dance: the figure-eight by which a forager tells the colony where
+/// she has been.
+///
+/// The dance is the one piece of bee behaviour everybody has heard of, and it
+/// is worth getting right. On the vertical face of the comb, in the dark, a
+/// dancer takes **straight up as the direction of the sun** and runs off at the
+/// angle the flowers lie at relative to it, waggling her abdomen as she goes.
+/// The *length* of that run carries the distance — roughly a second of waggling
+/// per kilometre of flight. She then loops back to the start, alternating left
+/// and right, and runs it again.
+///
+/// So the same patch is danced at a different angle every hour as the sun moves
+/// round, and a near patch collapses into a tight round dance with barely any
+/// run at all. Both of those fall out of the maths below rather than being
+/// special-cased.
+#[derive(Clone, Copy, Debug)]
+pub struct Dance {
+    /// Direction of the waggle run on the comb, radians clockwise from
+    /// straight up.
+    pub angle: f32,
+    /// How long one waggle run lasts, in ticks. Stands for the distance out.
+    pub run: f32,
+}
+
+/// Ticks of waggle run per tile of flight. A hex is about 170 m, and a real
+/// dancer waggles for roughly a second per kilometre; at five ticks to the
+/// second that is about 0.85 ticks per tile.
+const WAGGLE_TICKS_PER_TILE: f32 = 0.85;
+/// Ticks spent looping back round to the start of the run. The return loop is
+/// fairly constant in a real dance however far the run itself is.
+const WAGGLE_RETURN: f32 = 7.0;
+/// How far across the comb a full waggle run carries her, in cell widths per
+/// tick of run, and the shortest and longest run she will ever actually walk.
+///
+/// The clamp is the whole point. Distance to the flowers is told by how *long*
+/// she waggles, not by how far she walks — a real dancer's run is about a
+/// centimetre and a half of comb whether the food is over the fence or five
+/// kilometres off. Scaling the length by the duration as well encoded the
+/// distance twice over, and a dancer advertising a far patch paced several
+/// cells up the frame and turned round, over and over, which is not a dance.
+const WAGGLE_REACH: f32 = 0.13;
+const WAGGLE_RUN: (f32, f32) = (0.6, 2.2);
+/// Side-to-side waggle of the abdomen during the run, in cell widths, and how
+/// fast she shakes it.
+const WAGGLE_SHAKE: f32 = 0.12;
+const WAGGLE_SHAKE_RATE: f32 = 4.0;
+
+impl Dance {
+    /// Work out the dance a bee would perform at `hive` for flowers at `tile`,
+    /// with the sun standing at `sun` radians clockwise from north.
+    pub fn new(hive: (i32, i32), tile: (i32, i32), sun: f32) -> Self {
+        let from: Vec2 = hive.into();
+        let to: Vec2 = tile.into();
+        let (dx, dy) = (to.x - from.x, to.y - from.y);
+        // North is -y on the world grid, so this is a compass bearing.
+        let bearing = dx.atan2(-dy);
+        let dist = (dx * dx + dy * dy).sqrt();
+        Self {
+            angle: bearing - sun,
+            run: dist * WAGGLE_TICKS_PER_TILE,
+        }
+    }
+
+    /// How far up the comb one waggle run actually carries her, in cell widths.
+    fn reach(&self) -> f32 {
+        (self.run * WAGGLE_REACH).clamp(WAGGLE_RUN.0, WAGGLE_RUN.1)
+    }
+
+    /// Where the dancer stands, relative to the cell she is dancing over, `t`
+    /// ticks into the dance. Returned in cell widths on an *isotropic* pair of
+    /// axes (x right, y down), so each view scales `y` by its own row height.
+    pub fn offset(&self, t: f32) -> (f32, f32) {
+        let cycle = self.run + WAGGLE_RETURN;
+        let circuit = (t / cycle).floor();
+        let phase = t - circuit * cycle;
+        // Alternate which side she loops back on, so the two halves of the
+        // figure-eight are traced in turn.
+        let side = if circuit as i64 % 2 == 0 { 1.0 } else { -1.0 };
+        // On the comb, straight up is the sun, and the run heads off at
+        // `angle` clockwise from it. `perp` is her right hand as she runs.
+        let run_dir = (self.angle.sin(), -self.angle.cos());
+        let perp = (self.angle.cos(), self.angle.sin());
+        // Along the run, and across it.
+        let (along, across) = if phase < self.run {
+            let u = phase / self.run.max(1e-3);
+            (u, (u * WAGGLE_SHAKE_RATE * self.run).sin() * WAGGLE_SHAKE)
+        } else {
+            // The return loop: a half circle back from the far end of the run
+            // to its start, bulging out to one side.
+            let u = (phase - self.run) / WAGGLE_RETURN;
+            let a = u * std::f32::consts::PI;
+            (
+                0.5 + a.cos() * 0.5,
+                side * a.sin() * (self.reach() * 0.55 + 0.5),
+            )
+        };
+        let d = along * self.reach();
+        (
+            run_dir.0 * d + perp.0 * across,
+            run_dir.1 * d + perp.1 * across,
+        )
+    }
+
+    /// Which way the dancer is pointing `t` ticks in, in radians clockwise from
+    /// straight up the comb. She holds the run's heading while waggling, then
+    /// turns right round through the return loop to line up for the next run.
+    pub fn facing(&self, t: f32) -> f32 {
+        let cycle = self.run + WAGGLE_RETURN;
+        let circuit = (t / cycle).floor();
+        let phase = t - circuit * cycle;
+        if phase < self.run {
+            return self.angle;
+        }
+        let side = if circuit as i64 % 2 == 0 { 1.0 } else { -1.0 };
+        let u = (phase - self.run) / WAGGLE_RETURN;
+        self.angle + side * u * std::f32::consts::TAU
+    }
+}
+
+/// What a house bee is busy with when she is not walking somewhere.
+///
+/// A hive full of bees all crossing the comb at one speed reads as a shimmer
+/// rather than as a crowd — real house bees are mostly *standing still*, doing
+/// one of a handful of jobs, and only the odd one is in transit at any moment.
+/// The chore a bee takes up is decided by what she finds under her feet when
+/// she stops, and it sets how long she stays, how far she steps next, and (in
+/// the graphical view) whether her wings are folded or beating.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chore {
+    /// Milling about the comb with nowhere particular to be.
+    Mill,
+    /// Standing over brood, feeding larvae — a nurse spends most of her life
+    /// head-down in cells, barely moving between them.
+    Nurse,
+    /// Polishing an empty cell ready for the queen to lay in.
+    Clean,
+    /// Parked with her wings beating, driving air through the nest.
+    Fan,
+    /// Hanging still at the working edge of the comb, secreting wax.
+    Festoon,
+    /// Watching a waggle dance: stood close behind the dancer with her
+    /// antennae on her, reading off the bearing and the distance. A dance with
+    /// nobody attending it is a bee talking to an empty room — the audience is
+    /// most of what makes the dance read as the message it is.
+    Watch,
+    /// In the queen's court: standing close about her, facing inwards, grooming
+    /// and feeding her. A bee only holds this chore while the queen is on her
+    /// frame, and she gives it up to go back to ordinary work rather than
+    /// vanishing, so the court is always drawn from the crowd around it.
+    Attend,
+}
+
+impl Chore {
+    /// Ticks she stands on the spot once she gets there, before moving on.
+    fn dwell(self) -> (u64, u64) {
+        match self {
+            Chore::Mill => (10, 60),
+            Chore::Nurse => (45, 150),
+            Chore::Clean => (25, 80),
+            Chore::Fan => (90, 260),
+            Chore::Festoon => (120, 320),
+            // An attendant re-reads her place often, because the queen she is
+            // keeping station on is herself walking.
+            Chore::Attend => (4, 14),
+            // A follower holds still and pays attention.
+            Chore::Watch => (20, 70),
+        }
+    }
+
+    /// How far (in comb columns) her next step carries her.
+    fn step(self) -> (f32, f32) {
+        match self {
+            Chore::Mill => (1.5, 6.0),
+            Chore::Nurse => (0.6, 2.2),
+            Chore::Clean => (0.8, 3.0),
+            Chore::Fan => (0.3, 1.0),
+            Chore::Festoon => (0.4, 1.5),
+            Chore::Attend => (0.2, 1.2),
+            Chore::Watch => (0.3, 1.2),
+        }
+    }
+
+    /// Whether she beats her wings where she stands — only the fanners do.
+    pub fn fanning(self) -> bool {
+        matches!(self, Chore::Fan)
+    }
 }
 
 /// A bee animated inside the hive view. Each is bound to a single frame face and
-/// walks one straight leg between two cells; its on-screen position is derived
-/// lazily from the leg's endpoints and the elapsed ticks, so animating them is
-/// cheap no matter how many boxes are stacked. A `y` at or beyond the frame's
-/// row count means the bee is down in the entrance approach below the comb.
+/// walks one straight leg between two cells, then stands there for a spell; its
+/// on-screen position is derived lazily from the leg's endpoints and the elapsed
+/// ticks, so animating them is cheap no matter how many boxes are stacked. A `y`
+/// at or beyond the frame's row count means the bee is down in the entrance
+/// approach below the comb.
 #[derive(Clone, Copy, Debug)]
 pub struct HallBee {
     pub frame: usize,
     pub from: (f32, f32),
     pub to: (f32, f32),
     pub depart: u64,
+    /// Tick she finishes walking and stops on `to`.
     pub arrive: u64,
+    /// Tick she is free to set off again. She walks until `arrive` and then
+    /// stands on `to` until here, which is what stops the whole crowd gliding
+    /// about without pause.
+    pub until: u64,
     pub job: HallJob,
+    /// What she is doing while she stands (meaningful for residents).
+    pub chore: Chore,
+    /// Heading of her current leg, in frame space (radians, 0 = +x). Kept when
+    /// she is standing still so she doesn't snap round to face east, and
+    /// carried from leg to leg so she meanders in arcs instead of zig-zagging.
+    pub heading: f32,
+    /// Her own walking pace, as a multiple of [`INTERIOR_SPEED`]. Every bee
+    /// used to walk at exactly the same speed, which is the other half of why
+    /// the crowd moved as one.
+    pub pace: f32,
+    /// A load she is visibly carrying in from the field, if any. A bee painted
+    /// with full pollen baskets who walks to a cell and leaves it as empty as
+    /// she found it is a plain contradiction, so only a bee who is actually
+    /// filling a cell wears one.
+    pub load: Option<Resource>,
 }
 
 impl HallBee {
-    /// Interpolated frame-space position at `tick`.
-    pub fn pos(&self, tick: u64) -> (f32, f32) {
+    /// A bee setting off from `from` to `to` on `frame` at `depart`, walking at
+    /// her normal pace with no pause at the far end.
+    pub fn new(frame: usize, from: (f32, f32), to: (f32, f32), depart: u64, job: HallJob) -> Self {
+        let arrive = depart + leg_ticks(from, to, 1.0);
+        Self {
+            frame,
+            from,
+            to,
+            depart,
+            arrive,
+            until: arrive,
+            job,
+            chore: Chore::Mill,
+            heading: heading_of(from, to, 0.0),
+            pace: 1.0,
+            load: None,
+        }
+    }
+
+    /// The same bee, visibly carrying `load` in from the field.
+    pub fn carrying(mut self, load: Option<Resource>) -> Self {
+        self.load = load;
+        self
+    }
+
+    /// The same bee, standing on the far end of her leg until `until`.
+    pub fn holding(mut self, until: u64) -> Self {
+        self.until = until.max(self.arrive);
+        self
+    }
+
+    /// The same bee, with chore `chore`.
+    pub fn doing(mut self, chore: Chore) -> Self {
+        self.chore = chore;
+        self
+    }
+
+    /// Set her walking from where she now stands to `to`, at her own pace, and
+    /// standing there `dwell` ticks once she arrives.
+    pub fn walk_to(&mut self, to: (f32, f32), tick: u64, dwell: u64) {
+        self.heading = heading_of(self.to, to, self.heading);
+        self.from = self.to;
+        self.to = to;
+        self.depart = tick;
+        self.arrive = tick + leg_ticks(self.from, to, self.pace);
+        self.until = self.arrive + dwell;
+    }
+
+    /// Interpolated frame-space position at fractional time `time` (whole tick
+    /// plus renderer sub-tick), easing in and out of the leg so she starts and
+    /// stops like a walking insect rather than at a constant glide, and holding
+    /// on the far end through her dwell.
+    pub fn pos(&self, time: f32) -> (f32, f32) {
         let span = self.arrive.saturating_sub(self.depart).max(1) as f32;
-        let t = (tick.saturating_sub(self.depart) as f32 / span).clamp(0.0, 1.0);
+        let t = ((time - self.depart as f32) / span).clamp(0.0, 1.0);
+        let e = t * t * (3.0 - 2.0 * t);
         (
-            self.from.0 + (self.to.0 - self.from.0) * t,
-            self.from.1 + (self.to.1 - self.from.1) * t,
+            self.from.0 + (self.to.0 - self.from.0) * e,
+            self.from.1 + (self.to.1 - self.from.1) * e,
         )
     }
 
+    /// Whether she has both arrived and finished standing there.
     fn arrived(&self, tick: u64) -> bool {
-        tick >= self.arrive
+        tick >= self.until
+    }
+}
+
+/// The frame-space heading from `from` to `to`, or `fallback` when the two are
+/// the same point (a bee loitering on a cell keeps facing the way she came).
+fn heading_of(from: (f32, f32), to: (f32, f32), fallback: f32) -> f32 {
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    if dx.abs() < 1e-4 && dy.abs() < 1e-4 {
+        fallback
+    } else {
+        // Plain frame-cell space: a column and a row count the same. Each view
+        // owns the aspect its own comb is drawn at (the honeycomb's rows are
+        // 1.5 hex-sizes to a column's √3, a terminal's are a character tall to
+        // a column's two wide), and converts on the way to the screen. Baking
+        // one view's aspect in here is what had bees walking off at one angle
+        // while pointing at another.
+        dy.atan2(dx)
     }
 }
 
 /// Interior walking speed, in cell-widths per tick, used to pace a bee's leg.
-const INTERIOR_SPEED: f32 = 0.6;
+///
+/// A drawn bee is roughly a comb cell long, so this is very nearly her own
+/// length per second — which is about what a bee crossing a frame actually
+/// does. It used to be three times that: no gait can keep up with a body
+/// covering four of its own lengths a second, so however her legs were
+/// animated she read as sliding over the comb rather than walking on it.
+const INTERIOR_SPEED: f32 = 0.2;
+/// Range of per-bee pace multipliers on [`INTERIOR_SPEED`], so no two house
+/// bees cross the comb at quite the same speed.
+const INTERIOR_PACE: (f32, f32) = (0.55, 1.6);
 /// Most resting bees added to the interior view per tick, so a full hive eases
 /// in over a second or so rather than popping into existence.
 const RESIDENT_SPAWN_PER_TICK: usize = 240;
+/// How many residents may join or leave the hall in one tick once it is
+/// stocked.
+///
+/// The hall is sized from how many of the colony's bees are *not* out in the
+/// field, and that number does not drift — it moves in cohorts. Measured over
+/// a day, a single tick could add thirty bees to the comb and another could
+/// take two hundred and thirty-four off it, which is what made clumps of bees
+/// blink in and out of the frame. The limit turns a cohort into a stream.
+const RESIDENT_CHURN_PER_TICK: usize = 24;
+/// How far past the comb's edge, in cells, a resident joining the hall on the
+/// frame being watched starts her walk on.
+///
+/// Far enough out to be past the renderer's edge fade, so she walks onto the
+/// comb out of nothing rather than appearing on it — which is also the truth
+/// of it, since the frame has a second face and the bees go round the bars
+/// between them all day.
+const RESIDENT_EDGE_ON: f32 = 0.6;
 /// Ticks a worker loiters on a cell once it arrives, before the job "completes"
 /// and the cell's new contents are revealed.
 const WORK_LOITER: u64 = 36;
@@ -241,23 +548,28 @@ const QUEEN_LAY_LOITER_BUSY: u64 = 2;
 /// her; past this, eggs wait for her rather than her breaking into a sprint.
 const QUEEN_MAX_PACE: f32 = 1.5;
 
-
-/// Ticks for a bee to walk a leg between two frame-space points. Cells are about
-/// twice as tall as wide, so the vertical axis is scaled to match the display.
-fn leg_ticks(from: (f32, f32), to: (f32, f32)) -> u64 {
+/// Ticks for a bee to walk a leg between two frame-space points at `pace` times
+/// her normal speed. Cells are about twice as tall as wide, so the vertical
+/// axis is scaled to match the display.
+fn leg_ticks(from: (f32, f32), to: (f32, f32), pace: f32) -> u64 {
     let dx = to.0 - from.0;
-    let dy = (to.1 - from.1) * 2.0;
+    let dy = to.1 - from.1;
     let d = (dx * dx + dy * dy).sqrt();
-    (d / INTERIOR_SPEED).max(5.0) as u64
+    (d / (INTERIOR_SPEED * pace.max(0.1))).max(5.0) as u64
 }
 
-/// The queen's walking pace, in cell-widths per tick: a little more stately
-/// than a worker's scurry.
+/// The queen's walking pace, in cell-widths per tick. She is a much bigger
+/// animal than her daughters and she is not strolling — she is working a
+/// laying round, and the eggs she has already laid are waiting on her to reach
+/// their cells. Her tempo is set by that round rather than by a worker's walk.
 const QUEEN_SPEED: f32 = 0.45;
 /// How far past the comb's edge (in cells) she walks when rounding a frame's
 /// side or bottom bar on her way to another face, so she is out of view before
 /// the switch.
 const QUEEN_EDGE_OFF: f32 = 1.0;
+/// How much room (in comb columns) the crowd leaves around the queen, so she
+/// and her court are not walked over by every passing house bee.
+const QUEEN_SPACE: f32 = 1.6;
 /// Ticks spent out of sight squeezing round the bar between two adjacent
 /// frame faces (per frame crossed).
 const QUEEN_CROSS_TICKS: u64 = 5;
@@ -554,6 +866,11 @@ pub struct Hive {
     /// Wax-capping effort carried between economy steps, so sealing a cell that
     /// costs several units of budget isn't lost to a small per-step allowance.
     cap_acc: f32,
+    /// Pollen-curing effort carried between economy steps, so a cell of bee
+    /// bread (worth several units of budget) isn't lost to a small per-step
+    /// allowance. Defaulted for saves written before bee bread existed.
+    #[serde(default)]
+    bread_acc: f32,
     /// Fractional pollen owed to the open brood as nurse rations, carried
     /// between economy steps so a larva's protein draw accrues smoothly.
     #[serde(default)]
@@ -909,6 +1226,24 @@ fn birth_lifespan(season: Season, rng: &mut impl Rng) -> u64 {
     }
 }
 
+/// A box lifted clean off a hive — its frames, the timber it is built from,
+/// and where the queen was standing in it if she rode up with it.
+///
+/// Lifting a box off is the one hive operation that cannot be expressed as
+/// a frame move: a super of honey is eight frames the beekeeper never
+/// handles individually, and restacking boxes (nadiring a super, taking the
+/// crop off, evening two colonies up) is the gesture the whole stack is
+/// built around.
+#[derive(Debug)]
+pub struct LiftedBox {
+    pub frames: Vec<Frame>,
+    pub material: Material,
+    /// Which frame of the box (0-based) the queen was on, if any. Only ever
+    /// set when a box is restacked on its own hive; she never travels to
+    /// another colony this way.
+    pub queen_slot: Option<usize>,
+}
+
 impl Hive {
     /// An empty colony shell: one deep box of bare foundation, no bees, no
     /// stores or brood, queenright. Shared by [`Hive::new`] (which seeds a
@@ -954,6 +1289,7 @@ impl Hive {
             build_food: 0.0,
             ripen_acc: 0.0,
             cap_acc: 0.0,
+            bread_acc: 0.0,
             nurse_pollen_debt: 0.0,
             nurse_food_debt: 0.0,
             brood_starve_debt: 0.0,
@@ -1153,7 +1489,11 @@ impl Hive {
         if level >= MsgLevel::Notice {
             let dup = self.log.last().is_some_and(|e| e.text == text);
             if !dup {
-                self.log.push(LogEntry { tick: self.now, level, text: text.clone() });
+                self.log.push(LogEntry {
+                    tick: self.now,
+                    level,
+                    text: text.clone(),
+                });
                 if self.log.len() > MSG_LOG_MAX {
                     let overflow = self.log.len() - MSG_LOG_MAX;
                     self.log.drain(0..overflow);
@@ -1225,8 +1565,7 @@ impl Hive {
                         if y < rows * 3 / 4 && r < 0.85 {
                             self.frames[fi].set(x, y, Cell::CappedHoney(CELL_UNITS));
                         } else if r < 0.35 {
-                            self.frames[fi]
-                                .set(x, y, Cell::Nectar(rng.random_range(2..=6) as f32));
+                            self.frames[fi].set(x, y, Cell::Nectar(rng.random_range(2..=6) as f32));
                         }
                     }
                 }
@@ -1239,7 +1578,7 @@ impl Hive {
             for y in 0..rows {
                 for x in 0..FRAME_COLS {
                     if self.frames[fi].get(x, y).is_comb() && rng.random::<f32>() < 0.5 {
-                        self.frames[fi].set(x, y, Cell::Pollen(rng.random_range(3..=6) as f32));
+                        self.seed_stored_pollen(fi, x, y, rng);
                     }
                 }
             }
@@ -1281,8 +1620,13 @@ impl Hive {
                         }
                     };
                     self.frames[fi].set(x, y, cell);
+                    // This comb did not appear this morning — a nucleus is
+                    // sold on established brood frames that have already run
+                    // several cycles, so the nest arrives the colour a worked
+                    // nest should be rather than as fresh gold.
+                    self.frames[fi].seed_cocoons(Frame::idx(x, y), rng.random_range(14..=26));
                 } else if d < radius + 3.0 && rng.random::<f32>() < 0.6 {
-                    self.frames[fi].set(x, y, Cell::Pollen(rng.random_range(3..=6) as f32));
+                    self.seed_stored_pollen(fi, x, y, rng);
                 } else if y < rows / 3 && rng.random::<f32>() < 0.75 {
                     // The honey arch across the top of the brood nest.
                     self.frames[fi].set(x, y, Cell::CappedHoney(CELL_UNITS));
@@ -1307,11 +1651,36 @@ impl Hive {
                 if y < rows * 2 / 5 && r < 0.85 {
                     self.frames[fi].set(x, y, Cell::CappedHoney(CELL_UNITS));
                 } else if y < rows * 2 / 3 && r < 0.55 {
-                    self.frames[fi].set(x, y, Cell::Pollen(rng.random_range(3..=6) as f32));
+                    self.seed_stored_pollen(fi, x, y, rng);
                 } else if r < 0.15 {
                     self.frames[fi].set(x, y, Cell::Nectar(rng.random_range(2..=6) as f32));
                 }
             }
+        }
+    }
+
+    /// A cell of stored pollen as it sits in comb that has been worked for a
+    /// while: well packed, and mostly already cured into bee bread, with the
+    /// odd raw cell where the foragers were still adding to the band. Used to
+    /// paint the established comb a bought nucleus arrives on.
+    /// Pack a cell of starting stores into frame `fi`, and file it under a
+    /// plausible flower.
+    ///
+    /// Comb that arrives already worked was worked off flowers, so leaving it
+    /// unattributed would strand it on the colourless fallback shade beside
+    /// comb the player's own bees filled — two palettes on one frame.
+    fn seed_stored_pollen(&mut self, fi: usize, x: usize, y: usize, rng: &mut impl Rng) {
+        self.frames[fi].set(x, y, Self::stored_pollen_cell(rng));
+        self.frames[fi].set_pollen(Frame::idx(x, y), Some(pollen::inherited(fi, x, y)));
+    }
+
+    fn stored_pollen_cell(rng: &mut impl Rng) -> Cell {
+        let half = (POLLEN_CELL_UNITS * 0.5) as u32;
+        let amt = rng.random_range(half..=POLLEN_CELL_UNITS as u32) as f32;
+        if rng.random::<f32>() < 0.75 {
+            Cell::BeeBread(amt)
+        } else {
+            Cell::Pollen(amt)
         }
     }
 
@@ -1334,6 +1703,12 @@ impl Hive {
                         c.pollen += a.round() as u32;
                         c.store_cells += 1;
                     }
+                    Cell::BeeBread(a) => {
+                        let u = a.round() as u32;
+                        c.pollen += u;
+                        c.bread += u;
+                        c.store_cells += 1;
+                    }
                     Cell::Syrup(a) => {
                         c.syrup += a.round() as u32;
                         c.store_cells += 1;
@@ -1351,8 +1726,11 @@ impl Hive {
     /// holds. Uncapped nectar isn't sellable, so it's excluded.
     pub fn frame_honey(&self, fi: usize) -> u32 {
         self.frames.get(fi).map_or(0, |f| {
-            f.cells.iter().map(|c| if c.is_honey() { c.amount() } else { 0.0 }).sum::<f32>().round()
-                as u32
+            f.cells
+                .iter()
+                .map(|c| if c.is_honey() { c.amount() } else { 0.0 })
+                .sum::<f32>()
+                .round() as u32
         })
     }
 
@@ -1361,8 +1739,11 @@ impl Hive {
     /// harvesting a half-ripe frame.
     pub fn frame_nectar(&self, fi: usize) -> u32 {
         self.frames.get(fi).map_or(0, |f| {
-            f.cells.iter().map(|c| if c.is_nectar() { c.amount() } else { 0.0 }).sum::<f32>().round()
-                as u32
+            f.cells
+                .iter()
+                .map(|c| if c.is_nectar() { c.amount() } else { 0.0 })
+                .sum::<f32>()
+                .round() as u32
         })
     }
 
@@ -1392,7 +1773,11 @@ impl Hive {
         let Some(frame) = self.frames.get_mut(fi) else {
             return 0;
         };
-        let units: f32 = frame.cells.iter().map(|c| if c.is_honey() { c.amount() } else { 0.0 }).sum();
+        let units: f32 = frame
+            .cells
+            .iter()
+            .map(|c| if c.is_honey() { c.amount() } else { 0.0 })
+            .sum();
         if units < 0.5 {
             return 0;
         }
@@ -1441,6 +1826,33 @@ impl Hive {
                 )
             })
             .count()
+    }
+
+    /// How many of the colony's bees are on the wing *outbound*, and how many
+    /// are on their way *home*.
+    ///
+    /// The yard view needs this to decide which way its ambient traffic should
+    /// be flying. The two numbers are nothing like equal over a day: the
+    /// morning is almost all departures and the last hour before dark is almost
+    /// all arrivals, because a forager who leaves too late never gets back.
+    /// Drawing a fixed out-and-back loop regardless, as the yard used to, shows
+    /// a stream of bees leaving at dusk — exactly when the real colony has
+    /// stopped sending any out.
+    ///
+    /// Bees gathering on a blossom are deliberately counted in neither: they
+    /// are parked at the far end of the trip and are not traffic at all.
+    pub fn bees_in_flight(&self) -> (usize, usize) {
+        let mut out = 0;
+        let mut home = 0;
+        for b in &self.bees {
+            if let BeeState::Traveling { purpose, .. } = b.state {
+                match purpose {
+                    Purpose::ToHive => home += 1,
+                    Purpose::ToFlower { .. } | Purpose::ToWater { .. } | Purpose::Scout => out += 1,
+                }
+            }
+        }
+        (out, home)
     }
 
     /// How many of the colony's bees are currently sitting on `tile` gathering.
@@ -1497,7 +1909,8 @@ impl Hive {
     /// smaller.
     fn brood_appetite(&self) -> (f32, f32) {
         let pollen = self.pollen_fill().clamp(0.0, 1.0);
-        let food = ((self.food_fill() - BROOD_FOOD_FLOOR) / (1.0 - BROOD_FOOD_FLOOR)).clamp(0.0, 1.0);
+        let food =
+            ((self.food_fill() - BROOD_FOOD_FLOOR) / (1.0 - BROOD_FOOD_FLOOR)).clamp(0.0, 1.0);
         (pollen, food)
     }
 
@@ -1652,7 +2065,12 @@ impl Hive {
                 }
                 _ => false,
             })
-            .map(|b| (b.born ^ (b.dies << 1), (b.carry / CARRY_CAPACITY).clamp(0.0, 1.0)))
+            .map(|b| {
+                (
+                    b.born ^ (b.dies << 1),
+                    (b.carry / CARRY_CAPACITY).clamp(0.0, 1.0),
+                )
+            })
             .collect()
     }
 
@@ -1700,8 +2118,7 @@ impl Hive {
             return false;
         }
         let per_box = MAX_POP as f32 / MAX_BOXES as f32;
-        let crowded =
-            self.bees.len() as f32 >= self.boxes() as f32 * per_box * SWARM_CROWD_FRAC;
+        let crowded = self.bees.len() as f32 >= self.boxes() as f32 * per_box * SWARM_CROWD_FRAC;
         let (room, cap) = self.brood_laying_room();
         let honey_bound = cap > 0 && (room as f32) <= cap as f32 * SWARM_LAY_ROOM_FRAC;
         let stores_ok = self.counts.food() >= SWARM_FOOD_FLOOR;
@@ -1794,7 +2211,11 @@ impl Hive {
     /// Stack a super of the given depth and material on top. Used by the
     /// purchase economy so the box's tier carries through to the heat model.
     pub fn add_box_of(&mut self, deep: bool, mat: Material) -> bool {
-        let kind = if deep { BoxKind::Deep } else { BoxKind::Shallow };
+        let kind = if deep {
+            BoxKind::Deep
+        } else {
+            BoxKind::Shallow
+        };
         self.add_box_kind(kind, mat)
     }
 
@@ -1811,7 +2232,11 @@ impl Hive {
         }
         self.box_material.push(mat);
         self.recount();
-        let depth = if kind == BoxKind::Shallow { "shallow" } else { "deep" };
+        let depth = if kind == BoxKind::Shallow {
+            "shallow"
+        } else {
+            "deep"
+        };
         self.note(
             MsgLevel::Notice,
             format!(
@@ -1823,6 +2248,96 @@ impl Hive {
         true
     }
 
+    /// Lift box `bi` off the stack, with its frames and its timber.
+    ///
+    /// The brood box can't be lifted: it sits on the floor, over the entrance,
+    /// and the colony is in it. Boxes above the one taken drop down to close
+    /// the gap, exactly as they do when a beekeeper restacks a hive.
+    pub fn lift_box(&mut self, bi: usize) -> Option<LiftedBox> {
+        if bi == 0 || bi >= self.boxes() {
+            return None;
+        }
+        let start = bi * FRAMES_PER_BOX;
+        let end = (start + FRAMES_PER_BOX).min(self.frames.len());
+        let queen_slot = (start..end)
+            .contains(&self.queen_frame)
+            .then(|| self.queen_frame - start);
+        let frames: Vec<Frame> = self.frames.drain(start..end).collect();
+        let material = if bi < self.box_material.len() {
+            self.box_material.remove(bi)
+        } else {
+            Material::default()
+        };
+        // Frames above the gap have all shuffled down a box.
+        if queen_slot.is_none() && self.queen_frame >= end {
+            self.queen_frame -= frames.len();
+        }
+        if self.selected_frame >= end {
+            self.selected_frame -= frames.len();
+        }
+        self.settle_stack();
+        Some(LiftedBox {
+            frames,
+            material,
+            queen_slot,
+        })
+    }
+
+    /// Set a lifted box down on this hive at position `at` (1 = straight on top
+    /// of the brood box, `boxes()` = on the very top), pushing anything already
+    /// at that height up the stack. Refused if the hive is already as tall as it
+    /// is allowed to get. Nothing may go under the brood box, so `at` is
+    /// clamped above it.
+    pub fn set_box_down(&mut self, at: usize, box_: LiftedBox) -> bool {
+        if self.boxes() >= MAX_BOXES {
+            self.note(MsgLevel::Info, "Already at the maximum hive height");
+            return false;
+        }
+        let at = at.clamp(1, self.boxes());
+        let start = (at * FRAMES_PER_BOX).min(self.frames.len());
+        let n = box_.frames.len();
+        let tail: Vec<Frame> = self.frames.drain(start..).collect();
+        self.frames.extend(box_.frames);
+        self.frames.extend(tail);
+        self.box_material
+            .insert(at.min(self.box_material.len()), box_.material);
+        if let Some(slot) = box_.queen_slot {
+            // She came up with this box, so she goes back down in it.
+            self.queen_frame = start + slot;
+        } else if self.queen_frame >= start {
+            self.queen_frame += n;
+        }
+        if self.selected_frame >= start {
+            self.selected_frame += n;
+        }
+        self.settle_stack();
+        true
+    }
+
+    /// Put the hive back in order after boxes have been added, taken away or
+    /// restacked: nothing may be left pointing at a frame that has moved or
+    /// gone, the excluder can only sit in a seam that still exists, and the
+    /// interior view's crowd is stale the moment the frames under it change.
+    fn settle_stack(&mut self) {
+        self.sync_box_material();
+        let last = self.frames.len().saturating_sub(1);
+        self.selected_frame = self.selected_frame.min(last);
+        self.queen_frame = self.queen_frame.min(last);
+        if let Some(f) = self.frames.get(self.queen_frame) {
+            self.queen_cell = (
+                self.queen_cell.0.min(FRAME_COLS - 1),
+                self.queen_cell.1.min(f.rows.saturating_sub(1)),
+            );
+        }
+        if let Some(p) = self.queen_excluder
+            && p + 1 >= self.boxes()
+        {
+            self.queen_excluder = None;
+        }
+        self.recount();
+        self.reset_interior_anim();
+    }
+
     /// Remove the top box. Only allowed when it is the topmost super (never the
     /// brood box) and it holds no brood or stores, so nothing is thrown away.
     pub fn remove_box(&mut self) -> bool {
@@ -1831,9 +2346,9 @@ impl Hive {
             return false;
         }
         let start = self.frames.len() - FRAMES_PER_BOX;
-        let occupied = self.frames[start..].iter().any(|f| {
-            f.count(|c| c.is_brood() || c.is_store()) > 0
-        });
+        let occupied = self.frames[start..]
+            .iter()
+            .any(|f| f.count(|c| c.is_brood() || c.is_store()) > 0);
         if occupied {
             self.note(MsgLevel::Info, "Top box still has brood or stores");
             return false;
@@ -1860,13 +2375,17 @@ impl Hive {
         // An excluder can only sit below the top box; drop it if the box it
         // capped has just been removed.
         if let Some(p) = self.queen_excluder
-            && p + 1 >= self.boxes() {
-                self.queen_excluder = None;
-            }
+            && p + 1 >= self.boxes()
+        {
+            self.queen_excluder = None;
+        }
         self.recount();
         self.note(
             MsgLevel::Notice,
-            format!("Removed the top box \u{2014} hive is now {} high", self.boxes()),
+            format!(
+                "Removed the top box \u{2014} hive is now {} high",
+                self.boxes()
+            ),
         );
         true
     }
@@ -1944,13 +2463,23 @@ impl Hive {
 
     /// Nearest empty drawn-comb cell in `fi` to a point, if any.
     fn nearest_comb(&self, fi: usize, near: (f32, f32)) -> Option<(usize, usize)> {
+        self.nearest_cell(fi, near, Cell::is_comb)
+    }
+
+    /// The drawn cell nearest `near` on frame `fi` that satisfies `want`.
+    pub(crate) fn nearest_cell(
+        &self,
+        fi: usize,
+        near: (f32, f32),
+        want: impl Fn(Cell) -> bool,
+    ) -> Option<(usize, usize)> {
         let rows = self.frames[fi].rows;
         let mut best: Option<((usize, usize), f32)> = None;
         for y in 0..rows {
             for x in 0..FRAME_COLS {
-                if self.frames[fi].get(x, y).is_comb() {
+                if want(self.frames[fi].get(x, y)) {
                     let dx = x as f32 - near.0;
-                    let dy = (y as f32 - near.1) * 2.0;
+                    let dy = y as f32 - near.1;
                     let d = dx * dx + dy * dy;
                     if best.map(|(_, bd)| d < bd).unwrap_or(true) {
                         best = Some(((x, y), d));
@@ -1963,9 +2492,9 @@ impl Hive {
 
     /// Store one unit of a resource using the colony's frame preferences.
     /// Returns whether a cell was available.
-    fn store_unit(&mut self, kind: Resource) -> bool {
+    fn store_unit(&mut self, kind: Resource, from: Option<pollen::Source>) -> bool {
         match kind {
-            Resource::Pollen => self.store_pollen_unit(self.brood_radius()),
+            Resource::Pollen => self.store_pollen_unit(self.brood_radius(), from),
             _ => self.store_food_unit(),
         }
     }
@@ -1974,15 +2503,35 @@ impl Hive {
     /// must be empty comb or a not-yet-full store cell of that same kind: tops
     /// the cell up toward `CELL_UNITS`, opening fresh comb into a one-unit cell
     /// when it started empty. Keeps the tallies in step.
-    fn deposit_cell(&mut self, fi: usize, x: usize, y: usize, kind: Resource) {
+    fn deposit_cell(
+        &mut self,
+        fi: usize,
+        x: usize,
+        y: usize,
+        kind: Resource,
+        from: Option<pollen::Source>,
+    ) {
         let c = self.frames[fi].get(x, y);
         if c.is_comb() {
             self.counts.store_cells += 1;
             self.counts.comb = self.counts.comb.saturating_sub(1);
         }
-        let amt = (c.amount() + 1.0).min(CELL_UNITS);
+        // Pollen packs denser than an open store, so its cells hold more units
+        // before they are full — a load tops one up, it does not finish it.
+        let cap = match kind {
+            Resource::Pollen => POLLEN_CELL_UNITS,
+            _ => CELL_UNITS,
+        };
+        let amt = (c.amount() + 1.0).min(cap);
         match kind {
             Resource::Pollen => {
+                // Fresh comb takes the colour of whatever is being packed into
+                // it; a cell already part full keeps what it had, because the
+                // load is rammed down on top of what is in there and the cell
+                // reads as whatever most of it is.
+                if c.is_comb() && from.is_some() {
+                    self.frames[fi].set_pollen(Frame::idx(x, y), from);
+                }
                 self.frames[fi].set(x, y, Cell::Pollen(amt));
                 self.counts.pollen += 1;
             }
@@ -2003,12 +2552,18 @@ impl Hive {
             }
             Cell::Nectar(_) => self.counts.nectar = self.counts.nectar.saturating_sub(1),
             Cell::Pollen(_) => self.counts.pollen = self.counts.pollen.saturating_sub(1),
+            Cell::BeeBread(_) => {
+                self.counts.pollen = self.counts.pollen.saturating_sub(1);
+                self.counts.bread = self.counts.bread.saturating_sub(1);
+            }
             Cell::Syrup(_) => self.counts.syrup = self.counts.syrup.saturating_sub(1),
             _ => return,
         }
         let amt = c.amount() - 1.0;
         if amt <= 0.5 {
             self.frames[fi].set(x, y, Cell::Comb);
+            // Nothing left in it to have a colour.
+            self.frames[fi].set_pollen(Frame::idx(x, y), None);
             self.counts.store_cells = self.counts.store_cells.saturating_sub(1);
             self.counts.comb += 1;
         } else {
@@ -2016,6 +2571,8 @@ impl Hive {
                 // Breaking into a sealed cell leaves it open again.
                 Cell::Honey(_) | Cell::CappedHoney(_) => Cell::Honey(amt),
                 Cell::Nectar(_) => Cell::Nectar(amt),
+                Cell::Syrup(_) => Cell::Syrup(amt),
+                Cell::BeeBread(_) => Cell::BeeBread(amt),
                 _ => Cell::Pollen(amt),
             };
             self.frames[fi].set(x, y, cell);
@@ -2028,7 +2585,7 @@ impl Hive {
     /// smallest `nest_dist` at or beyond the brood radius `r` is opened, hugging
     /// the outside of the nest without claiming the central cells the queen lays
     /// in. If the whole ball is packed it falls back to the innermost spare cell.
-    fn store_pollen_unit(&mut self, r: f32) -> bool {
+    fn store_pollen_unit(&mut self, r: f32, from: Option<pollen::Source>) -> bool {
         let mut band_partial: Option<(usize, usize, usize, f32)> = None;
         let mut any_partial: Option<(usize, usize, usize, f32)> = None;
         let mut band_comb: Option<(usize, usize, usize, f32)> = None;
@@ -2039,11 +2596,12 @@ impl Hive {
                 for x in 0..FRAME_COLS {
                     let c = self.frames[fi].get(x, y);
                     let d = self.nest_dist(fi, x, y);
-                    if c.is_pollen() && c.amount() < CELL_UNITS {
+                    if c.is_pollen() && c.amount() < POLLEN_CELL_UNITS {
                         if any_partial.map(|(_, _, _, bd)| d < bd).unwrap_or(true) {
                             any_partial = Some((fi, x, y, d));
                         }
-                        if d + 1e-3 >= r && band_partial.map(|(_, _, _, bd)| d < bd).unwrap_or(true) {
+                        if d + 1e-3 >= r && band_partial.map(|(_, _, _, bd)| d < bd).unwrap_or(true)
+                        {
                             band_partial = Some((fi, x, y, d));
                         }
                     } else if c.is_comb() {
@@ -2058,7 +2616,7 @@ impl Hive {
             }
         }
         if let Some((fi, x, y, _)) = band_partial.or(band_comb).or(any_partial).or(any_comb) {
-            self.deposit_cell(fi, x, y, Resource::Pollen);
+            self.deposit_cell(fi, x, y, Resource::Pollen, from);
             return true;
         }
         false
@@ -2106,7 +2664,11 @@ impl Hive {
     /// Store one unit of nectar, or of fed syrup when `syrup` is set. Both pack
     /// the same way; syrup just goes into cells of its own.
     fn store_open_food(&mut self, syrup: bool) -> bool {
-        let same: fn(Cell) -> bool = if syrup { Cell::is_syrup } else { Cell::is_nectar };
+        let same: fn(Cell) -> bool = if syrup {
+            Cell::is_syrup
+        } else {
+            Cell::is_nectar
+        };
         // Overflow: the honey frames are full, so spill into any spare drawn
         // comb elsewhere, filling from the outside in — the pollen frames
         // first and the brood frames (backfilling the queen's nest) only as a
@@ -2132,7 +2694,7 @@ impl Hive {
             self.frames[fi].set(x, y, Cell::Syrup((c.amount() + 1.0).min(CELL_UNITS)));
             self.counts.syrup += 1;
         } else {
-            self.deposit_cell(fi, x, y, Resource::Nectar);
+            self.deposit_cell(fi, x, y, Resource::Nectar, None);
         }
         true
     }
@@ -2174,7 +2736,7 @@ impl Hive {
                     return moved;
                 };
                 self.withdraw_cell(fi, x, y);
-                self.deposit_cell(dfi, dx, dy, Resource::Nectar);
+                self.deposit_cell(dfi, dx, dy, Resource::Nectar, None);
                 moved += 1;
             }
         }
@@ -2200,7 +2762,7 @@ impl Hive {
     ///
     /// Public so the beekeeper can put stores in directly — a pollen patty is
     /// the same act as a forager unloading, just paid for in cash.
-    pub fn store(&mut self, kind: Resource, n: u32) -> u32 {
+    pub fn store(&mut self, kind: Resource, n: u32, from: Option<pollen::Source>) -> u32 {
         let mut placed = 0;
         let pollen_r = if matches!(kind, Resource::Pollen) {
             self.brood_radius()
@@ -2209,8 +2771,8 @@ impl Hive {
         };
         for _ in 0..n {
             let ok = match kind {
-                Resource::Pollen => self.store_pollen_unit(pollen_r),
-                _ => self.store_unit(kind),
+                Resource::Pollen => self.store_pollen_unit(pollen_r, from),
+                _ => self.store_unit(kind, from),
             };
             if ok {
                 placed += 1;
@@ -2290,20 +2852,68 @@ impl Hive {
         false
     }
 
+    /// Take one unit of pollen for the nurses. Cured bee bread goes first —
+    /// that is what a nurse can actually digest into brood food — and only once
+    /// the cured stores are gone do they fall back on raw pollen still waiting
+    /// to be worked.
     fn take_pollen(&mut self) -> bool {
         let order = self.frame_order(FrameRole::Pollen);
-        for &fi in &order {
-            let rows = self.frames[fi].rows;
-            for y in 0..rows {
-                for x in 0..FRAME_COLS {
-                    if self.frames[fi].get(x, y).is_pollen() {
-                        self.withdraw_cell(fi, x, y);
-                        return true;
+        for cured in [true, false] {
+            for &fi in &order {
+                let rows = self.frames[fi].rows;
+                for y in 0..rows {
+                    for x in 0..FRAME_COLS {
+                        let c = self.frames[fi].get(x, y);
+                        if c.is_bee_bread() == cured && c.is_pollen_store() {
+                            self.withdraw_cell(fi, x, y);
+                            return true;
+                        }
                     }
                 }
             }
         }
         false
+    }
+
+    /// Cure packed pollen into bee bread, spending a unit `budget` the way
+    /// [`Hive::ripen`] does.
+    ///
+    /// Only a cell the bees have finished packing is worth curing, so a
+    /// part-full cell is left alone to be topped up. Curing costs a unit of the
+    /// colony's food: the house bees glaze the rammed pollen with a little
+    /// honey before they seal it, and it is that glaze (with the lactic
+    /// ferment under it) that turns a perishable cell of pollen into brood food
+    /// that keeps. A colony with nothing to spare leaves its pollen raw.
+    /// Returns the budget actually spent.
+    fn cure_bee_bread(&mut self, budget: f32) -> f32 {
+        let mut left = budget;
+        for fi in 0..self.frames.len() {
+            if left < POLLEN_CELL_UNITS - 0.5 {
+                break;
+            }
+            let rows = self.frames[fi].rows;
+            for y in 0..rows {
+                for x in 0..FRAME_COLS {
+                    if left < POLLEN_CELL_UNITS - 0.5 {
+                        break;
+                    }
+                    let c = self.frames[fi].get(x, y);
+                    if c.is_pollen() && c.amount() >= POLLEN_CELL_UNITS - 0.5 {
+                        if self.counts.food() == 0 || !self.take_food() {
+                            return budget - left;
+                        }
+                        let amt = c.amount();
+                        self.frames[fi].set(x, y, Cell::BeeBread(amt));
+                        // Still the same pollen, only cured, so the pollen
+                        // tally is untouched; what changes is how much of it
+                        // is brood-ready.
+                        self.counts.bread += amt.round() as u32;
+                        left -= amt;
+                    }
+                }
+            }
+        }
+        budget - left
     }
 
     /// The queen lays an egg in the innermost empty comb of the whole reachable
@@ -2477,9 +3087,18 @@ impl Hive {
                 }
                 let (xi, yi) = (x as i32, y as i32);
                 let buildable = y == 0
-                    || [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)]
-                        .iter()
-                        .any(|&(ox, oy)| drawn(xi + ox, yi + oy));
+                    || [
+                        (-1, 0),
+                        (1, 0),
+                        (0, -1),
+                        (0, 1),
+                        (-1, -1),
+                        (1, -1),
+                        (-1, 1),
+                        (1, 1),
+                    ]
+                    .iter()
+                    .any(|&(ox, oy)| drawn(xi + ox, yi + oy));
                 if buildable {
                     best = Some(((x, y), d));
                 }
@@ -2515,9 +3134,8 @@ impl Hive {
             for fi in start..end {
                 let target = *plan.targets[fi].get_or_insert_with(|| self.build_target(fi));
                 if let Some((cell, d)) = target {
-                    let score = d
-                        + BUILD_OUTER_LAG * frame_outerness(fi)
-                        + BUILD_BOX_LAG * box_i as f32;
+                    let score =
+                        d + BUILD_OUTER_LAG * frame_outerness(fi) + BUILD_BOX_LAG * box_i as f32;
                     if best.is_none_or(|(_, _, bs)| score < bs) {
                         best = Some((fi, cell, score));
                     }
@@ -2703,7 +3321,6 @@ impl Hive {
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests;

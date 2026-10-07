@@ -39,7 +39,10 @@ path = "src/bin/gui.rs"
 required-features = ["gui"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-eframe = { version = "0.35.0", optional = true }
+# `persistence` is what remembers the window's size and position between runs.
+# It is not one of eframe's default features, so without it every launch opened
+# at eframe's own small default size no matter how the window had been left.
+eframe = { version = "0.35.0", optional = true, features = ["persistence"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # WebGL (glow) rather than the default wgpu renderer: wgpu bundles a shader

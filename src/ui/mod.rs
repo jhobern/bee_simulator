@@ -7,11 +7,11 @@ mod resource;
 pub(crate) mod theme;
 mod weather;
 
+use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
-use ratatui::Frame;
 
 use crate::app::{App, ViewMode};
 
@@ -31,7 +31,12 @@ pub fn render(frame: &mut Frame, app: &App) {
             let inner = block.inner(world_area);
             frame.render_widget(block, world_area);
             overworld::draw(frame.buffer_mut(), inner, app);
-            weather::draw(frame.buffer_mut(), inner, app.weather().sky, app.clock.light());
+            weather::draw(
+                frame.buffer_mut(),
+                inner,
+                app.weather().sky,
+                app.clock.light(),
+            );
             overworld::draw_apiary_marker(frame.buffer_mut(), inner, app);
         }
         ViewMode::Apiary => {
@@ -39,7 +44,12 @@ pub fn render(frame: &mut Frame, app: &App) {
             let inner = block.inner(world_area);
             frame.render_widget(block, world_area);
             apiary::draw(frame.buffer_mut(), inner, app);
-            weather::draw(frame.buffer_mut(), inner, app.weather().sky, app.clock.light());
+            weather::draw(
+                frame.buffer_mut(),
+                inner,
+                app.weather().sky,
+                app.clock.light(),
+            );
         }
         ViewMode::Hive => {
             hive::draw(frame, world_area, app);
@@ -50,8 +60,7 @@ pub fn render(frame: &mut Frame, app: &App) {
         ViewMode::Operation => {
             // The dashboard gets the full width: it is a table, and the hive
             // side-panel would be showing the very truth this view withholds.
-            let rows =
-                Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).split(body);
+            let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).split(body);
             operation::draw(frame, rows[0], app);
             frame.render_widget(
                 Paragraph::new(operation::cost_line(app))
@@ -149,8 +158,8 @@ fn draw_log(frame: &mut Frame, app: &App) {
 fn draw_shop(frame: &mut Frame, app: &App) {
     use crate::app::ShopRow;
     use crate::sim::{
-        Material, BOX_COST, EXTRACTOR_COST, FLOOR_COST, HALF_BOX_COST, HONEY_PER_JAR, JAR_PACK,
-        JAR_PACK_COST, KIT_COST, LID_COST, NUC_COST, NUC_FRAMES,
+        BOX_COST, EXTRACTOR_COST, FLOOR_COST, HALF_BOX_COST, HONEY_PER_JAR, JAR_PACK,
+        JAR_PACK_COST, KIT_COST, LID_COST, Material, NUC_COST, NUC_FRAMES,
     };
     let area = frame.area();
     let rows = app.shop_rows();
@@ -189,13 +198,26 @@ fn draw_shop(frame: &mut Frame, app: &App) {
     ]));
     lines.push(Line::from(vec![
         Span::styled("  Bulk honey ", dim),
-        Span::styled(format!("{}", stores.honey), Style::default().fg(Color::Rgb(233, 190, 70))),
-        Span::styled("   Jars ", dim),
-        Span::styled(format!("{}", stores.jars), Style::default().fg(Color::Rgb(210, 210, 215))),
-        Span::styled("   Packed ", dim),
-        Span::styled(format!("{}", stores.packed_jars), Style::default().fg(Color::Rgb(210, 210, 215))),
         Span::styled(
-            if stores.extractor { "   \u{2713} extractor" } else { "" },
+            format!("{}", stores.honey),
+            Style::default().fg(Color::Rgb(233, 190, 70)),
+        ),
+        Span::styled("   Jars ", dim),
+        Span::styled(
+            format!("{}", stores.jars),
+            Style::default().fg(Color::Rgb(210, 210, 215)),
+        ),
+        Span::styled("   Packed ", dim),
+        Span::styled(
+            format!("{}", stores.packed_jars),
+            Style::default().fg(Color::Rgb(210, 210, 215)),
+        ),
+        Span::styled(
+            if stores.extractor {
+                "   \u{2713} extractor"
+            } else {
+                ""
+            },
             Style::default().fg(Color::Rgb(120, 210, 120)),
         ),
     ]));
@@ -296,7 +318,9 @@ fn draw_shop(frame: &mut Frame, app: &App) {
         let selected = i == app.shop_sel;
         let marker = if selected { "\u{25b8} " } else { "  " };
         let name_style = if selected {
-            Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
         } else if sell {
             Style::default().fg(Color::Rgb(150, 210, 150))
         } else {

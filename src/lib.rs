@@ -9,6 +9,7 @@
 pub mod app;
 pub mod geometry;
 pub mod keys;
+pub mod pollen;
 pub mod sim;
 pub mod storage;
 #[cfg(feature = "tui")]

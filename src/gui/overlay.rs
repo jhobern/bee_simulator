@@ -40,7 +40,11 @@ pub fn info_box(painter: &Painter, pointer: Pos2, bounds: Rect, lines: &[String]
         })
         .collect();
     let text_w = galleys.iter().map(|g| g.size().x).fold(0.0_f32, f32::max);
-    let line_h = galleys.iter().map(|g| g.size().y).fold(0.0_f32, f32::max).max(1.0);
+    let line_h = galleys
+        .iter()
+        .map(|g| g.size().y)
+        .fold(0.0_f32, f32::max)
+        .max(1.0);
     let w = text_w + pad * 2.0;
     let h = galleys.len() as f32 * line_h + pad * 2.0;
 
@@ -58,7 +62,11 @@ pub fn info_box(painter: &Painter, pointer: Pos2, bounds: Rect, lines: &[String]
     let rect = Rect::from_min_size(tl, vec2(w, h));
     painter.rect_filled(rect, 4.0, Color32::from_rgba_unmultiplied(18, 20, 28, 236));
     for (i, galley) in galleys.into_iter().enumerate() {
-        painter.galley(tl + vec2(pad, pad + i as f32 * line_h), galley, Color32::WHITE);
+        painter.galley(
+            tl + vec2(pad, pad + i as f32 * line_h),
+            galley,
+            Color32::WHITE,
+        );
     }
 }
 
@@ -114,5 +122,9 @@ fn snow(painter: &Painter, rect: Rect, time: f64) {
 }
 
 fn fog(painter: &Painter, rect: Rect) {
-    painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(200, 206, 214, 46));
+    painter.rect_filled(
+        rect,
+        0.0,
+        Color32::from_rgba_unmultiplied(200, 206, 214, 46),
+    );
 }

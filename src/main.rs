@@ -1,8 +1,8 @@
 use std::io;
 use std::time::{Duration, Instant};
 
-use ratatui::crossterm::event::{self, Event};
 use ratatui::DefaultTerminal;
+use ratatui::crossterm::event::{self, Event};
 
 use bee_simulator::app::App;
 use bee_simulator::ui;
@@ -24,7 +24,10 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
 
         // Input (non-blocking-ish poll keeps the frame rate responsive).
         if event::poll(Duration::from_millis(16))?
-            && let Event::Key(key) = event::read()? { app.on_key(key) }
+            && let Event::Key(key) = event::read()?
+        {
+            app.on_key(key)
+        }
 
         // Advance the simulation based on wall-clock time and current speed.
         let now = Instant::now();

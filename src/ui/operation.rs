@@ -12,15 +12,15 @@
 //! reads the truth directly. That contrast — one bright, exact figure in a row
 //! of fading guesses — is what makes the sensor upgrades legible.
 
+use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
-use ratatui::Frame;
 
 use crate::app::App;
-use crate::sim::observation::Concern;
 use crate::sim::TICKS_PER_DAY;
+use crate::sim::observation::Concern;
 
 /// Colour for a reading, fading as confidence drops. A firm reading is white; a
 /// worthless one is barely there.
@@ -173,7 +173,10 @@ pub fn cost_line(app: &App) -> Line<'static> {
     let good = Style::default().fg(Color::Rgb(150, 220, 170));
     let bad = Style::default().fg(Color::Rgb(240, 90, 70));
 
-    let mut spans = vec![Span::styled(" $", dim), Span::styled(format!("{}", app.wallet), warn)];
+    let mut spans = vec![
+        Span::styled(" $", dim),
+        Span::styled(format!("{}", app.wallet), warn),
+    ];
     if app.arrears > 0 {
         spans.push(Span::styled(format!("  owing ${}", app.arrears), bad));
     }
@@ -209,10 +212,16 @@ pub fn cost_line(app: &App) -> Line<'static> {
     let total = app.inspect_cost(ai);
     let hours = |t: u64| t as f32 / TICKS_PER_DAY as f32 * 24.0;
     spans.push(Span::styled("   inspect ", dim));
-    spans.push(Span::styled(format!("{} #{}", app.apiary_name(ai), hi + 1), warn));
+    spans.push(Span::styled(
+        format!("{} #{}", app.apiary_name(ai), hi + 1),
+        warn,
+    ));
     spans.push(Span::styled(format!(" {:.1}h", hours(total)), dim));
     if travel > 0 {
-        spans.push(Span::styled(format!(" (+{:.1}h drive)", hours(travel)), dim));
+        spans.push(Span::styled(
+            format!(" (+{:.1}h drive)", hours(travel)),
+            dim,
+        ));
     }
     Line::from(spans)
 }

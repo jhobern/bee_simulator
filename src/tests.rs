@@ -2,8 +2,8 @@ use super::*;
 
 #[test]
 fn simulation_runs_reveals_and_renders() {
-    use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
 
     // Fixed seed for determinism. `App::new()` picks a random seed, but the
     // colony only reveals ground once the early-spring weather warms past
@@ -26,7 +26,10 @@ fn simulation_runs_reveals_and_renders() {
 
     // The colony should still be alive (bees emerging & dying over time).
     assert!(app.current_hive().population() > 0, "colony died out");
-    assert!(app.current_hive().population() <= 5000, "population unbounded");
+    assert!(
+        app.current_hive().population() <= 5000,
+        "population unbounded"
+    );
 
     // Rendering the overworld must not panic at any zoom level (the ladder
     // now runs from a downsampled island overview through to zoomed-in).
@@ -63,7 +66,11 @@ fn adding_hives_grows_the_apiary_and_all_forage() {
     assert_eq!(app.view, crate::app::ViewMode::Overworld);
     app.cursor = app.world.hive_pos;
     app.on_key(key(KeyCode::Enter));
-    assert_eq!(app.view, crate::app::ViewMode::Apiary, "Enter opens the apiary");
+    assert_eq!(
+        app.view,
+        crate::app::ViewMode::Apiary,
+        "Enter opens the apiary"
+    );
 
     // 'n' drops a second hive into the yard cluster and selects it.
     app.on_key(key(KeyCode::Char('n')));
@@ -113,7 +120,7 @@ fn adding_hives_grows_the_apiary_and_all_forage() {
 
 #[test]
 fn buying_an_apiary_places_a_second_yard_and_charges_the_wallet() {
-    use crate::sim::{Terrain, APIARY_COST, MIN_APIARY_DIST};
+    use crate::sim::{APIARY_COST, MIN_APIARY_DIST, Terrain};
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
 
@@ -132,11 +139,12 @@ fn buying_an_apiary_places_a_second_yard_and_charges_the_wallet() {
             if dx * dx + dy * dy < clear {
                 continue;
             }
-            if let Some(t) = app
-                .world
-                .get_mut(x, y)
-                .filter(|t| matches!(t.terrain, Terrain::Grass | Terrain::Meadow | Terrain::Forest))
-            {
+            if let Some(t) = app.world.get_mut(x, y).filter(|t| {
+                matches!(
+                    t.terrain,
+                    Terrain::Grass | Terrain::Meadow | Terrain::Forest
+                )
+            }) {
                 t.explored = true;
                 target = Some((x, y));
                 break 'find;
@@ -161,7 +169,10 @@ fn buying_an_apiary_places_a_second_yard_and_charges_the_wallet() {
     assert_eq!(app.apiaries.len(), 2, "a new apiary is placed");
     assert_eq!(app.apiaries[1].pos, target);
     assert_eq!(app.apiaries[1].hives.len(), 1, "comes with a starter hive");
-    assert_eq!(app.apiaries[1].hives[0].pos, target, "hive sits on the base");
+    assert_eq!(
+        app.apiaries[1].hives[0].pos, target,
+        "hive sits on the base"
+    );
     assert_eq!(app.wallet, wallet0 - APIARY_COST, "wallet charged the cost");
     assert_eq!(app.sel_apiary, 1, "new apiary becomes selected");
     assert_eq!(app.apiary_at(target), Some(1));
@@ -179,7 +190,7 @@ fn buying_an_apiary_places_a_second_yard_and_charges_the_wallet() {
 
 #[test]
 fn a_placed_apiary_forages_around_its_own_base() {
-    use crate::sim::{Terrain, APIARY_COST, MIN_APIARY_DIST};
+    use crate::sim::{APIARY_COST, MIN_APIARY_DIST, Terrain};
 
     let mut app = App::new();
     let home = app.world.hive_pos;
@@ -191,11 +202,12 @@ fn a_placed_apiary_forages_around_its_own_base() {
             if dx * dx + dy * dy < clear {
                 continue;
             }
-            if let Some(t) = app
-                .world
-                .get_mut(x, y)
-                .filter(|t| matches!(t.terrain, Terrain::Grass | Terrain::Meadow | Terrain::Forest))
-            {
+            if let Some(t) = app.world.get_mut(x, y).filter(|t| {
+                matches!(
+                    t.terrain,
+                    Terrain::Grass | Terrain::Meadow | Terrain::Forest
+                )
+            }) {
                 t.explored = true;
                 target = Some((x, y));
                 break 'find;
@@ -228,11 +240,15 @@ fn a_placed_apiary_forages_around_its_own_base() {
             break;
         }
     }
-    assert!(saw_local, "the placed apiary's bees work around its own base");
+    assert!(
+        saw_local,
+        "the placed apiary's bees work around its own base"
+    );
 }
 
 #[test]
-fn shop_buys_supplies_and_building_consumes_them() {        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+fn shop_buys_supplies_and_building_consumes_them() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
 
     let mut app = App::new();
@@ -252,7 +268,10 @@ fn shop_buys_supplies_and_building_consumes_them() {        use ratatui::crosste
         .position(|r| matches!(r, crate::app::ShopRow::Box(0)))
         .unwrap();
     app.on_key(key(KeyCode::Enter));
-    assert_eq!(app.apiaries[0].stores.boxes[0], 1, "buying stocks a pine box");
+    assert_eq!(
+        app.apiaries[0].stores.boxes[0], 1,
+        "buying stocks a pine box"
+    );
     assert!(app.wallet < start_wallet, "buying costs money");
     app.on_key(key(KeyCode::Char('$')));
     assert!(!app.shop_mode, "$ closes the shop again");
@@ -266,7 +285,10 @@ fn shop_buys_supplies_and_building_consumes_them() {        use ratatui::crosste
         boxes_before + 1,
         "the box should be built"
     );
-    assert_eq!(app.apiaries[0].stores.boxes[0], 0, "the spare box was consumed");
+    assert_eq!(
+        app.apiaries[0].stores.boxes[0], 0,
+        "the spare box was consumed"
+    );
     assert_eq!(
         app.current_hive().box_material(boxes_before),
         crate::sim::Material::Pine,
@@ -341,15 +363,24 @@ fn half_boxes_are_a_separate_cheaper_store_and_building_uses_them() {
         .position(|r| matches!(r, crate::app::ShopRow::HalfBox(0)))
         .unwrap();
     app.on_key(key(KeyCode::Enter));
-    assert_eq!(app.apiaries[0].stores.half_boxes[0], 1, "bought a pine half box");
-    assert_eq!(app.apiaries[0].stores.boxes[0], 0, "full-box store untouched");
+    assert_eq!(
+        app.apiaries[0].stores.half_boxes[0], 1,
+        "bought a pine half box"
+    );
+    assert_eq!(
+        app.apiaries[0].stores.boxes[0], 0,
+        "full-box store untouched"
+    );
     app.on_key(key(KeyCode::Char('$')));
 
     app.view = crate::app::ViewMode::Hive;
     let before = app.current_hive().boxes();
     app.on_key(key(KeyCode::Char('H'))); // build a half box
     assert_eq!(app.current_hive().boxes(), before + 1, "half box built");
-    assert_eq!(app.apiaries[0].stores.half_boxes[0], 0, "half-box store spent");
+    assert_eq!(
+        app.apiaries[0].stores.half_boxes[0], 0,
+        "half-box store spent"
+    );
     assert_eq!(
         app.current_hive().box_kind(before),
         crate::sim::BoxKind::Shallow,
@@ -359,8 +390,14 @@ fn half_boxes_are_a_separate_cheaper_store_and_building_uses_them() {
     // Removing it returns a half box (not a full box) to stores.
     app.on_key(key(KeyCode::Char('B')));
     assert_eq!(app.current_hive().boxes(), before, "half box removed");
-    assert_eq!(app.apiaries[0].stores.half_boxes[0], 1, "half box restocked");
-    assert_eq!(app.apiaries[0].stores.boxes[0], 0, "full-box store still empty");
+    assert_eq!(
+        app.apiaries[0].stores.half_boxes[0], 1,
+        "half box restocked"
+    );
+    assert_eq!(
+        app.apiaries[0].stores.boxes[0], 0,
+        "full-box store still empty"
+    );
 }
 
 #[test]
@@ -477,8 +514,8 @@ fn role_fractions_never_exceed_one_and_remainder_is_house() {
 fn house_bees_speed_up_forager_unloading() {
     use crate::geometry::Vec2;
     use crate::sim::{Bee, BeeState, Purpose, Resource};
-    use rand::rngs::StdRng;
     use rand::SeedableRng;
+    use rand::rngs::StdRng;
 
     let mut app = App::new();
     let tick = app.clock.tick;
@@ -523,14 +560,33 @@ fn house_bees_speed_up_forager_unloading() {
         s.scout_frac = 0.0;
     }
     app.current_hive_mut().bees = make_returning(40);
-    app.apiaries[0].hives[0].forage_step(&app.clock, &mut app.world, 0.9, 1.0, 1.0, crate::sim::RainKind::None, &mut rng);
+    app.apiaries[0].hives[0].forage_step(
+        &app.clock,
+        &mut app.world,
+        0.9,
+        1.0,
+        1.0,
+        crate::sim::RainKind::None,
+        &mut rng,
+    );
     let fast_many_house = count_fast(&app);
 
     // Config B: no house bees -> no one to receive loads, every forager has
     // to stash its own and unloads slowly.
-    app.current_hive_mut().settings.get_mut(season).gatherer_frac = 1.0;
+    app.current_hive_mut()
+        .settings
+        .get_mut(season)
+        .gatherer_frac = 1.0;
     app.current_hive_mut().bees = make_returning(40);
-    app.apiaries[0].hives[0].forage_step(&app.clock, &mut app.world, 0.9, 1.0, 1.0, crate::sim::RainKind::None, &mut rng);
+    app.apiaries[0].hives[0].forage_step(
+        &app.clock,
+        &mut app.world,
+        0.9,
+        1.0,
+        1.0,
+        crate::sim::RainKind::None,
+        &mut rng,
+    );
     let fast_no_house = count_fast(&app);
 
     assert_eq!(
@@ -574,8 +630,8 @@ fn bees_stay_home_at_night() {
 #[test]
 fn cold_weather_burns_more_food() {
     use crate::sim::{Clock, Hive, Season};
-    use rand::rngs::StdRng;
     use rand::SeedableRng;
+    use rand::rngs::StdRng;
 
     // Two identical colonies stepped through identical time and RNG; the
     // only difference is the air temperature they experience.
@@ -586,7 +642,12 @@ fn cold_weather_burns_more_food() {
     // Remove building/laying so feeding is the only thing changing stores.
     let run = |temp: f32| -> u32 {
         let mut hive = base.clone();
-        for season in [Season::Spring, Season::Summer, Season::Autumn, Season::Winter] {
+        for season in [
+            Season::Spring,
+            Season::Summer,
+            Season::Autumn,
+            Season::Winter,
+        ] {
             let s = hive.settings.get_mut(season);
             s.target_empty = 0.0;
             s.egg_rate = 0.0;
@@ -613,8 +674,8 @@ fn cold_weather_burns_more_food() {
 fn adding_boxes_raises_capacity_and_cold_heating_cost() {
     use crate::sim::interior::{FRAMES_PER_BOX, MAX_BOXES};
     use crate::sim::{Clock, Hive, Season};
-    use rand::rngs::StdRng;
     use rand::SeedableRng;
+    use rand::rngs::StdRng;
 
     let mut seed_rng = StdRng::seed_from_u64(11);
     let base = Hive::new((50, 50), 0, &mut seed_rng);
@@ -637,7 +698,12 @@ fn adding_boxes_raises_capacity_and_cold_heating_cost() {
     // box would over the same span.
     let food = |h: &Hive| h.counts.nectar + h.counts.honey;
     let burn = |mut hive: Hive| -> u32 {
-        for season in [Season::Spring, Season::Summer, Season::Autumn, Season::Winter] {
+        for season in [
+            Season::Spring,
+            Season::Summer,
+            Season::Autumn,
+            Season::Winter,
+        ] {
             let s = hive.settings.get_mut(season);
             s.target_empty = 0.0;
             s.egg_rate = 0.0;
@@ -668,8 +734,8 @@ fn adding_boxes_raises_capacity_and_cold_heating_cost() {
 fn excluder_confines_queen_and_nav_crosses_boxes() {
     use crate::sim::interior::FRAMES_PER_BOX;
     use crate::sim::{Clock, Hive};
-    use rand::rngs::StdRng;
     use rand::SeedableRng;
+    use rand::rngs::StdRng;
 
     let mut seed_rng = StdRng::seed_from_u64(7);
     let mut hive = Hive::new((50, 50), 0, &mut seed_rng);
@@ -717,12 +783,17 @@ fn excluder_confines_queen_and_nav_crosses_boxes() {
 #[test]
 fn cluster_body_heat_keeps_the_nest_warmer_than_the_cold_outside() {
     use crate::sim::{Clock, Hive, Season};
-    use rand::rngs::StdRng;
     use rand::SeedableRng;
+    use rand::rngs::StdRng;
 
     let mut seed = StdRng::seed_from_u64(31);
     let mut template = Hive::new((50, 50), 0, &mut seed);
-    for s in [Season::Spring, Season::Summer, Season::Autumn, Season::Winter] {
+    for s in [
+        Season::Spring,
+        Season::Summer,
+        Season::Autumn,
+        Season::Winter,
+    ] {
         template.settings.get_mut(s).egg_rate = 0.0;
     }
 
@@ -774,14 +845,19 @@ fn cluster_body_heat_keeps_the_nest_warmer_than_the_cold_outside() {
 fn nest_overheats_and_kills_more_brood_without_water() {
     use crate::sim::interior::Cell;
     use crate::sim::{Clock, Hive, Season};
-    use rand::rngs::StdRng;
     use rand::SeedableRng;
+    use rand::rngs::StdRng;
 
     let mut seed = StdRng::seed_from_u64(21);
     let mut template = Hive::new((50, 50), 0, &mut seed);
     // Freeze laying and building so brood only changes through emergence or
     // heat damage.
-    for s in [Season::Spring, Season::Summer, Season::Autumn, Season::Winter] {
+    for s in [
+        Season::Spring,
+        Season::Summer,
+        Season::Autumn,
+        Season::Winter,
+    ] {
         let cfg = template.settings.get_mut(s);
         cfg.egg_rate = 0.0;
         cfg.target_empty = 0.0;
@@ -839,8 +915,8 @@ fn quit_key_opens_confirmation_and_can_be_cancelled_or_discarded() {
     assert!(app.running, "the game must not quit before confirming");
 
     // The prompt should actually render as a modal over the screen.
-    use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     let mut terminal = Terminal::new(TestBackend::new(110, 34)).unwrap();
     terminal.draw(|f| ui::render(f, &app)).unwrap();
     let text: String = terminal
@@ -858,7 +934,10 @@ fn quit_key_opens_confirmation_and_can_be_cancelled_or_discarded() {
     // While the prompt is open it is modal: unrelated keys do nothing but
     // Cancel dismisses it.
     app.on_key(key(KeyCode::Char('2')));
-    assert!(app.quit_prompt && app.running, "stray keys must not slip through");
+    assert!(
+        app.quit_prompt && app.running,
+        "stray keys must not slip through"
+    );
     app.on_key(key(KeyCode::Char('c')));
     assert!(!app.quit_prompt, "c should cancel the prompt");
     assert!(app.running, "cancelling keeps playing");
@@ -872,9 +951,9 @@ fn quit_key_opens_confirmation_and_can_be_cancelled_or_discarded() {
 
 #[test]
 fn help_overlay_toggles_and_renders() {
+    use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use ratatui::Terminal;
     let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
 
     let mut app = App::new();
@@ -891,7 +970,10 @@ fn help_overlay_toggles_and_renders() {
         .iter()
         .map(|c| c.symbol())
         .collect();
-    assert!(text.contains("Comb legend"), "help should list the comb legend");
+    assert!(
+        text.contains("Comb legend"),
+        "help should list the comb legend"
+    );
 
     // Any key dismisses it and is otherwise swallowed.
     app.on_key(key(KeyCode::Char(' ')));
@@ -900,9 +982,9 @@ fn help_overlay_toggles_and_renders() {
 
 #[test]
 fn colony_log_overlay_lists_events() {
+    use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use ratatui::Terminal;
     let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
 
     let mut app = App::new();
@@ -911,7 +993,10 @@ fn colony_log_overlay_lists_events() {
     // logged Notice event.
     app.apiaries[0].stores.boxes[0] = 1;
     app.on_key(key(KeyCode::Char('b')));
-    assert!(!app.current_hive().log.is_empty(), "adding a box should log an event");
+    assert!(
+        !app.current_hive().log.is_empty(),
+        "adding a box should log an event"
+    );
 
     assert!(!app.show_log);
     app.on_key(key(KeyCode::Char('L')));
@@ -926,8 +1011,14 @@ fn colony_log_overlay_lists_events() {
         .iter()
         .map(|c| c.symbol())
         .collect();
-    assert!(text.contains("Colony log"), "the log overlay should render its title");
-    assert!(text.contains("Added a"), "the log should list the box-added event");
+    assert!(
+        text.contains("Colony log"),
+        "the log overlay should render its title"
+    );
+    assert!(
+        text.contains("Added a"),
+        "the log should list the box-added event"
+    );
 
     // Any key dismisses it.
     app.on_key(key(KeyCode::Char(' ')));
@@ -938,19 +1029,28 @@ fn colony_log_overlay_lists_events() {
 fn autosave_fires_once_per_season_change() {
     let mut app = App::new();
     // Same season: no autosave.
-    assert!(!app.should_autosave(), "no autosave without a season change");
+    assert!(
+        !app.should_autosave(),
+        "no autosave without a season change"
+    );
 
     // Roll the clock into the next season.
     app.clock.tick = crate::sim::DAYS_PER_SEASON * crate::sim::TICKS_PER_DAY;
-    assert!(app.should_autosave(), "crossing into a new season should autosave");
+    assert!(
+        app.should_autosave(),
+        "crossing into a new season should autosave"
+    );
     // Only once until the next change.
-    assert!(!app.should_autosave(), "autosave must not repeat within a season");
+    assert!(
+        !app.should_autosave(),
+        "autosave must not repeat within a season"
+    );
 }
 
 #[test]
 fn overheating_nest_shows_a_warning_banner_in_the_frame_view() {
-    use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
 
     let mut app = App::new();
     app.view = crate::app::ViewMode::Hive;
@@ -974,8 +1074,8 @@ fn overheating_nest_shows_a_warning_banner_in_the_frame_view() {
 
 #[test]
 fn hive_legend_gets_its_own_column_on_a_wide_terminal() {
-    use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
 
     let mut app = App::new();
     app.view = crate::app::ViewMode::Hive;
@@ -1006,8 +1106,8 @@ fn hive_legend_gets_its_own_column_on_a_wide_terminal() {
 fn interior_bees_fill_the_hive_at_night_and_foragers_enter_from_below() {
     use crate::sim::interior::ENTRANCE_DEPTH;
     use crate::sim::{Clock, HallJob, Hive};
-    use rand::rngs::StdRng;
     use rand::SeedableRng;
+    use rand::rngs::StdRng;
     use std::collections::HashSet;
 
     let mut rng = StdRng::seed_from_u64(5);
@@ -1037,9 +1137,7 @@ fn interior_bees_fill_the_hive_at_night_and_foragers_enter_from_below() {
         frames_used.len()
     );
     assert!(
-        hive.hall_bees
-            .iter()
-            .all(|b| b.job == HallJob::Resident),
+        hive.hall_bees.iter().all(|b| b.job == HallJob::Resident),
         "no entrance traffic should appear at night"
     );
 
@@ -1073,10 +1171,10 @@ fn interior_bees_fill_the_hive_at_night_and_foragers_enter_from_below() {
 #[test]
 fn foragers_fan_out_across_patches_weighted_by_distance() {
     use crate::geometry::Vec2;
-    use crate::sim::world::{FlowerPatch, World};
     use crate::sim::Hive;
-    use rand::rngs::StdRng;
+    use crate::sim::world::{FlowerPatch, World};
     use rand::SeedableRng;
+    use rand::rngs::StdRng;
     use std::collections::HashMap;
 
     let mut rng = StdRng::seed_from_u64(1);
@@ -1159,8 +1257,8 @@ fn foragers_fan_out_across_patches_weighted_by_distance() {
 #[test]
 fn target_empty_comb_gates_building_and_seasons_are_independent() {
     use crate::sim::{Clock, Hive, Season};
-    use rand::rngs::StdRng;
     use rand::SeedableRng;
+    use rand::rngs::StdRng;
 
     let mut seed_rng = StdRng::seed_from_u64(9);
     let base = Hive::new((50, 50), 0, &mut seed_rng);
@@ -1218,8 +1316,8 @@ fn target_empty_comb_gates_building_and_seasons_are_independent() {
 
 #[test]
 fn resource_view_shows_bees_on_flowers() {
-    use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
 
     use crate::sim::{BeeState, Resource};
 
@@ -1281,9 +1379,9 @@ fn resource_view_shows_bees_on_flowers() {
 
 #[test]
 fn seasonal_foliage_renders_leaves_and_bare_branches() {
+    use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::style::Color;
-    use ratatui::Terminal;
 
     let mut app = App::with_seed(0xF0117A6E);
     for _ in 0..1500 {
@@ -1339,13 +1437,22 @@ fn seasonal_foliage_renders_leaves_and_bare_branches() {
     // Spring (tick 300): a leafy canopy of green cells, no bare branches.
     app.clock.tick = 300;
     let (spring_foliage, spring_branches) = render(&app, &mut terminal);
-    assert!(spring_foliage > 10, "spring forest should draw a leafy canopy");
-    assert_eq!(spring_branches, 0, "spring forest should not draw bare branches");
+    assert!(
+        spring_foliage > 10,
+        "spring forest should draw a leafy canopy"
+    );
+    assert_eq!(
+        spring_branches, 0,
+        "spring forest should not draw bare branches"
+    );
 
     // Winter (July, day-of-year 40): bare forking branches, canopy gone.
     app.clock.tick = 40 * crate::sim::TICKS_PER_DAY + 300;
     let (winter_foliage, winter_branches) = render(&app, &mut terminal);
-    assert!(winter_branches > 0, "winter forest should draw bare branches");
+    assert!(
+        winter_branches > 0,
+        "winter forest should draw bare branches"
+    );
     assert!(
         winter_foliage < spring_foliage,
         "winter forest should shed its leaf canopy"
@@ -1354,8 +1461,8 @@ fn seasonal_foliage_renders_leaves_and_bare_branches() {
 
 #[test]
 fn weather_overlay_draws_precipitation() {
-    use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
 
     use crate::sim::Sky;
 
@@ -1378,7 +1485,10 @@ fn weather_overlay_draws_precipitation() {
         .iter()
         .filter(|c| c.symbol() == "\u{2572}")
         .count();
-    assert!(streaks > 0, "rain should draw slanting streaks over the world");
+    assert!(
+        streaks > 0,
+        "rain should draw slanting streaks over the world"
+    );
 
     // Clear skies add no precipitation glyphs.
     app.apiaries[app.sel_apiary].weather.sky = Sky::Clear;
@@ -1423,8 +1533,13 @@ fn save_and_load_round_trips_game_state() {
     // The world is regenerated from the seed on load, so its terrain must come
     // back bit-identical (only forage levels are allowed to reset).
     let hive_pos = app.world.hive_pos;
-    let terrain: Vec<crate::sim::Terrain> =
-        app.world.tiles.iter().step_by(997).map(|t| t.terrain).collect();
+    let terrain: Vec<crate::sim::Terrain> = app
+        .world
+        .tiles
+        .iter()
+        .step_by(997)
+        .map(|t| t.terrain)
+        .collect();
 
     // Save to a temp path, mutate the live app, then load it back.
     let path = std::env::temp_dir().join(format!("bee_save_test_{}.dat", std::process::id()));
@@ -1444,17 +1559,27 @@ fn save_and_load_round_trips_game_state() {
     for _ in 0..500 {
         app.tick();
     }
-    let restored =
-        crate::app::App::decode_save(&std::fs::read(&path).unwrap()).unwrap();
+    let restored = crate::app::App::decode_save(&std::fs::read(&path).unwrap()).unwrap();
     app.apply_snapshot(restored);
     std::fs::remove_file(&path).ok();
 
     assert_eq!(app.clock.tick, tick, "clock not restored");
-    assert_eq!(app.current_hive().population(), pop, "population not restored");
+    assert_eq!(
+        app.current_hive().population(),
+        pop,
+        "population not restored"
+    );
     assert_eq!(app.current_hive().boxes(), boxes, "box count not restored");
-    assert_eq!(app.current_hive().counts.honey, honey, "stores not restored");
+    assert_eq!(
+        app.current_hive().counts.honey,
+        honey,
+        "stores not restored"
+    );
     assert_eq!(app.wallet, wallet, "wallet not restored");
-    assert_eq!(app.apiaries[0].stores.boxes[1], 3, "spare boxes not restored");
+    assert_eq!(
+        app.apiaries[0].stores.boxes[1], 3,
+        "spare boxes not restored"
+    );
     assert_eq!(
         app.apiaries[0].stores.half_boxes[0], 2,
         "spare half boxes not restored"
@@ -1471,17 +1596,28 @@ fn save_and_load_round_trips_game_state() {
     assert_eq!(app.selected_setting, 2);
     let explored_after = app.world.tiles.iter().filter(|t| t.explored).count();
     assert_eq!(explored_after, explored, "world exploration not restored");
-    assert_eq!(app.world.hive_pos, hive_pos, "hive position not regenerated");
-    let terrain_after: Vec<crate::sim::Terrain> =
-        app.world.tiles.iter().step_by(997).map(|t| t.terrain).collect();
-    assert_eq!(terrain_after, terrain, "regenerated terrain diverged from the seed");
+    assert_eq!(
+        app.world.hive_pos, hive_pos,
+        "hive position not regenerated"
+    );
+    let terrain_after: Vec<crate::sim::Terrain> = app
+        .world
+        .tiles
+        .iter()
+        .step_by(997)
+        .map(|t| t.terrain)
+        .collect();
+    assert_eq!(
+        terrain_after, terrain,
+        "regenerated terrain diverged from the seed"
+    );
 }
 
 #[test]
 #[ignore = "visual dump; run with --ignored --nocapture"]
 fn render_dump() {
-    use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
 
     let mut app = App::new();
     for _ in 0..2500 {
@@ -1528,11 +1664,17 @@ fn render_dump() {
     app.current_hive_mut().add_half_box();
     app.current_hive_mut().selected_frame = app.current_hive().frames.len() - 4;
     terminal.draw(|f| ui::render(f, &app)).unwrap();
-    println!("=== HIVE (deep+deep+deep+shallow, half-box frame) ===\n{}", terminal.backend());
+    println!(
+        "=== HIVE (deep+deep+deep+shallow, half-box frame) ===\n{}",
+        terminal.backend()
+    );
     // And a brood-box frame with the shallow box present (base pinned).
     app.current_hive_mut().selected_frame = 3;
     terminal.draw(|f| ui::render(f, &app)).unwrap();
-    println!("=== HIVE (4 boxes, brood frame selected) ===\n{}", terminal.backend());
+    println!(
+        "=== HIVE (4 boxes, brood frame selected) ===\n{}",
+        terminal.backend()
+    );
 
     // Settings edit mode overlay (slider list highlighted).
     app.view = crate::app::ViewMode::Overworld;
@@ -1576,7 +1718,10 @@ fn render_dump() {
         app.resource_tile = Some(pos);
         app.view = crate::app::ViewMode::Resource;
         terminal.draw(|f| ui::render(f, &app)).unwrap();
-        println!("=== RESOURCE (meadow, daytime, bees) ===\n{}", terminal.backend());
+        println!(
+            "=== RESOURCE (meadow, daytime, bees) ===\n{}",
+            terminal.backend()
+        );
     }
 
     // Supplies shop overlay with some stock already on hand.
@@ -1607,9 +1752,7 @@ fn colony_trajectory() {
         if autobox {
             // Mimic an attentive keeper: give the colony room before it gets
             // honey-bound so we can see whether comb-building keeps pace.
-            while app.current_hive().counts.bare < 200
-                && app.current_hive().boxes() < 4
-            {
+            while app.current_hive().counts.bare < 200 && app.current_hive().boxes() < 4 {
                 if !app.current_hive_mut().add_box() {
                     break;
                 }
@@ -1622,11 +1765,8 @@ fn colony_trajectory() {
         // Brood spread: how many frames hold a meaningful patch of brood,
         // and the densest single frame — the "does the ball span ~4 frames?"
         // signal the scale-up is aiming for.
-        let brood_per_frame: Vec<usize> = h
-            .frames
-            .iter()
-            .map(|f| f.count(|x| x.is_brood()))
-            .collect();
+        let brood_per_frame: Vec<usize> =
+            h.frames.iter().map(|f| f.count(|x| x.is_brood())).collect();
         let span = brood_per_frame.iter().filter(|&&n| n >= 40).count();
         let bmax = brood_per_frame.iter().copied().max().unwrap_or(0);
         println!(
@@ -1661,7 +1801,12 @@ fn save_size_report() {
         app.tick();
     }
     let explored = app.world.tiles.iter().filter(|t| t.explored).count();
-    let flowering = app.world.tiles.iter().filter(|t| t.flowers.is_some()).count();
+    let flowering = app
+        .world
+        .tiles
+        .iter()
+        .filter(|t| t.flowers.is_some())
+        .count();
     let tiles = app.world.tiles.len();
     println!("flowering sites {flowering} of {tiles}");
     let bytes = app.encode_save().unwrap();
@@ -1679,7 +1824,7 @@ fn save_size_report() {
 fn water_reachability_report() {
     use crate::sim::tasmania::lonlat_of_tile;
     use crate::sim::world::{Terrain, World};
-    use rand::{rngs::StdRng, SeedableRng};
+    use rand::{SeedableRng, rngs::StdRng};
 
     let mut rng = StdRng::seed_from_u64(42);
     let world = World::tasmania(42, &mut rng);
@@ -1697,17 +1842,18 @@ fn water_reachability_report() {
             dist[i] = 0.0;
         }
     }
-    let relax = |dist: &mut [f32], x: usize, y: usize, nx: i32, ny: i32, wgt: f32, w: i32, h: i32| {
-        if nx < 0 || ny < 0 || nx >= w || ny >= h {
-            return;
-        }
-        let ni = ny as usize * w as usize + nx as usize;
-        let cand = dist[ni] + wgt;
-        let i = y * w as usize + x;
-        if cand < dist[i] {
-            dist[i] = cand;
-        }
-    };
+    let relax =
+        |dist: &mut [f32], x: usize, y: usize, nx: i32, ny: i32, wgt: f32, w: i32, h: i32| {
+            if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                return;
+            }
+            let ni = ny as usize * w as usize + nx as usize;
+            let cand = dist[ni] + wgt;
+            let i = y * w as usize + x;
+            if cand < dist[i] {
+                dist[i] = cand;
+            }
+        };
     for y in 0..hu {
         for x in 0..wu {
             let (xi, yi) = (x as i32, y as i32);
@@ -1788,7 +1934,7 @@ fn water_reachability_report() {
 #[ignore = "world-gen timing; run with --release --ignored --nocapture"]
 fn worldgen_timing() {
     use crate::sim::world::World;
-    use rand::{rngs::StdRng, SeedableRng};
+    use rand::{SeedableRng, rngs::StdRng};
     use std::time::Instant;
 
     let bench = |label: &str, mut f: Box<dyn FnMut() -> (i32, i32)>| {
@@ -1833,7 +1979,7 @@ fn worldgen_timing() {
 
 #[test]
 fn selling_a_frame_as_comb_empties_it_and_pays() {
-    use crate::sim::interior::{Cell, CELL_UNITS};
+    use crate::sim::interior::{CELL_UNITS, Cell};
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
     let mut app = App::new();
@@ -1853,18 +1999,29 @@ fn selling_a_frame_as_comb_empties_it_and_pays() {
     let wallet0 = app.wallet;
 
     app.on_key(key(KeyCode::Char('c')));
-    assert_eq!(app.current_hive().frame_honey(fi), 0, "comb sold empties the frame");
+    assert_eq!(
+        app.current_hive().frame_honey(fi),
+        0,
+        "comb sold empties the frame"
+    );
     let expected = (units as f32 * app.market.comb).round() as u64;
-    assert_eq!(app.wallet, wallet0 + expected, "comb sale pays the comb price");
+    assert_eq!(
+        app.wallet,
+        wallet0 + expected,
+        "comb sale pays the comb price"
+    );
     let bare = (0..100)
         .filter(|&i| app.current_hive().frames[fi].cells[i].is_bare())
         .count();
-    assert_eq!(bare, 100, "sold honey cells drop to bare (the comb is cut out)");
+    assert_eq!(
+        bare, 100,
+        "sold honey cells drop to bare (the comb is cut out)"
+    );
 }
 
 #[test]
 fn extracting_needs_an_extractor_and_keeps_the_comb() {
-    use crate::sim::interior::{Cell, CELL_UNITS};
+    use crate::sim::interior::{CELL_UNITS, Cell};
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
     let mut app = App::new();
@@ -1883,14 +2040,26 @@ fn extracting_needs_an_extractor_and_keeps_the_comb() {
 
     // No extractor: X is refused and the honey stays put.
     app.on_key(key(KeyCode::Char('X')));
-    assert_eq!(app.current_hive().frame_honey(fi), units, "no extractor: honey stays");
+    assert_eq!(
+        app.current_hive().frame_honey(fi),
+        units,
+        "no extractor: honey stays"
+    );
     assert_eq!(app.current_apiary().stores.honey, 0);
 
     // With an extractor: honey pools into bulk and the drawn comb remains.
     app.current_apiary_mut().stores.extractor = true;
     app.on_key(key(KeyCode::Char('X')));
-    assert_eq!(app.current_hive().frame_honey(fi), 0, "honey spun off the frame");
-    assert_eq!(app.current_apiary().stores.honey, units, "extracted honey pools in bulk");
+    assert_eq!(
+        app.current_hive().frame_honey(fi),
+        0,
+        "honey spun off the frame"
+    );
+    assert_eq!(
+        app.current_apiary().stores.honey,
+        units,
+        "extracted honey pools in bulk"
+    );
     let comb = (0..80)
         .filter(|&i| app.current_hive().frames[fi].cells[i].is_comb())
         .count();
@@ -1932,7 +2101,11 @@ fn split_view_carries_frames_across_the_two_boxes() {
     }
     assert!(app.split_on_nuc, "walking right crosses onto the nucleus");
     app.on_key(key(KeyCode::Char('m')));
-    assert_eq!(app.split_take, vec![0], "the frame is staged into the nucleus");
+    assert_eq!(
+        app.split_take,
+        vec![0],
+        "the frame is staged into the nucleus"
+    );
     assert!(app.split_held.is_none());
 
     // Pick the staged frame back up, walk left across to the parent, and drop
@@ -1944,7 +2117,10 @@ fn split_view_carries_frames_across_the_two_boxes() {
     }
     assert!(!app.split_on_nuc, "walking left crosses back to the parent");
     app.on_key(key(KeyCode::Char('m')));
-    assert!(app.split_take.is_empty(), "the frame is returned to the parent");
+    assert!(
+        app.split_take.is_empty(),
+        "the frame is returned to the parent"
+    );
     assert!(app.split_held.is_none());
 }
 
@@ -1981,8 +2157,14 @@ fn perform_split_moves_a_frame_and_can_buy_a_queen() {
     );
     // The new hive is selected; it holds half the parent's bees and is queenright.
     let child = app.current_hive();
-    assert!(!child.is_queenless(), "the bought queen makes it queenright");
-    assert!(child.bees.len() >= parent_bees / 2, "roughly half the bees moved");
+    assert!(
+        !child.is_queenless(),
+        "the bought queen makes it queenright"
+    );
+    assert!(
+        child.bees.len() >= parent_bees / 2,
+        "roughly half the bees moved"
+    );
     let stores = &app.current_apiary().stores;
     assert_eq!(stores.boxes[0], 0, "the box was consumed");
     assert_eq!(stores.lids[0], 0, "the lid was consumed");
@@ -2010,17 +2192,31 @@ fn perform_split_slots_hangs_each_frame_in_its_chosen_slot() {
     slots[6] = Some(0);
     slots[7] = Some(0);
     let parent = app.sel_hive;
-    app.perform_split_slots(&slots, false).expect("the split succeeds");
+    app.perform_split_slots(&slots, false)
+        .expect("the split succeeds");
 
     let child = app.current_hive();
-    assert!(child.frames[2].cells.iter().all(|c| matches!(c, Cell::Pollen(_))));
-    assert!(child.frames[6].cells.iter().all(|c| matches!(c, Cell::Honey(_))));
+    assert!(
+        child.frames[2]
+            .cells
+            .iter()
+            .all(|c| matches!(c, Cell::Pollen(_)))
+    );
+    assert!(
+        child.frames[6]
+            .cells
+            .iter()
+            .all(|c| matches!(c, Cell::Honey(_)))
+    );
     assert!(
         child.frames[7].cells.iter().all(|c| c.is_bare()),
         "a frame can only be hung in one slot"
     );
     let parent = &app.current_apiary().hives[parent];
-    assert!(parent.frames[0].cells.iter().all(|c| c.is_bare()), "the parent keeps foundation");
+    assert!(
+        parent.frames[0].cells.iter().all(|c| c.is_bare()),
+        "the parent keeps foundation"
+    );
     assert!(parent.frames[1].cells.iter().all(|c| c.is_bare()));
 }
 
@@ -2046,15 +2242,27 @@ fn a_nucleus_colony_needs_woodenware_and_comes_with_bees_and_a_queen() {
     app.shop_do(ShopRow::Nuc);
 
     assert_eq!(app.wallet, 1_000 - NUC_COST, "the nuc is paid for");
-    assert_eq!(app.current_apiary().hives.len(), hives_before + 1, "a hive is added");
+    assert_eq!(
+        app.current_apiary().hives.len(),
+        hives_before + 1,
+        "a hive is added"
+    );
     assert_eq!(app.sel_hive, hives_before, "and selected");
     let stores = &app.current_apiary().stores;
-    assert_eq!((stores.boxes[0], stores.lids[0], stores.floors[0]), (0, 0, 0), "woodenware used");
+    assert_eq!(
+        (stores.boxes[0], stores.lids[0], stores.floors[0]),
+        (0, 0, 0),
+        "woodenware used"
+    );
 
     let nuc = app.current_hive();
     assert!(!nuc.is_queenless(), "the nuc comes with a laying queen");
     assert!(!nuc.bees.is_empty(), "and bees");
-    assert_eq!(nuc.splittable_frames().len(), NUC_FRAMES, "and {NUC_FRAMES} drawn frames");
+    assert_eq!(
+        nuc.splittable_frames().len(),
+        NUC_FRAMES,
+        "and {NUC_FRAMES} drawn frames"
+    );
     assert!(
         nuc.frames[nuc.queen_frame].count(|c| c.is_brood()) > 0,
         "the queen starts on brood"
@@ -2072,7 +2280,11 @@ fn a_nucleus_colony_needs_woodenware_and_comes_with_bees_and_a_queen() {
     app.shop_do(ShopRow::Nuc);
     assert_eq!(app.wallet, wallet, "a full apiary refuses the nuc");
     assert_eq!(app.current_apiary().hives.len(), hives);
-    assert_eq!(app.current_apiary().stores.boxes[0], 1, "and keeps the woodenware");
+    assert_eq!(
+        app.current_apiary().stores.boxes[0],
+        1,
+        "and keeps the woodenware"
+    );
 }
 
 #[test]
@@ -2107,13 +2319,16 @@ fn apiary_can_be_placed_on_unscouted_land() {
     let before = app.apiaries.len();
     app.on_key(key(KeyCode::Char('a')));
     assert_eq!(app.apiaries.len(), before + 1, "the apiary is placed");
-    assert!(app.apiary_at(spot).is_some(), "the new yard sits on the chosen tile");
+    assert!(
+        app.apiary_at(spot).is_some(),
+        "the new yard sits on the chosen tile"
+    );
 }
 
 #[test]
 fn overworld_paints_the_whole_island_not_just_scouted_land() {
-    use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     let app = App::with_seed(777);
     // Only a small disc around the start is scouted at t=0.
     let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
@@ -2143,7 +2358,7 @@ fn overworld_paints_the_whole_island_not_just_scouted_land() {
 
 #[test]
 fn harvesting_wipes_leftover_uncapped_nectar() {
-    use crate::sim::interior::{Cell, CELL_UNITS};
+    use crate::sim::interior::{CELL_UNITS, Cell};
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
     let mut app = App::new();
@@ -2161,8 +2376,14 @@ fn harvesting_wipes_leftover_uncapped_nectar() {
         app.current_hive_mut().frames[fi].cells[i] = Cell::Nectar(CELL_UNITS);
     }
     app.current_hive_mut().recount();
-    assert_eq!(app.current_hive().frame_honey(fi), (60.0 * CELL_UNITS) as u32);
-    assert_eq!(app.current_hive().frame_nectar(fi), (40.0 * CELL_UNITS) as u32);
+    assert_eq!(
+        app.current_hive().frame_honey(fi),
+        (60.0 * CELL_UNITS) as u32
+    );
+    assert_eq!(
+        app.current_hive().frame_nectar(fi),
+        (40.0 * CELL_UNITS) as u32
+    );
 
     // Extract: only the capped honey pays out; the uncapped nectar is spun
     // off and lost, and every one of those cells ends up empty drawn comb.
@@ -2173,7 +2394,11 @@ fn harvesting_wipes_leftover_uncapped_nectar() {
         (60.0 * CELL_UNITS) as u32,
         "only capped honey is collected"
     );
-    assert_eq!(app.current_hive().frame_nectar(fi), 0, "leftover nectar is wiped");
+    assert_eq!(
+        app.current_hive().frame_nectar(fi),
+        0,
+        "leftover nectar is wiped"
+    );
     let comb = (0..100)
         .filter(|&i| app.current_hive().frames[fi].cells[i].is_comb())
         .count();
@@ -2215,9 +2440,21 @@ fn packing_bulk_selling_and_jar_trickle() {
         .position(|r| matches!(r, crate::app::ShopRow::PackJars))
         .unwrap();
     app.on_key(key(KeyCode::Enter));
-    assert_eq!(app.current_apiary().stores.packed_jars, 2, "packed as many jars as honey allowed");
-    assert_eq!(app.current_apiary().stores.honey, 60, "each jar consumes HONEY_PER_JAR honey");
-    assert_eq!(app.current_apiary().stores.jars, 3, "empty jars consumed by packing");
+    assert_eq!(
+        app.current_apiary().stores.packed_jars,
+        2,
+        "packed as many jars as honey allowed"
+    );
+    assert_eq!(
+        app.current_apiary().stores.honey,
+        60,
+        "each jar consumes HONEY_PER_JAR honey"
+    );
+    assert_eq!(
+        app.current_apiary().stores.jars,
+        3,
+        "empty jars consumed by packing"
+    );
 
     // Bulk-sell the remaining loose honey.
     let wallet0 = app.wallet;
@@ -2227,7 +2464,11 @@ fn packing_bulk_selling_and_jar_trickle() {
         .position(|r| matches!(r, crate::app::ShopRow::SellBulk))
         .unwrap();
     app.on_key(key(KeyCode::Enter));
-    assert_eq!(app.current_apiary().stores.honey, 0, "bulk sale clears loose honey");
+    assert_eq!(
+        app.current_apiary().stores.honey,
+        0,
+        "bulk sale clears loose honey"
+    );
     assert!(app.wallet > wallet0, "bulk sale pays out immediately");
     app.on_key(key(KeyCode::Char('$')));
 
@@ -2238,31 +2479,40 @@ fn packing_bulk_selling_and_jar_trickle() {
     for _ in 0..until_day {
         app.tick();
     }
-    assert!(app.current_apiary().stores.packed_jars < packed0, "some jars sold overnight");
+    assert!(
+        app.current_apiary().stores.packed_jars < packed0,
+        "some jars sold overnight"
+    );
     assert!(app.wallet > wallet1, "jar sales trickle into the wallet");
 }
 
 #[test]
 fn market_prices_drift_within_bounds() {
     use crate::sim::{BULK_BASE, COMB_BASE, JAR_BASE};
-    use rand::rngs::StdRng;
     use rand::SeedableRng;
+    use rand::rngs::StdRng;
     let mut app = App::new();
     let mut rng = StdRng::seed_from_u64(7);
     for _ in 0..2000 {
         app.market.drift(&mut rng);
     }
     let within = |p: f32, base: f32| p >= base * 0.75 - 1e-3 && p <= base * 1.25 + 1e-3;
-    assert!(within(app.market.comb, COMB_BASE), "comb price stays bounded");
-    assert!(within(app.market.bulk, BULK_BASE), "bulk price stays bounded");
+    assert!(
+        within(app.market.comb, COMB_BASE),
+        "comb price stays bounded"
+    );
+    assert!(
+        within(app.market.bulk, BULK_BASE),
+        "bulk price stays bounded"
+    );
     assert!(within(app.market.jar, JAR_BASE), "jar price stays bounded");
 }
 
 #[test]
 #[ignore = "forage-pressure report; run with --release --ignored --nocapture"]
 fn apiary_crowding_report() {
-    use crate::sim::hive::BeeState;
     use crate::sim::TICKS_PER_DAY;
+    use crate::sim::hive::BeeState;
     use rand::SeedableRng;
 
     // Distance from the apiary of every bee actually out in the field, and the
@@ -2348,7 +2598,9 @@ fn apiary_crowding_report() {
                 println!("  flowering tiles within r={r:2}: {flowered}");
             }
         }
-        println!("day mon  pop   out  meanD  maxD   nec@16  nec@32  pol@16  pol@32   honey/h  nect/h  bloom32");
+        println!(
+            "day mon  pop   out  meanD  maxD   nec@16  nec@32  pol@16  pol@32   honey/h  nect/h  bloom32"
+        );
         for day in 0..crate::sim::time::DAYS_PER_YEAR {
             for _ in 0..TICKS_PER_DAY {
                 app.tick();
@@ -2412,8 +2664,8 @@ fn apiary_crowding_report() {
 #[test]
 #[ignore = "island silhouette dump; run with --ignored --nocapture"]
 fn island_silhouette() {
-    use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     let mut app = App::with_seed(5);
     let mut terminal = Terminal::new(TestBackend::new(110, 34)).unwrap();
     for zoom in [0u16, 1] {
@@ -2515,8 +2767,8 @@ fn the_terminal_map_rasterises_the_same_hexes_the_sim_stores() {
     // The TUI converts hexes to character cells; the cell the cursor's hex lands
     // in must be the highlighted one, at every zoom, so what the player picks is
     // what the simulation acts on.
-    use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     let mut app = App::with_seed(777);
     let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
     for zoom in 0..=crate::ui::overworld::ZOOM_MAX {
@@ -2528,7 +2780,10 @@ fn the_terminal_map_rasterises_the_same_hexes_the_sim_stores() {
         // cursor step is sized to the cell, so stepping always leaves the cell.
         let c = hex::center(app.cursor.0, app.cursor.1);
         let stepped = hex::center(app.cursor.0 + sx, app.cursor.1);
-        assert!(c.dist(stepped) > 0.0, "cursor step is a no-op at zoom {zoom}");
+        assert!(
+            c.dist(stepped) > 0.0,
+            "cursor step is a no-op at zoom {zoom}"
+        );
     }
 }
 
@@ -2550,7 +2805,10 @@ fn move_frame_swaps_within_one_hive() {
     assert!(honey_0 > honey_3, "the test frame is the fuller of the two");
 
     let msg = app
-        .move_frame(FrameRef { hive: 0, frame: 0 }, FrameRef { hive: 0, frame: 3 })
+        .move_frame(
+            FrameRef { hive: 0, frame: 0 },
+            FrameRef { hive: 0, frame: 3 },
+        )
         .expect("same-depth frames in one hive swap");
     assert!(!msg.is_empty(), "the swap is reported to the player");
     assert_eq!(
@@ -2593,10 +2851,20 @@ fn move_frame_crosses_hives_but_not_with_the_queen() {
     app.apiaries[0].hives[0].recount();
     let honey = app.apiaries[0].hives[0].frame_honey(src_fi);
 
-    let dst_fi = if app.apiaries[0].hives[1].queen_frame == 0 { 1 } else { 0 };
+    let dst_fi = if app.apiaries[0].hives[1].queen_frame == 0 {
+        1
+    } else {
+        0
+    };
     app.move_frame(
-        FrameRef { hive: 0, frame: src_fi },
-        FrameRef { hive: 1, frame: dst_fi },
+        FrameRef {
+            hive: 0,
+            frame: src_fi,
+        },
+        FrameRef {
+            hive: 1,
+            frame: dst_fi,
+        },
     )
     .expect("same-depth frames swap between hives");
     assert_eq!(
@@ -2614,8 +2882,14 @@ fn move_frame_crosses_hives_but_not_with_the_queen() {
     let queen = app.apiaries[0].hives[0].queen_frame;
     assert!(
         app.move_frame(
-            FrameRef { hive: 0, frame: queen },
-            FrameRef { hive: 1, frame: dst_fi },
+            FrameRef {
+                hive: 0,
+                frame: queen
+            },
+            FrameRef {
+                hive: 1,
+                frame: dst_fi
+            },
         )
         .is_err(),
         "the queen's frame can't leave her hive"
@@ -2632,6 +2906,126 @@ fn move_frame_crosses_hives_but_not_with_the_queen() {
     );
 }
 
+/// A whole box dragged onto another hive takes its frames and its timber with
+/// it, and the two boxes that may never move — the brood box on the floor, and
+/// any box the queen is in — are refused.
+#[test]
+fn move_box_carries_a_super_across_the_bench() {
+    use crate::app::BoxRef;
+    use crate::sim::interior::{Cell, FRAMES_PER_BOX};
+    use rand::SeedableRng;
+    let mut app = App::with_seed(5);
+
+    // A second hive in the same yard, and a super on the first to hand over.
+    let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+    let pos = app.apiaries[0].pos;
+    let h = crate::sim::Hive::new(pos, app.clock.tick, &mut rng);
+    app.apiaries[0].hives.push(h);
+    assert!(app.apiaries[0].hives[0].add_box_of(true, crate::sim::interior::Material::Cedar));
+
+    // Fill the super so it can be recognised wherever it ends up.
+    let start = FRAMES_PER_BOX;
+    for fi in start..start + FRAMES_PER_BOX {
+        for c in app.apiaries[0].hives[0].frames[fi].cells.iter_mut() {
+            *c = Cell::Honey(crate::sim::interior::CELL_UNITS);
+        }
+    }
+    app.apiaries[0].hives[0].recount();
+    let boxes_before = app.apiaries[0].hives[1].boxes();
+    let honey_before = app.apiaries[0].hives[1].counts.honey;
+    let super_honey: u32 = (start..start + FRAMES_PER_BOX)
+        .map(|fi| app.apiaries[0].hives[0].frame_honey(fi))
+        .sum();
+
+    app.move_box(BoxRef { hive: 0, box_i: 1 }, BoxRef { hive: 1, box_i: 1 })
+        .expect("a super with no queen in it moves to the hive next door");
+    assert_eq!(app.apiaries[0].hives[0].boxes(), 1, "the super came off");
+    assert_eq!(
+        app.apiaries[0].hives[1].boxes(),
+        boxes_before + 1,
+        "and went on the neighbour"
+    );
+    assert_eq!(
+        app.apiaries[0].hives[1].counts.honey,
+        honey_before + super_honey,
+        "the honey travelled with the comb"
+    );
+    assert_eq!(
+        app.apiaries[0].hives[1].box_material(1),
+        crate::sim::interior::Material::Cedar,
+        "so did the timber it is built from"
+    );
+    assert!(
+        app.apiaries[0].hives[1].queen_frame < FRAMES_PER_BOX,
+        "the queen is still on her own comb in the brood box"
+    );
+
+    // The brood box stays on the floor, and there is no hive 9.
+    assert!(
+        app.move_box(BoxRef { hive: 0, box_i: 0 }, BoxRef { hive: 1, box_i: 1 })
+            .is_err(),
+        "the brood box can't be lifted off"
+    );
+    assert!(
+        app.move_box(BoxRef { hive: 1, box_i: 1 }, BoxRef { hive: 9, box_i: 1 })
+            .is_err(),
+        "an unknown hive is refused"
+    );
+    assert!(
+        app.move_box(BoxRef { hive: 1, box_i: 1 }, BoxRef { hive: 0, box_i: 0 })
+            .is_err(),
+        "nothing goes under the brood box"
+    );
+}
+
+/// Restacking a box on its own hive reorders the stack and keeps every frame —
+/// and the queen, if she rode up with it — pointing at the right comb.
+#[test]
+fn move_box_restacks_one_hive_without_losing_frames() {
+    use crate::app::BoxRef;
+    use crate::sim::interior::{Cell, FRAMES_PER_BOX};
+    let mut app = App::with_seed(9);
+    assert!(app.current_hive_mut().add_box());
+    assert!(app.current_hive_mut().add_box());
+
+    // Mark box 1's first frame so its new home can be found.
+    for c in app.current_hive_mut().frames[FRAMES_PER_BOX]
+        .cells
+        .iter_mut()
+    {
+        *c = Cell::Honey(crate::sim::interior::CELL_UNITS);
+    }
+    app.current_hive_mut().recount();
+    let frames = app.current_hive().frames.len();
+    let honey = app.current_hive().counts.honey;
+    let marked = app.current_hive().frame_honey(FRAMES_PER_BOX);
+    let queen_frame = app.current_hive().queen_frame;
+
+    app.move_box(BoxRef { hive: 0, box_i: 1 }, BoxRef { hive: 0, box_i: 3 })
+        .expect("a box restacks on its own hive");
+    assert_eq!(app.current_hive().frames.len(), frames, "no frame was lost");
+    assert_eq!(app.current_hive().boxes(), 3, "the hive is the same height");
+    assert_eq!(app.current_hive().counts.honey, honey, "nor any honey");
+    assert_eq!(
+        app.current_hive().frame_honey(2 * FRAMES_PER_BOX),
+        marked,
+        "the marked frame is now in the top box"
+    );
+    assert_eq!(
+        app.current_hive().queen_frame,
+        queen_frame,
+        "the queen, in the brood box, did not move"
+    );
+
+    // Dropping a box back where it came from does nothing, either way round.
+    for at in [1, 2] {
+        assert_eq!(
+            app.move_box(BoxRef { hive: 0, box_i: 1 }, BoxRef { hive: 0, box_i: at }),
+            Ok(String::new())
+        );
+    }
+}
+
 /// Saves go into the slot they were asked for, come back out of it, and each
 /// slot keeps its own game — the point of having slots at all.
 #[test]
@@ -2643,14 +3037,24 @@ fn save_slots_keep_separate_games() {
 
     let mut app = App::with_seed(5);
     app.wallet = 111;
-    assert!(app.save_to_slot_in(SaveSlot::Numbered(0), &dir), "slot 1 saved");
+    assert!(
+        app.save_to_slot_in(SaveSlot::Numbered(0), &dir),
+        "slot 1 saved"
+    );
     app.wallet = 222;
-    assert!(app.save_to_slot_in(SaveSlot::Numbered(1), &dir), "slot 2 saved");
+    assert!(
+        app.save_to_slot_in(SaveSlot::Numbered(1), &dir),
+        "slot 2 saved"
+    );
 
     // Each slot describes the game it holds, and the empty ones stay empty.
     let infos = App::slot_infos_in(&dir);
     let by_slot = |s: SaveSlot| -> SlotInfo {
-        infos.iter().find(|i| i.slot == s).cloned().expect("every slot is listed")
+        infos
+            .iter()
+            .find(|i| i.slot == s)
+            .cloned()
+            .expect("every slot is listed")
     };
     let one = by_slot(SaveSlot::Numbered(0));
     assert!(one.loadable(), "slot 1 holds a readable game");
@@ -2669,9 +3073,15 @@ fn save_slots_keep_separate_games() {
 
     // Loading a slot brings back that slot's game, not the other's.
     app.wallet = 999;
-    assert!(app.load_from_slot_in(SaveSlot::Numbered(0), &dir), "slot 1 loads");
+    assert!(
+        app.load_from_slot_in(SaveSlot::Numbered(0), &dir),
+        "slot 1 loads"
+    );
     assert_eq!(app.wallet, 111, "slot 1's wallet came back");
-    assert!(app.load_from_slot_in(SaveSlot::Numbered(1), &dir), "slot 2 loads");
+    assert!(
+        app.load_from_slot_in(SaveSlot::Numbered(1), &dir),
+        "slot 2 loads"
+    );
     assert_eq!(app.wallet, 222, "slot 2 is a different game");
 
     // Clearing empties the slot; clearing an empty one is harmless.
@@ -2684,7 +3094,10 @@ fn save_slots_keep_separate_games() {
         "the cleared slot is empty again"
     );
     app.delete_slot_in(SaveSlot::Numbered(0), &dir);
-    assert!(!app.load_from_slot_in(SaveSlot::Numbered(0), &dir), "an empty slot won't load");
+    assert!(
+        !app.load_from_slot_in(SaveSlot::Numbered(0), &dir),
+        "an empty slot won't load"
+    );
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -2699,13 +3112,19 @@ fn starting_a_new_game_replaces_the_run() {
     }
     app.wallet = 12345;
     let old_tick = app.clock.tick;
-    assert!(old_tick > crate::sim::Clock::new().tick, "the run got somewhere");
+    assert!(
+        old_tick > crate::sim::Clock::new().tick,
+        "the run got somewhere"
+    );
 
     app.start_new_game(77, crate::sim::MapKind::Procedural { w: 120, h: 90 });
     // The chosen seed is what grew the island: the same seed and map again
     // gives the same ground.
     let twin = App::with_seed_map(77, crate::sim::MapKind::Procedural { w: 120, h: 90 });
-    assert_eq!(app.world.hive_pos, twin.world.hive_pos, "the chosen seed is used");
+    assert_eq!(
+        app.world.hive_pos, twin.world.hive_pos,
+        "the chosen seed is used"
+    );
     assert!(app.clock.tick < old_tick, "the clock starts again");
     assert_ne!(app.wallet, 12345, "the old wallet is gone");
     assert_eq!(app.world.w, 120, "the chosen map is generated");
@@ -2727,12 +3146,20 @@ fn buying_in_quantity_stops_when_the_money_runs_out() {
     let have = app.current_apiary().stores.boxes[0];
 
     app.shop_do_n(ShopRow::Box(0), 3);
-    assert_eq!(app.current_apiary().stores.boxes[0], have + 3, "three boxes bought");
+    assert_eq!(
+        app.current_apiary().stores.boxes[0],
+        have + 3,
+        "three boxes bought"
+    );
     assert_eq!(app.wallet, cost * 2, "three boxes' worth left the wallet");
 
     // Ten more are asked for; only two are affordable.
     app.shop_do_n(ShopRow::Box(0), 10);
-    assert_eq!(app.current_apiary().stores.boxes[0], have + 5, "only what was affordable");
+    assert_eq!(
+        app.current_apiary().stores.boxes[0],
+        have + 5,
+        "only what was affordable"
+    );
     assert_eq!(app.wallet, 0, "spent down to nothing, never below");
 
     // Selling and packing already work on the whole store, so a quantity is
@@ -2740,7 +3167,10 @@ fn buying_in_quantity_stops_when_the_money_runs_out() {
     app.wallet = 0;
     app.apiaries[0].stores.honey = 100;
     app.shop_do_n(ShopRow::SellBulk, 5);
-    assert_eq!(app.apiaries[0].stores.honey, 0, "the bulk honey went in one sale");
+    assert_eq!(
+        app.apiaries[0].stores.honey, 0,
+        "the bulk honey went in one sale"
+    );
     assert!(app.wallet > 0, "and was paid for");
 }
 
@@ -2866,8 +3296,8 @@ fn a_hive_scale_reports_stores_without_a_visit() {
 
 #[test]
 fn the_operation_dashboard_renders_without_reading_the_truth() {
-    use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
 
     let mut app = App::with_seed(100);
     app.view = crate::app::ViewMode::Operation;
@@ -2882,7 +3312,10 @@ fn the_operation_dashboard_renders_without_reading_the_truth() {
         .iter()
         .map(|c| c.symbol())
         .collect();
-    assert!(text.contains("never"), "an unvisited colony reads as never seen");
+    assert!(
+        text.contains("never"),
+        "an unvisited colony reads as never seen"
+    );
 
     // After a visit the row carries real figures.
     app.inspect(0, 0);
@@ -3020,7 +3453,10 @@ fn an_old_save_without_forage_data_still_loads() {
         .iter()
         .filter_map(|&i| loaded.world.tiles[i as usize].flowers.as_ref())
         .any(|f| f.nectar > 0.0);
-    assert!(lit, "an old save should still come back with a living landscape");
+    assert!(
+        lit,
+        "an old save should still come back with a living landscape"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -3057,7 +3493,11 @@ fn a_colony_that_runs_out_of_bees_is_lost_and_its_gear_comes_back() {
 
     app.tick();
 
-    assert_eq!(app.apiaries[0].hives.len(), 1, "the deadout is cleared away");
+    assert_eq!(
+        app.apiaries[0].hives.len(),
+        1,
+        "the deadout is cleared away"
+    );
     let after_boxes: u16 = app.apiaries[0].stores.boxes.iter().sum();
     let after_lids: u16 = app.apiaries[0].stores.lids.iter().sum();
     assert!(
@@ -3233,7 +3673,11 @@ fn unpayable_fees_are_carried_as_arrears() {
 fn the_retail_round_grows_by_supplying_it_and_slips_when_you_dont() {
     use crate::sim::{HONEY_PER_JAR, RETAIL_BASE, RETAIL_CAP};
     let mut app = App::with_seed(100);
-    assert_eq!(app.retail_demand(), RETAIL_BASE, "a new business has no round");
+    assert_eq!(
+        app.retail_demand(),
+        RETAIL_BASE,
+        "a new business has no round"
+    );
 
     // Keep it supplied with jars for a while.
     for _ in 0..(crate::sim::TICKS_PER_DAY * 30) {
@@ -3246,7 +3690,10 @@ fn the_retail_round_grows_by_supplying_it_and_slips_when_you_dont() {
         built > RETAIL_BASE * 1.5,
         "steady supply should build a round ({RETAIL_BASE} -> {built})"
     );
-    assert!(built <= RETAIL_CAP + RETAIL_BASE, "but a local round has a ceiling");
+    assert!(
+        built <= RETAIL_CAP + RETAIL_BASE,
+        "but a local round has a ceiling"
+    );
 
     // Now stop supplying entirely.
     for ap in &mut app.apiaries {
@@ -3265,7 +3712,10 @@ fn the_retail_round_grows_by_supplying_it_and_slips_when_you_dont() {
 #[test]
 fn the_ledger_reports_rates_not_just_levels() {
     let mut app = App::with_seed(100);
-    assert!(app.rates().is_none(), "no rate until there are two days to compare");
+    assert!(
+        app.rates().is_none(),
+        "no rate until there are two days to compare"
+    );
     for _ in 0..(crate::sim::TICKS_PER_DAY * 4) {
         app.tick();
     }
@@ -3300,7 +3750,10 @@ fn feeding_buys_stores_and_brood_protein_but_never_crop() {
 
     app.wallet = 0;
     app.feed_patty(0, 0);
-    assert_eq!(app.apiaries[0].hives[0].counts.pollen, patty.pollen, "no money, no patty");
+    assert_eq!(
+        app.apiaries[0].hives[0].counts.pollen, patty.pollen,
+        "no money, no patty"
+    );
 }
 
 #[test]
@@ -3314,8 +3767,8 @@ fn operation_economics_report() {
     use crate::sim::interior::MAX_BOXES;
     use crate::sim::time::{DAYS_PER_MONTH, DAYS_PER_YEAR};
     use crate::sim::{
-        hex, Hive, BOX_COST, EXTRACTOR_COST, FEED_COST, HONEY_PER_JAR, MIN_APIARY_DIST,
-        PATTY_COST, TICKS_PER_DAY,
+        BOX_COST, EXTRACTOR_COST, FEED_COST, HONEY_PER_JAR, Hive, MIN_APIARY_DIST, PATTY_COST,
+        TICKS_PER_DAY, hex,
     };
     use rand::SeedableRng;
 
@@ -3382,7 +3835,10 @@ fn operation_economics_report() {
                     for hi in 0..app.apiaries[ai].hives.len() {
                         let h = &mut app.apiaries[ai].hives[hi];
                         // Super ahead of the flow, paying for each box.
-                        while h.counts.bare < 400 && h.boxes() < MAX_BOXES && app.wallet >= BOX_COST[0] {
+                        while h.counts.bare < 400
+                            && h.boxes() < MAX_BOXES
+                            && app.wallet >= BOX_COST[0]
+                        {
                             if !h.add_box() {
                                 break;
                             }
@@ -3429,7 +3885,9 @@ fn operation_economics_report() {
                         app.sel_apiary = ai;
                         let want = (app.retail_demand() * DAYS_PER_MONTH as f32).ceil() as u32;
                         let s = &app.apiaries[ai].stores;
-                        let need = want.saturating_sub(s.packed_jars).min(s.honey / HONEY_PER_JAR);
+                        let need = want
+                            .saturating_sub(s.packed_jars)
+                            .min(s.honey / HONEY_PER_JAR);
                         while app.apiaries[ai].stores.jars < need {
                             let before = app.apiaries[ai].stores.jars;
                             app.buy_jars();
@@ -3460,7 +3918,12 @@ fn operation_economics_report() {
         }
         let end_cash = app.wallet as i64 - app.arrears as i64;
         let hives: usize = app.apiaries.iter().map(|a| a.hives.len()).sum();
-        let pop: usize = app.apiaries.iter().flat_map(|a| &a.hives).map(|h| h.population()).sum();
+        let pop: usize = app
+            .apiaries
+            .iter()
+            .flat_map(|a| &a.hives)
+            .map(|h| h.population())
+            .sum();
         let food: u64 = app
             .apiaries
             .iter()
@@ -3506,4 +3969,39 @@ fn operation_economics_report() {
     for r in results {
         print!("{r}");
     }
+}
+
+/// A save from another build is turned away by the header, not by bincode.
+///
+/// Saves are positional bincode, so a file written by a build whose structs
+/// differ by even one field does not read as "mostly right": every value after
+/// the change is taken from the wrong offset. Left to bincode, that surfaces as
+/// whatever nonsense the misaligned bytes happen to spell — a real one was
+/// "invalid value: integer `14`, expected variant index 0 <= i < 11", which
+/// tells a player nothing and sent us looking at the cell enum rather than at
+/// the frame field that had actually been added. The version byte has to catch
+/// it first, and say plainly what is wrong.
+#[test]
+fn a_save_from_a_different_build_is_refused_with_a_plain_explanation() {
+    let app = App::with_seed(7);
+    let good = app.encode_save().expect("save should encode");
+    App::decode_save(&good).expect("our own save should load");
+
+    for (delta, era) in [(-1i16, "older"), (1, "newer")] {
+        let mut other = good.clone();
+        other[4] = (other[4] as i16 + delta) as u8;
+        let Err(err) = App::decode_save(&other) else {
+            panic!("a {era} format must not be decoded");
+        };
+        assert!(
+            err.contains(era) && err.contains("save format"),
+            "a {era} save should say so in plain words, got: {err}"
+        );
+    }
+
+    // And a file that is not a save at all is still caught before unzipping.
+    let Err(err) = App::decode_save(b"not a save file at all") else {
+        panic!("junk must not decode");
+    };
+    assert!(err.contains("not a bee save"), "got: {err}");
 }

@@ -3,12 +3,12 @@ use ratatui::layout::Rect;
 use ratatui::style::Color;
 
 use crate::app::App;
-use crate::geometry::{hash01, Vec2};
+use crate::geometry::{Vec2, hash01};
 use crate::sim::hex;
 use crate::sim::{FlowerPatch, Terrain, Tile, World};
 
 use super::theme::{
-    braille_bit, braille_char, haze, lighten, night_shade, terrain_color, APIARY, BEE, FOG, FOLIAGE,
+    APIARY, BEE, FOG, FOLIAGE, braille_bit, braille_char, haze, lighten, night_shade, terrain_color,
 };
 
 /// The overworld zoom ladder, in world units per character cell *across*, from
@@ -108,7 +108,9 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
                         y0 + (subrow as f32 + 0.5) * uy * 0.25,
                     );
                     let (tx, ty) = hex::hex_at(p);
-                    let Some(dt) = world.get(tx, ty) else { continue };
+                    let Some(dt) = world.get(tx, ty) else {
+                        continue;
+                    };
                     if !dt.explored {
                         continue; // terrain shows, but forage detail stays hidden
                     }
@@ -120,22 +122,24 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
                     match dt.terrain {
                         Terrain::Forest => {
                             if let Some(f) = &dt.flowers
-                                && hash01(tx, ty, dindex * 3 + 1) < f.density {
-                                    flower_bits[idx] |= bit;
-                                    flower_col[idx] = f.color;
-                                    continue;
-                                }
+                                && hash01(tx, ty, dindex * 3 + 1) < f.density
+                            {
+                                flower_bits[idx] |= bit;
+                                flower_col[idx] = f.color;
+                                continue;
+                            }
                             if hash01(tx, ty, dindex * 3) < 0.72 {
                                 foliage_bits[idx] |= bit;
                             }
                         }
                         Terrain::Meadow => {
                             if let Some(f) = &dt.flowers
-                                && hash01(tx, ty, dindex * 3 + 1) < f.density {
-                                    flower_bits[idx] |= bit;
-                                    flower_col[idx] = f.color;
-                                    continue;
-                                }
+                                && hash01(tx, ty, dindex * 3 + 1) < f.density
+                            {
+                                flower_bits[idx] |= bit;
+                                flower_col[idx] = f.color;
+                                continue;
+                            }
                             if hash01(tx, ty, dindex * 3) < 0.12 {
                                 foliage_bits[idx] |= bit;
                             }
@@ -157,9 +161,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
     for apiary in &app.apiaries {
         for hive in &apiary.hives {
             for bee in &hive.bees {
-                if let Some((bx, by, bit)) =
-                    world_to_cell(bee.pos, ox, oy, ux, uy, cols, rows)
-                {
+                if let Some((bx, by, bit)) = world_to_cell(bee.pos, ox, oy, ux, uy, cols, rows) {
                     bee_bits[by * cols + bx] |= bit;
                 }
             }
@@ -174,9 +176,16 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
     let light = app.clock.light();
     // The cell holding the cursor's hex, so the highlight lands on the cell the
     // player is actually pointing at however many hexes a cell covers.
-    let cursor_cell =
-        world_to_cell(hex::center(app.cursor.0, app.cursor.1), ox, oy, ux, uy, cols, rows)
-            .map(|(x, y, _)| (x, y));
+    let cursor_cell = world_to_cell(
+        hex::center(app.cursor.0, app.cursor.1),
+        ox,
+        oy,
+        ux,
+        uy,
+        cols,
+        rows,
+    )
+    .map(|(x, y, _)| (x, y));
     for cy in 0..rows {
         for cx in 0..cols {
             let idx = cy * cols + cx;
@@ -196,7 +205,11 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
             // Fade the whole scene toward night by the ambient light level;
             // haze land the bees haven't scouted so explored ground reads brighter.
             fg = night_shade(fg, light);
-            let tile_bg = if explored[idx] { bg[idx] } else { haze(bg[idx]) };
+            let tile_bg = if explored[idx] {
+                bg[idx]
+            } else {
+                haze(bg[idx])
+            };
             let mut cell_bg = night_shade(tile_bg, light);
             if cursor_cell == Some((cx, cy)) {
                 cell_bg = lighten(cell_bg, 0.35);
@@ -257,8 +270,7 @@ pub fn draw_apiary_marker(buf: &mut Buffer, area: Rect, app: &App) {
     let light = app.clock.light();
     for apiary in &app.apiaries {
         let ap = apiary.pos;
-        let Some((cx, cy, _)) =
-            world_to_cell(hex::center(ap.0, ap.1), ox, oy, ux, uy, cols, rows)
+        let Some((cx, cy, _)) = world_to_cell(hex::center(ap.0, ap.1), ox, oy, ux, uy, cols, rows)
         else {
             continue;
         };

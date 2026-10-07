@@ -17,7 +17,11 @@ impl Hive {
         // another frame face, which she reaches by rounding the frame's edge
         // (see `plan_queen`) rather than jumping there.
         if !self.queen_anim.ready
-            || self.queen_anim.legs.iter().any(|l| l.frame >= self.frames.len())
+            || self
+                .queen_anim
+                .legs
+                .iter()
+                .any(|l| l.frame >= self.frames.len())
         {
             self.snap_queen(tick);
         }
@@ -40,6 +44,12 @@ impl Hive {
         // Each frame's brood core, found once per tick rather than rescanned
         // for every one of the thousands of residents finishing a step.
         let nests = self.brood_centroids();
+        // Where the resting crowd is already standing, so bees finishing a leg
+        // can pick a spot with a little room around it.
+        let mut crowd = Crowd::new(&bees);
+        // Where the queen is standing this tick, so the bees attending her can
+        // keep station on her as she walks.
+        let court = self.queen_anim.at(tick as f32);
         let mut survivors: Vec<HallBee> = Vec::with_capacity(bees.len());
         for mut b in bees {
             if !b.arrived(tick) {
@@ -51,36 +61,66 @@ impl Hive {
                     // Reached the storage/brood cell. The deposit is purely
                     // visual — the real stores are owned by forage_step — so we
                     // just turn the bee around and send it back down and out.
+                    //
+                    // She does set the load down, though. Keeping it meant she
+                    // walked all the way up the frame to a cell, turned round
+                    // and carried her nectar back out of the door still wearing
+                    // it, which is not a delivery.
+                    b.load = None;
                     let rows = self.frames[b.frame].rows as f32;
-                    b.from = b.to;
-                    b.to = (b.to.0, rows + ENTRANCE_DEPTH);
-                    b.depart = tick;
-                    b.arrive = tick + leg_ticks(b.from, b.to);
+                    b.walk_to((b.to.0, rows + ENTRANCE_DEPTH), tick, 0);
                     b.job = HallJob::Leaving;
                     survivors.push(b);
                 }
                 HallJob::Leaving => {} // reached the exit — gone from the view
                 HallJob::Resident => {
-                    self.wander_resident(&mut b, &nests, tick, rng);
+                    crowd.release(b.frame, b.to);
+                    // An attendant holds her place beside the queen until her
+                    // turn in the court is up, and then simply walks off into
+                    // the crowd as an ordinary bee.
+                    let on_duty = b.chore == Chore::Attend
+                        && court.is_some_and(|(qf, _)| qf == b.frame)
+                        && rng.random::<f32>() >= COURT_TURNOVER;
+                    if on_duty {
+                        let (_, q) = court.expect("checked just above");
+                        let rows = self.frames[b.frame].rows;
+                        take_station(&mut b, q, rows, tick, rng);
+                        crowd.claim(b.frame, b.to);
+                    } else {
+                        leave_court(&mut b);
+                        self.wander_resident(&mut b, &nests, &mut crowd, tick, rng);
+                    }
                     survivors.push(b);
                 }
                 HallJob::Working { until } => {
                     if tick >= until {
-                        // The cell is finished; melt back into the resting crowd.
-                        self.wander_resident(&mut b, &nests, tick, rng);
-                        b.job = HallJob::Resident;
+                        if b.load.is_some() {
+                            // She came in with a load, and the cell she filled
+                            // has just appeared under her. Her trip is over:
+                            // she turns round and goes back out of the door.
+                            let rows = self.frames[b.frame].rows as f32;
+                            b.load = None;
+                            b.walk_to((b.to.0, rows + ENTRANCE_DEPTH), tick, 0);
+                            b.job = HallJob::Leaving;
+                        } else {
+                            // House work finished; melt back into the crowd.
+                            crowd.release(b.frame, b.to);
+                            self.wander_resident(&mut b, &nests, &mut crowd, tick, rng);
+                            b.job = HallJob::Resident;
+                        }
                         survivors.push(b);
                     } else {
                         // Loiter on the cell while the work completes.
                         b.from = b.to;
                         b.depart = tick;
                         b.arrive = until;
+                        b.until = until;
                         survivors.push(b);
                     }
                 }
                 HallJob::Dancing { .. } => {
                     // The dance is over; the recruiter rejoins the milling crowd.
-                    self.wander_resident(&mut b, &nests, tick, rng);
+                    self.wander_resident(&mut b, &nests, &mut crowd, tick, rng);
                     b.job = HallJob::Resident;
                     survivors.push(b);
                 }
@@ -95,6 +135,12 @@ impl Hive {
         // 2. Keep the resting house-bee population in step with how many bees
         // are currently home (nearly all of them at night or in the rain).
         self.restock_residents(tick, rng);
+
+        // 2b. Top the queen's court back up from the bees already around her.
+        self.hold_court(tick, rng);
+
+        // 2c. Gather an audience round whatever dances are being performed.
+        self.watch_dances(sel, tick, rng);
 
         // Entrance traffic follows the actual daylight: at night (or in heavy
         // weather that drops the forage factor) the doorway falls quiet and the
@@ -120,6 +166,10 @@ impl Hive {
         //     patch, a few of them dance a figure-eight on the comb near the
         //     entrance to recruit nestmates — the classic waggle dance. Purely
         //     cosmetic; the recruitment itself is handled in `choose_flower`.
+        //     Which patch each dancer is advertising is real, though: she
+        //     carries the tile, and the dance's angle and length are read off
+        //     it (see `Dance`), so two bees working different ground dance
+        //     visibly different dances.
         let best_ad = self.flower_ads.values().copied().fold(0.0_f32, f32::max);
         let dancers = self
             .hall_bees
@@ -129,19 +179,39 @@ impl Hive {
         if has_comb && light > 0.05 && best_ad > WAGGLE_DANCE_MIN && dancers < WAGGLE_DANCERS_MAX {
             let vigor = (best_ad / WAGGLE_MAX).clamp(0.0, 1.0);
             if rng.random::<f32>() < 0.18 * vigor {
-                // Anchor on drawn comb in the lower-central "dance floor".
-                let anchor_guess = (FRAME_COLS as f32 / 2.0, sel_rows * 0.72);
-                if let Some((cx, cy)) = self.nearest_comb(sel, anchor_guess) {
+                // Somewhere on the lower-central "dance floor". Aiming every
+                // dancer at the one point in the middle of it resolved to the
+                // same cell every time, so the dancers piled up on top of each
+                // other in a heap instead of taking the floor.
+                let anchor_guess = (
+                    FRAME_COLS as f32 * rng.random_range(DANCE_FLOOR_X.0..DANCE_FLOOR_X.1),
+                    sel_rows * rng.random_range(DANCE_FLOOR_Y.0..DANCE_FLOOR_Y.1),
+                );
+                if let (Some((cx, cy)), Some(tile)) = (
+                    self.nearest_comb(sel, anchor_guess),
+                    self.advertised_patch(rng),
+                ) {
                     let anchor = (cx as f32, cy as f32);
-                    let until = tick + rng.random_range(70..=150);
-                    self.hall_bees.push(HallBee {
-                        frame: sel,
-                        from: anchor,
-                        to: anchor,
-                        depart: tick,
-                        arrive: until,
-                        job: HallJob::Dancing { until },
+                    // A dancer needs room to run her figure-eight, and her
+                    // followers need room to stand round her.
+                    let crowded = self.hall_bees.iter().any(|b| {
+                        b.frame == sel
+                            && matches!(b.job, HallJob::Dancing { .. })
+                            && (b.to.0 - anchor.0).hypot(b.to.1 - anchor.1) < DANCE_SPACING
                     });
+                    if !crowded {
+                        let until = tick + rng.random_range(70..=150);
+                        self.hall_bees.push(
+                            HallBee::new(
+                                sel,
+                                anchor,
+                                anchor,
+                                tick,
+                                HallJob::Dancing { until, tile },
+                            )
+                            .holding(until),
+                        );
+                    }
                 }
             }
         }
@@ -149,23 +219,34 @@ impl Hive {
         // 3. Forager climbing up from the entrance to stash a load on THIS
         //    frame — only if the frame actually has drawn comb to store into.
         if has_comb && traffic < HALL_CAP && rng.random::<f32>() < 0.24 * forage_factor * light {
-            let near = self.frame_center(sel);
-            if let Some((cx, cy)) = self.nearest_comb(sel, near) {
+            // Somewhere on the frame, not its centre. Every courier aiming at
+            // the middle meant `nearest_cell` kept returning the same handful
+            // of cells, so they all climbed the same column from the entrance
+            // in single file and walked through one another doing it.
+            let near = (
+                rng.random_range(1.0..FRAME_COLS as f32 - 1.0),
+                rng.random_range(0.0..sel_rows.max(1.0)),
+            );
+            let kind = if rng.random::<f32>() < self.effective_pollen_ratio(clock.season()) {
+                Resource::Pollen
+            } else {
+                Resource::Nectar
+            };
+            // She tops up a cell that already holds her kind of store rather
+            // than an empty one. The cells that actually *fill* are filled by
+            // the couriers `stage_work` sends up (that is where the stores
+            // really change), so a bee sent to empty comb here would set her
+            // load down and leave the cell as bare as she found it — which is
+            // exactly what it looked like.
+            if let Some((cx, cy)) = self.nearest_cell(sel, near, |c| match kind {
+                Resource::Pollen => c.is_pollen(),
+                _ => c.is_nectar() || matches!(c, Cell::Honey(_)),
+            }) {
                 let to = (cx as f32, cy as f32);
                 let from = (to.0, below_y);
-                let kind = if rng.random::<f32>() < self.effective_pollen_ratio(clock.season()) {
-                    Resource::Pollen
-                } else {
-                    Resource::Nectar
-                };
-                self.hall_bees.push(HallBee {
-                    frame: sel,
-                    from,
-                    to,
-                    depart: tick,
-                    arrive: tick + leg_ticks(from, to),
-                    job: HallJob::Deliver(kind),
-                });
+                self.hall_bees.push(
+                    HallBee::new(sel, from, to, tick, HallJob::Deliver(kind)).carrying(Some(kind)),
+                );
             }
         }
 
@@ -177,14 +258,8 @@ impl Hive {
             if !self.frames[sel].get(sx, sy).is_bare() {
                 let from = (sx as f32, sy as f32);
                 let to = (from.0, below_y);
-                self.hall_bees.push(HallBee {
-                    frame: sel,
-                    from,
-                    to,
-                    depart: tick,
-                    arrive: tick + leg_ticks(from, to),
-                    job: HallJob::Leaving,
-                });
+                self.hall_bees
+                    .push(HallBee::new(sel, from, to, tick, HallJob::Leaving));
             }
         }
 
@@ -200,28 +275,16 @@ impl Hive {
                 let x = rng.random_range(2..FRAME_COLS - 2) as f32;
                 let from = (x, below_y);
                 let to = (x, above_y);
-                self.hall_bees.push(HallBee {
-                    frame: sel,
-                    from,
-                    to,
-                    depart: tick,
-                    arrive: tick + leg_ticks(from, to),
-                    job: HallJob::Leaving,
-                });
+                self.hall_bees
+                    .push(HallBee::new(sel, from, to, tick, HallJob::Leaving));
             }
             // Downward: bees coming back down from the supers to head out.
             if rng.random::<f32>() < 0.08 * light * flow {
                 let x = rng.random_range(2..FRAME_COLS - 2) as f32;
                 let from = (x, above_y);
                 let to = (x, below_y);
-                self.hall_bees.push(HallBee {
-                    frame: sel,
-                    from,
-                    to,
-                    depart: tick,
-                    arrive: tick + leg_ticks(from, to),
-                    job: HallJob::Leaving,
-                });
+                self.hall_bees
+                    .push(HallBee::new(sel, from, to, tick, HallJob::Leaving));
             }
         }
 
@@ -484,7 +547,7 @@ impl Hive {
         let mut at = start;
         let mut round = Vec::with_capacity(eggs.len());
         while !eggs.is_empty() {
-            let dist = |c: (f32, f32)| (c.0 - at.0).powi(2) + ((c.1 - at.1) * 2.0).powi(2);
+            let dist = |c: (f32, f32)| (c.0 - at.0).powi(2) + (c.1 - at.1).powi(2);
             let k = (0..eggs.len())
                 .min_by(|&a, &b| dist(cell_of(eggs[a].0)).total_cmp(&dist(cell_of(eggs[b].0))))
                 .unwrap_or(0);
@@ -513,7 +576,11 @@ impl Hive {
         let behind = self.queen_anim.free_at().saturating_sub(tick);
         let rush = (behind as f32 / QUEEN_MAX_BACKLOG as f32).min(1.0);
         let pace = 1.0 + (QUEEN_MAX_PACE - 1.0) * rush;
-        let dwell = if rush > 0.5 { QUEEN_LAY_LOITER_BUSY } else { QUEEN_LAY_LOITER };
+        let dwell = if rush > 0.5 {
+            QUEEN_LAY_LOITER_BUSY
+        } else {
+            QUEEN_LAY_LOITER
+        };
 
         for (spot, group) in stops {
             let free = self.queen_anim.free_at();
@@ -564,8 +631,7 @@ impl Hive {
             if old.category() == new.category() {
                 continue;
             }
-            let is_new_egg =
-                matches!(new, Cell::Egg { .. }) && !matches!(old, Cell::Egg { .. });
+            let is_new_egg = matches!(new, Cell::Egg { .. }) && !matches!(old, Cell::Egg { .. });
             if is_new_egg {
                 // She only lays in empty comb, so until she gets there the cell
                 // shows empty — whatever was in it (a bee that just emerged,
@@ -581,11 +647,24 @@ impl Hive {
                 && !self.work_spots.iter().any(|w| w.idx == i)
             {
                 let to = ((i % FRAME_COLS) as f32 + 0.5, (i / FRAME_COLS) as f32 + 0.5);
-                let from = (
-                    (to.0 + rng.random_range(-6.0..6.0)).clamp(0.5, FRAME_COLS as f32 - 1.5),
-                    (to.1 + rng.random_range(-4.0..4.0)).clamp(0.5, rows as f32 - 1.5),
-                );
-                let walk = leg_ticks(from, to);
+                // Food arriving in an empty cell came in through the front
+                // door, so the bee who fills it walks up from the entrance with
+                // her load visibly on her rather than appearing out of the
+                // crowd empty-handed. Everything else — wax drawn, nectar
+                // ripened, brood capped — is house work done on the spot.
+                let load = match (old, new) {
+                    (Cell::Comb, Cell::Pollen(_)) => Some(Resource::Pollen),
+                    (Cell::Comb, Cell::Nectar(_)) => Some(Resource::Nectar),
+                    _ => None,
+                };
+                let from = match load {
+                    Some(_) => (to.0, rows as f32 + ENTRANCE_DEPTH),
+                    None => (
+                        (to.0 + rng.random_range(-6.0..6.0)).clamp(0.5, FRAME_COLS as f32 - 1.5),
+                        (to.1 + rng.random_range(-4.0..4.0)).clamp(0.5, rows as f32 - 1.5),
+                    ),
+                };
+                let walk = leg_ticks(from, to, 1.0);
                 let reveal_at = tick + walk + WORK_LOITER;
                 self.work_spots.push(WorkSpot {
                     frame: sel,
@@ -593,14 +672,14 @@ impl Hive {
                     display: old,
                     reveal_at,
                 });
-                self.hall_bees.push(HallBee {
-                    frame: sel,
-                    from,
-                    to,
-                    depart: tick,
-                    arrive: tick + walk,
-                    job: HallJob::Working { until: reveal_at },
-                });
+                // A courier holds her cell as long as the reveal needs, then
+                // turns round and leaves; `interior_step` sends her back out of
+                // the door once the `Working` spell is up.
+                self.hall_bees.push(
+                    HallBee::new(sel, from, to, tick, HallJob::Working { until: reveal_at })
+                        .holding(reveal_at)
+                        .carrying(load),
+                );
                 staged += 1;
             }
             self.snap[i] = new;
@@ -631,6 +710,7 @@ impl Hive {
                 | (Cell::Comb, Cell::Honey(_))
                 | (Cell::Comb, Cell::Nectar(_))
                 | (Cell::Comb, Cell::Pollen(_))
+                | (Cell::Pollen(_), Cell::BeeBread(_))
                 | (Cell::Nectar(_), Cell::Honey(_))
                 | (Cell::Honey(_), Cell::CappedHoney(_))
                 | (Cell::Egg { .. }, Cell::Larva { .. })
@@ -677,7 +757,9 @@ impl Hive {
     /// warm enough that the crowd isn't drawn toward the brood.
     fn brood_centroids(&self) -> Vec<Option<(f32, f32)>> {
         if self.cluster_pull() > 0.3 {
-            (0..self.frames.len()).map(|fi| self.brood_centroid(fi)).collect()
+            (0..self.frames.len())
+                .map(|fi| self.brood_centroid(fi))
+                .collect()
         } else {
             Vec::new()
         }
@@ -696,58 +778,367 @@ impl Hive {
             .unwrap_or(fi)
     }
 
-    /// Send a resting bee off on a short new leg: usually a small step across
-    /// the comb, occasionally crawling onto a neighbouring frame.
+    /// Send a resting bee off on a new leg and give her something to do at the
+    /// end of it.
+    ///
+    /// A house bee is not a particle: she holds a heading and turns off it
+    /// rather than picking a fresh random point each time (which is what used
+    /// to make the crowd shimmer back and forth), she walks at her own pace,
+    /// and — the important part — once she arrives she *stays there* for a
+    /// spell doing whatever the cell under her calls for. Most of the crowd is
+    /// standing still at any moment, which is what a real comb looks like.
+    /// Gather followers round the waggle dancers on this frame.
+    ///
+    /// A dance is a message, and a message wants a reader. Dancers performing
+    /// to an empty floor looked less like bees communicating than like bees
+    /// having a funny turn. Followers crowd in behind and beside the dancer
+    /// with their antennae on her, which is how the bearing and the distance
+    /// actually get across — so they stand close, face her, and hold still.
+    ///
+    /// Like the queen's court these are ordinary residents, not a separate
+    /// cast: a bee joins the audience by walking over to it and leaves by
+    /// wandering off when her attention is done.
+    fn watch_dances(&mut self, sel: usize, tick: u64, rng: &mut impl Rng) {
+        // A dancer's figure-eight is drawn as an offset about the cell she is
+        // dancing over, so from the simulation's point of view she holds still
+        // and her audience can take a fixed station on her.
+        let floors: Vec<(f32, f32)> = self
+            .hall_bees
+            .iter()
+            .filter(|b| b.frame == sel && matches!(b.job, HallJob::Dancing { .. }))
+            .map(|b| b.to)
+            .collect();
+
+        // A follower with no dance left in front of her goes back to work.
+        for b in &mut self.hall_bees {
+            if b.chore != Chore::Watch {
+                continue;
+            }
+            let watching = b.frame == sel
+                && floors
+                    .iter()
+                    .any(|f| (b.to.0 - f.0).hypot(b.to.1 - f.1) < WATCH_LEASH);
+            if !watching {
+                b.chore = Chore::Mill;
+            }
+        }
+        if floors.is_empty() {
+            return;
+        }
+
+        let rows = self.frames[sel].rows;
+        for f in &floors {
+            let near_floor = |b: &HallBee| (b.to.0 - f.0).hypot(b.to.1 - f.1) < WATCH_LEASH;
+            let have = self
+                .hall_bees
+                .iter()
+                .filter(|b| b.chore == Chore::Watch && b.frame == sel && near_floor(b))
+                .count();
+            if have >= WATCH_EACH {
+                continue;
+            }
+            // The audience comes out of the crowd already standing about the
+            // floor. The queen's own attendants are left where they are.
+            let mut near: Vec<(f32, usize)> = self
+                .hall_bees
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| {
+                    b.frame == sel
+                        && matches!(b.job, HallJob::Resident)
+                        && !matches!(b.chore, Chore::Watch | Chore::Attend)
+                })
+                .map(|(i, b)| ((b.to.0 - f.0).hypot(b.to.1 - f.1), i))
+                .filter(|(d, _)| *d < WATCH_CALL)
+                .collect();
+            near.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (_, i) in near.into_iter().take(WATCH_EACH - have) {
+                let b = &mut self.hall_bees[i];
+                b.chore = Chore::Watch;
+                let angle = rng.random_range(0.0..std::f32::consts::TAU);
+                let reach = rng.random_range(WATCH_NEAR..WATCH_FAR);
+                let to = (
+                    (f.0 + angle.cos() * reach).clamp(0.5, FRAME_COLS as f32 - 1.5),
+                    (f.1 + angle.sin() * reach).clamp(0.5, (rows as f32 - 1.5).max(0.5)),
+                );
+                let (lo, hi) = Chore::Watch.dwell();
+                b.walk_to(to, tick, rng.random_range(lo..=hi));
+                // Antennae on the dancer: she faces the bee she is reading.
+                b.heading = (f.1 - b.to.1).atan2(f.0 - b.to.0);
+            }
+        }
+    }
+
+    /// How many bees should be attending the queen. A strong colony keeps a
+    /// fuller court than a weak one.
+    fn court_size(&self) -> usize {
+        let strength = (self.population() as f32 / 2500.0).clamp(0.0, 1.0);
+        let want = COURT_MIN as f32 + (COURT_MAX - COURT_MIN) as f32 * strength;
+        (want.round() as usize).clamp(COURT_MIN, COURT_MAX)
+    }
+
+    /// Make up the queen's court from the residents nearest her.
+    ///
+    /// The court is not a separate population: every bee in it is an ordinary
+    /// hall bee who happens to be holding `Chore::Attend` this minute. That is
+    /// the whole point — a bee joins the court by walking the last step over to
+    /// the queen and leaves it by wandering off, so no bee ever has to fade in
+    /// or out of the view to keep the ring around her full.
+    fn hold_court(&mut self, tick: u64, rng: &mut impl Rng) {
+        let Some((qf, q)) = self.queen_anim.at(tick as f32) else {
+            return;
+        };
+        let rows = self.frames[qf].rows;
+        // Her court moves with her. An attendant who has been left behind —
+        // either because the queen walked on or because she followed her onto
+        // another frame — breaks off at once rather than finishing a step to
+        // where the queen used to be.
+        for b in &mut self.hall_bees {
+            if b.chore != Chore::Attend || !matches!(b.job, HallJob::Resident) {
+                continue;
+            }
+            if b.frame != qf {
+                leave_court(b);
+                continue;
+            }
+            // It is the *spot she is making for* that goes stale, not where
+            // she happens to be: a bee still walking in to join the court has
+            // a good target already and must be left to reach it, while a bee
+            // standing on a spot the queen has walked away from has not.
+            if (b.to.0 - q.0).hypot(b.to.1 - q.1) > COURT_LEASH {
+                // She sets off from where she actually is, not from the spot
+                // she was walking to, or she would snap forward onto it.
+                b.to = b.pos(tick as f32);
+                take_station(b, q, rows, tick, rng);
+            }
+        }
+
+        let want = self.court_size();
+        let serving = |b: &HallBee| {
+            b.chore == Chore::Attend && b.frame == qf && matches!(b.job, HallJob::Resident)
+        };
+        let have = self.hall_bees.iter().filter(|b| serving(b)).count();
+        if have >= want {
+            return;
+        }
+        // Only bees already close by are called up; the court forms out of
+        // whoever the queen happens to be walking through.
+        let mut near: Vec<(f32, usize)> = self
+            .hall_bees
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                b.frame == qf && b.chore != Chore::Attend && matches!(b.job, HallJob::Resident)
+            })
+            .map(|(i, b)| {
+                let (dx, dy) = (b.to.0 - q.0, b.to.1 - q.1);
+                (dx * dx + dy * dy, i)
+            })
+            .filter(|(d, _)| *d < COURT_CALL * COURT_CALL)
+            .collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, i) in near.into_iter().take(want - have) {
+            let b = &mut self.hall_bees[i];
+            join_court(b);
+            take_station(b, q, rows, tick, rng);
+        }
+    }
+
     fn wander_resident(
         &self,
         b: &mut HallBee,
         nests: &[Option<(f32, f32)>],
+        crowd: &mut Crowd,
         tick: u64,
         rng: &mut impl Rng,
     ) {
         let pull = self.cluster_pull();
-        let mut cx = b.to.0;
-        let mut cy = b.to.1;
-        // When the box is cold the colony packs tight: bees rarely leave the
-        // brood frames, and any hop is toward the nest rather than a random one.
-        // Within the nest they keep shuffling between brood frames, so the
-        // cluster blankets all of it instead of piling onto its outer edge.
+        // A bee settled into a real job stays on her frame; only the millers
+        // and the restless wander off to a neighbouring face.
+        let settled = !matches!(b.chore, Chore::Mill);
+        // Crossing to the next comb means vanishing from the view, so it wants
+        // to be rare and it wants a reason. Real bees cross around the ends of
+        // the frame, not through the middle of it, so only a bee who has
+        // actually walked out to the edge is in a position to go — and even
+        // then she usually doesn't. Without both of those the crowd churned
+        // between faces and bees popped in and out of existence constantly.
+        let at_edge = b.to.0 < 3.0 || b.to.0 > FRAME_COLS as f32 - 4.0;
         let n = self.frames.len() as i32;
         let has_brood = |f: i32| nests.get(f as usize).is_some_and(|c| c.is_some());
         let step: i32 = if rng.random::<bool>() { 1 } else { -1 };
-        if rng.random::<f32>() < 0.06 * (1.0 - pull) {
+        if !settled && at_edge && rng.random::<f32>() < 0.05 * (1.0 - pull) {
             b.frame = (b.frame as i32 + step).clamp(0, n - 1) as usize;
         } else if pull > 0.3 && !has_brood(b.frame as i32) {
-            if rng.random::<f32>() < 0.4 {
+            // Cold: she wants to be on the nest, and that is worth the trip
+            // even from the middle of a frame.
+            if rng.random::<f32>() < 0.25 {
                 let target = self.nearest_brood_frame(b.frame, nests);
                 let step = (target as i32 - b.frame as i32).signum();
                 b.frame = (b.frame as i32 + step).max(0) as usize;
             }
-        } else if pull > 0.3 && rng.random::<f32>() < 0.1 && has_brood(b.frame as i32 + step) {
+        } else if pull > 0.3
+            && at_edge
+            && rng.random::<f32>() < 0.05
+            && has_brood(b.frame as i32 + step)
+        {
             b.frame = (b.frame as i32 + step) as usize;
         }
         let rows = self.frames[b.frame].rows as f32;
-        cx = cx.clamp(0.5, FRAME_COLS as f32 - 1.5);
-        cy = cy.clamp(0.5, rows - 1.5);
-        let (mut nx, mut ny) = (
-            (cx + rng.random_range(-5.0..5.0)).clamp(0.5, FRAME_COLS as f32 - 1.5),
-            (cy + rng.random_range(-3.0..3.0)).clamp(0.5, rows - 1.5),
-        );
-        // Bias the step toward the brood core so the crowd draws in around it.
-        if pull > 0.3
-            && let Some((bx, by)) = nests.get(b.frame).copied().flatten() {
-                nx = (nx + (bx - nx) * 0.5 * pull).clamp(0.5, FRAME_COLS as f32 - 1.5);
-                ny = (ny + (by - ny) * 0.5 * pull).clamp(0.5, rows - 1.5);
+        let hi_x = FRAME_COLS as f32 - 1.5;
+        let hi_y = (rows - 1.5).max(0.5);
+        let cx = b.to.0.clamp(0.5, hi_x);
+        let cy = b.to.1.clamp(0.5, hi_y);
+
+        // She carries on roughly the way she was headed, turning off it a
+        // little each leg, so her track curves instead of folding back on
+        // itself. Occasionally she thinks better of it and turns right round.
+        let (lo, hi) = b.chore.step();
+        // She holds a line while she is walking and does her turning at the
+        // ends, which is what an insect does. Swinging a wide turn into every
+        // leg strung them together into one long meander, and a crowd of bees
+        // each tracing her own slow wave is the look this is trying to be rid
+        // of. The occasional about-face stays: she does change her mind.
+        let turn = if rng.random::<f32>() < 0.12 {
+            rng.random_range(2.0..4.3)
+        } else {
+            rng.random_range(-0.3..0.3)
+        };
+        let mut heading = b.heading + turn;
+        // Of the spots she considers, she takes the emptiest. A hive can be
+        // packed tighter than there are cells to stand in, so this is a
+        // preference rather than a rule — when every candidate is crowded she
+        // still goes somewhere, just to the least bad of them.
+        let mut target = (cx, cy);
+        let mut best = u32::MAX;
+        for _ in 0..6 {
+            let len = rng.random_range(lo..hi);
+            let mut tx = cx + heading.cos() * len;
+            let mut ty = cy + heading.sin() * len;
+            // Bias the step toward the brood core so the crowd draws in around it.
+            if pull > 0.3
+                && let Some((nx, ny)) = nests.get(b.frame).copied().flatten()
+            {
+                tx += (nx - tx) * 0.5 * pull;
+                ty += (ny - ty) * 0.5 * pull;
             }
-        b.from = (cx, cy);
-        b.to = (nx, ny);
-        b.depart = tick;
-        b.arrive = tick + leg_ticks(b.from, b.to);
+            if (0.5..=hi_x).contains(&tx) && (0.5..=hi_y).contains(&ty) {
+                let press = crowd.press(b.frame, (tx, ty));
+                if press < best {
+                    best = press;
+                    target = (tx, ty);
+                }
+                if press == 0 {
+                    break;
+                }
+                // Somebody is already there; try a different way out.
+                heading += rng.random_range(-2.2..2.2);
+                continue;
+            }
+            // Walked into a frame bar: turn away rather than sliding along it.
+            heading += std::f32::consts::PI * rng.random_range(0.5..1.5);
+            if best == u32::MAX {
+                target = (tx.clamp(0.5, hi_x), ty.clamp(0.5, hi_y));
+            }
+        }
+        // Bees give the queen room: without this the crowd walks straight
+        // through her and her court, which makes both look painted on.
+        let target = self.clear_of_queen(b.frame, target, tick);
+        crowd.claim(b.frame, target);
+
+        // What she finds under her feet decides what she does there, and that
+        // in turn decides how long she stays. `walk_to` takes her heading from
+        // the leg she actually ends up walking, which is not necessarily the
+        // one the search finished on.
+        b.chore = self.chore_at(b.frame, target, rng);
+        let (d0, d1) = b.chore.dwell();
+        b.walk_to(target, tick, rng.random_range(d0..=d1));
+    }
+
+    /// Nudge a resident's destination out of the queen's personal space, so the
+    /// crowd parts around her and her retinue instead of overrunning them.
+    fn clear_of_queen(&self, frame: usize, to: (f32, f32), tick: u64) -> (f32, f32) {
+        let Some((qf, (qx, qy))) = self.queen_anim.at(tick as f32) else {
+            return to;
+        };
+        if qf != frame {
+            return to;
+        }
+        let (dx, dy) = (to.0 - qx, to.1 - qy);
+        let d = dx.hypot(dy);
+        if d >= QUEEN_SPACE {
+            return to;
+        }
+        // Straight on top of her: push her way out along a fixed diagonal
+        // rather than dividing by zero.
+        let (ux, uy) = if d > 1e-3 {
+            (dx / d, dy / d)
+        } else {
+            (0.707, 0.707)
+        };
+        let rows = self.frames[frame].rows as f32;
+        (
+            (qx + ux * QUEEN_SPACE).clamp(0.5, FRAME_COLS as f32 - 1.5),
+            (qy + uy * QUEEN_SPACE).clamp(0.5, (rows - 1.5).max(0.5)),
+        )
+    }
+
+    /// The job a house bee takes up on arriving at `to`, from what is in the
+    /// cell she stops on and where on the frame it is. This is what turns an
+    /// undifferentiated swarm of dots into nurses over the brood, fanners at
+    /// the door, cell-polishers and a festoon on the working edge of the comb.
+    fn chore_at(&self, frame: usize, to: (f32, f32), rng: &mut impl Rng) -> Chore {
+        let rows = self.frames[frame].rows;
+        let x = (to.0.round() as usize).min(FRAME_COLS - 1);
+        let y = (to.1.round() as usize).min(rows.saturating_sub(1));
+        let cell = self.frames[frame].get(x, y);
+        let roll = rng.random::<f32>();
+        if cell.is_brood() {
+            // Brood has to be fed every few minutes, so most of the bees
+            // standing on it are nursing it.
+            return if roll < 0.82 {
+                Chore::Nurse
+            } else {
+                Chore::Mill
+            };
+        }
+        // The bottom of the bottom box is the doorway: that is where the
+        // ventilating crowd stands, facing in, driving air over the nest.
+        if frame_box(frame) == 0 && y + 2 >= rows && roll < 0.35 {
+            return Chore::Fan;
+        }
+        if cell.is_bare() {
+            // Bare foundation is only worth standing on at the edge of the
+            // comb that is actually being drawn — that is where wax is made.
+            let working_edge = (-1i32..=1)
+                .flat_map(|dy| (-1i32..=1).map(move |dx| (dx, dy)))
+                .any(|(dx, dy)| {
+                    let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                    (0..FRAME_COLS as i32).contains(&nx)
+                        && (0..rows as i32).contains(&ny)
+                        && !self.frames[frame].get(nx as usize, ny as usize).is_bare()
+                });
+            return if working_edge && roll < 0.6 {
+                Chore::Festoon
+            } else {
+                Chore::Mill
+            };
+        }
+        if cell.is_comb() && roll < 0.45 {
+            return Chore::Clean;
+        }
+        Chore::Mill
     }
 
     /// Grow or trim the resting-resident population toward the number of bees
     /// currently at home. Spawns are capped per tick so a full brood box eases
     /// in over a fraction of a second rather than popping into existence.
+    ///
+    /// The cap is lifted when the hall is *empty*, which only happens on the
+    /// first tick after [`Self::reset_interior_anim`] — that is, the moment the
+    /// player opens the hive. Easing in is right for a colony that is growing;
+    /// it is wrong for a view that has just been opened, where the bees are
+    /// already in there and the player was simply made to watch them trickle
+    /// into existence for several seconds.
     fn restock_residents(&mut self, tick: u64, rng: &mut impl Rng) {
         let want = self
             .population()
@@ -759,35 +1150,103 @@ impl Hive {
             .filter(|b| b.job == HallJob::Resident)
             .count();
         if have < want {
+            // The very first fill stocks the whole hall at once, because that
+            // is the player lifting the lid on a colony that has been going for
+            // weeks. After that the hall is topped up a few bees at a time.
+            let cap = if have == 0 {
+                RESIDENT_SPAWN_PER_TICK
+            } else {
+                RESIDENT_CHURN_PER_TICK
+            };
             let spots = ResidentSpots::new(self);
-            for _ in 0..(want - have).min(RESIDENT_SPAWN_PER_TICK) {
-                if let Some((frame, (sx, sy))) = self.random_resident_spot(&spots, rng) {
-                    let rows = self.frames[frame].rows as f32;
-                    let from = (sx as f32, sy as f32);
-                    let to = (
-                        (from.0 + rng.random_range(-3.0..3.0)).clamp(0.5, FRAME_COLS as f32 - 1.5),
-                        (from.1 + rng.random_range(-2.0..2.0)).clamp(0.5, rows - 1.5),
-                    );
-                    self.hall_bees.push(HallBee {
-                        frame,
-                        from,
-                        to,
-                        depart: tick,
-                        arrive: tick + leg_ticks(from, to),
-                        job: HallJob::Resident,
-                    });
+            let mut crowd = Crowd::new(&self.hall_bees);
+            for _ in 0..(want - have).min(cap) {
+                // Try a few spots and take the emptiest, so the crowd that
+                // greets you on opening the hive stands shoulder to shoulder
+                // rather than several deep in the same cells.
+                let mut pick = None;
+                let mut best = u32::MAX;
+                for _ in 0..4 {
+                    let Some((frame, (sx, sy))) = self.random_resident_spot(&spots, rng) else {
+                        continue;
+                    };
+                    let at = (sx as f32, sy as f32);
+                    let press = crowd.press(frame, at);
+                    if press < best {
+                        best = press;
+                        pick = Some((frame, at));
+                    }
+                    if press == 0 {
+                        break;
+                    }
+                }
+                if let Some((frame, at)) = pick {
+                    // She arrives already settled on her spot, mid-chore, with
+                    // a part-run dwell behind her and a heading of her own.
+                    //
+                    // Opening the hive wipes the hall and refills it in a
+                    // single tick, so a bee who started by *walking* somewhere
+                    // started walking at the same instant as every other bee in
+                    // the colony: the whole crowd slid off together to its
+                    // first destination, every time the view was entered. A
+                    // hive has been going for weeks before you lift the lid, so
+                    // the crowd it shows should already be under way.
+                    let chore = self.chore_at(frame, at, rng);
+                    let (d0, d1) = chore.dwell();
+                    let mut b = HallBee::new(frame, at, at, tick, HallJob::Resident).doing(chore);
+                    b.pace = rng.random_range(INTERIOR_PACE.0..INTERIOR_PACE.1);
+                    b.heading = rng.random_range(0.0..std::f32::consts::TAU);
+                    b.arrive = tick;
+                    b.until = tick + rng.random_range(0..=d1.max(d0));
+                    // ...except on the frame the player is actually watching,
+                    // where a bee settling straight onto her spot is a bee
+                    // appearing out of thin air in the middle of the comb. She
+                    // starts just off the nearest edge instead and walks on,
+                    // coming up out of the renderer's edge fade the way a bee
+                    // rounding the bar from the frame's other face does.
+                    if have > 0 && frame == self.selected_frame {
+                        let on = edge_entry(self.frames[frame].rows, at);
+                        b.from = on;
+                        b.to = at;
+                        b.heading = heading_of(on, at, 0.0);
+                        b.depart = tick;
+                        b.arrive = tick + leg_ticks(on, at, b.pace);
+                        b.until = b.arrive + rng.random_range(d0..=d1.max(d0));
+                    }
+                    crowd.claim(frame, at);
+                    self.hall_bees.push(b);
                 }
             }
         } else if have > want {
-            let mut excess = have - want;
-            let mut i = 0;
-            while i < self.hall_bees.len() && excess > 0 {
-                if self.hall_bees[i].job == HallJob::Resident {
-                    self.hall_bees.swap_remove(i);
-                    excess -= 1;
-                } else {
-                    i += 1;
+            // A bee who is no longer in the hall is a bee who has gone out of
+            // the door, so she is sent out of it rather than deleted where she
+            // stands. She becomes a `Leaving` bee, walks off the bottom edge of
+            // her frame and is dropped when she gets there — the same exit
+            // every emptied forager already takes, and one the view already
+            // fades her out along.
+            let mut excess = (have - want).min(RESIDENT_CHURN_PER_TICK);
+            let frames = &self.frames;
+            for b in self.hall_bees.iter_mut() {
+                if excess == 0 {
+                    break;
                 }
+                if b.job != HallJob::Resident {
+                    continue;
+                }
+                // A bee with a post does not down tools and leave: taking the
+                // hall's surplus in plain order marched the queen's court out
+                // of the door attendant by attendant, and left her walking the
+                // comb alone. Her court and a dance's audience are both small
+                // and both turn over on their own, so they are simply passed
+                // over and picked up once their turn is done.
+                if matches!(b.chore, Chore::Attend | Chore::Watch) {
+                    continue;
+                }
+                let rows = frames[b.frame].rows as f32;
+                b.to = b.pos(tick as f32);
+                b.walk_to((b.to.0, rows + ENTRANCE_DEPTH), tick, 0);
+                b.job = HallJob::Leaving;
+                excess -= 1;
             }
         }
     }
@@ -818,20 +1277,21 @@ impl Hive {
         // When clustering, sit right on or beside the brood so the nest is
         // visibly blanketed by bees.
         if pull > 0.3
-            && let Some((bx, by)) = spots.centroids.get(frame).copied().flatten() {
-                let spread = 4.0 - 2.5 * pull;
-                for _ in 0..8 {
-                    let x = (bx + rng.random_range(-spread..spread))
-                        .round()
-                        .clamp(0.0, FRAME_COLS as f32 - 1.0) as usize;
-                    let y = (by + rng.random_range(-spread..spread))
-                        .round()
-                        .clamp(0.0, rows as f32 - 1.0) as usize;
-                    if !self.frames[frame].get(x, y).is_bare() {
-                        return Some((frame, (x, y)));
-                    }
+            && let Some((bx, by)) = spots.centroids.get(frame).copied().flatten()
+        {
+            let spread = 4.0 - 2.5 * pull;
+            for _ in 0..8 {
+                let x = (bx + rng.random_range(-spread..spread))
+                    .round()
+                    .clamp(0.0, FRAME_COLS as f32 - 1.0) as usize;
+                let y = (by + rng.random_range(-spread..spread))
+                    .round()
+                    .clamp(0.0, rows as f32 - 1.0) as usize;
+                if !self.frames[frame].get(x, y).is_bare() {
+                    return Some((frame, (x, y)));
                 }
             }
+        }
         for _ in 0..8 {
             let x = rng.random_range(0..FRAME_COLS);
             let y = rng.random_range(0..rows);
@@ -849,6 +1309,60 @@ impl Hive {
 /// Where the queen stands to lay, and the eggs (cell index, held-back look)
 /// she lays from there in turn.
 type LayStop = ((f32, f32), Vec<(usize, Cell)>);
+
+/// Which comb cells the resting crowd has already claimed.
+///
+/// House bees stand shoulder to shoulder, but they do not stand *on* each
+/// other, and a view where they do reads as a smear rather than a crowd.
+/// Every bee's destination is counted here, so when one picks her next spot
+/// she can prefer a patch of comb nobody else is heading for. Keyed by cell,
+/// which is as fine as the spacing needs to be and keeps the whole thing a few
+/// thousand hash entries rather than a grid per frame.
+#[derive(Default)]
+struct Crowd {
+    at: std::collections::HashMap<(usize, u32), u16>,
+}
+
+impl Crowd {
+    fn new(bees: &[HallBee]) -> Self {
+        let mut c = Self::default();
+        for b in bees {
+            if matches!(b.job, HallJob::Resident | HallJob::Working { .. }) {
+                c.claim(b.frame, b.to);
+            }
+        }
+        c
+    }
+
+    fn key(frame: usize, p: (f32, f32)) -> (usize, u32) {
+        let x = (p.0.max(0.0) as u32).min(FRAME_COLS as u32 - 1);
+        let y = p.1.max(0.0) as u32;
+        (frame, y * FRAME_COLS as u32 + x)
+    }
+
+    fn claim(&mut self, frame: usize, p: (f32, f32)) {
+        *self.at.entry(Self::key(frame, p)).or_default() += 1;
+    }
+
+    fn release(&mut self, frame: usize, p: (f32, f32)) {
+        if let Some(n) = self.at.get_mut(&Self::key(frame, p)) {
+            *n = n.saturating_sub(1);
+        }
+    }
+
+    /// How crowded `p` is: whoever is standing on the very cell counts most,
+    /// but a neighbour right alongside still costs something, so the crowd
+    /// spreads out rather than settling into a dense checkerboard.
+    fn press(&self, frame: usize, p: (f32, f32)) -> u32 {
+        let on = |dx: f32, dy: f32| {
+            self.at
+                .get(&Self::key(frame, (p.0 + dx, p.1 + dy)))
+                .copied()
+                .unwrap_or(0) as u32
+        };
+        on(0.0, 0.0) * 4 + on(1.0, 0.0) + on(-1.0, 0.0) + on(0.0, 1.0) + on(0.0, -1.0)
+    }
+}
 
 /// How a restock spreads new resting bees over the frames: each frame's
 /// weight (drawn comb, with the brood nest favoured as the colony clusters) and,
@@ -875,7 +1389,12 @@ impl ResidentSpots {
             .collect();
         let total = weights.iter().sum();
         let centroids = hive.brood_centroids();
-        Self { pull, weights, total, centroids }
+        Self {
+            pull,
+            weights,
+            total,
+            centroids,
+        }
     }
 }
 
@@ -896,15 +1415,107 @@ fn unit(h: u64) -> f32 {
 /// A drone's walking pace in cell-widths per tick: a lumbering amble, slower
 /// than a worker's scurry or the queen's stroll but plainly walking. Each step
 /// is walked at this pace at the end of its rhythm; the rest it loafs.
-const DRONE_SPEED: f32 = 0.3;
+/// The stretch of the frame the dance floor occupies, as a fraction of its
+/// width and height. Real dancing happens on the lower-central comb, near the
+/// entrance where returning foragers land and the unemployed hang about.
+const DANCE_FLOOR_X: (f32, f32) = (0.25, 0.75);
+const DANCE_FLOOR_Y: (f32, f32) = (0.58, 0.85);
+/// How much room two dancers leave each other, in comb columns. A dancer needs
+/// space for her run and her followers need space to stand round her; without
+/// this they all resolved to the same cell and danced inside one another.
+const DANCE_SPACING: f32 = 5.0;
+/// How close a follower stands to the dancer she is reading, how far out the
+/// ring of them reaches, and how far off a bee can be and still be drawn in.
+const WATCH_NEAR: f32 = 0.9;
+const WATCH_FAR: f32 = 2.0;
+const WATCH_CALL: f32 = 7.0;
+/// How far a follower may be from any dance before she stops being a follower.
+const WATCH_LEASH: f32 = 2.6;
+/// How many bees attend one dance.
+const WATCH_EACH: usize = 5;
+
+/// How close an attendant stands to the queen, and how far out the ring
+/// reaches, in comb columns.
+const COURT_NEAR: f32 = 0.75;
+const COURT_FAR: f32 = 1.7;
+/// How far away a resident can be and still be called up into the court. Bees
+/// are only ever recruited from the crowd the queen is already walking through.
+const COURT_CALL: f32 = 4.0;
+/// How far an attendant may drift from the queen before she breaks off what
+/// she is doing and takes a new place. The queen walks while her court stands,
+/// so without this the court strings out behind her instead of moving with her.
+const COURT_LEASH: f32 = 2.0;
+/// The chance, each time an attendant shifts her footing, that she has had
+/// enough and goes back to ordinary work.
+const COURT_TURNOVER: f32 = 0.06;
+/// How much faster an attendant walks than an idle house bee. The queen covers
+/// better than twice the ground a worker does, so a court that walked at the
+/// crowd's pace could not stay with her at all — it strung out behind her and
+/// spent its whole life in transit. Bees in a real retinue do scurry to keep up
+/// with her, so this is also what it looks like.
+const COURT_PACE: f32 = 2.6;
+/// The court a weak colony keeps, and the one a strong colony keeps.
+const COURT_MIN: usize = 4;
+const COURT_MAX: usize = 11;
+
+const DRONE_SPEED: f32 = 0.26;
 /// Loaf-and-amble rhythm of a drone, in ticks (each drone picks its own length
-/// within this range so they never move in step).
-const DRONE_PERIOD: (f32, f32) = (70.0, 170.0);
+/// within this range so they never move in step). This used to be several times
+/// longer, which — with the walk itself taking only a handful of ticks — left a
+/// drone frozen on one cell for half a minute of real time at normal speed. A
+/// drone *is* idle, but idle is not the same as still.
+const DRONE_PERIOD: (f32, f32) = (26.0, 58.0);
+/// Least and most of each period a drone spends actually walking, so a short
+/// hop still reads as a walk and a long one never eats the whole loaf. He is
+/// still idle for most of it — he is a drone — but idle now means shifting
+/// about on his cell rather than being frozen to it.
+const DRONE_WALK_FRAC: (f32, f32) = (0.25, 0.6);
 /// Steps a drone takes drifting from one favourite haunt on the comb to the
 /// next, so it shuffles a few cells at a time rather than crossing the frame.
 const DRONE_ROAM_STEPS: u64 = 6;
+/// How far (in cells) a loafing drone shifts about as he settles and resettles
+/// on his cell. Nothing alive holds perfectly still.
+const DRONE_FIDGET: f32 = 0.22;
 
 impl Hive {
+    /// Pick a patch worth dancing, weighted by how hard it is being advertised,
+    /// so the richest find draws the most dancers without crowding out the
+    /// rest. `None` if nothing currently stands above the dancing threshold.
+    fn advertised_patch(&self, rng: &mut impl Rng) -> Option<(i32, i32)> {
+        let total: f32 = self
+            .flower_ads
+            .iter()
+            .filter(|(_, ad)| **ad > WAGGLE_DANCE_MIN)
+            .map(|(_, ad)| *ad)
+            .sum();
+        if total <= 0.0 {
+            return None;
+        }
+        let mut pick = rng.random::<f32>() * total;
+        for (tile, ad) in self
+            .flower_ads
+            .iter()
+            .filter(|(_, a)| **a > WAGGLE_DANCE_MIN)
+        {
+            pick -= *ad;
+            if pick <= 0.0 {
+                return Some(*tile);
+            }
+        }
+        None
+    }
+
+    /// The dance a bee is performing, or `None` if she is not dancing. The sun
+    /// moves, so this is worked out fresh from the clock each time rather than
+    /// frozen when the dance began: a dancer who keeps at it for half an hour
+    /// swings her run round to match, exactly as a real one does.
+    pub fn dance(&self, bee: &HallBee, clock: &Clock) -> Option<Dance> {
+        match bee.job {
+            HallJob::Dancing { tile, .. } => Some(Dance::new(self.pos, tile, clock.sun_azimuth())),
+            _ => None,
+        }
+    }
+
     /// Where loafing drone `i` sits on frame `fi` at fractional time `time`
     /// (whole tick plus renderer sub-tick), or `None` if the frame has no drawn
     /// comb for it to sit on. Drones are pure cosmetics, so this is derived
@@ -919,11 +1530,22 @@ impl Hive {
         let a = self.drone_spot(fi, seed, k)?;
         let b = self.drone_spot(fi, seed, k + 1)?;
         let d = (b.0 - a.0).hypot((b.1 - a.1) * 2.0);
-        // Smoothstep peaks at 1.5x its average, so pace the walk on that.
-        let walk = (1.5 * d / DRONE_SPEED).clamp(1.0, period * 0.5);
+        // Smoothstep peaks at 1.5x its average, so pace the walk on that — but
+        // never let it shrink to a twitch at the end of a long wait.
+        let walk =
+            (1.5 * d / DRONE_SPEED).clamp(period * DRONE_WALK_FRAC.0, period * DRONE_WALK_FRAC.1);
         let w = ((t.fract() * period - (period - walk)) / walk).clamp(0.0, 1.0);
         let e = w * w * (3.0 - 2.0 * w);
-        Some((a.0 + (b.0 - a.0) * e, a.1 + (b.1 - a.1) * e))
+        // Even parked he shifts his weight about, so he reads as an animal
+        // sitting there rather than as a dot stuck to the wax. Two slow
+        // incommensurable waves, so the fidget never visibly repeats.
+        let ph = unit(mix(seed ^ 3)) * std::f32::consts::TAU;
+        let idle = 1.0 - e * (1.0 - e) * 4.0;
+        let f = DRONE_FIDGET * idle;
+        Some((
+            a.0 + (b.0 - a.0) * e + (time * 0.031 + ph).sin() * f,
+            a.1 + (b.1 - a.1) * e + (time * 0.017 + ph * 1.7).cos() * f * 0.5,
+        ))
     }
 
     /// The drawn cell drone `seed` loafs on during step `k`: a point drifting
@@ -947,5 +1569,68 @@ impl Hive {
         );
         self.nearest_drawn(fi, near)
             .map(|(x, y)| (x as f32, y as f32))
+    }
+}
+
+/// Send an attendant to a fresh place in the ring about the queen, facing her.
+///
+/// She shuffles rather than strides: the step is short, the dwell is brief, and
+/// she re-reads her position every few ticks because the queen she is keeping
+/// station on is herself on the move.
+fn take_station(b: &mut HallBee, q: (f32, f32), rows: usize, tick: u64, rng: &mut impl Rng) {
+    let angle = rng.random_range(0.0..std::f32::consts::TAU);
+    let reach = rng.random_range(COURT_NEAR..COURT_FAR);
+    let to = (
+        (q.0 + angle.cos() * reach).clamp(0.5, FRAME_COLS as f32 - 1.5),
+        (q.1 + angle.sin() * reach).clamp(0.5, (rows as f32 - 1.5).max(0.5)),
+    );
+    let (lo, hi) = Chore::Attend.dwell();
+    b.walk_to(to, tick, rng.random_range(lo..=hi));
+    // An attendant faces the queen she is tending, not the way she last
+    // stepped, which is what makes a court read as a court.
+    b.heading = (q.1 - b.to.1).atan2(q.0 - b.to.0);
+}
+
+/// Take a bee into the queen's court, and give her the legs to keep up with it.
+///
+/// Joining and leaving are a pair because the court's pace is applied to her
+/// own: she keeps whatever individual walking speed she was born with, scaled
+/// while she is on duty and restored to the nearest thing when she is done.
+fn join_court(b: &mut HallBee) {
+    if b.chore != Chore::Attend {
+        b.chore = Chore::Attend;
+        b.pace *= COURT_PACE;
+    }
+}
+
+/// Release a bee from the queen's court back into the crowd, at her own pace.
+/// Where a bee joining the comb at `at` starts her walk on: just off whichever
+/// edge of the frame is nearest her, by [`RESIDENT_EDGE_ON`] cells.
+///
+/// Coming on at the nearest edge keeps the walk short — a bee landing in the
+/// middle of a deep frame would otherwise trudge half its height before she
+/// got anywhere — and spreads arrivals around the perimeter instead of filing
+/// them all in at one corner.
+fn edge_entry(rows: usize, at: (f32, f32)) -> (f32, f32) {
+    let (x, y) = at;
+    let (last_x, last_y) = (FRAME_COLS as f32 - 1.0, rows as f32 - 1.0);
+    let (left, right) = (x, last_x - x);
+    let (top, bottom) = (y, last_y - y);
+    let nearest = left.min(right).min(top).min(bottom);
+    if nearest == left {
+        (-RESIDENT_EDGE_ON, y)
+    } else if nearest == right {
+        (last_x + RESIDENT_EDGE_ON, y)
+    } else if nearest == top {
+        (x, -RESIDENT_EDGE_ON)
+    } else {
+        (x, last_y + RESIDENT_EDGE_ON)
+    }
+}
+
+fn leave_court(b: &mut HallBee) {
+    if b.chore == Chore::Attend {
+        b.chore = Chore::Mill;
+        b.pace /= COURT_PACE;
     }
 }

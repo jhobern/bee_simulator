@@ -1,8 +1,8 @@
 //! Renders the operation dashboard to text so the prototype can be eyeballed.
 use bee_simulator::app::{App, ViewMode};
 use bee_simulator::sim::TICKS_PER_DAY;
-use ratatui::backend::TestBackend;
 use ratatui::Terminal;
+use ratatui::backend::TestBackend;
 
 fn dump(term: &Terminal<TestBackend>, label: &str) {
     let buf = term.backend().buffer();
@@ -42,18 +42,31 @@ fn main() {
     app.inspect(3, 0);
     app.inspect(3, 1);
     term.draw(|f| bee_simulator::ui::render(f, &app)).unwrap();
-    dump(&term, "After one round of visits (note the hours the round cost)");
+    dump(
+        &term,
+        "After one round of visits (note the hours the round cost)",
+    );
 
-    for _ in 0..(TICKS_PER_DAY * 6) { app.tick(); }
+    for _ in 0..(TICKS_PER_DAY * 6) {
+        app.tick();
+    }
     // Revisit two of them, establishing a trend; fit gear to two others.
     app.inspect(0, 0);
     app.inspect(3, 0);
     app.apiaries[1].hives[0].obs.scale = true;
     app.apiaries[3].hives[1].obs.counter = true;
     term.draw(|f| bee_simulator::ui::render(f, &app)).unwrap();
-    dump(&term, "Six days on: revisits give trends, a scale and a counter are fitted");
+    dump(
+        &term,
+        "Six days on: revisits give trends, a scale and a counter are fitted",
+    );
 
-    for _ in 0..(TICKS_PER_DAY * 9) { app.tick(); }
+    for _ in 0..(TICKS_PER_DAY * 9) {
+        app.tick();
+    }
     term.draw(|f| bee_simulator::ui::render(f, &app)).unwrap();
-    dump(&term, "Nine more days with nobody looking - beliefs decay, the scale does not");
+    dump(
+        &term,
+        "Nine more days with nobody looking - beliefs decay, the scale does not",
+    );
 }

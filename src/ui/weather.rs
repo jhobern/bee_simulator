@@ -22,7 +22,9 @@ fn phase() -> f32 {
 
 /// A cheap, well-mixed hash in 0..1 from an index and a salt.
 fn hashf(i: u32, salt: u32) -> f32 {
-    let mut x = i.wrapping_mul(0x9E37_79B1).wrapping_add(salt.wrapping_mul(0x85EB_CA77));
+    let mut x = i
+        .wrapping_mul(0x9E37_79B1)
+        .wrapping_add(salt.wrapping_mul(0x85EB_CA77));
     x ^= x >> 16;
     x = x.wrapping_mul(0x7FEB_352D);
     x ^= x >> 15;
@@ -82,7 +84,11 @@ fn blend_bg(buf: &mut Buffer, x: u16, y: u16, toward: (u8, u8, u8), amt: f32) {
             _ => (0, 0, 0),
         };
         let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * amt) as u8;
-        cell.set_bg(Color::Rgb(mix(base.0, toward.0), mix(base.1, toward.1), mix(base.2, toward.2)));
+        cell.set_bg(Color::Rgb(
+            mix(base.0, toward.0),
+            mix(base.1, toward.1),
+            mix(base.2, toward.2),
+        ));
     }
 }
 
@@ -151,8 +157,8 @@ fn fog(buf: &mut Buffer, area: Rect, t: f32) {
             let fx = cx as f32;
             let fy = cy as f32;
             // Two drifting sine layers make soft, rolling banks of mist.
-            let band = 0.5
-                + 0.5 * ((fx * 0.12 - t * 0.6).sin() * 0.6 + (fy * 0.22 + t * 0.3).sin() * 0.4);
+            let band =
+                0.5 + 0.5 * ((fx * 0.12 - t * 0.6).sin() * 0.6 + (fy * 0.22 + t * 0.3).sin() * 0.4);
             let amt = (0.12 + band * 0.30).clamp(0.0, 0.42);
             blend_bg(buf, area.x + cx, area.y + cy, (128, 134, 148), amt);
         }

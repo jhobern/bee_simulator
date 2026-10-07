@@ -6,12 +6,21 @@
 //! purple lavender spike, a red poppy cup, the gum's starburst of filaments —
 //! so the map reads as *what* is in blossom, not merely that something is.
 //!
+//! What is drawn is the *stand* of forage, not a single specimen: a flowering
+//! tree is a crown with blossom in it, a bramble a low tangled mound, a crop a
+//! line of plants along a furrow, a meadow a scatter across open ground. The
+//! tile already knows which of these it is, how much of it is in flower and how
+//! much forage is left standing on it — so the symbol says all three, and a
+//! glance at the map tells the player what they will find when they open the
+//! forage scene rather than merely that something is flowering.
+//!
 //! They are drawn as *map symbols*, not illustrations: well inside their tile
 //! with clear ground around them, and softened toward the terrain underneath so
 //! blossom reads as a marking of the land rather than a sticker laid on top.
-//! Nothing is drawn in a colour the flower does not have — no brown eyes, no
-//! green stems — because at this scale those are a couple of stray pixels of
-//! unrelated hue, and stray hue is exactly what makes a mark shout.
+//! Beyond the plant's own standing foliage, nothing is drawn in a colour the
+//! flower does not have — no brown eyes, no green stems — because at this scale
+//! those are a couple of stray pixels of unrelated hue, and stray hue is
+//! exactly what makes a mark shout.
 //!
 //! Everything is appended to a single [`Mesh`] rather than painted as its own
 //! shape: a wide view can hold thousands of flowering tiles at once, and one
@@ -21,7 +30,7 @@
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use egui::{Color32, Pos2, vec2};
 
-use crate::sim::flora::Species;
+use crate::sim::flora::{GrowthForm, Species};
 
 /// How a species' blossom is drawn.
 enum Bloom {
@@ -60,15 +69,143 @@ const SOFTEN: f32 = 0.25;
 /// introducing a hue the blossom does not have.
 const EYE_DEPTH: f32 = 0.42;
 
-/// Append the blossom of `sp`, centred on `c` with overall radius `r`, to
-/// `mesh`. `rot` (radians) turns the flower so neighbouring tiles don't line up
-/// like a stencil. `ground` is the terrain colour under the tile: petals are
-/// blended a little way toward it so the glyph settles into the map.
-pub fn add(mesh: &mut Mesh, c: Pos2, r: f32, sp: Species, rot: f32, ground: Color32) {
+/// What the forage on one tile amounts to — which is what its map symbol has to
+/// say. Assembled by the overworld from the tile's own flower patch.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Stand {
+    pub species: Species,
+    /// How much of the tile is actually in flower right now: how densely the
+    /// patch grows, tempered by how far into its season the month is. Drives
+    /// how many plants the symbol shows.
+    pub vigour: f32,
+    /// How much forage is still standing on the patch, 0 (worked bare by the
+    /// bees, or long out of season) .. 1 (untouched and in full flow). Drives
+    /// how strongly the blossom holds its colour.
+    pub standing: f32,
+}
+
+/// How many plants a stand of `vigour` is drawn with, between `min` and
+/// `min + 2`. Three steps is as much as a symbol this size can carry: more
+/// reads as noise, fewer and a thin patch looks the same as a full one.
+fn plants(vigour: f32, min: usize) -> usize {
+    min + (vigour.clamp(0.0, 1.0) * 2.0).round() as usize
+}
+
+/// Append the map symbol for `stand`, centred on `c` within an overall radius
+/// `r`, to `mesh`. `rot` (radians) turns the stand so neighbouring tiles don't
+/// line up like a stencil. `ground` is the terrain colour under the tile:
+/// everything is blended a little way toward it so the glyph settles into the
+/// map rather than sitting on top of it.
+pub fn add(mesh: &mut Mesh, c: Pos2, r: f32, stand: Stand, rot: f32, ground: Color32) {
+    let Stand {
+        species: sp,
+        vigour,
+        standing,
+    } = stand;
+    let (vigour, standing) = (vigour.clamp(0.0, 1.0), standing.clamp(0.0, 1.0));
+    // A patch the bees have worked bare keeps its shape and loses its colour:
+    // the plants are still standing, they simply have nothing left to give. So
+    // a spent tile settles toward the ground it grows on instead of vanishing,
+    // and the player can tell "nothing here" from "nothing here *yet*".
+    let soften = SOFTEN + (1.0 - SOFTEN) * 0.5 * (1.0 - standing);
+    match sp.form() {
+        // A flowering tree: one crown, with the blossom carried in it. The
+        // canopy is what separates an orchard or a stand of gum from a field at
+        // a glance — without it every species was the same scatter of petals.
+        GrowthForm::Tree => {
+            canopy(mesh, c, r * 0.95, r * 0.88, sp, ground);
+            let n = plants(vigour, 1);
+            if n == 1 {
+                blossom(mesh, c, r * 0.58, sp, rot, ground, soften);
+            } else {
+                for i in 0..n {
+                    let a = rot + i as f32 * std::f32::consts::TAU / n as f32;
+                    let at = c + vec2(a.cos(), a.sin()) * r * 0.38;
+                    blossom(mesh, at, r * 0.46, sp, rot + a, ground, soften);
+                }
+            }
+        }
+        // A bramble: a low, wide, tangled mound sprawling past its own blossom.
+        GrowthForm::Bush => {
+            for (dx, dy, sx, sy) in [
+                (-0.34, 0.14, 0.62, 0.44),
+                (0.34, 0.10, 0.60, 0.42),
+                (0.0, -0.16, 0.56, 0.46),
+            ] {
+                canopy(mesh, c + vec2(dx * r, dy * r), r * sx, r * sy, sp, ground);
+            }
+            let n = plants(vigour, 2);
+            for i in 0..n {
+                let a = rot + i as f32 * std::f32::consts::TAU / n as f32;
+                let at = c + vec2(a.cos() * 0.52, a.sin() * 0.34) * r;
+                blossom(mesh, at, r * 0.34, sp, rot + a, ground, soften);
+            }
+        }
+        // A cultivated crop: plants spaced evenly along a furrow. The furrow
+        // runs the same way on every tile (give or take a little), so a block
+        // of lavender or poppies reads as one field of rows rather than as a
+        // dozen tiles that each happen to be growing something.
+        GrowthForm::Rows => {
+            let a = ROW_ANGLE + (rot - std::f32::consts::PI) * 0.04;
+            let dir = vec2(a.cos(), a.sin());
+            let n = plants(vigour, 2);
+            for i in 0..n {
+                let t = i as f32 / (n - 1) as f32 - 0.5;
+                blossom(
+                    mesh,
+                    c + dir * (t * r * 1.5),
+                    r * 0.44,
+                    sp,
+                    rot,
+                    ground,
+                    soften,
+                );
+            }
+        }
+        // Open meadow: low flowers sown across the grass, no structure to them.
+        GrowthForm::Meadow => {
+            let n = plants(vigour, 2);
+            for i in 0..n {
+                let a = rot + i as f32 * std::f32::consts::TAU / n as f32;
+                let at = c + vec2(a.cos(), a.sin()) * r * 0.48;
+                blossom(mesh, at, r * 0.46, sp, a, ground, soften);
+            }
+        }
+    }
+}
+
+/// The direction cultivated rows run, in radians. Shared by every tile so
+/// neighbouring crop tiles line up into a single field.
+const ROW_ANGLE: f32 = 0.42;
+
+/// How far a tree or bush's own standing foliage is pulled toward the ground.
+/// Further than the blossom — the canopy is a silhouette for the flower to sit
+/// in, not the subject — but not so far that it disappears: pasture and orchard
+/// foliage are both green, so a crown only reads as a crown if it is clearly
+/// darker and denser than the field it stands in.
+const CANOPY_SOFTEN: f32 = 0.38;
+
+/// A plant's standing foliage: the crown of a tree or the mound of a bush, in
+/// the species' own canopy colour where it has one.
+fn canopy(mesh: &mut Mesh, c: Pos2, rx: f32, ry: f32, sp: Species, ground: Color32) {
+    let (r, g, b) = sp.canopy_tint().unwrap_or((70, 100, 60));
+    blob(
+        mesh,
+        c,
+        rx,
+        ry,
+        0.0,
+        mix(Color32::from_rgb(r, g, b), ground, CANOPY_SOFTEN),
+    );
+}
+
+/// Append one blossom of `sp`, centred on `c` with radius `r`. `soften` is how
+/// far its colour is pulled toward `ground`.
+fn blossom(mesh: &mut Mesh, c: Pos2, r: f32, sp: Species, rot: f32, ground: Color32, soften: f32) {
     let (cr, cg, cb) = sp.color();
-    let petal = mix(Color32::from_rgb(cr, cg, cb), ground, SOFTEN);
+    let petal = mix(Color32::from_rgb(cr, cg, cb), ground, soften);
     // A deeper shade of the same petal, softened onto the ground alongside it.
-    let eye = mix(deepen(Color32::from_rgb(cr, cg, cb)), ground, SOFTEN);
+    let eye = mix(deepen(Color32::from_rgb(cr, cg, cb)), ground, soften);
     match bloom_of(sp) {
         Bloom::Star(n) => {
             let pr = r * 0.55;
@@ -84,7 +221,14 @@ pub fn add(mesh: &mut Mesh, c: Pos2, r: f32, sp: Species, rot: f32, ground: Colo
             // scale it was two pixels of green that belonged to no flower, and
             // without one the blossom sits centred in its tile instead of
             // hanging off the top of a stalk.
-            blob(mesh, c + vec2(0.0, r * 0.26), r * 0.34, r * 0.40, 0.0, petal);
+            blob(
+                mesh,
+                c + vec2(0.0, r * 0.26),
+                r * 0.34,
+                r * 0.40,
+                0.0,
+                petal,
+            );
             for (i, lean) in [-0.72_f32, 0.0, 0.72].iter().enumerate() {
                 let a = -std::f32::consts::FRAC_PI_2 + lean;
                 let at = c + vec2(a.cos(), a.sin()) * r * 0.34;
@@ -156,7 +300,11 @@ fn blob(mesh: &mut Mesh, c: Pos2, rx: f32, ry: f32, rot: f32, col: Color32) {
 }
 
 fn push(mesh: &mut Mesh, p: Pos2, color: Color32) {
-    mesh.vertices.push(Vertex { pos: p, uv: WHITE_UV, color });
+    mesh.vertices.push(Vertex {
+        pos: p,
+        uv: WHITE_UV,
+        color,
+    });
 }
 
 /// A stable pseudo-random turn for the flower on tile `(x, y)`, so a field of

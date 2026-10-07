@@ -79,7 +79,11 @@ pub struct Snapshot {
 pub enum Estimate {
     /// Never inspected, or the band has opened so wide the figure says nothing.
     Unknown,
-    Known { value: f32, band: f32, confidence: f32 },
+    Known {
+        value: f32,
+        band: f32,
+        confidence: f32,
+    },
 }
 
 impl Estimate {
@@ -140,20 +144,32 @@ impl Estimate {
         if band > value.max(1.0) * BAND_USELESS_AT {
             return Estimate::Unknown;
         }
-        Estimate::Known { value, band, confidence }
+        Estimate::Known {
+            value,
+            band,
+            confidence,
+        }
     }
 
     /// A reading taken directly off an instrument: exact, and it never goes
     /// stale because the instrument is still fitted.
     fn measured(value: f32) -> Estimate {
-        Estimate::Known { value: value.max(0.0), band: 0.0, confidence: 1.0 }
+        Estimate::Known {
+            value: value.max(0.0),
+            band: 0.0,
+            confidence: 1.0,
+        }
     }
 
     /// A reading from an instrument that infers rather than measures: current,
     /// never stale, but only good to `precision` of the value.
     fn instrument(value: f32, precision: f32) -> Estimate {
         let value = value.max(0.0);
-        Estimate::Known { value, band: value * precision, confidence: 0.85 }
+        Estimate::Known {
+            value,
+            band: value * precision,
+            confidence: 0.85,
+        }
     }
 }
 
@@ -199,7 +215,11 @@ impl Observation {
         let Some(days) = self.days_since(now) else {
             return 0.0;
         };
-        let tau = if self.prev.is_some() { STALE_TAU } else { STALE_TAU * 0.6 };
+        let tau = if self.prev.is_some() {
+            STALE_TAU
+        } else {
+            STALE_TAU * 0.6
+        };
         1.0 / (1.0 + days / tau)
     }
 
@@ -518,7 +538,10 @@ mod tests {
 
         let est = wired.population_measured(at, 900.0);
         assert_eq!(est.value(), Some(900.0));
-        assert!(est.high().unwrap() > 900.0, "a counter infers, so it has a band");
+        assert!(
+            est.high().unwrap() > 900.0,
+            "a counter infers, so it has a band"
+        );
         assert!(est.is_firm(), "but it is still worth acting on");
     }
 
@@ -561,7 +584,10 @@ mod tests {
         let mut obs = Observation::default();
         obs.inspect(snap(0, 2000.0, 5000.0));
         assert!(!obs.concerns(DAY, 5000.0, 2000.0).contains(&Concern::Stale));
-        assert!(obs.concerns(10 * DAY, 5000.0, 2000.0).contains(&Concern::Stale));
+        assert!(
+            obs.concerns(10 * DAY, 5000.0, 2000.0)
+                .contains(&Concern::Stale)
+        );
     }
 
     #[test]
@@ -576,9 +602,18 @@ mod tests {
     #[test]
     fn a_visit_that_finds_the_brood_short_of_pollen_flags_it() {
         let mut obs = Observation::default();
-        obs.inspect(Snapshot { pollen_short: true, ..snap(0, 2000.0, 9000.0) });
-        assert!(obs.concerns(DAY, 9000.0, 2000.0).contains(&Concern::PollenShort));
+        obs.inspect(Snapshot {
+            pollen_short: true,
+            ..snap(0, 2000.0, 9000.0)
+        });
+        assert!(
+            obs.concerns(DAY, 9000.0, 2000.0)
+                .contains(&Concern::PollenShort)
+        );
         obs.inspect(snap(2 * DAY, 2000.0, 9000.0));
-        assert!(!obs.concerns(2 * DAY, 9000.0, 2000.0).contains(&Concern::PollenShort));
+        assert!(
+            !obs.concerns(2 * DAY, 9000.0, 2000.0)
+                .contains(&Concern::PollenShort)
+        );
     }
 }

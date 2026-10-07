@@ -1,7 +1,7 @@
 use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
 
-use crate::sim::{region_of, Hive, Region, Weather};
+use crate::sim::{Hive, Region, Weather, region_of};
 
 /// The most hives a single apiary can hold (design §2 / §6.4).
 pub const MAX_HIVES_PER_APIARY: usize = 8;
@@ -164,7 +164,11 @@ pub struct Market {
 
 impl Default for Market {
     fn default() -> Self {
-        Market { comb: COMB_BASE, bulk: BULK_BASE, jar: JAR_BASE }
+        Market {
+            comb: COMB_BASE,
+            bulk: BULK_BASE,
+            jar: JAR_BASE,
+        }
     }
 }
 

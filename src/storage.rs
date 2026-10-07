@@ -67,7 +67,10 @@ mod web {
     static PENDING: AtomicUsize = AtomicUsize::new(0);
 
     fn key(path: &Path) -> String {
-        path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
+        path.file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned()
     }
 
     fn log(msg: &str) {
@@ -114,7 +117,9 @@ mod web {
         let open = factory.open_with_u32(DB_NAME, 1)?;
         let upgrade_req = open.clone();
         let upgrade = Closure::<dyn FnMut()>::new(move || {
-            if let Ok(db) = upgrade_req.result().and_then(|r| r.dyn_into::<IdbDatabase>())
+            if let Ok(db) = upgrade_req
+                .result()
+                .and_then(|r| r.dyn_into::<IdbDatabase>())
                 && !db.object_store_names().contains(STORE)
                 && let Err(e) = db.create_object_store(STORE)
             {
