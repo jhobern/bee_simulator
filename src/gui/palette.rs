@@ -1,12 +1,11 @@
 //! Cartoony colour palettes for the graphical front-end.
 //!
 //! These are purpose-built for the GUI rather than reused from the terminal
-//! theme, which is tuned for character cells. Store cells (honey/nectar/pollen)
-//! are shaded by how full they are.
+//! theme, which is tuned for character cells. The comb has its own colours and
+//! its own shading, in [`super::wax`].
 
 use egui::Color32;
 
-use crate::sim::interior::{CELL_UNITS, Cell};
 use crate::sim::world::Terrain;
 
 /// Colour an unexplored tile is dimmed toward, so the map still reads faintly
@@ -18,15 +17,7 @@ pub const SHADOW: Color32 = Color32::from_rgb(14, 16, 22);
 /// matches `shadowed(terrain_color(Water))` (RGB 24, 37, 52), the colour an
 /// *unexplored* on-map sea tile takes, so the off-map water is seamless with the
 /// as-yet-unseen ocean around the island rather than the brighter explored sea.
-pub const OCEAN: Color32 = Color32::from_rgb(24, 37, 52);
-/// The bloom marker tint for a tile carrying forage, used both as the little
-/// dot up close and as a fill tint when hexes are too small to dot cleanly.
-pub const BLOOM: Color32 = Color32::from_rgb(236, 96, 160);
-/// Empty (undrawn) comb cell — the dark wax of a bare frame.
-pub const BARE: Color32 = Color32::from_rgb(58, 48, 34);
-/// Drawn but empty comb.
-pub const COMB: Color32 = Color32::from_rgb(226, 202, 138);
-
+pub const OCEAN: Color32 = Color32::from_rgb(18, 29, 47);
 /// Linear blend between two colours (`t` in 0..=1).
 pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
@@ -36,32 +27,15 @@ pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
 
 /// Dim a colour toward [`SHADOW`] — used to draw unexplored terrain as a faint
 /// shadow rather than opaque fog.
+///
+/// How far it is pulled is a contrast decision, not just a brightness one: fog
+/// shrinks every difference between terrains by the same factor, so pulling it
+/// all the way down left pasture, scrub and bare hill within a few levels of
+/// each other and the unexplored map read as camouflage. Keeping a third of the
+/// ground's own colour is dim enough to say plainly that the player has not
+/// been there, while leaving the country under the fog some shape.
 pub fn shadowed(c: Color32) -> Color32 {
-    lerp(c, SHADOW, 0.82)
-}
-
-/// The fill colour for a comb cell, given its state. Store cells fade from the
-/// empty-comb colour up to their full-strength hue as they fill.
-pub fn cell_color(cell: Cell) -> Color32 {
-    let fill = (cell.amount() / CELL_UNITS).clamp(0.0, 1.0);
-    match cell {
-        Cell::Bare => BARE,
-        Cell::Comb => COMB,
-        Cell::Honey(_) => lerp(COMB, Color32::from_rgb(240, 176, 36), 0.35 + 0.65 * fill),
-        // Sealed cells whiten over as the wax capping hides the honey beneath.
-        Cell::CappedHoney(_) => lerp(
-            lerp(COMB, Color32::from_rgb(240, 176, 36), 0.35 + 0.65 * fill),
-            Color32::from_rgb(238, 226, 198),
-            0.55,
-        ),
-        Cell::Nectar(_) => lerp(COMB, Color32::from_rgb(248, 214, 92), 0.3 + 0.7 * fill),
-        Cell::Pollen(_) => lerp(COMB, Color32::from_rgb(232, 146, 40), 0.4 + 0.6 * fill),
-        // Fed syrup is clear and pale, so it never reads as the colony's honey.
-        Cell::Syrup(_) => lerp(COMB, Color32::from_rgb(200, 214, 220), 0.35 + 0.65 * fill),
-        Cell::Egg { .. } => Color32::from_rgb(232, 232, 214),
-        Cell::Larva { .. } => Color32::from_rgb(246, 240, 198),
-        Cell::Capped { .. } => Color32::from_rgb(172, 122, 70),
-    }
+    lerp(c, SHADOW, 0.68)
 }
 
 /// The fill colour for an overworld terrain tile.
@@ -83,6 +57,9 @@ mod tests {
     fn ocean_matches_unexplored_sea() {
         // The off-map/backdrop water must read exactly like an unexplored on-map
         // sea tile so the two are seamless; keep OCEAN in step with the terrain.
-        assert_eq!(OCEAN, shadowed(terrain_color(Terrain::Water)));
+        assert_eq!(
+            OCEAN,
+            shadowed(super::super::terrain::ground(Terrain::Water, 0.0, 0.5))
+        );
     }
 }

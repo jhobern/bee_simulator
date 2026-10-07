@@ -101,6 +101,10 @@ pub const WAXCAP: Color = Color::Rgb(242, 230, 198);
 /// pale-capped honey beside it.
 pub const NECTAR: Color = Color::Rgb(206, 152, 44);
 pub const POLLEN: Color = Color::Rgb(226, 142, 40);
+/// Cured bee bread: the same pollen, darkened and dulled by the ferment and
+/// the honey glaze over it, so a cured cell reads as older than the raw load
+/// rammed in beside it.
+pub const BEE_BREAD: Color = Color::Rgb(158, 92, 30);
 /// Fed sugar syrup: clear and pale, so it never reads as the colony's honey.
 pub const SYRUP: Color = Color::Rgb(196, 210, 214);
 pub const BROOD: Color = Color::Rgb(150, 120, 80);
@@ -118,13 +122,34 @@ pub fn cell_style(cell: crate::sim::interior::Cell) -> (char, Color, Color) {
         // have ripened but not yet got round to sealing.
         // Open stores shade from empty comb toward their full colour as the
         // cell fills, so a part-full cell reads as partly stocked.
-        Cell::CappedHoney(_) => ('\u{2580}', WAXCAP, fill_shade(COMB, HONEY, cell.fill_frac())),
+        Cell::CappedHoney(_) => (
+            '\u{2580}',
+            WAXCAP,
+            fill_shade(COMB, HONEY, cell.fill_frac()),
+        ),
         Cell::Honey(_) => (' ', Color::Reset, fill_shade(COMB, HONEY, cell.fill_frac())),
-        Cell::Nectar(_) => (' ', Color::Reset, fill_shade(COMB, NECTAR, cell.fill_frac())),
-        Cell::Pollen(_) => (' ', Color::Reset, fill_shade(COMB, POLLEN, cell.fill_frac())),
+        Cell::Nectar(_) => (
+            ' ',
+            Color::Reset,
+            fill_shade(COMB, NECTAR, cell.fill_frac()),
+        ),
+        Cell::Pollen(_) => (
+            ' ',
+            Color::Reset,
+            fill_shade(COMB, POLLEN, cell.fill_frac()),
+        ),
+        Cell::BeeBread(_) => (
+            ' ',
+            Color::Reset,
+            fill_shade(COMB, BEE_BREAD, cell.fill_frac()),
+        ),
         Cell::Syrup(_) => (' ', Color::Reset, fill_shade(COMB, SYRUP, cell.fill_frac())),
         Cell::Egg { .. } => ('\u{00b7}', Color::Rgb(245, 245, 245), COMB),
-        Cell::Larva { .. } => ('\u{25e6}', Color::Rgb(246, 235, 200), Color::Rgb(74, 60, 30)),
+        Cell::Larva { .. } => (
+            '\u{25e6}',
+            Color::Rgb(246, 235, 200),
+            Color::Rgb(74, 60, 30),
+        ),
         Cell::Capped { .. } => ('\u{2229}', Color::Rgb(120, 96, 60), BROOD),
     }
 }
@@ -144,45 +169,35 @@ pub fn fill_shade(from: Color, to: Color, t: f32) -> Color {
     }
 }
 
-/// Natural pollen ("bee bread") colours. Real stored pollen is a patchwork of
-/// hues depending on the flower it came from — bright yellow, gold, brick
-/// orange, olive, cream, even dusty violet — so a pollen frame is one of the
-/// most colourful things in the hive.
-const POLLEN_HUES: [(u8, u8, u8); 7] = [
-    (240, 210, 60),  // bright yellow
-    (232, 168, 40),  // golden
-    (206, 96, 44),   // brick orange
-    (150, 146, 66),  // olive
-    (226, 205, 150), // cream
-    (156, 120, 170), // dusty violet
-    (196, 132, 54),  // tan
-];
-
-/// A stable pollen colour for the cell at `(x, y)` on frame `fi`. Cells are
-/// grouped coarsely so the colour comes in small same-hue patches — the way a
-/// forager packs a run of neighbouring cells from one load — rather than a
-/// noisy per-cell speckle. Derived purely from position, so it needs nothing
-/// stored per cell and stays stable as the frame redraws.
-pub fn pollen_color(fi: usize, x: usize, y: usize) -> Color {
-    let gx = x / 3;
-    let gy = y / 2;
-    let h = fi
-        .wrapping_mul(2_654_435_761)
-        ^ gx.wrapping_mul(40_503)
-        ^ gy.wrapping_mul(2_246_822_519);
-    let (r, g, b) = POLLEN_HUES[h % POLLEN_HUES.len()];
+/// The colour of the pollen in cell `(x, y)` on frame `fi` — the flower it was
+/// packed from, where that is recorded — taken from the
+/// shared [`crate::pollen`] table so the graphical view paints the same frame
+/// the same colours.
+pub fn pollen_color(from: Option<crate::pollen::Source>, fi: usize, x: usize, y: usize) -> Color {
+    let (r, g, b) = crate::pollen::hue(from, fi, x, y);
     Color::Rgb(r, g, b)
 }
 
-/// A few representative stored-pollen hues for the cell key, spanning the range
-/// (bright yellow \u{2192} brick orange \u{2192} olive \u{2192} dusty violet) so the legend can show
-/// a little multi-coloured swatch — signalling that pollen is stored in many
-/// colours rather than the single orange the other stores use.
-pub fn pollen_legend_hues() -> [Color; 4] {
-    [
-        Color::Rgb(POLLEN_HUES[0].0, POLLEN_HUES[0].1, POLLEN_HUES[0].2), // bright yellow
-        Color::Rgb(POLLEN_HUES[2].0, POLLEN_HUES[2].1, POLLEN_HUES[2].2), // brick orange
-        Color::Rgb(POLLEN_HUES[3].0, POLLEN_HUES[3].1, POLLEN_HUES[3].2), // olive
-        Color::Rgb(POLLEN_HUES[5].0, POLLEN_HUES[5].1, POLLEN_HUES[5].2), // dusty violet
-    ]
+/// The same cell's colour once the bees have cured the pollen into bee bread.
+pub fn bee_bread_color(
+    from: Option<crate::pollen::Source>,
+    fi: usize,
+    x: usize,
+    y: usize,
+) -> Color {
+    let (r, g, b) = crate::pollen::cured(crate::pollen::hue(from, fi, x, y));
+    Color::Rgb(r, g, b)
+}
+
+/// A few representative stored-pollen hues for the cell key, drawn from real
+/// flowers (wattle, wildflower, clover, poppy) so the legend can show a little
+/// multi-coloured swatch — signalling that pollen is stored in as many colours
+/// as there are things in bloom, rather than the single orange the other
+/// stores use.
+pub fn pollen_legend_hues(cured: bool) -> [Color; 4] {
+    crate::pollen::LEGEND.map(|s| {
+        let h = crate::pollen::species_hue(s);
+        let (r, g, b) = if cured { crate::pollen::cured(h) } else { h };
+        Color::Rgb(r, g, b)
+    })
 }

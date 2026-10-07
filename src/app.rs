@@ -4,23 +4,22 @@ use std::time::Duration;
 // std's `Instant` panics in the browser; `web_time` is std's own on native.
 use web_time::Instant;
 
-use rand::rngs::StdRng;
 use rand::SeedableRng;
+use rand::rngs::StdRng;
 use serde::{Deserialize, Serialize};
 
 use crate::keys::{KeyCode, KeyEvent, KeyEventKind};
 use crate::sim::flora::Species;
 use crate::sim::hex;
-use crate::storage;
 use crate::sim::time::DAYS_PER_YEAR;
 use crate::sim::{
-    Apiary, BoxKind, Clock, Hive, HiveSettings, MapKind, Market, Material, Month, MsgLevel,
-    Resource, Season, Terrain, Weather, World, APIARY_COST, BOX_COST, EXTRACTOR_COST, FEED_COST,
-    FEED_PACK, FLOOR_COST, HALF_BOX_COST, HONEY_PER_JAR, JAR_PACK, JAR_PACK_COST,
-    HIVE_LEVY, KIT_COST, LID_COST, MIN_APIARY_DIST, N_TIERS, NUC_COST, NUC_FRAMES, PATTY_COST, PATTY_PACK, QUEEN_COST,
-    RETAIL_BASE, RETAIL_CAP,
-    RETAIL_DECAY, RETAIL_GAIN, SITE_FEE, TICKS_PER_DAY,
+    APIARY_COST, Apiary, BOX_COST, BoxKind, Clock, EXTRACTOR_COST, FEED_COST, FEED_PACK,
+    FLOOR_COST, HALF_BOX_COST, HIVE_LEVY, HONEY_PER_JAR, Hive, HiveSettings, JAR_PACK,
+    JAR_PACK_COST, KIT_COST, LID_COST, MIN_APIARY_DIST, MapKind, Market, Material, Month, MsgLevel,
+    N_TIERS, NUC_COST, NUC_FRAMES, PATTY_COST, PATTY_PACK, QUEEN_COST, RETAIL_BASE, RETAIL_CAP,
+    RETAIL_DECAY, RETAIL_GAIN, Resource, SITE_FEE, Season, TICKS_PER_DAY, Terrain, Weather, World,
 };
+use crate::storage;
 
 /// Where a saved game is written to / read from. Binary format (see
 /// [`App::encode_save`]), no longer the old human-readable JSON.
@@ -33,7 +32,19 @@ const SAVE_MAGIC: &[u8; 4] = b"BEEB";
 /// fog-of-war overlay in grid coordinates whose meaning (and, on the Tasmania
 /// map, whose column count) changed, so older files can't be read across.
 /// Bumped to 14 when forage levels shrank from two bytes to one.
-const SAVE_VERSION: u8 = 14;
+/// Bumped to 15 when frames began recording a per-cell cocoon tally.
+///
+/// **Bump this for any change to what is written, anywhere in the graph.**
+/// Saves are bincode, which is positional and carries no field names, so a
+/// reader simply takes the next bytes in order and calls them whatever the
+/// current struct says comes next. Adding, removing or reordering a single
+/// field — however deep — therefore does not degrade gracefully: it slides
+/// everything after it along and the rest of the file decodes as nonsense,
+/// usually surfacing as a baffling complaint about some unrelated value much
+/// further on. `#[serde(default)]` does *not* rescue this; it only applies to
+/// self-describing formats, which this is not. The version byte is the only
+/// thing standing between a format change and a corrupt load.
+const SAVE_VERSION: u8 = 16;
 
 /// How many numbered save slots the menu offers, alongside the quick save and
 /// the autosave. Five is enough to keep a few seasons or a few experiments
@@ -241,10 +252,9 @@ impl SettingField {
             SettingField::Scout => s.scout_frac,
             SettingField::EggRate => s.egg_rate,
             SettingField::TargetEmpty => s.target_empty,
-            SettingField::ScoutRange => {
-                ((s.scout_range - SCOUT_RANGE_MIN) / (SCOUT_RANGE_MAX - SCOUT_RANGE_MIN))
-                    .clamp(0.0, 1.0)
-            }
+            SettingField::ScoutRange => ((s.scout_range - SCOUT_RANGE_MIN)
+                / (SCOUT_RANGE_MAX - SCOUT_RANGE_MIN))
+                .clamp(0.0, 1.0),
         }
     }
 
@@ -537,6 +547,16 @@ pub struct FrameRef {
     pub frame: usize,
 }
 
+/// A whole box somewhere in the selected apiary: which hive it is stacked on,
+/// and how far up that stack it sits (`0` is the brood box on the floor). The
+/// frame bench drags these the way it drags frames, so the coordinates live
+/// beside [`FrameRef`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BoxRef {
+    pub hive: usize,
+    pub box_i: usize,
+}
+
 /// The persistable slice of the game — everything needed to restore play,
 /// leaving out purely-runtime bits like the RNG and the quit flag.
 #[derive(Serialize, Deserialize)]
@@ -638,7 +658,11 @@ const FORAGE_AT_TARGET: f32 = 200.0;
 /// nothing. Both are regenerated from the seed, so the load sees the same one.
 fn forage_scale(level_max: f32, species: Species, month: Month) -> f32 {
     let target = level_max * species.bloom(month);
-    if target > level_max * 1e-3 { target } else { level_max }
+    if target > level_max * 1e-3 {
+        target
+    } else {
+        level_max
+    }
 }
 
 /// Quantise each flowering patch's standing nectar and pollen, one byte each,
@@ -679,7 +703,11 @@ fn apply_forage(world: &mut World, packed: &[u8], month: Month) {
         return;
     }
     for (n, &i) in world.flora_sites.iter().enumerate() {
-        let Some(f) = world.tiles.get_mut(i as usize).and_then(|t| t.flowers.as_mut()) else {
+        let Some(f) = world
+            .tiles
+            .get_mut(i as usize)
+            .and_then(|t| t.flowers.as_mut())
+        else {
             continue;
         };
         let level = |code: u8, max: f32| {
@@ -840,7 +868,8 @@ impl App {
     }
 
     /// The current colony banner (level + text), if one is set and unexpired.
-    pub fn banner(&self) -> Option<(MsgLevel, &str)> {        match &self.banner {
+    pub fn banner(&self) -> Option<(MsgLevel, &str)> {
+        match &self.banner {
             Some((lvl, m, exp)) if Instant::now() < *exp => Some((*lvl, m.as_str())),
             _ => None,
         }
@@ -961,8 +990,8 @@ impl App {
 
     /// Encode an explicit snapshot — shared by [`encode_save`] and tests.
     pub fn encode_snapshot(snap: &SaveGame) -> Result<Vec<u8>, String> {
-        use flate2::write::GzEncoder;
         use flate2::Compression;
+        use flate2::write::GzEncoder;
         use std::io::Write;
 
         let raw = bincode::serialize(snap).map_err(|e| e.to_string())?;
@@ -984,7 +1013,18 @@ impl App {
             return Err("not a bee save file".to_string());
         }
         if bytes[4] != SAVE_VERSION {
-            return Err(format!("unsupported save version {}", bytes[4]));
+            let (found, ours) = (bytes[4], SAVE_VERSION);
+            return Err(if found < ours {
+                format!(
+                    "this save is from an older build (save format {found}, this build reads \
+                     {ours}) and can't be loaded"
+                )
+            } else {
+                format!(
+                    "this save is from a newer build (save format {found}, this build reads \
+                     {ours}) and can't be loaded"
+                )
+            });
         }
         let mut gz = GzDecoder::new(&bytes[5..]);
         let mut raw = Vec::new();
@@ -995,9 +1035,9 @@ impl App {
     /// Serialise the game to `SAVE_PATH`, using `ok_msg` as the toast text on
     /// success.
     fn write_save(&mut self, ok_msg: String) {
-        let result = self
-            .encode_save()
-            .and_then(|bytes| storage::write(Path::new(SAVE_PATH), &bytes).map_err(|e| e.to_string()));
+        let result = self.encode_save().and_then(|bytes| {
+            storage::write(Path::new(SAVE_PATH), &bytes).map_err(|e| e.to_string())
+        });
         match result {
             Ok(()) => {
                 self.mark_saved();
@@ -1228,7 +1268,14 @@ impl App {
             .take(ai)
             .filter(|a| a.region() == region)
             .count();
-        if same == 0 && self.apiaries.iter().filter(|a| a.region() == region).count() == 1 {
+        if same == 0
+            && self
+                .apiaries
+                .iter()
+                .filter(|a| a.region() == region)
+                .count()
+                == 1
+        {
             region.name().to_string()
         } else {
             format!("{} {}", region.name(), same + 1)
@@ -1319,7 +1366,9 @@ impl App {
             return;
         }
         if self.wallet < FEED_COST {
-            self.set_toast(format!("Not enough money \u{2014} syrup costs ${FEED_COST}"));
+            self.set_toast(format!(
+                "Not enough money \u{2014} syrup costs ${FEED_COST}"
+            ));
             return;
         }
         let placed = self.apiaries[ai].hives[hi].feed_syrup(FEED_PACK);
@@ -1328,10 +1377,7 @@ impl App {
             return;
         }
         self.wallet -= FEED_COST;
-        self.apiaries[ai].hives[hi].note(
-            MsgLevel::Notice,
-            format!("Fed {placed} units of syrup"),
-        );
+        self.apiaries[ai].hives[hi].note(MsgLevel::Notice, format!("Fed {placed} units of syrup"));
         self.set_toast(format!("Fed {placed} units of syrup for ${FEED_COST}"));
     }
 
@@ -1343,10 +1389,16 @@ impl App {
             return;
         }
         if self.wallet < PATTY_COST {
-            self.set_toast(format!("Not enough money \u{2014} a pollen patty costs ${PATTY_COST}"));
+            self.set_toast(format!(
+                "Not enough money \u{2014} a pollen patty costs ${PATTY_COST}"
+            ));
             return;
         }
-        let placed = self.apiaries[ai].hives[hi].store(Resource::Pollen, PATTY_PACK);
+        let placed = self.apiaries[ai].hives[hi].store(
+            Resource::Pollen,
+            PATTY_PACK,
+            Some(crate::pollen::Source::Patty),
+        );
         if placed == 0 {
             self.set_toast("Nowhere to put it \u{2014} the comb is full".to_string());
             return;
@@ -1476,7 +1528,10 @@ impl App {
         if self.arrears > 0 {
             self.set_banner(
                 MsgLevel::Alert,
-                format!("{season} fees: paid ${paid} of ${due} \u{2014} ${} owing", self.arrears),
+                format!(
+                    "{season} fees: paid ${paid} of ${due} \u{2014} ${} owing",
+                    self.arrears
+                ),
             );
         } else {
             self.set_toast(format!(
@@ -1589,7 +1644,9 @@ impl App {
                 let name = self.apiary_name(ai);
                 self.set_banner(
                     MsgLevel::Alert,
-                    format!("A colony has died out at {name} \u{2014} its gear is back in the yard"),
+                    format!(
+                        "A colony has died out at {name} \u{2014} its gear is back in the yard"
+                    ),
                 );
                 // Selections point at positions in this list, so pull them back
                 // in step rather than leaving them dangling past the end.
@@ -1652,7 +1709,9 @@ impl App {
                 if let Some(ai) = self.apiary_at(self.cursor) {
                     // Open the zoomed-in apiary yard.
                     self.sel_apiary = ai;
-                    self.sel_hive = self.sel_hive.min(self.apiaries[ai].hives.len().saturating_sub(1));
+                    self.sel_hive = self
+                        .sel_hive
+                        .min(self.apiaries[ai].hives.len().saturating_sub(1));
                     self.view = ViewMode::Apiary;
                 } else if self
                     .world
@@ -1690,7 +1749,12 @@ impl App {
         let land_ok = self
             .world
             .get(pos.0, pos.1)
-            .map(|t| matches!(t.terrain, Terrain::Grass | Terrain::Meadow | Terrain::Forest))
+            .map(|t| {
+                matches!(
+                    t.terrain,
+                    Terrain::Grass | Terrain::Meadow | Terrain::Forest
+                )
+            })
             .unwrap_or(false);
         if !land_ok {
             self.set_toast("Need open land (grass, meadow or forest) to place an apiary");
@@ -1768,7 +1832,12 @@ impl App {
         let land_ok = self
             .world
             .get(pos.0, pos.1)
-            .map(|t| matches!(t.terrain, Terrain::Grass | Terrain::Meadow | Terrain::Forest))
+            .map(|t| {
+                matches!(
+                    t.terrain,
+                    Terrain::Grass | Terrain::Meadow | Terrain::Forest
+                )
+            })
             .unwrap_or(false);
         if !land_ok {
             return false;
@@ -1867,7 +1936,9 @@ impl App {
                 if self.wallet >= QUEEN_COST {
                     self.split_buy_queen = !self.split_buy_queen;
                 } else {
-                    self.set_toast(format!("A queen costs ${QUEEN_COST} \u{2014} not enough money"));
+                    self.set_toast(format!(
+                        "A queen costs ${QUEEN_COST} \u{2014} not enough money"
+                    ));
                 }
             }
             KeyCode::Enter => self.do_split(),
@@ -1901,7 +1972,9 @@ impl App {
                         self.current_hive_mut().selected_frame = (box_i * fpb + fpb - 1).min(last);
                     }
                 }
-                (1, 0) => self.split_nuc_cursor = (self.split_nuc_cursor + 1).min(self.split_nuc_max()),
+                (1, 0) => {
+                    self.split_nuc_cursor = (self.split_nuc_cursor + 1).min(self.split_nuc_max())
+                }
                 _ => {}
             }
         } else {
@@ -1992,9 +2065,9 @@ impl App {
         self.split_mode = false;
         match self.perform_split(&take, self.split_buy_queen) {
             Ok(true) => self.set_toast("Split off a new hive with a bought laying queen"),
-            Ok(false) => {
-                self.set_toast("Split off a queenless nucleus \u{2014} a queen comes in ~half a season")
-            }
+            Ok(false) => self.set_toast(
+                "Split off a queenless nucleus \u{2014} a queen comes in ~half a season",
+            ),
             Err(e) => self.set_toast(e),
         }
     }
@@ -2016,7 +2089,9 @@ impl App {
             && s.lids.iter().any(|&n| n > 0)
             && s.floors.iter().any(|&n| n > 0);
         if !have_all {
-            return Err("Split needs a spare box, lid and floor \u{2014} buy a hive kit at the shop");
+            return Err(
+                "Split needs a spare box, lid and floor \u{2014} buy a hive kit at the shop",
+            );
         }
         Ok(())
     }
@@ -2165,7 +2240,8 @@ impl App {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc | KeyCode::Enter => {
                 if self.frame_swap.take().is_some() {
-                    self.current_hive_mut().note(MsgLevel::Info, "Frame move cancelled");
+                    self.current_hive_mut()
+                        .note(MsgLevel::Info, "Frame move cancelled");
                 } else {
                     self.view = ViewMode::Apiary;
                 }
@@ -2287,8 +2363,7 @@ impl App {
         let cur = self.current_hive().lid.tier();
         if let Some(t) = Self::best_above(&self.apiaries[a].stores.lids, cur) {
             self.apiaries[a].stores.lids[t] -= 1;
-            self.apiaries[a].stores.lids[cur] =
-                self.apiaries[a].stores.lids[cur].saturating_add(1);
+            self.apiaries[a].stores.lids[cur] = self.apiaries[a].stores.lids[cur].saturating_add(1);
             self.current_hive_mut().lid = Material::from_tier(t);
             upgraded = true;
         }
@@ -2319,7 +2394,8 @@ impl App {
                 };
                 store[t] -= 1;
                 store[cur] = store[cur].saturating_add(1);
-                self.current_hive_mut().set_box_material(bi, Material::from_tier(t));
+                self.current_hive_mut()
+                    .set_box_material(bi, Material::from_tier(t));
                 upgraded = true;
             }
         }
@@ -2342,9 +2418,7 @@ impl App {
         self.shop_sel = self.shop_sel.min(rows - 1);
         match key.code {
             KeyCode::Char('$') | KeyCode::Esc | KeyCode::Char('q') => self.shop_mode = false,
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.shop_sel = (self.shop_sel + rows - 1) % rows
-            }
+            KeyCode::Up | KeyCode::Char('k') => self.shop_sel = (self.shop_sel + rows - 1) % rows,
             KeyCode::Down | KeyCode::Char('j') => self.shop_sel = (self.shop_sel + 1) % rows,
             KeyCode::Enter | KeyCode::Char('+') | KeyCode::Char('b') => self.shop_activate(),
             _ => {}
@@ -2589,7 +2663,10 @@ impl App {
         }
         let s = &mut self.current_apiary_mut().stores;
         s.honey = s.honey.saturating_add(n);
-        self.set_toast(format!("Extracted {n} honey from frame {} into bulk", fi + 1));
+        self.set_toast(format!(
+            "Extracted {n} honey from frame {} into bulk",
+            fi + 1
+        ));
     }
 
     /// Sell packed jars at the day's jar price, up to what the operation's
@@ -2707,6 +2784,93 @@ impl App {
         ))
     }
 
+    /// Lift a whole box off one hive and set it down on another (or at another
+    /// height on the same hive).
+    ///
+    /// This is the eight-frames-at-once gesture: taking the crop off, nadiring
+    /// a drawn super under the honey, or handing a box of stores to a colony
+    /// that is light. The brood box never moves — it sits on the floor over the
+    /// entrance — and the queen never rides to another colony in a box, since
+    /// that is a split, not a shuffle.
+    pub fn move_box(&mut self, src: BoxRef, dst: BoxRef) -> Result<String, String> {
+        let sel_apiary = self.sel_apiary;
+        let ap = self
+            .apiaries
+            .get_mut(sel_apiary)
+            .ok_or("No apiary selected")?;
+        let boxes_a = ap.hives.get(src.hive).ok_or("No such hive")?.boxes();
+        let boxes_b = ap.hives.get(dst.hive).ok_or("No such hive")?.boxes();
+        if src.box_i == 0 {
+            return Err("The brood box stays on the floor".to_string());
+        }
+        if src.box_i >= boxes_a {
+            return Err("No such box".to_string());
+        }
+        if dst.box_i == 0 {
+            return Err("Nothing goes under the brood box".to_string());
+        }
+        if src.hive == dst.hive && (dst.box_i == src.box_i || dst.box_i == src.box_i + 1) {
+            // Dropping a box back where it came from.
+            return Ok(String::new());
+        }
+
+        if src.hive == dst.hive {
+            let hive = &mut ap.hives[src.hive];
+            let lifted = hive.lift_box(src.box_i).ok_or("That box can't be lifted")?;
+            // Boxes above the lifted one have dropped a place, so a target
+            // higher up the stack has moved down with them.
+            let at = if dst.box_i > src.box_i {
+                dst.box_i - 1
+            } else {
+                dst.box_i
+            };
+            hive.set_box_down(at, lifted);
+            let msg = format!("Restacked box {} as box {}", src.box_i + 1, at + 1);
+            hive.note(MsgLevel::Notice, msg.clone());
+            return Ok(msg);
+        }
+
+        if boxes_b >= crate::sim::interior::MAX_BOXES {
+            return Err("That hive is already at its full height".to_string());
+        }
+        {
+            let hive_a = &ap.hives[src.hive];
+            let fpb = crate::sim::interior::FRAMES_PER_BOX;
+            let start = src.box_i * fpb;
+            if (start..start + fpb).contains(&hive_a.queen_frame) {
+                return Err("The queen is in that box — split the hive to move her".to_string());
+            }
+        }
+
+        let (a, b) = if src.hive < dst.hive {
+            let (left, right) = ap.hives.split_at_mut(dst.hive);
+            (&mut left[src.hive], &mut right[0])
+        } else {
+            let (left, right) = ap.hives.split_at_mut(src.hive);
+            (&mut right[0], &mut left[dst.hive])
+        };
+        let lifted = a.lift_box(src.box_i).ok_or("That box can't be lifted")?;
+        let frames = lifted.frames.len();
+        let at = dst.box_i.min(b.boxes());
+        if !b.set_box_down(at, lifted) {
+            return Err("That hive is already at its full height".to_string());
+        }
+        a.note(
+            MsgLevel::Notice,
+            format!("Box {} went over to hive {}", src.box_i + 1, dst.hive + 1),
+        );
+        b.note(
+            MsgLevel::Notice,
+            format!("Took a box of {frames} frames from hive {}", src.hive + 1),
+        );
+        Ok(format!(
+            "Moved hive {}'s box {} onto hive {}",
+            src.hive + 1,
+            src.box_i + 1,
+            dst.hive + 1
+        ))
+    }
+
     /// Pick up the selected frame for relocation, or — if a frame is already
     /// held — drop it onto the current selection, swapping the two frames'
     /// contents. Picking up and dropping the same frame just cancels.
@@ -2721,12 +2885,15 @@ impl App {
                 );
             }
             Some(src) if src == sel => {
-                self.current_hive_mut().note(MsgLevel::Info, "Frame move cancelled");
+                self.current_hive_mut()
+                    .note(MsgLevel::Info, "Frame move cancelled");
             }
             Some(src) => {
                 if self.current_hive_mut().swap_frames(src, sel) {
-                    self.current_hive_mut()
-                        .note(MsgLevel::Notice, format!("Swapped frame {} with {}", src + 1, sel + 1));
+                    self.current_hive_mut().note(
+                        MsgLevel::Notice,
+                        format!("Swapped frame {} with {}", src + 1, sel + 1),
+                    );
                 } else {
                     // The swap was refused (e.g. different depth); keep the
                     // frame held so the player can pick a valid slot. The hive
@@ -2765,18 +2932,35 @@ impl App {
         let season = self.edit_season;
         match field {
             SettingField::Season => self.cycle_edit_season(dir),
-            SettingField::Gatherer
-            | SettingField::Water
-            | SettingField::Scout => self.set_role_frac(field, d * 0.05),
-            SettingField::PollenRatio => {
-                step(&mut self.current_hive_mut().settings.get_mut(season).pollen_ratio, d * 0.05, 0.0, 1.0)
+            SettingField::Gatherer | SettingField::Water | SettingField::Scout => {
+                self.set_role_frac(field, d * 0.05)
             }
-            SettingField::EggRate => {
-                step(&mut self.current_hive_mut().settings.get_mut(season).egg_rate, d * 0.05, 0.0, 1.0)
-            }
-            SettingField::TargetEmpty => {
-                step(&mut self.current_hive_mut().settings.get_mut(season).target_empty, d * 0.05, 0.0, 1.0)
-            }
+            SettingField::PollenRatio => step(
+                &mut self
+                    .current_hive_mut()
+                    .settings
+                    .get_mut(season)
+                    .pollen_ratio,
+                d * 0.05,
+                0.0,
+                1.0,
+            ),
+            SettingField::EggRate => step(
+                &mut self.current_hive_mut().settings.get_mut(season).egg_rate,
+                d * 0.05,
+                0.0,
+                1.0,
+            ),
+            SettingField::TargetEmpty => step(
+                &mut self
+                    .current_hive_mut()
+                    .settings
+                    .get_mut(season)
+                    .target_empty,
+                d * 0.05,
+                0.0,
+                1.0,
+            ),
             SettingField::ScoutRange => step(
                 &mut self.current_hive_mut().settings.get_mut(season).scout_range,
                 d,
@@ -2788,9 +2972,16 @@ impl App {
 
     /// Move the edited season forward/back through Spring→Summer→Autumn→Winter.
     fn cycle_edit_season(&mut self, dir: i32) {
-        const ORDER: [Season; 4] =
-            [Season::Spring, Season::Summer, Season::Autumn, Season::Winter];
-        let i = ORDER.iter().position(|&s| s == self.edit_season).unwrap_or(0) as i32;
+        const ORDER: [Season; 4] = [
+            Season::Spring,
+            Season::Summer,
+            Season::Autumn,
+            Season::Winter,
+        ];
+        let i = ORDER
+            .iter()
+            .position(|&s| s == self.edit_season)
+            .unwrap_or(0) as i32;
         let n = ORDER.len() as i32;
         self.edit_season = ORDER[((i + dir).rem_euclid(n)) as usize];
     }
@@ -2854,12 +3045,13 @@ impl App {
                     self.save_game();
                     self.running = false;
                 }
-                KeyCode::Char('d') | KeyCode::Char('D')
-                | KeyCode::Char('n') | KeyCode::Char('N') => {
+                KeyCode::Char('d')
+                | KeyCode::Char('D')
+                | KeyCode::Char('n')
+                | KeyCode::Char('N') => {
                     self.running = false;
                 }
-                KeyCode::Char('c') | KeyCode::Char('C')
-                | KeyCode::Esc | KeyCode::Char('q') => {
+                KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Esc | KeyCode::Char('q') => {
                     self.quit_prompt = false;
                 }
                 _ => {}

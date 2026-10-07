@@ -22,7 +22,7 @@
 
 use egui::Color32;
 
-use super::palette::{shadowed, terrain_color};
+use super::palette::shadowed;
 use crate::sim::flora::Species;
 use crate::sim::time::Month;
 use crate::sim::world::World;
@@ -51,13 +51,20 @@ struct Cell {
     r: u8,
     g: u8,
     b: u8,
-    /// Share of the square that is actually on the map (0 = open sea), so a
-    /// coastal cell averages the land it holds rather than being dragged toward
-    /// nothing by the water beside it.
+    /// Share of the square that is actually on the map, so a cell straddling
+    /// the grid's edge averages the tiles it really holds rather than being
+    /// dragged toward nothing by the emptiness beside it. This is a question
+    /// about the *grid*, not about the terrain: sea tiles are covered ground
+    /// like any other; water's own colour already says so.
     cover: u8,
     /// The most widespread species in blossom below, if any tile the player has
     /// seen is flowering.
     bloom: Option<Species>,
+    /// Mean height of the land below, 0..=255. Carried so a zoomed-out map can
+    /// still be shaded for relief: the colours have already been averaged by
+    /// the time a coarse cell is drawn, and a hillshade computed from averaged
+    /// *colours* would shade the vegetation rather than the ground.
+    elev: u8,
     /// How much of the cell's land is actually in blossom, 0..=255.
     ///
     /// Kept separate from `bloom` because the two answer different questions.
@@ -191,7 +198,9 @@ impl MapSummary {
         if x0 >= x1 || y0 >= y1 {
             return None;
         }
-        let level = self.levels.get(level_for(lod).min(self.levels.len().saturating_sub(1)))?;
+        let level = self
+            .levels
+            .get(level_for(lod).min(self.levels.len().saturating_sub(1)))?;
         let s = level.cell;
         let (mut sum, mut cover) = ([0.0f32; 3], 0.0f32);
         let mut bloom = None;
@@ -203,7 +212,7 @@ impl MapSummary {
                 let Some(c) = level.get(lx, ly) else { continue };
                 let ox = (x1.min((lx + 1) * s) - x0.max(lx * s)) as f32;
                 // Weight by the ground this cell contributes: how much of the
-                // block it overlaps, and how much of itself is land.
+                // block it overlaps, and how much of it is on the map at all.
                 let weight = ox * oy * (c.cover as f32 / 255.0);
                 if weight <= 0.0 {
                     continue;
@@ -229,6 +238,42 @@ impl MapSummary {
             bloom,
             bloom_cover: (blooming / cover).clamp(0.0, 1.0),
         })
+    }
+
+    /// The slope through the level-of-detail cell `(cx, cy)`, in height per
+    /// cell, for shading a zoomed-out map's relief.
+    ///
+    /// A plain point sample of the pyramid either side of the cell: shading
+    /// only needs the lie of the land, and the careful area-weighted read
+    /// [`Self::block`] does for colour would cost four times over for no
+    /// visible gain.
+    pub fn slope(&self, cx: i32, cy: i32, lod: i32) -> (f32, f32) {
+        let Some(level) = self
+            .levels
+            .get(level_for(lod).min(self.levels.len().saturating_sub(1)))
+        else {
+            return (0.0, 0.0);
+        };
+        let s = level.cell;
+        // Centre of the block, in cells of the level being read.
+        let (lx, ly) = ((cx * lod + lod / 2) / s, (cy * lod + lod / 2) / s);
+        // Step far enough to straddle the block, so the slope is the one across
+        // the drawn hexagon rather than inside it.
+        let step = ((lod / s) / 2).max(1);
+        let at = |x: i32, y: i32| level.get(x, y).map(|c| c.elev as f32 / 255.0);
+        let here = at(lx, ly).unwrap_or(0.0);
+        let diff = |a: Option<f32>, b: Option<f32>| match (a, b) {
+            (Some(a), Some(b)) => (a - b) * 0.5,
+            (Some(a), None) => a - here,
+            (None, Some(b)) => here - b,
+            (None, None) => 0.0,
+        };
+        // Reported per *tile*, so one exaggeration serves every zoom.
+        let span = (step * s) as f32;
+        (
+            diff(at(lx + step, ly), at(lx - step, ly)) / span,
+            diff(at(lx, ly + step), at(lx, ly - step)) / span,
+        )
     }
 
     /// Size the levels for a world, discarding whatever was there before.
@@ -306,6 +351,7 @@ fn div_up(a: i32, b: i32) -> i32 {
 /// Summarise the 2×2 tiles at `(x, y)` into a finest-level cell.
 fn summarise_tiles(world: &World, month: Month, x: i32, y: i32) -> Cell {
     let (mut sum, mut hits) = ([0u32; 3], 0u32);
+    let mut elev = 0u32;
     let mut bloom = None;
     let mut blooming = 0u32;
     for dy in 0..2 {
@@ -313,11 +359,16 @@ fn summarise_tiles(world: &World, month: Month, x: i32, y: i32) -> Cell {
             let Some(tile) = world.get(x + dx, y + dy) else {
                 continue;
             };
-            let base = terrain_color(tile.terrain);
+            // The same colour the close view gives this tile, shoals, river
+            // shallows and all — see `world::ground_at`.
+            let Some((base, _)) = super::world::ground_at(world, x + dx, y + dy) else {
+                continue;
+            };
             let col = if tile.explored { base } else { shadowed(base) };
             sum[0] += col.r() as u32;
             sum[1] += col.g() as u32;
             sum[2] += col.b() as u32;
+            elev += (tile.elevation.clamp(0.0, 1.0) * 255.0) as u32;
             hits += 1;
             if tile.explored {
                 // Only tiles whose flowers are actually in blossom this month
@@ -339,6 +390,7 @@ fn summarise_tiles(world: &World, month: Month, x: i32, y: i32) -> Cell {
         g: (sum[1] / hits) as u8,
         b: (sum[2] / hits) as u8,
         cover: (hits * 255 / 4) as u8,
+        elev: (elev / hits) as u8,
         bloom,
         bloom_cover: (blooming * 255 / hits) as u8,
     }
@@ -347,6 +399,7 @@ fn summarise_tiles(world: &World, month: Month, x: i32, y: i32) -> Cell {
 /// Fold the 2×2 cells at `(x, y)` of `src` into one cell of the level above.
 fn fold(src: &Level, x: i32, y: i32) -> Cell {
     let (mut sum, mut cover) = ([0.0f32; 3], 0.0f32);
+    let mut elev = 0.0f32;
     let mut bloom = None;
     let mut best_share = 0.0f32;
     let mut blooming = 0.0f32;
@@ -362,6 +415,7 @@ fn fold(src: &Level, x: i32, y: i32) -> Cell {
             sum[0] += c.r as f32 * w;
             sum[1] += c.g as f32 * w;
             sum[2] += c.b as f32 * w;
+            elev += c.elev as f32 * w;
             cover += w;
             let share = c.bloom_cover as f32 / 255.0;
             blooming += share * w;
@@ -381,10 +435,11 @@ fn fold(src: &Level, x: i32, y: i32) -> Cell {
         r: f(0),
         g: f(1),
         b: f(2),
-        // Children missing off the map's edge count as bare sea, so a cell
-        // straddling the coast keeps a fractional cover rather than claiming to
-        // be solid land.
+        // Children missing off the map's edge count as no ground at all, so a
+        // cell straddling the grid's boundary keeps a fractional cover rather
+        // than claiming to be a whole cell of map.
         cover: (cover / 4.0 * 255.0).round().clamp(0.0, 255.0) as u8,
+        elev: (elev / cover).round().clamp(0.0, 255.0) as u8,
         bloom,
         bloom_cover: (blooming / cover * 255.0).round().clamp(0.0, 255.0) as u8,
     }
@@ -393,6 +448,7 @@ fn fold(src: &Level, x: i32, y: i32) -> Cell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui::terrain;
     use crate::sim::world::{Terrain, Tile};
 
     fn world(w: i32, h: i32) -> World {
@@ -414,6 +470,87 @@ mod tests {
             flora_sites: Vec::new(),
             flora_month: None,
             active: Vec::new(),
+        }
+    }
+
+    /// Set tile `(x, y)`'s terrain.
+    fn put(w: &mut World, x: i32, y: i32, t: Terrain) {
+        let i = (y * w.w + x) as usize;
+        w.tiles[i].terrain = t;
+    }
+
+    #[test]
+    fn a_coast_does_not_staircase_into_whole_cells() {
+        // What keeps a shoreline from snapping to cell boundaries as the player
+        // zooms out: a block holding both land and sea must read as neither.
+        // This used to be done by washing mixed blocks toward a shoal colour,
+        // on top of the shoal the tiles already carried — a double count that
+        // made the map jump the moment tiles merged. Averaging alone gives it.
+        let mut w = world(64, 64);
+        for t in w.tiles.iter_mut() {
+            t.explored = true;
+        }
+        // The waterline falls halfway through the block at cx == 2.
+        for y in 0..64 {
+            for x in 40..64 {
+                put(&mut w, x, y, Terrain::Water);
+            }
+        }
+        let s = built(&w);
+        let at = |cx| s.block(cx, 1, 16).unwrap().fill;
+        let (land, shore, sea) = (at(1), at(2), at(3));
+        let apart = |a: Color32, b: Color32| {
+            [(a.r(), b.r()), (a.g(), b.g()), (a.b(), b.b())]
+                .into_iter()
+                .map(|(x, y)| (x as i32 - y as i32).abs())
+                .max()
+                .unwrap()
+        };
+        assert!(
+            apart(shore, land) > 8 && apart(shore, sea) > 8,
+            "the straddling block reads as whole land or whole sea \
+             (land {:?}, shore {:?}, sea {:?})",
+            land,
+            shore,
+            sea
+        );
+    }
+
+    #[test]
+    fn a_coarse_cell_shows_the_colour_the_close_view_would() {
+        // The zoomed-out map used to average the raw terrain ramp, so a creek
+        // handed its block full ocean blue however the close view had been
+        // tuned — the rivers could be fixed at tile scale and still swamp the
+        // map one zoom step out.
+        let mut w = world(32, 32);
+        for t in w.tiles.iter_mut() {
+            t.explored = true;
+        }
+        for y in 0..32 {
+            put(&mut w, 16, y, Terrain::Water);
+        }
+        let fine = crate::gui::world::ground_at(&w, 16, 16).unwrap().0;
+        let raw = terrain::ground(Terrain::Water, w.get(16, 16).unwrap().elevation, 0.5);
+        assert!(
+            (fine.b() as i32 - raw.b() as i32).abs() > 8,
+            "the close view is not treating this creek as shallow at all"
+        );
+        // A block that is one part creek to three parts grass should sit near
+        // that same mixture, not be dragged toward raw deep water.
+        let block = built(&w).block(4, 4, 4).unwrap().fill;
+        let grass = crate::gui::world::ground_at(&w, 14, 16).unwrap().0;
+        let want = |f: fn(Color32) -> u8| (f(grass) as f32 * 3.0 + f(fine) as f32) / 4.0;
+        for (name, f) in [
+            ("r", (|c: Color32| c.r()) as fn(Color32) -> u8),
+            ("g", |c: Color32| c.g()),
+            ("b", |c: Color32| c.b()),
+        ] {
+            let got = f(block) as f32;
+            assert!(
+                (got - want(f)).abs() <= 12.0,
+                "coarse {name} was {got:.0}, close view mixes to {:.0}",
+                want(f)
+            );
         }
     }
 
@@ -466,19 +603,40 @@ mod tests {
         let mut w = world(256, 256);
         explore(&mut w, 61, 67, 24);
         let s = built(&w);
-        let base = terrain_color(Terrain::Grass).r() as f32;
-        let dark = shadowed(terrain_color(Terrain::Grass)).r() as f32;
-        let want = 24.0 * 24.0 * (base - dark);
+        let base = terrain::ground(Terrain::Grass, 0.5, 0.5).r() as f32;
         for lod in 2..=32 {
-            let mut shown = 0.0;
+            // Every block, with how much ground it stands for and whether the
+            // explored patch reaches into it.
+            let mut blocks = Vec::new();
             for cy in 0..div_up(w.h, lod) {
                 for cx in 0..div_up(w.w, lod) {
-                    let Some(b) = s.block(cx, cy, lod) else { continue };
-                    let tiles = ((w.w.min(cx * lod + lod) - cx * lod)
-                        * (w.h.min(cy * lod + lod) - cy * lod)) as f32;
-                    shown += (b.fill.r() as f32 - dark) * tiles;
+                    let Some(b) = s.block(cx, cy, lod) else {
+                        continue;
+                    };
+                    let (x0, y0) = (cx * lod, cy * lod);
+                    let (x1, y1) = (w.w.min(x0 + lod), w.h.min(y0 + lod));
+                    let touched = x0 < 61 + 24 && x1 > 61 && y0 < 67 + 24 && y1 > 67;
+                    blocks.push((b.fill.r() as f32, ((x1 - x0) * (y1 - y0)) as f32, touched));
                 }
             }
+            // The fogged background, measured from the pyramid over all the
+            // ground the patch never reaches. Recomputing it from `shadowed`
+            // instead leaves the test a hostage to rounding: unexplored ground
+            // outnumbers the patch a hundred to one here, so half a level of
+            // error across it swamps the very thing being measured.
+            let (mut bg, mut bg_tiles) = (0.0, 0.0);
+            for &(fill, tiles, touched) in &blocks {
+                if !touched {
+                    bg += fill * tiles;
+                    bg_tiles += tiles;
+                }
+            }
+            let dark = bg / bg_tiles;
+            let want = 24.0 * 24.0 * (base - dark);
+            let shown: f32 = blocks
+                .iter()
+                .map(|&(fill, tiles, _)| (fill - dark) * tiles)
+                .sum();
             let ratio = shown / want;
             assert!(
                 (0.9..1.1).contains(&ratio),
@@ -497,12 +655,14 @@ mod tests {
             t.explored = true;
         }
         let s = built(&w);
-        let base = terrain_color(Terrain::Grass);
+        let base = terrain::ground(Terrain::Grass, 0.5, 0.5);
+        // The per-tile colour variation survives into a small block's average,
+        // so the tolerance has to allow for a few tiles' worth of it.
         for lod in [2, 3, 5, 8, 13, 32] {
             let fill = s.block(1, 1, lod).unwrap().fill;
             assert!(
-                (fill.r() as i32 - base.r() as i32).abs() <= 2
-                    && (fill.g() as i32 - base.g() as i32).abs() <= 2,
+                (fill.r() as i32 - base.r() as i32).abs() <= 10
+                    && (fill.g() as i32 - base.g() as i32).abs() <= 10,
                 "lod {lod} drew explored grass as {fill:?}"
             );
         }
@@ -622,6 +782,4 @@ mod tests {
         assert!(b.bloom.is_none());
         assert_eq!(b.bloom_cover, 0.0);
     }
-
 }
-

@@ -7,9 +7,9 @@
 
 use egui::{Align2, Color32, FontId, Id, Pos2, Rect, Sense, Stroke, pos2};
 
-use crate::app::FrameRef;
+use crate::app::{BoxRef, FrameRef};
 use crate::sim::Hive;
-use crate::sim::interior::{BoxKind, FRAMES_PER_BOX};
+use crate::sim::interior::{BoxKind, FRAMES_PER_BOX, MAX_BOXES};
 
 use super::yard::{box_units, wood_colors};
 
@@ -18,6 +18,7 @@ use super::yard::{box_units, wood_colors};
 const HONEY: Color32 = Color32::from_rgb(236, 190, 70);
 const NECTAR: Color32 = Color32::from_rgb(206, 152, 44);
 const POLLEN: Color32 = Color32::from_rgb(226, 142, 40);
+const BEE_BREAD: Color32 = Color32::from_rgb(158, 92, 30);
 const BROOD: Color32 = Color32::from_rgb(150, 120, 80);
 const DRAWN: Color32 = Color32::from_rgb(92, 76, 44);
 const BARE: Color32 = Color32::from_rgb(34, 29, 22);
@@ -54,6 +55,16 @@ pub struct FrameDrag {
     pub queen: bool,
 }
 
+/// A whole box in flight — the eight-frames-at-once version of [`FrameDrag`],
+/// picked up by its label on the left of the stack.
+#[derive(Clone, Copy, Debug)]
+pub struct BoxDrag {
+    /// Where the box was lifted off.
+    pub from: BoxRef,
+    /// Whether the queen is in it, which pins it to its own hive.
+    pub queen: bool,
+}
+
 /// What the player did to a stack this frame.
 #[derive(Clone, Copy, Debug)]
 pub enum StackEvent {
@@ -61,6 +72,8 @@ pub enum StackEvent {
     Select(FrameRef),
     /// A frame was dropped onto a slot: swap the two over.
     Swap { src: FrameRef, dst: FrameRef },
+    /// A box was set down at a height on a stack: restack it there.
+    MoveBox { src: BoxRef, dst: BoxRef },
 }
 
 /// A view's own ruling on whether a held frame may land on a slot, consulted
@@ -89,7 +102,13 @@ pub struct StackOpts<'a> {
 impl StackOpts<'_> {
     /// A plain interactive stack of hive `hive`, with nothing staged.
     pub fn hive(hive: usize) -> Self {
-        Self { hive, vacant: None, verdict: None, caption: None, draggable: true }
+        Self {
+            hive,
+            vacant: None,
+            verdict: None,
+            caption: None,
+            draggable: true,
+        }
     }
 }
 
@@ -158,7 +177,10 @@ pub fn draw_stack(
     let (floor_fill, floor_edge) = wood_colors(hive.floor);
     fill_block(
         &painter,
-        Rect::from_min_max(pos2(box_left - 2.0, bottom - base_h), pos2(box_right + 2.0, bottom)),
+        Rect::from_min_max(
+            pos2(box_left - 2.0, bottom - base_h),
+            pos2(box_right + 2.0, bottom),
+        ),
         floor_fill,
         floor_edge,
     );
@@ -166,6 +188,9 @@ pub fn draw_stack(
     // Boxes stacked upward from the stand; remember each frame's strip rect for
     // click hit-testing.
     let mut frame_rects: Vec<(usize, Rect)> = Vec::new();
+    // Each box's grab handle (its label gutter) and the box body it belongs to,
+    // for picking the whole box up.
+    let mut box_rects: Vec<(usize, Rect, Rect)> = Vec::new();
     let mut box_bottom = bottom - base_h;
     for (bi, &u) in units.iter().enumerate() {
         let bh = u * uh;
@@ -192,11 +217,24 @@ pub fn draw_stack(
             } else {
                 draw_frame_strip(&painter, strip, hive, fi);
             }
-            frame_rects.push((fi, Rect::from_min_max(pos2(sx, box_top), pos2(sx + strip_w, box_bottom))));
+            frame_rects.push((
+                fi,
+                Rect::from_min_max(pos2(sx, box_top), pos2(sx + strip_w, box_bottom)),
+            ));
         }
 
         // Box role label to the left (brood box, super or shallow half-super).
+        // The gutter it sits in doubles as the handle the whole box is carried
+        // by, so a box is lifted from its side the way a real one is.
         if label_w > 0.0 {
+            box_rects.push((
+                bi,
+                Rect::from_min_max(
+                    pos2(rect.left() + 2.0, box_top),
+                    pos2(box_left - 1.0, box_bottom),
+                ),
+                brect,
+            ));
             let role = if bi == 0 {
                 "Brd"
             } else if hive.box_kind(bi) == BoxKind::Shallow {
@@ -211,6 +249,21 @@ pub fn draw_stack(
                 FontId::proportional(11.0),
                 LABEL,
             );
+            // Two rows of dots under the label: the universal "this can be
+            // dragged" mark, so the handle is findable without a tooltip.
+            if opts.draggable && bi > 0 && box_can_move(opts) {
+                let gx = rect.left() + margin + 6.0;
+                let gy = (box_top + box_bottom) * 0.5 + 14.0;
+                for row in 0..2 {
+                    for col in 0..2 {
+                        painter.circle_filled(
+                            pos2(gx + col as f32 * 4.0, gy + row as f32 * 4.0),
+                            1.0,
+                            LABEL,
+                        );
+                    }
+                }
+            }
         }
 
         // Entrance slot on the bottom lip of the brood box.
@@ -218,7 +271,10 @@ pub fn draw_stack(
             let ew = (box_w / 3.0).clamp(6.0, 30.0);
             let ex = (box_left + box_right) * 0.5;
             painter.rect_filled(
-                Rect::from_min_max(pos2(ex - ew * 0.5, box_bottom - 3.0), pos2(ex + ew * 0.5, box_bottom)),
+                Rect::from_min_max(
+                    pos2(ex - ew * 0.5, box_bottom - 3.0),
+                    pos2(ex + ew * 0.5, box_bottom),
+                ),
                 0.0,
                 ENTRANCE,
             );
@@ -232,19 +288,21 @@ pub fn draw_stack(
             } else {
                 (edge_c, 1.0)
             };
-            painter.line_segment([pos2(box_left, box_top), pos2(box_right, box_top)], Stroke::new(w, col));
+            painter.line_segment(
+                [pos2(box_left, box_top), pos2(box_right, box_top)],
+                Stroke::new(w, col),
+            );
         }
         box_bottom = box_top;
     }
 
     // Lid / roof on top of the highest box.
     let (lid_fill, lid_edge) = wood_colors(hive.lid);
-    fill_block(
-        &painter,
-        Rect::from_min_max(pos2(box_left - 3.0, box_bottom - lid_h), pos2(box_right + 3.0, box_bottom)),
-        lid_fill,
-        lid_edge,
+    let lid_rect = Rect::from_min_max(
+        pos2(box_left - 3.0, box_bottom - lid_h),
+        pos2(box_right + 3.0, box_bottom),
     );
+    fill_block(&painter, lid_rect, lid_fill, lid_edge);
 
     // Interaction: every frame is its own little widget, so one can be picked up
     // and dropped onto another. The slot under a held frame outlines itself
@@ -252,8 +310,71 @@ pub fn draw_stack(
     // before they do it.
     let mut event = None;
     let mut refusal: Option<&'static str> = None;
+
+    // Whole-box handles first: the gutter beside each box picks it up, and a
+    // box dropped on a gutter slides in at that height (the lid takes it on
+    // top). Boxes above the landing place ride up, as they do on the hive
+    // stand.
+    if box_can_move(opts) {
+        let mut targets: Vec<(usize, Rect, f32)> = box_rects
+            .iter()
+            .map(|&(bi, gutter, body)| (bi, gutter, body.bottom()))
+            .collect();
+        // The roof is the "set it on top" target.
+        targets.push((boxes, lid_rect, lid_rect.bottom()));
+        for (bi, gutter, seam_y) in targets {
+            let me = BoxRef {
+                hive: opts.hive,
+                box_i: bi,
+            };
+            let liftable = opts.draggable && bi > 0 && bi < boxes;
+            let sense = if liftable {
+                Sense::click_and_drag()
+            } else {
+                Sense::hover()
+            };
+            let resp = ui.interact(gutter, Id::new(("hive-box", opts.hive, bi)), sense);
+            if liftable {
+                let start = bi * FRAMES_PER_BOX;
+                resp.dnd_set_drag_payload(BoxDrag {
+                    from: me,
+                    queen: (start..start + FRAMES_PER_BOX).contains(&hive.queen_frame),
+                });
+                if ui.ctx().is_being_dragged(resp.id)
+                    && let Some(&(_, _, body)) = box_rects.iter().find(|&&(i, _, _)| i == bi)
+                {
+                    // The box is in the air: show the gap it left behind.
+                    painter.rect_filled(body, 0.0, Color32::from_black_alpha(170));
+                }
+            }
+            if let Some(drag) = resp.dnd_hover_payload::<BoxDrag>() {
+                let (accept, why) = box_drop_verdict(&drag, hive, me);
+                let col = if accept { DROP_OK } else { DROP_NO };
+                painter.rect_stroke(gutter, 0.0, Stroke::new(2.0, col), egui::StrokeKind::Inside);
+                // A line along the seam the box would slot into, so the drop
+                // reads as a height on the stack and not as a swap.
+                painter.line_segment(
+                    [pos2(box_left, seam_y), pos2(box_right, seam_y)],
+                    Stroke::new(3.0, col),
+                );
+                if !accept && !why.is_empty() {
+                    refusal = Some(why);
+                }
+            }
+            if let Some(drag) = resp.dnd_release_payload::<BoxDrag>() {
+                event = Some(StackEvent::MoveBox {
+                    src: drag.from,
+                    dst: me,
+                });
+            }
+        }
+    }
+
     for (fi, hit) in frame_rects {
-        let me = FrameRef { hive: opts.hive, frame: fi };
+        let me = FrameRef {
+            hive: opts.hive,
+            frame: fi,
+        };
         let vacant = is_vacant(opts, fi);
         let sense = if opts.draggable && !vacant {
             Sense::click_and_drag()
@@ -296,7 +417,10 @@ pub fn draw_stack(
         if let Some(drag) = resp.dnd_release_payload::<FrameDrag>()
             && drag.from != me
         {
-            event = Some(StackEvent::Swap { src: drag.from, dst: me });
+            event = Some(StackEvent::Swap {
+                src: drag.from,
+                dst: me,
+            });
         }
     }
     // Say *why* a slot is refusing the frame, rather than leaving the player to
@@ -340,11 +464,46 @@ fn drop_verdict(drag: &FrameDrag, hive: &Hive, slot: FrameRef) -> (bool, &'stati
     (true, "")
 }
 
+/// Whether this stack lets whole boxes be picked up and put down. A view with
+/// frames staged out of the hive (a split's nucleus) is mid-operation, so its
+/// boxes stay where they are until that is settled.
+fn box_can_move(opts: &StackOpts<'_>) -> bool {
+    opts.vacant.is_none()
+}
+
+/// Whether a held box may be set down at `dst`, and why not if it may not —
+/// the same rules [`crate::App::move_box`] enforces, read ahead of the drop.
+fn box_drop_verdict(drag: &BoxDrag, hive: &Hive, dst: BoxRef) -> (bool, &'static str) {
+    if dst.box_i == 0 {
+        return (false, "nothing goes under the brood box");
+    }
+    let across = drag.from.hive != dst.hive;
+    if !across && (dst.box_i == drag.from.box_i || dst.box_i == drag.from.box_i + 1) {
+        return (false, "");
+    }
+    if across {
+        if drag.queen {
+            return (false, "the queen is in that box — split the hive instead");
+        }
+        if hive.boxes() >= MAX_BOXES {
+            return (false, "this hive is already at its full height");
+        }
+    }
+    (true, "")
+}
+
 /// Draw the frame currently being carried by the pointer, so a drag across the
 /// bench reads as picking a frame up out of the hive rather than as the slot
 /// merely blinking. Call once per frame, after every stack has been drawn.
 pub fn draw_dragged_frame(ui: &egui::Ui, hives: &[Hive]) {
     let ctx = ui.ctx();
+    if let Some(drag) = egui::DragAndDrop::payload::<BoxDrag>(ctx)
+        && let Some(p) = ctx.pointer_interact_pos()
+        && let Some(hive) = hives.get(drag.from.hive)
+    {
+        draw_box_ghost(ui, hive, drag.from.box_i, p);
+        return;
+    }
     let Some(drag) = egui::DragAndDrop::payload::<FrameDrag>(ctx) else {
         return;
     };
@@ -380,6 +539,44 @@ pub fn draw_frame_ghost(ui: &egui::Ui, hive: &Hive, fi: usize, p: Pos2) {
     );
 }
 
+/// Draw box `bi` of `hive` as a box of frames held at `p` — the whole-box
+/// answer to [`draw_frame_ghost`], with each frame it carries drawn in it so
+/// the player can see what they are about to put down.
+fn draw_box_ghost(ui: &egui::Ui, hive: &Hive, bi: usize, p: Pos2) {
+    let base_fi = bi * FRAMES_PER_BOX;
+    if base_fi >= hive.frames.len() {
+        return;
+    }
+    let n = (hive.frames.len() - base_fi).min(FRAMES_PER_BOX);
+    let ghost = Rect::from_center_size(p, egui::vec2(8.0 * n as f32 + 4.0, 56.0));
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        Id::new("dragged-box"),
+    ));
+    let (fill, edge) = wood_colors(hive.box_material(bi));
+    painter.rect_filled(ghost.expand(3.0), 2.0, Color32::from_black_alpha(140));
+    painter.rect_filled(ghost, 0.0, fill);
+    let strip_w = ghost.width() / n as f32;
+    for fpos in 0..n {
+        let sx = ghost.left() + fpos as f32 * strip_w;
+        draw_frame_strip(
+            &painter,
+            Rect::from_min_max(
+                pos2(sx + 1.0, ghost.top() + 2.0),
+                pos2(sx + strip_w - 1.0, ghost.bottom() - 2.0),
+            ),
+            hive,
+            base_fi + fpos,
+        );
+    }
+    painter.rect_stroke(
+        ghost,
+        0.0,
+        Stroke::new(1.0, edge),
+        egui::StrokeKind::Outside,
+    );
+}
+
 /// One hanging frame as a thin vertical composition bar: stores and brood
 /// stacked from the bottom (honey → nectar → pollen → brood → drawn comb) over
 /// bare foundation, with a selection cap and a queen marker.
@@ -392,6 +589,7 @@ fn draw_frame_strip(painter: &egui::Painter, r: Rect, hive: &Hive, fi: usize) {
         (seg(f.count(|c| c.is_honey())), HONEY),
         (seg(f.count(|c| c.is_nectar())), NECTAR),
         (seg(f.count(|c| c.is_pollen())), POLLEN),
+        (seg(f.count(|c| c.is_bee_bread())), BEE_BREAD),
         (seg(f.count(|c| c.is_brood())), BROOD),
         (seg(f.count(|c| c.is_comb())), DRAWN),
     ];
@@ -403,7 +601,11 @@ fn draw_frame_strip(painter: &egui::Painter, r: Rect, hive: &Hive, fi: usize) {
             continue;
         }
         let top = (y - sh).max(r.top());
-        painter.rect_filled(Rect::from_min_max(pos2(r.left(), top), pos2(r.right(), y)), 0.0, col);
+        painter.rect_filled(
+            Rect::from_min_max(pos2(r.left(), top), pos2(r.right(), y)),
+            0.0,
+            col,
+        );
         y = top;
         if y <= r.top() {
             break;
@@ -418,7 +620,11 @@ fn draw_frame_strip(painter: &egui::Painter, r: Rect, hive: &Hive, fi: usize) {
     // Selection cap along the top of the strip.
     let cap_col = (hive.selected_frame == fi).then_some(SEL_CAP);
     if let Some(col) = cap_col {
-        painter.rect_filled(Rect::from_min_max(r.left_top(), pos2(r.right(), r.top() + 3.0)), 0.0, col);
+        painter.rect_filled(
+            Rect::from_min_max(r.left_top(), pos2(r.right(), r.top() + 3.0)),
+            0.0,
+            col,
+        );
     }
 
     // Frame number within its box, if the strip is wide enough to read.
@@ -428,7 +634,11 @@ fn draw_frame_strip(painter: &egui::Painter, r: Rect, hive: &Hive, fi: usize) {
             Align2::CENTER_BOTTOM,
             format!("{}", fi % FRAMES_PER_BOX + 1),
             FontId::monospace(9.0),
-            if cap_col.is_some() { Color32::BLACK } else { Color32::from_rgb(150, 150, 160) },
+            if cap_col.is_some() {
+                Color32::BLACK
+            } else {
+                Color32::from_rgb(150, 150, 160)
+            },
         );
     }
 }
@@ -448,5 +658,9 @@ fn draw_gap(painter: &egui::Painter, r: Rect) {
 fn fill_block(painter: &egui::Painter, r: Rect, body: Color32, edge: Color32) {
     painter.rect_filled(r, 0.0, body);
     let cap_h = (r.height() * 0.3).min(4.0);
-    painter.rect_filled(Rect::from_min_max(r.left_top(), Pos2::new(r.right(), r.top() + cap_h)), 0.0, edge);
+    painter.rect_filled(
+        Rect::from_min_max(r.left_top(), Pos2::new(r.right(), r.top() + cap_h)),
+        0.0,
+        edge,
+    );
 }

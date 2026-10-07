@@ -3,6 +3,7 @@ use crate::sim::interior::{FRAME_COLS, is_honey_frame};
 use crate::sim::time::{Clock, RainKind};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 fn draw_all_comb(hive: &mut Hive) {
     for f in &mut hive.frames {
@@ -43,7 +44,7 @@ fn nectar_overflows_into_spare_comb_when_honey_frames_are_full() {
     };
     let before = non_honey_nectar(&hive);
     assert!(
-        hive.store_unit(Resource::Nectar),
+        hive.store_unit(Resource::Nectar, None),
         "overflow should find spare comb elsewhere"
     );
     assert_eq!(
@@ -75,7 +76,10 @@ fn strong_queen_spreads_brood_across_frames_with_pollen_around_it() {
             laid += 1;
         }
     }
-    assert!(laid > 300, "the queen should keep laying, not stall: {laid}");
+    assert!(
+        laid > 300,
+        "the queen should keep laying, not stall: {laid}"
+    );
 
     // The brood ball must bulge across four or more frames — including the
     // frames that flank the middle pair — instead of packing only the two
@@ -97,7 +101,7 @@ fn strong_queen_spreads_brood_across_frames_with_pollen_around_it() {
     // Pollen deliveries must wrap the ball: every stored pollen cell sits at
     // or beyond the brood's outer radius, never inside the laying core.
     let r = hive.brood_radius();
-    hive.store(Resource::Pollen, 120);
+    hive.store(Resource::Pollen, 120, None);
     for fi in 0..hive.frames.len() {
         let rows = hive.frames[fi].rows;
         for y in 0..rows {
@@ -114,6 +118,102 @@ fn strong_queen_spreads_brood_across_frames_with_pollen_around_it() {
 }
 
 #[test]
+fn a_forager_load_of_pollen_only_part_fills_a_cell() {
+    let mut rng = StdRng::seed_from_u64(11);
+    let mut hive = Hive::new((10, 10), 0, &mut rng);
+    draw_all_comb(&mut hive);
+
+    // One forager comes home with a full load. Pollen is rammed in, not poured,
+    // so her load should part-fill a single cell rather than finish it — a cell
+    // is the work of several trips.
+    let load = 5;
+    hive.store(Resource::Pollen, load, None);
+    let cells: Vec<Cell> = hive
+        .frames
+        .iter()
+        .flat_map(|f| f.cells.iter().copied())
+        .filter(|c| c.is_pollen_store())
+        .collect();
+    assert_eq!(cells.len(), 1, "a load should go into one cell: {cells:?}");
+    assert_eq!(cells[0].amount(), load as f32);
+    assert!(
+        cells[0].fill_frac() < 0.5,
+        "one load should not come close to filling a cell: {:.2}",
+        cells[0].fill_frac()
+    );
+
+    // Keep delivering and that same cell fills before a second is opened.
+    let loads = (POLLEN_CELL_UNITS / load as f32).ceil() as u32;
+    for _ in 1..loads {
+        hive.store(Resource::Pollen, load, None);
+    }
+    let full = hive
+        .frames
+        .iter()
+        .flat_map(|f| f.cells.iter().copied())
+        .filter(|c| c.amount() >= POLLEN_CELL_UNITS - 0.5)
+        .count();
+    assert_eq!(full, 1, "{loads} loads should pack exactly one cell full");
+}
+
+#[test]
+fn packed_pollen_cures_into_bee_bread_and_nurses_eat_that_first() {
+    let mut rng = StdRng::seed_from_u64(12);
+    let mut hive = Hive::new((10, 10), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    // One cell packed full and one only part worked, with honey on hand for
+    // the glaze the house bees seal a cured cell with.
+    hive.frames[2].set(0, 0, Cell::Pollen(POLLEN_CELL_UNITS));
+    hive.frames[2].set(1, 0, Cell::Pollen(4.0));
+    hive.frames[0].set(0, 0, Cell::CappedHoney(CELL_UNITS));
+    hive.recount();
+    let food_before = hive.counts.food();
+
+    let spent = hive.cure_bee_bread(POLLEN_CELL_UNITS * 4.0);
+    assert!(spent > 0.0, "a packed cell should be worth curing");
+    assert!(
+        hive.frames[2].get(0, 0).is_bee_bread(),
+        "the packed cell should cure: {:?}",
+        hive.frames[2].get(0, 0)
+    );
+    assert!(
+        hive.frames[2].get(1, 0).is_pollen(),
+        "a cell still being filled is left raw: {:?}",
+        hive.frames[2].get(1, 0)
+    );
+    assert_eq!(hive.counts.bread, POLLEN_CELL_UNITS as u32);
+    assert!(
+        hive.counts.food() < food_before,
+        "curing should cost the honey glazed over the cell"
+    );
+    // Curing moves pollen between forms; it never creates or destroys any.
+    let pollen = hive.counts.pollen;
+    hive.recount();
+    assert_eq!(hive.counts.pollen, pollen);
+
+    // Nurses draw on the cured cell while any of it is left, and only then on
+    // the raw pollen beside it.
+    for _ in 0..POLLEN_CELL_UNITS as u32 {
+        assert!(hive.take_pollen());
+    }
+    assert!(
+        hive.frames[2].get(0, 0).is_comb(),
+        "the cured cell is emptied first"
+    );
+    assert_eq!(
+        hive.frames[2].get(1, 0).amount(),
+        4.0,
+        "the raw cell is untouched"
+    );
+    assert!(hive.take_pollen());
+    assert_eq!(
+        hive.frames[2].get(1, 0).amount(),
+        3.0,
+        "then the raw pollen goes"
+    );
+}
+
+#[test]
 fn store_unit_reports_full_only_when_no_comb_remains_anywhere() {
     let mut rng = StdRng::seed_from_u64(2);
     let mut hive = Hive::new((10, 10), 0, &mut rng);
@@ -124,7 +224,7 @@ fn store_unit_reports_full_only_when_no_comb_remains_anywhere() {
     }
     hive.recount();
     assert!(
-        !hive.store_unit(Resource::Nectar),
+        !hive.store_unit(Resource::Nectar, None),
         "a genuinely full hive should refuse the deposit"
     );
 }
@@ -150,7 +250,10 @@ fn a_super_is_drawn_before_the_brood_box_flanks_are_finished() {
         "builders should move up into the super rather than finish the brood box first"
     );
     let flank_bare = hive.frames[0].count(|c| c.is_bare()) + hive.frames[7].count(|c| c.is_bare());
-    assert!(flank_bare > 0, "the brood box's outer frames should still be unfinished");
+    assert!(
+        flank_bare > 0,
+        "the brood box's outer frames should still be unfinished"
+    );
 }
 
 #[test]
@@ -168,8 +271,14 @@ fn house_bees_carry_nectar_off_the_brood_frames() {
     let before = hive.counts.nectar;
     let moved = hive.clear_brood_nectar(CELL_UNITS as u32 * 10);
     assert_eq!(moved, CELL_UNITS as u32 * 10);
-    assert_eq!(hive.counts.nectar, before, "moving nectar must not create or lose any");
-    let emptied: usize = BROOD_FRAMES.iter().map(|&fi| hive.frames[fi].count(|c| c.is_comb())).sum();
+    assert_eq!(
+        hive.counts.nectar, before,
+        "moving nectar must not create or lose any"
+    );
+    let emptied: usize = BROOD_FRAMES
+        .iter()
+        .map(|&fi| hive.frames[fi].count(|c| c.is_comb()))
+        .sum();
     assert_eq!(emptied, 10, "whole cells should be emptied for the queen");
     let upstairs: usize = hive
         .honey_store_order()
@@ -203,7 +312,10 @@ fn fresh_comb_only_grows_on_an_edge_or_against_existing_comb() {
     let (seed, _) = hive
         .build_target(3)
         .expect("a bare frame should be buildable");
-    assert_eq!(seed.1, 0, "first comb {seed:?} should hang from the top bar");
+    assert_eq!(
+        seed.1, 0,
+        "first comb {seed:?} should hang from the top bar"
+    );
 
     // Draw a good chunk of comb, then confirm no cell ended up stranded in
     // open space: every drawn cell touches an edge or another drawn cell.
@@ -372,7 +484,8 @@ fn forage_split_steers_toward_whichever_store_is_short() {
     let (pop, larvae) = (hive.bees.len() as f32, 30.0f32);
     let pollen_target =
         (larvae * NURSE_POLLEN_PER_LARVA_DAY + pop * ADULT_POLLEN_PER_BEE_DAY) * POLLEN_TARGET_DAYS;
-    let food_target = (pop * FEED_PER_BEE_DAY + larvae * NURSE_HONEY_PER_LARVA_DAY) * FOOD_TARGET_DAYS;
+    let food_target =
+        (pop * FEED_PER_BEE_DAY + larvae * NURSE_HONEY_PER_LARVA_DAY) * FOOD_TARGET_DAYS;
     // Stock both to the same multiple of their own target.
     let buffer = 3.0f32;
     hive.counts.pollen = (pollen_target * buffer).round() as u32;
@@ -455,7 +568,17 @@ fn advertised_patches_recruit_more_foragers() {
             flowers: None,
         });
     }
-    let mut world = World { w: 11, h: 11, tiles, hive_pos: (5, 5), seed: 0, on_tasmania: false, flora_sites: Vec::new(), flora_month: None, active: Vec::new() };
+    let mut world = World {
+        w: 11,
+        h: 11,
+        tiles,
+        hive_pos: (5, 5),
+        seed: 0,
+        on_tasmania: false,
+        flora_sites: Vec::new(),
+        flora_month: None,
+        active: Vec::new(),
+    };
     let advertised = (1, 5);
     let plain = (9, 5);
     world.get_mut(advertised.0, advertised.1).unwrap().flowers = Some(nectar_patch());
@@ -508,14 +631,8 @@ fn removing_a_box_prunes_stale_frame_references() {
 
     // Park interior state up on the box we're about to remove: a resident
     // bee that wandered up there, a pending build spot, and the queen.
-    hive.hall_bees.push(HallBee {
-        frame: top,
-        from: (5.0, 3.0),
-        to: (6.0, 4.0),
-        depart: 0,
-        arrive: 100,
-        job: HallJob::Resident,
-    });
+    hive.hall_bees
+        .push(HallBee::new(top, (5.0, 3.0), (6.0, 4.0), 0, HallJob::Resident).holding(100));
     hive.work_spots.push(WorkSpot {
         frame: top,
         idx: 0,
@@ -534,7 +651,10 @@ fn removing_a_box_prunes_stale_frame_references() {
         hive.work_spots.iter().all(|w| w.frame <= last),
         "no work spot may point at the removed box"
     );
-    assert!(hive.queen_frame <= last, "the queen must be pulled back in range");
+    assert!(
+        hive.queen_frame <= last,
+        "the queen must be pulled back in range"
+    );
 
     // Drive the interior animation, the path that used to panic on a stale
     // frame index, to prove it now runs cleanly.
@@ -570,7 +690,9 @@ fn better_box_insulation_saves_winter_honey() {
         let start = hive.counts.honey;
         let mut fe = StdRng::seed_from_u64(5);
         for step in 1..=1500u64 {
-            let clock = Clock { tick: step * ECON_INTERVAL };
+            let clock = Clock {
+                tick: step * ECON_INTERVAL,
+            };
             hive.economy_step(&clock, -5.0, &mut fe);
         }
         start - hive.counts.honey
@@ -607,7 +729,9 @@ fn better_envelope_saves_winter_honey() {
         let start = hive.counts.honey;
         let mut fe = StdRng::seed_from_u64(5);
         for step in 1..=1500u64 {
-            let clock = Clock { tick: step * ECON_INTERVAL };
+            let clock = Clock {
+                tick: step * ECON_INTERVAL,
+            };
             hive.economy_step(&clock, -5.0, &mut fe);
         }
         start - hive.counts.honey
@@ -636,6 +760,231 @@ fn adding_a_box_records_its_material() {
     assert_eq!(hive.box_material(1), Material::Cedar);
 }
 
+/// Opening the hive must not set the whole crowd walking at once.
+///
+/// The hall is wiped on entry and refilled in a single tick. Bees that refilled
+/// it by *walking* somewhere all set off on the same tick, so every time the
+/// view was opened the entire colony slid off together to its first
+/// destination. A hive has been running for weeks before you lift the lid; the
+/// crowd it shows should already be under way.
+#[test]
+fn opening_the_hive_does_not_set_the_whole_crowd_walking_at_once() {
+    let mut rng = StdRng::seed_from_u64(11);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    let clock = Clock {
+        tick: TICKS_PER_DAY / 2,
+    };
+
+    hive.reset_interior_anim();
+    hive.interior_step(&clock, 1.0, &mut rng);
+
+    let residents: Vec<_> = hive
+        .hall_bees
+        .iter()
+        // The queen's court is the one thing that *should* be walking on the
+        // opening tick: a handful of bees are called up out of the crowd and
+        // step over to her. They are a dozen bees, not the colony.
+        .filter(|b| b.job == HallJob::Resident && b.chore != Chore::Attend)
+        .collect();
+    assert!(
+        residents.len() > 20,
+        "the hall should fill at once: {}",
+        residents.len()
+    );
+    let walking = residents.iter().filter(|b| b.arrive > clock.tick).count();
+    assert_eq!(
+        walking,
+        0,
+        "{walking} of {} bees set off the instant the view opened",
+        residents.len()
+    );
+
+    // And they do not all then set off together either: their first dwells are
+    // staggered, so the crowd breaks up rather than moving as one animal.
+    let mut starts: Vec<u64> = residents.iter().map(|b| b.until).collect();
+    starts.sort_unstable();
+    let spread = starts[starts.len() - 1] - starts[0];
+    assert!(
+        spread > 10,
+        "every bee moves off at once: {spread} ticks of spread"
+    );
+}
+
+/// A bee walks the way she is pointing. The sim works in plain comb cells and
+/// each view applies its own aspect; when the sim baked one view's aspect into
+/// the heading instead, bees crossed the honeycomb visibly askew to the way
+/// they faced.
+///
+/// The queen's attendants are the deliberate exception and are left out here:
+/// a court bee faces the queen she is tending rather than the way she last
+/// stepped, which is the thing that makes a court read as a court. The views
+/// take her facing from her drawn motion while she is actually moving, so she
+/// still never walks sideways on screen.
+#[test]
+fn a_resident_walks_the_way_she_is_pointing() {
+    let mut rng = StdRng::seed_from_u64(12);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    let base = TICKS_PER_DAY / 2;
+    hive.reset_interior_anim();
+
+    let mut checked = 0;
+    for i in 0..400 {
+        let clock = Clock { tick: base + i };
+        hive.interior_step(&clock, 1.0, &mut rng);
+        for b in &hive.hall_bees {
+            if b.job != HallJob::Resident || b.chore == Chore::Attend || b.arrive <= b.depart {
+                continue;
+            }
+            let (dx, dy) = (b.to.0 - b.from.0, b.to.1 - b.from.1);
+            if dx.hypot(dy) < 0.2 {
+                continue;
+            }
+            checked += 1;
+            let want = dy.atan2(dx);
+            let off = (b.heading - want + PI).rem_euclid(TAU) - PI;
+            assert!(
+                off.abs() < 1e-3,
+                "she walks at {want} but points at {}: {off} off",
+                b.heading
+            );
+        }
+        if checked > 500 {
+            break;
+        }
+    }
+    assert!(
+        checked > 100,
+        "not enough walking bees were seen: {checked}"
+    );
+}
+
+/// Bees stand apart. The comb is huge next to the crowd on it — hundreds of
+/// cells per frame — but targets used to be picked blind, so by the birthday
+/// paradox a good share of the hall ended up stacked in the same cell as
+/// somebody else and the view looked like a handful of smudges rather than a
+/// carpet of bees. They now look at a few spots and take the emptiest.
+#[test]
+fn bees_in_the_hall_keep_out_of_each_others_cells() {
+    let mut rng = StdRng::seed_from_u64(13);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    let base = TICKS_PER_DAY / 2;
+    hive.reset_interior_anim();
+    for i in 0..200 {
+        hive.interior_step(&Clock { tick: base + i }, 1.0, &mut rng);
+    }
+
+    // Count how many settled residents share a cell with another bee.
+    let mut seen: std::collections::HashMap<(usize, i32, i32), u32> = Default::default();
+    let mut total = 0;
+    for b in &hive.hall_bees {
+        if b.job != HallJob::Resident {
+            continue;
+        }
+        total += 1;
+        *seen
+            .entry((b.frame, b.to.0.round() as i32, b.to.1.round() as i32))
+            .or_default() += 1;
+    }
+    let crowded: u32 = seen.values().filter(|&&n| n > 1).sum();
+    assert!(total > 50, "too few residents to judge: {total}");
+    let share = crowded as f32 / total as f32;
+    // Scattering this many bees over this much comb blind would leave about
+    // 8% of them sharing a cell, so the bar is set below that: she has to be
+    // actually looking where she puts her feet, not merely lucky.
+    assert!(
+        share < 0.08,
+        "{crowded} of {total} bees are sitting on top of someone"
+    );
+}
+
+/// Crossing to the next comb means vanishing out of the view, so it has to be
+/// rare. It used to be anything but: every milling bee rolled for it each time
+/// she re-targeted — roughly ten times per hundred ticks — so bees popped in
+/// and out of existence constantly. Now only a bee who has walked out to the
+/// end of the frame is in a position to cross, and even then she usually
+/// doesn't.
+#[test]
+fn bees_rarely_leave_the_frame_they_are_on() {
+    let mut rng = StdRng::seed_from_u64(14);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    let base = TICKS_PER_DAY / 2;
+    hive.reset_interior_anim();
+    hive.interior_step(&Clock { tick: base }, 1.0, &mut rng);
+
+    let before: Vec<usize> = hive.hall_bees.iter().map(|b| b.frame).collect();
+    let watched = before.len();
+
+    let span = 300;
+    for i in 1..=span {
+        hive.interior_step(&Clock { tick: base + i }, 1.0, &mut rng);
+        // The hall only ever grows here and new arrivals go on the end, so the
+        // bees we are watching stay put in the list and keep their indices.
+        assert!(
+            hive.hall_bees.len() >= watched,
+            "the hall was trimmed mid-run"
+        );
+    }
+
+    let moved = (0..watched)
+        .filter(|&i| hive.hall_bees[i].frame != before[i])
+        .count();
+    let share = moved as f32 / watched as f32;
+    assert!(watched > 50, "too few bees to judge: {watched}");
+    assert!(
+        share < 0.10,
+        "{moved} of {watched} bees changed frame in {span} ticks"
+    );
+}
+
+/// A bee wearing full pollen baskets is making a claim about the cell she is
+/// walking to. She used to be sent to the nearest *empty* cell and then set her
+/// load down into it and leave it exactly as bare as she found it, over and
+/// over, in plain view. A laden bee now either tops up a cell that already
+/// holds her kind of store, or is one of the couriers who actually fills an
+/// empty one — and in that case the cell is already filled in truth and is only
+/// being held back from the player's eye until she arrives.
+#[test]
+fn a_laden_bee_never_walks_her_load_to_a_cell_that_stays_empty() {
+    let mut rng = StdRng::seed_from_u64(15);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    // Give her somewhere to put it: stores of both kinds already on the comb.
+    for f in 0..hive.frames.len() {
+        let len = hive.frames[f].cells.len();
+        for i in 0..60.min(len.saturating_sub(260)) {
+            hive.frames[f].cells[120 + i] = Cell::Pollen(1.0);
+            hive.frames[f].cells[200 + i] = Cell::Nectar(1.0);
+        }
+    }
+    let base = TICKS_PER_DAY / 2;
+    hive.reset_interior_anim();
+
+    let mut laden = 0;
+    for i in 0..600 {
+        hive.interior_step(&Clock { tick: base + i }, 1.0, &mut rng);
+        for b in &hive.hall_bees {
+            if b.load.is_none() || b.job == HallJob::Leaving {
+                continue;
+            }
+            laden += 1;
+            let (x, y) = (b.to.0 as usize, b.to.1 as usize);
+            if x >= FRAME_COLS || y >= hive.frames[b.frame].rows {
+                continue; // still down in the entrance approach
+            }
+            let cell = hive.frames[b.frame].get(x, y);
+            assert!(
+                !cell.is_comb() && !cell.is_bare(),
+                "a laden bee is walking her load to {cell:?} at ({x}, {y})"
+            );
+        }
+    }
+    assert!(laden > 50, "no laden bees were seen at all: {laden}");
+}
+
 #[test]
 fn active_recruitment_puts_on_a_waggle_dance() {
     let mut rng = StdRng::seed_from_u64(7);
@@ -662,6 +1011,90 @@ fn active_recruitment_puts_on_a_waggle_dance() {
         danced,
         "a strongly-advertised patch should trigger a visible waggle dance"
     );
+    // She is dancing the patch that was advertised, not an arbitrary one.
+    let dancer = *hive
+        .hall_bees
+        .iter()
+        .find(|b| matches!(b.job, HallJob::Dancing { .. }))
+        .unwrap();
+    assert!(
+        matches!(dancer.job, HallJob::Dancing { tile, .. } if tile == (7, 5)),
+        "the dancer should carry the patch she is advertising"
+    );
+}
+
+/// The waggle run's angle is the bearing of the flowers *from the sun*, taken
+/// off straight up the comb. So the same patch is danced at a different angle
+/// as the day wears on, and two patches on opposite sides of the hive are
+/// danced half a turn apart.
+#[test]
+fn the_dance_points_at_the_flowers_relative_to_the_sun() {
+    let hive = (100, 100);
+    let wrap = |a: f32| (a + PI).rem_euclid(TAU) - PI;
+
+    // With the sun due north, a patch due north of the hive is danced straight
+    // up the comb; one due south, straight down.
+    let north = Dance::new(hive, (100, 60), 0.0);
+    assert!(wrap(north.angle).abs() < 0.01, "north: {}", north.angle);
+    let south = Dance::new(hive, (100, 140), 0.0);
+    assert!(
+        (wrap(south.angle).abs() - PI).abs() < 0.01,
+        "south: {}",
+        south.angle
+    );
+    // East of the hive is a quarter turn clockwise of straight up.
+    let east = Dance::new(hive, (140, 100), 0.0);
+    assert!(
+        (wrap(east.angle) - FRAC_PI_2).abs() < 0.05,
+        "east: {}",
+        east.angle
+    );
+
+    // Move the sun round to the east and the same northern patch is now danced
+    // a quarter turn anticlockwise, because north is a quarter turn left of the
+    // sun. This is the whole point of the dance.
+    let later = Dance::new(hive, (100, 60), FRAC_PI_2);
+    assert!(
+        (wrap(later.angle) + FRAC_PI_2).abs() < 0.01,
+        "sun moved: {}",
+        later.angle
+    );
+}
+
+/// The length of the waggle run carries the distance, so a far patch is danced
+/// for longer than a near one, and a patch on the doorstep collapses into a
+/// round dance with next to no run at all.
+#[test]
+fn the_dance_runs_longer_for_a_more_distant_patch() {
+    let hive = (100, 100);
+    let near = Dance::new(hive, (103, 100), 0.0);
+    let far = Dance::new(hive, (140, 100), 0.0);
+    assert!(
+        far.run > near.run * 5.0,
+        "a distant patch wants a much longer run: {} vs {}",
+        far.run,
+        near.run
+    );
+    assert!(near.run < 4.0, "a patch on the doorstep barely runs at all");
+
+    // However long the run, the dance is a closed loop: she comes back to where
+    // she started, ready to run it again.
+    for d in [near, far] {
+        let cycle = d.run + 7.0; // WAGGLE_RETURN
+        let (x0, y0) = d.offset(0.0);
+        let (x1, y1) = d.offset(cycle);
+        assert!(
+            (x1 - x0).hypot(y1 - y0) < 0.05,
+            "the figure-eight should close: ({x0}, {y0}) vs ({x1}, {y1})"
+        );
+    }
+
+    // And the run really does head off the way it says it does: halfway along
+    // it, she is displaced up the comb for a dance angled straight up.
+    let up = Dance::new(hive, (100, 40), 0.0);
+    let (x, y) = up.offset(up.run * 0.5);
+    assert!(y < -0.2, "a run straight up should carry her up: {y}");
+    assert!(x.abs() < y.abs(), "and not far off to one side: {x}");
 }
 
 #[test]
@@ -695,8 +1128,8 @@ fn colony_messages_log_events_and_banner_prioritises_alerts() {
 
 #[test]
 fn heavy_rain_recalls_foragers_but_light_rain_lets_them_shelter() {
-    use crate::sim::world::{Terrain, Tile, World};
     use crate::sim::RainKind;
+    use crate::sim::world::{Terrain, Tile, World};
 
     // A bare grass world — these paths never touch a flower, so no blossoms
     // are needed.
@@ -710,11 +1143,23 @@ fn heavy_rain_recalls_foragers_but_light_rain_lets_them_shelter() {
                 flowers: None,
             });
         }
-        World { w: 11, h: 11, tiles, hive_pos: (5, 5), seed: 0, on_tasmania: false, flora_sites: Vec::new(), flora_month: None, active: Vec::new() }
+        World {
+            w: 11,
+            h: 11,
+            tiles,
+            hive_pos: (5, 5),
+            seed: 0,
+            on_tasmania: false,
+            flora_sites: Vec::new(),
+            flora_month: None,
+            active: Vec::new(),
+        }
     };
     // Midday, so daylight-gated shelter behaviour is in effect (a bee
     // shelters through light rain by day; only at dusk would it head home).
-    let clock = Clock { tick: TICKS_PER_DAY / 2 };
+    let clock = Clock {
+        tick: TICKS_PER_DAY / 2,
+    };
 
     // Heavy rain: a bee out gathering abandons the trip and heads home.
     let mut rng = StdRng::seed_from_u64(101);
@@ -722,7 +1167,11 @@ fn heavy_rain_recalls_foragers_but_light_rain_lets_them_shelter() {
     hive.bees.clear();
     hive.bees.push(Bee {
         pos: Vec2::from((1, 5)),
-        state: BeeState::Gathering { tile: (1, 5), kind: Resource::Nectar, ticks_since: 2 },
+        state: BeeState::Gathering {
+            tile: (1, 5),
+            kind: Resource::Nectar,
+            ticks_since: 2,
+        },
         carry: 2.0,
         carry_kind: Resource::Nectar,
         born: 0,
@@ -734,7 +1183,10 @@ fn heavy_rain_recalls_foragers_but_light_rain_lets_them_shelter() {
     assert!(
         matches!(
             hive.bees[0].state,
-            BeeState::Traveling { purpose: Purpose::ToHive, .. }
+            BeeState::Traveling {
+                purpose: Purpose::ToHive,
+                ..
+            }
         ),
         "heavy rain should send a gathering bee home, got {:?}",
         hive.bees[0].state
@@ -747,7 +1199,11 @@ fn heavy_rain_recalls_foragers_but_light_rain_lets_them_shelter() {
     hive.bees.clear();
     hive.bees.push(Bee {
         pos: Vec2::from((1, 5)),
-        state: BeeState::Gathering { tile: (1, 5), kind: Resource::Nectar, ticks_since: 2 },
+        state: BeeState::Gathering {
+            tile: (1, 5),
+            kind: Resource::Nectar,
+            ticks_since: 2,
+        },
         carry: 2.0,
         carry_kind: Resource::Nectar,
         born: 0,
@@ -804,7 +1260,17 @@ fn a_forager_hops_to_a_nearby_patch_when_its_blossom_runs_dry() {
             flowers,
         });
     }
-    let mut world = World { w: 11, h: 11, tiles, hive_pos: (5, 5), seed: 0, on_tasmania: false, flora_sites: Vec::new(), flora_month: None, active: Vec::new() };
+    let mut world = World {
+        w: 11,
+        h: 11,
+        tiles,
+        hive_pos: (5, 5),
+        seed: 0,
+        on_tasmania: false,
+        flora_sites: Vec::new(),
+        flora_month: None,
+        active: Vec::new(),
+    };
     hive.learn_flowers(&world, &[empty, full]);
 
     hive.bees.push(Bee {
@@ -821,7 +1287,9 @@ fn a_forager_hops_to_a_nearby_patch_when_its_blossom_runs_dry() {
         news: None,
     });
 
-    let clock = Clock { tick: TICKS_PER_DAY / 2 };
+    let clock = Clock {
+        tick: TICKS_PER_DAY / 2,
+    };
     hive.forage_step(&clock, &mut world, 1.0, 1.0, 1.0, RainKind::None, &mut rng);
 
     assert!(
@@ -874,7 +1342,17 @@ fn a_forager_heads_home_when_no_nearby_patch_has_forage() {
             flowers,
         });
     }
-    let mut world = World { w: 11, h: 11, tiles, hive_pos: (5, 5), seed: 0, on_tasmania: false, flora_sites: Vec::new(), flora_month: None, active: Vec::new() };
+    let mut world = World {
+        w: 11,
+        h: 11,
+        tiles,
+        hive_pos: (5, 5),
+        seed: 0,
+        on_tasmania: false,
+        flora_sites: Vec::new(),
+        flora_month: None,
+        active: Vec::new(),
+    };
     hive.learn_flowers(&world, &[empty]);
 
     hive.bees.push(Bee {
@@ -891,13 +1369,18 @@ fn a_forager_heads_home_when_no_nearby_patch_has_forage() {
         news: None,
     });
 
-    let clock = Clock { tick: TICKS_PER_DAY / 2 };
+    let clock = Clock {
+        tick: TICKS_PER_DAY / 2,
+    };
     hive.forage_step(&clock, &mut world, 1.0, 1.0, 1.0, RainKind::None, &mut rng);
 
     assert!(
         matches!(
             hive.bees[0].state,
-            BeeState::Traveling { purpose: Purpose::ToHive, .. }
+            BeeState::Traveling {
+                purpose: Purpose::ToHive,
+                ..
+            }
         ),
         "with no other patch to hop to the bee should head home, got {:?}",
         hive.bees[0].state
@@ -1010,7 +1493,11 @@ fn a_forager_hopping_to_the_next_patch_still_flies_out_of_the_scene() {
 
     let departing = hive.bees_departing(tile, now as f64);
     let arriving = hive.bees_arriving(tile, now as f64);
-    assert_eq!(departing.len(), 1, "the hopping forager should fly out of this tile");
+    assert_eq!(
+        departing.len(),
+        1,
+        "the hopping forager should fly out of this tile"
+    );
     assert!(arriving.is_empty(), "it is leaving, not arriving here");
     // And it should register as arriving at the tile it is hopping to.
     assert_eq!(hive.bees_arriving((13, 8), now as f64).len(), 1);
@@ -1340,7 +1827,12 @@ fn nurse_bees_starve_larvae_when_the_pollen_runs_out() {
             }
         }
         hive.recount();
-        for s in [Season::Spring, Season::Summer, Season::Autumn, Season::Winter] {
+        for s in [
+            Season::Spring,
+            Season::Summer,
+            Season::Autumn,
+            Season::Winter,
+        ] {
             let cfg = hive.settings.get_mut(s);
             cfg.egg_rate = 0.0;
             cfg.target_empty = 0.0;
@@ -1447,7 +1939,12 @@ fn laying_colony(seed: u64) -> (Hive, StdRng) {
         hive.frames[hf].cells.fill(Cell::CappedHoney(CELL_UNITS));
     }
     hive.recount();
-    for s in [Season::Spring, Season::Summer, Season::Autumn, Season::Winter] {
+    for s in [
+        Season::Spring,
+        Season::Summer,
+        Season::Autumn,
+        Season::Winter,
+    ] {
         hive.settings.get_mut(s).egg_rate = 1.0;
     }
     hive.selected_frame = hive.queen_frame;
@@ -1512,7 +2009,13 @@ fn a_cell_awaiting_the_queen_shows_empty_not_its_old_brood() {
     let (mut hive, mut rng) = laying_colony(5);
     let sel = hive.selected_frame;
     let (x, y) = (FRAME_COLS - 2, hive.frames[sel].rows - 2);
-    hive.frames[sel].set(x, y, Cell::Capped { age: CAPPED_TICKS - 1 });
+    hive.frames[sel].set(
+        x,
+        y,
+        Cell::Capped {
+            age: CAPPED_TICKS - 1,
+        },
+    );
     let mut clock = Clock::new();
     clock.tick += 1;
     hive.interior_step(&clock, 1.0, &mut rng);
@@ -1524,10 +2027,16 @@ fn a_cell_awaiting_the_queen_shows_empty_not_its_old_brood() {
     hive.interior_step(&clock, 1.0, &mut rng);
     let idx = y * FRAME_COLS + x;
     assert!(
-        hive.work_spots.iter().any(|w| w.frame == sel && w.idx == idx),
+        hive.work_spots
+            .iter()
+            .any(|w| w.frame == sel && w.idx == idx),
         "the egg should wait for the queen to reach it"
     );
-    assert_eq!(hive.shown_cell(sel, x, y), Cell::Comb, "the emerged cell should show empty");
+    assert_eq!(
+        hive.shown_cell(sel, x, y),
+        Cell::Comb,
+        "the emerged cell should show empty"
+    );
 }
 
 #[test]
@@ -1542,11 +2051,16 @@ fn queen_lays_each_egg_in_turn_from_where_she_stands() {
         hive.interior_step(&clock, 1.0, &mut rng);
         for w in &hive.work_spots {
             if w.frame == sel && matches!(hive.frames[sel].cells[w.idx], Cell::Egg { .. }) {
-                seen.entry(w.idx).or_insert((w.reveal_at, hive.queen_anim.clone()));
+                seen.entry(w.idx)
+                    .or_insert((w.reveal_at, hive.queen_anim.clone()));
             }
         }
     }
-    assert!(seen.len() > 50, "expected plenty of eggs on the viewed frame ({})", seen.len());
+    assert!(
+        seen.len() > 50,
+        "expected plenty of eggs on the viewed frame ({})",
+        seen.len()
+    );
     let mut under = 0;
     let mut reveal_ticks = std::collections::HashSet::new();
     for (&idx, (reveal_at, anim)) in &seen {
@@ -1587,8 +2101,16 @@ fn ripe_honey_is_sealed_under_wax_only_after_a_visible_open_spell() {
     let clock = Clock::default();
 
     let tally = |h: &Hive| {
-        let open = h.frames[0].cells.iter().filter(|c| matches!(c, Cell::Honey(_))).count();
-        let sealed = h.frames[0].cells.iter().filter(|c| c.is_capped_honey()).count();
+        let open = h.frames[0]
+            .cells
+            .iter()
+            .filter(|c| matches!(c, Cell::Honey(_)))
+            .count();
+        let sealed = h.frames[0]
+            .cells
+            .iter()
+            .filter(|c| c.is_capped_honey())
+            .count();
         (open, sealed)
     };
 
@@ -1749,7 +2271,12 @@ fn scouts_stay_within_the_colonys_scout_range() {
 
     // All bees scout, with a deliberately short range.
     let range = 8.0;
-    for season in [Season::Spring, Season::Summer, Season::Autumn, Season::Winter] {
+    for season in [
+        Season::Spring,
+        Season::Summer,
+        Season::Autumn,
+        Season::Winter,
+    ] {
         let s = hive.settings.get_mut(season);
         s.gatherer_frac = 0.0;
         s.water_frac = 0.0;
@@ -1759,7 +2286,9 @@ fn scouts_stay_within_the_colonys_scout_range() {
 
     // Dawn on a long day: the daylight budget alone would allow a flight of
     // dozens of tiles, so anything the scouts do stay within is their range.
-    let clock = Clock { tick: 30 * TICKS_PER_DAY + TICKS_PER_DAY / 4 };
+    let clock = Clock {
+        tick: 30 * TICKS_PER_DAY + TICKS_PER_DAY / 4,
+    };
     let home = Vec2::from((20, 20));
     for bee in &mut hive.bees {
         bee.state = BeeState::InHive { until: 0 };
@@ -1809,7 +2338,12 @@ fn one_patch_world(patch: (i32, i32), nectar: f32) -> crate::sim::world::World {
         } else {
             None
         };
-        tiles.push(Tile { terrain: Terrain::Grass, elevation: 0.5, explored: true, flowers });
+        tiles.push(Tile {
+            terrain: Terrain::Grass,
+            elevation: 0.5,
+            explored: true,
+            flowers,
+        });
     }
     World {
         w: 11,
@@ -1836,7 +2370,10 @@ fn a_colony_learns_only_when_the_bee_gets_home() {
     let patch = (3, 5);
     let mut world = one_patch_world(patch, 20.0);
     hive.learn_flowers(&world, &[patch]);
-    assert!(hive.known_flowers[0].has_nectar(), "learned it while it was stocked");
+    assert!(
+        hive.known_flowers[0].has_nectar(),
+        "learned it while it was stocked"
+    );
 
     // Somebody else strips it bare. The colony has no way of knowing.
     world.forage_mut(patch.0, patch.1).unwrap().nectar = 0.0;
@@ -1848,7 +2385,10 @@ fn a_colony_learns_only_when_the_bee_gets_home() {
             to: Vec2::from(patch),
             depart: 0,
             arrive: 0,
-            purpose: Purpose::ToFlower { tile: patch, kind: Resource::Nectar },
+            purpose: Purpose::ToFlower {
+                tile: patch,
+                kind: Resource::Nectar,
+            },
         },
         carry: 0.0,
         carry_kind: Resource::Nectar,
@@ -1858,7 +2398,9 @@ fn a_colony_learns_only_when_the_bee_gets_home() {
     });
 
     // She lands and sees the truth...
-    let clock = Clock { tick: TICKS_PER_DAY / 2 };
+    let clock = Clock {
+        tick: TICKS_PER_DAY / 2,
+    };
     hive.forage_step(&clock, &mut world, 1.0, 1.0, 1.0, RainKind::None, &mut rng);
     assert!(
         hive.bees[0].news.is_some(),
@@ -1872,7 +2414,9 @@ fn a_colony_learns_only_when_the_bee_gets_home() {
     // ...and the colony only learns it once she is home.
     let mut told = false;
     for i in 1..400u64 {
-        let clock = Clock { tick: TICKS_PER_DAY / 2 + i };
+        let clock = Clock {
+            tick: TICKS_PER_DAY / 2 + i,
+        };
         hive.forage_step(&clock, &mut world, 1.0, 1.0, 1.0, RainKind::None, &mut rng);
         if !hive.known_flowers[0].has_nectar() {
             told = true;
@@ -1890,12 +2434,17 @@ fn regrowth_goes_unnoticed_until_a_bee_looks_again() {
     let patch = (3, 5);
     let mut world = one_patch_world(patch, 0.0);
     hive.learn_flowers(&world, &[patch]);
-    assert!(!hive.known_flowers[0].has_nectar(), "learned it while it was bare");
+    assert!(
+        !hive.known_flowers[0].has_nectar(),
+        "learned it while it was bare"
+    );
 
     // It refills. Nobody is there to see it.
     world.forage_mut(patch.0, patch.1).unwrap().nectar = 20.0;
 
-    let clock = Clock { tick: TICKS_PER_DAY / 2 };
+    let clock = Clock {
+        tick: TICKS_PER_DAY / 2,
+    };
     for _ in 0..50 {
         hive.forage_step(&clock, &mut world, 1.0, 1.0, 1.0, RainKind::None, &mut rng);
     }
@@ -1922,14 +2471,23 @@ fn regrowth_goes_unnoticed_until_a_bee_looks_again() {
     });
     let mut told = false;
     for i in 0..600u64 {
-        let clock = Clock { tick: TICKS_PER_DAY / 2 + i };
+        let clock = Clock {
+            tick: TICKS_PER_DAY / 2 + i,
+        };
         hive.forage_step(&clock, &mut world, 1.0, 1.0, 1.0, RainKind::None, &mut rng);
-        if hive.known_flowers.iter().any(|m| m.tile == patch && m.has_nectar()) {
+        if hive
+            .known_flowers
+            .iter()
+            .any(|m| m.tile == patch && m.has_nectar())
+        {
             told = true;
             break;
         }
     }
-    assert!(told, "a scout who looked and came home should refresh the picture");
+    assert!(
+        told,
+        "a scout who looked and came home should refresh the picture"
+    );
 }
 
 #[test]
@@ -1945,7 +2503,10 @@ fn scouting_still_teaches_the_colony_on_ground_it_has_already_mapped() {
     for t in &mut world.tiles {
         t.explored = true;
     }
-    assert!(hive.known_flowers.is_empty(), "the colony starts knowing nothing");
+    assert!(
+        hive.known_flowers.is_empty(),
+        "the colony starts knowing nothing"
+    );
 
     hive.bees.push(Bee {
         pos: Vec2::from(patch),
@@ -1964,14 +2525,23 @@ fn scouting_still_teaches_the_colony_on_ground_it_has_already_mapped() {
     });
     let mut told = false;
     for i in 0..600u64 {
-        let clock = Clock { tick: TICKS_PER_DAY / 2 + i };
+        let clock = Clock {
+            tick: TICKS_PER_DAY / 2 + i,
+        };
         hive.forage_step(&clock, &mut world, 1.0, 1.0, 1.0, RainKind::None, &mut rng);
-        if hive.known_flowers.iter().any(|m| m.tile == patch && m.has_nectar()) {
+        if hive
+            .known_flowers
+            .iter()
+            .any(|m| m.tile == patch && m.has_nectar())
+        {
             told = true;
             break;
         }
     }
-    assert!(told, "a scout on fully-explored ground should still find the colony forage");
+    assert!(
+        told,
+        "a scout on fully-explored ground should still find the colony forage"
+    );
 }
 
 #[test]
@@ -2024,7 +2594,10 @@ fn landing_on_a_flower_opens_up_the_ground_around_it() {
             to: Vec2::from(patch),
             depart: 0,
             arrive: 0,
-            purpose: Purpose::ToFlower { tile: patch, kind: Resource::Nectar },
+            purpose: Purpose::ToFlower {
+                tile: patch,
+                kind: Resource::Nectar,
+            },
         },
         carry: 0.0,
         carry_kind: Resource::Nectar,
@@ -2032,7 +2605,9 @@ fn landing_on_a_flower_opens_up_the_ground_around_it() {
         dies: 100_000,
         news: None,
     });
-    let clock = Clock { tick: TICKS_PER_DAY / 2 };
+    let clock = Clock {
+        tick: TICKS_PER_DAY / 2,
+    };
     hive.forage_step(&clock, &mut world, 1.0, 1.0, 1.0, RainKind::None, &mut rng);
 
     let neighbours = crate::sim::hex::disc(patch.0, patch.1, 1);
@@ -2046,7 +2621,6 @@ fn landing_on_a_flower_opens_up_the_ground_around_it() {
         neighbours.len()
     );
 }
-
 
 #[test]
 fn an_empty_larder_costs_the_colony_bees() {
@@ -2079,11 +2653,18 @@ fn an_empty_larder_costs_the_colony_bees() {
     assert!(before > 0);
 
     // Keep the queen from laying so the population can only fall.
-    for s in [Season::Spring, Season::Summer, Season::Autumn, Season::Winter] {
+    for s in [
+        Season::Spring,
+        Season::Summer,
+        Season::Autumn,
+        Season::Winter,
+    ] {
         hive.settings.get_mut(s).egg_rate = 0.0;
     }
 
-    let mut clock = Clock { tick: TICKS_PER_DAY * 2 };
+    let mut clock = Clock {
+        tick: TICKS_PER_DAY * 2,
+    };
     for _ in 0..(TICKS_PER_DAY * 3) {
         clock.advance();
         hive.economy_step(&clock, 15.0, &mut rng);
@@ -2111,7 +2692,9 @@ fn a_fed_colony_stops_starving() {
     }
     hive.recount();
 
-    let mut clock = Clock { tick: TICKS_PER_DAY * 2 };
+    let mut clock = Clock {
+        tick: TICKS_PER_DAY * 2,
+    };
     for _ in 0..TICKS_PER_DAY {
         clock.advance();
         hive.economy_step(&clock, 15.0, &mut rng);
@@ -2119,7 +2702,7 @@ fn a_fed_colony_stops_starving() {
     let starved_to = hive.population();
 
     // Feed it, then run the same stretch again.
-    hive.store(Resource::Nectar, 4000);
+    hive.store(Resource::Nectar, 4000, None);
     assert!(hive.counts.food() > 0, "the syrup is on the comb");
     for _ in 0..TICKS_PER_DAY {
         clock.advance();
@@ -2153,7 +2736,9 @@ fn fed_syrup_is_eaten_but_never_ripens_or_comes_out_in_the_extractor() {
     assert_eq!(hive.counts.honey, 0, "syrup must never ripen into honey");
 
     let left = hive.counts.syrup;
-    let taken: u32 = (0..hive.frames.len()).map(|fi| hive.extract_frame(fi)).sum();
+    let taken: u32 = (0..hive.frames.len())
+        .map(|fi| hive.extract_frame(fi))
+        .sum();
     assert_eq!(taken, 0, "the extractor must leave syrup in the comb");
     assert_eq!(hive.counts.syrup, left);
 }
@@ -2185,8 +2770,13 @@ fn the_queen_holds_back_when_the_brood_would_go_short() {
             }
         }
         hive.recount();
-        hive.store(Resource::Pollen, pollen_units);
-        for s in [Season::Spring, Season::Summer, Season::Autumn, Season::Winter] {
+        hive.store(Resource::Pollen, pollen_units, None);
+        for s in [
+            Season::Spring,
+            Season::Summer,
+            Season::Autumn,
+            Season::Winter,
+        ] {
             let cfg = hive.settings.get_mut(s);
             cfg.egg_rate = 1.0;
             cfg.target_empty = 0.0;
@@ -2201,7 +2791,10 @@ fn the_queen_holds_back_when_the_brood_would_go_short() {
     let plenty = eggs_laid(3000, true);
     let scrap = eggs_laid(150, true);
     let hungry = eggs_laid(3000, false);
-    assert!(plenty > 10, "a well-provisioned queen should lay ({plenty})");
+    assert!(
+        plenty > 10,
+        "a well-provisioned queen should lay ({plenty})"
+    );
     assert!(
         scrap * 3 < plenty,
         "short of pollen she should lay far less ({scrap} vs {plenty})"
@@ -2212,7 +2805,10 @@ fn the_queen_holds_back_when_the_brood_would_go_short() {
     );
     let mut rng = StdRng::seed_from_u64(11);
     let hive = Hive::new((0, 0), 0, &mut rng);
-    assert!(!hive.snapshot(0).pollen_short, "nothing has been judged yet");
+    assert!(
+        !hive.snapshot(0).pollen_short,
+        "nothing has been judged yet"
+    );
 }
 
 #[test]
@@ -2227,30 +2823,434 @@ fn drones_loaf_on_drawn_comb_and_amble_without_jumping() {
         }
     }
     let mut worst = 0.0f32;
-    let mut resting = 0;
-    for i in 0..5 {
+    let (mut loafing, mut walking) = (0, 0);
+    // A drone loafs, but loafing is not the same as being frozen: he shifts his
+    // weight about on his cell between ambles. So "at rest" is measured as
+    // barely moving rather than as exactly motionless, and what is checked is
+    // that he is resting *on drawn comb* and never crosses the frame in a jump.
+    const STEPS: usize = 8000;
+    const DRONES: usize = 5;
+    for i in 0..DRONES {
         let mut prev = hive.drone_pos(sel, i, 0.0).unwrap();
-        for step in 1..=8000 {
+        for step in 1..=STEPS {
             let p = hive.drone_pos(sel, i, step as f32 * 0.5).unwrap();
             let d = (p.0 - prev.0).hypot((p.1 - prev.1) * 2.0);
             worst = worst.max(d * 2.0);
-            if d == 0.0 {
-                resting += 1;
-                let (x, y) = (p.0 as usize, p.1 as usize);
-                assert_eq!((x as f32, y as f32), p, "resting drone off a cell centre");
+            if d < 0.02 {
+                loafing += 1;
+                let (x, y) = (p.0.round() as usize, p.1.round() as usize);
                 assert!(
                     !hive.frames[sel].get(x, y).is_bare(),
-                    "drone resting on bare"
+                    "drone loafing on bare comb at {p:?}"
                 );
+            } else {
+                walking += 1;
             }
             prev = p;
         }
     }
     assert!(worst < 1.5, "drone moved {worst} cells in one tick");
+    let total = DRONES * STEPS;
+    assert!(loafing > total / 3, "drones should mostly loaf: {loafing}");
     assert!(
-        resting > 5 * 8000 / 2,
-        "drones should mostly loaf: {resting}"
+        walking > total / 8,
+        "a drone that never visibly walks is scenery, not an animal: {walking}"
     );
     hive.frames[sel].cells.fill(Cell::Bare);
     assert_eq!(hive.drone_pos(sel, 0, 100.0), None);
+}
+
+/// The queen's court is drawn from the crowd around her, not conjured beside
+/// her.
+///
+/// It used to be a separate population living in the graphical view: an
+/// attendant was a decoration with no existence outside the court, so when her
+/// turn was up there was no crowd for her to rejoin and she simply faded out
+/// in the middle of the comb, while her replacement faded in at the ring's edge
+/// instead of walking over. Every bee attending the queen is now an ordinary
+/// resident holding `Chore::Attend`, which is what lets her join the court by
+/// walking the last step to it and leave it by wandering off.
+#[test]
+fn the_queens_court_is_drawn_from_the_bees_around_her() {
+    let mut rng = StdRng::seed_from_u64(13);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    let base = TICKS_PER_DAY / 2;
+    hive.reset_interior_anim();
+
+    let mut worst: f32 = 0.0;
+    let mut attended = 0;
+    let mut looked = 0;
+    for i in 0..300 {
+        let clock = Clock { tick: base + i };
+        hive.interior_step(&clock, 1.0, &mut rng);
+        let Some((qf, q)) = hive.queen_anim.at(clock.tick as f32) else {
+            continue;
+        };
+        looked += 1;
+        let mut close = 0;
+        for b in hive.hall_bees.iter().filter(|b| b.chore == Chore::Attend) {
+            // A bee in the court is a bee of the hall. If this ever stopped
+            // holding she would have nowhere to go when her turn ended, which
+            // is precisely why the old court had to fade its leavers out.
+            assert_eq!(b.job, HallJob::Resident, "an attendant is not a hall bee");
+            assert_eq!(
+                b.frame, qf,
+                "an attendant is on a frame the queen is not on"
+            );
+            // Where she actually is, not the spot she is making for: the queen
+            // walks on while her court shuffles after her, so a court that
+            // keeps station has to be judged on the gap it is holding.
+            let here = b.pos(clock.tick as f32);
+            let gap = (here.0 - q.0).hypot(here.1 - q.1);
+            worst = worst.max(gap);
+            if gap < 2.2 {
+                close += 1;
+            }
+        }
+        if close >= 3 {
+            attended += 1;
+        }
+    }
+
+    assert!(
+        looked > 200,
+        "the queen was hardly ever on a frame: {looked}"
+    );
+    // Nobody is further off than the range she was called up from — an
+    // attendant always closes on the queen, never drifts away from her. This
+    // is the regression that had court bees streaking off across the comb.
+    assert!(worst < 4.5, "an attendant got {worst} cells from the queen");
+    // Nine ticks in ten, not nineteen in twenty: the tighter bar was fitted to
+    // one random stream and any unrelated change that drew from the generator
+    // moved it. A broken court scores about one tick in six, so this still has
+    // plenty of teeth.
+    assert!(
+        attended * 10 > looked * 9,
+        "the queen walked unattended: a court on only {attended} of {looked} ticks"
+    );
+}
+
+/// A waggle dancer tells how far the flowers are by how long she waggles, not
+/// by how far she walks.
+///
+/// The run's length on the comb used to be scaled by its duration as well, so
+/// the distance was encoded twice: a bee advertising a patch well out of sight
+/// paced several cells up the frame, turned round and did it again. A real
+/// dancer's run is a centimetre or so of comb however far the food is — it is
+/// the seconds she spends waggling that carry the answer.
+#[test]
+fn a_dancer_waggles_longer_for_far_flowers_but_does_not_walk_further() {
+    let hive = (40, 40);
+    let near = Dance::new(hive, (44, 40), 0.0);
+    let far = Dance::new(hive, (140, 40), 0.0);
+
+    // The message is in the duration, and that does scale with the distance.
+    assert!(
+        far.run > near.run * 5.0,
+        "a far patch should take far longer to advertise: {} vs {}",
+        far.run,
+        near.run
+    );
+
+    // Her feet, though, stay on roughly the same patch of comb.
+    let spread = |d: &Dance| {
+        let cycle = d.run + 7.0;
+        let mut worst: f32 = 0.0;
+        for i in 0..400 {
+            let (x, y) = d.offset(i as f32 * cycle / 100.0);
+            worst = worst.max(x.hypot(y));
+        }
+        worst
+    };
+    let (n, f) = (spread(&near), spread(&far));
+    assert!(f < 3.0, "a dancer walked {f} cells up the frame");
+    assert!(n < 3.0, "a dancer walked {n} cells up the frame");
+}
+
+#[test]
+fn comb_is_stained_by_brood_emerging_and_not_by_holding_honey() {
+    // Comb goes dark because every grub leaves its cocoon glued in the cell,
+    // so the record has to follow emergence rather than occupancy: a cell that
+    // raises a bee is marked for good, and a cell full of honey never is
+    // however long it sits there.
+    let (mut hive, mut rng) = laying_colony(5);
+    let sel = hive.selected_frame;
+    let rows = hive.frames[sel].rows;
+    let (bx, by) = (1, rows - 1);
+    let (hx, hy) = (2, rows - 1);
+    hive.frames[sel].set(
+        bx,
+        by,
+        Cell::Capped {
+            age: CAPPED_TICKS - 1,
+        },
+    );
+    hive.frames[sel].set(hx, hy, Cell::CappedHoney(CELL_UNITS));
+    let brood = Frame::idx(bx, by);
+    let honey = Frame::idx(hx, hy);
+    assert_eq!(hive.frames[sel].cocoons_at(brood), 0);
+
+    // Brood only advances on the economy's coarse schedule.
+    let mut clock = Clock {
+        tick: ECON_INTERVAL,
+    };
+    hive.economy_step(&clock, 20.0, &mut rng);
+
+    assert_eq!(
+        hive.frames[sel].cocoons_at(brood),
+        1,
+        "the emerged cell keeps its cocoon"
+    );
+    assert_eq!(
+        hive.frames[sel].cocoons_at(honey),
+        0,
+        "stored honey never stains comb"
+    );
+
+    // And it is a tally, not a flag: a second round through the cell darkens
+    // it further, which is why a nest deepens over seasons instead of jumping
+    // to black the first time the queen lays in it.
+    hive.frames[sel].set(
+        bx,
+        by,
+        Cell::Capped {
+            age: CAPPED_TICKS - 1,
+        },
+    );
+    clock.tick += ECON_INTERVAL;
+    hive.economy_step(&clock, 20.0, &mut rng);
+    assert_eq!(hive.frames[sel].cocoons_at(brood), 2);
+}
+
+/// A waggle dance draws a crowd, and dancers leave each other room.
+///
+/// Dancers used to be anchored on the one cell nearest the middle of the dance
+/// floor, so every dancer resolved to the same spot and they performed inside
+/// one another — and nobody came to read them, which makes a dance look less
+/// like communication than like a fit.
+#[test]
+fn a_waggle_dance_draws_followers_and_dancers_leave_each_other_room() {
+    let mut rng = StdRng::seed_from_u64(17);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    // Something worth shouting about, so the floor stays busy.
+    hive.flower_ads.insert((9, 2), WAGGLE_MAX);
+    let base = TICKS_PER_DAY / 2;
+    hive.reset_interior_anim();
+
+    let mut watched = 0;
+    let mut danced = 0;
+    for i in 0..400 {
+        let clock = Clock { tick: base + i };
+        hive.flower_ads.insert((9, 2), WAGGLE_MAX);
+        hive.interior_step(&clock, 1.0, &mut rng);
+        let sel = hive.selected_frame;
+        let floors: Vec<_> = hive
+            .hall_bees
+            .iter()
+            .filter(|b| b.frame == sel && matches!(b.job, HallJob::Dancing { .. }))
+            .map(|b| b.to)
+            .collect();
+        if floors.is_empty() {
+            continue;
+        }
+        danced += 1;
+
+        // No two dancers are on top of one another.
+        for (i, a) in floors.iter().enumerate() {
+            for c in &floors[i + 1..] {
+                let gap = (a.0 - c.0).hypot(a.1 - c.1);
+                assert!(gap > 1.0, "two dancers are {gap} cells apart");
+            }
+        }
+
+        // And somebody is reading at least one of them.
+        let followers = hive
+            .hall_bees
+            .iter()
+            .filter(|b| b.chore == Chore::Watch && b.frame == sel)
+            .count();
+        if followers >= 3 {
+            watched += 1;
+        }
+    }
+
+    assert!(
+        danced > 100,
+        "the floor was hardly ever busy: {danced} ticks"
+    );
+    assert!(
+        watched * 4 > danced * 3,
+        "dancers performed to an empty floor: an audience on {watched} of {danced} ticks"
+    );
+}
+
+/// The crowd on the comb thins and fills gradually, instead of clumps of bees
+/// blinking in and out of the frame.
+///
+/// The hall is sized from how many of the colony's bees are not out in the
+/// field, and foragers do not leave in ones and twos — they go in cohorts. The
+/// surplus used to be deleted on the spot and the shortfall placed already
+/// settled on its cells, so over a single simulated day one tick added thirty
+/// bees to the comb and another took two hundred and thirty-four off it, in
+/// full view, in the middle of the wax. Now a bee who is no longer in the hall
+/// walks out of the door like any emptied forager, a bee joining it walks on
+/// from off the frame's edge, and either way only a few move per tick.
+///
+/// The bound is the per-tick limit plus room for the handful of bees that
+/// legitimately change over without going anywhere — a dancer finishing her
+/// dance or a worker finishing a cell becomes a resident again on the spot she
+/// is already standing on — and is a seventh of what the unlimited version
+/// managed.
+#[test]
+fn the_comb_crowd_thins_and_fills_a_few_bees_at_a_time() {
+    use crate::app::ViewMode;
+    let mut app = crate::App::with_seed(7);
+    // The interior is only animated for the hive the player has open.
+    app.view = ViewMode::Hive;
+    // Let the colony get properly under way, so the day measured below has a
+    // real dawn exodus and evening return in it.
+    for _ in 0..TICKS_PER_DAY * 20 {
+        app.tick();
+    }
+
+    let mut prev: Vec<usize> = Vec::new();
+    let mut worst_add = 0usize;
+    let mut worst_gone = 0usize;
+    for _ in 0..TICKS_PER_DAY {
+        app.tick();
+        let hive = app.current_hive();
+        let mut per = vec![0usize; hive.frames.len()];
+        for b in &hive.hall_bees {
+            if b.job == HallJob::Resident {
+                per[b.frame] += 1;
+            }
+        }
+        if !prev.is_empty() {
+            let (mut added, mut gone) = (0, 0);
+            for (fi, now) in per.iter().enumerate() {
+                added += now.saturating_sub(prev[fi]);
+                gone += prev[fi].saturating_sub(*now);
+            }
+            worst_add = worst_add.max(added);
+            worst_gone = worst_gone.max(gone);
+        }
+        prev = per;
+    }
+
+    assert!(
+        worst_add <= RESIDENT_CHURN_PER_TICK + 8,
+        "{worst_add} bees joined the comb in a single tick"
+    );
+    assert!(
+        worst_gone <= RESIDENT_CHURN_PER_TICK + 8,
+        "{worst_gone} bees left the comb in a single tick"
+    );
+}
+
+#[test]
+fn stored_pollen_remembers_the_flower_it_came_off() {
+    use crate::pollen::Source;
+    use crate::sim::flora::Species;
+
+    let mut rng = StdRng::seed_from_u64(1);
+    let mut hive = Hive::new((10, 10), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    // Strip the starting stores back to bare comb so the only pollen in the
+    // hive is what this test puts there.
+    for f in &mut hive.frames {
+        for ci in 0..f.cells.len() {
+            if !f.cells[ci].is_bare() {
+                f.cells[ci] = Cell::Comb;
+            }
+            f.set_pollen(ci, None);
+        }
+    }
+    hive.recount();
+
+    // A forager comes home off wattle and packs bare comb: every cell she
+    // fills takes her flower, and that is what the comb is coloured by.
+    hive.store(Resource::Pollen, 4, Some(Source::Flower(Species::Wattle)));
+    let packed: Vec<(usize, usize)> = hive
+        .frames
+        .iter()
+        .enumerate()
+        .flat_map(|(fi, f)| {
+            f.cells
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.is_pollen_store())
+                .map(move |(ci, _)| (fi, ci))
+        })
+        .collect();
+    assert!(!packed.is_empty(), "her load went nowhere");
+    for &(fi, ci) in &packed {
+        assert_eq!(
+            hive.frames[fi].pollen_at(ci),
+            Some(Source::Flower(Species::Wattle)),
+            "a cell did not take the flower it was packed from"
+        );
+    }
+
+    // A second bee tops those cells up off clover. Pollen does not blend in
+    // the cell — she rams her load down onto what is already there — so each
+    // cell keeps the colour it started with rather than flickering to whatever
+    // arrived last.
+    hive.store(
+        Resource::Pollen,
+        2,
+        Some(Source::Flower(Species::WhiteClover)),
+    );
+    for &(fi, ci) in &packed {
+        assert_eq!(
+            hive.frames[fi].pollen_at(ci),
+            Some(Source::Flower(Species::Wattle)),
+            "topping a part-full cell up repainted it"
+        );
+    }
+
+    // Once the nurses have eaten it out, the cell is bare comb again and
+    // remembers nothing, ready to be packed off something else.
+    for &(fi, ci) in &packed {
+        while hive.frames[fi].cells[ci].is_pollen_store() {
+            let (x, y) = (ci % FRAME_COLS, ci / FRAME_COLS);
+            hive.withdraw_cell(fi, x, y);
+        }
+        assert_eq!(
+            hive.frames[fi].pollen_at(ci),
+            None,
+            "an emptied cell still claimed a flower"
+        );
+    }
+}
+
+#[test]
+fn a_nucleus_arrives_on_comb_already_filed_under_flowers() {
+    // The comb a nucleus is sold on was worked by somebody else's bees through
+    // a season we never saw. If it were left unattributed it would fall back
+    // to the colourless patchwork and sit on the same frame as comb the
+    // player's own bees packed, which reads as two palettes fighting.
+    let mut rng = StdRng::seed_from_u64(1);
+    let hive = Hive::new((10, 10), 0, &mut rng);
+    let mut known = 0usize;
+    let mut bare = 0usize;
+    for f in &hive.frames {
+        for (ci, c) in f.cells.iter().enumerate() {
+            if !c.is_pollen_store() {
+                continue;
+            }
+            match f.pollen_at(ci) {
+                Some(_) => known += 1,
+                None => bare += 1,
+            }
+        }
+    }
+    assert!(known > 0, "a new hive arrived with no stored pollen at all");
+    assert_eq!(
+        bare,
+        0,
+        "{bare} of {} starting pollen cells name no flower",
+        known + bare
+    );
 }

@@ -18,7 +18,10 @@ impl Vec2 {
     /// Linear interpolation from `self` to `other` by factor `t` (0..=1).
     pub fn lerp(self, other: Vec2, t: f32) -> Vec2 {
         let t = t.clamp(0.0, 1.0);
-        Vec2::new(self.x + (other.x - self.x) * t, self.y + (other.y - self.y) * t)
+        Vec2::new(
+            self.x + (other.x - self.x) * t,
+            self.y + (other.y - self.y) * t,
+        )
     }
 
     pub fn dist(self, other: Vec2) -> f32 {

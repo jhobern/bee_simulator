@@ -4,9 +4,10 @@
 //! differently, and with different orientations:
 //!
 //! * The **comb** uses *pointy-top* hexes in an *offset* layout
-//!   ([`offset_center`] + [`draw_hex`]) so the frame reads as a tidy rectangle
-//!   of cells. The comb is still stored as a rectangular grid of cells, so this
-//!   layout remains a cosmetic remap.
+//!   ([`offset_center`]) so the frame reads as a tidy rectangle of cells. The
+//!   comb is still stored as a rectangular grid of cells, so this layout
+//!   remains a cosmetic remap. Drawing the cells themselves — the lit wax
+//!   socket and what is in it — belongs to [`super::wax`].
 //! * The **overworld** uses *flat-top* hexes ([`HexView`] + [`draw_hex_flat`])
 //!   laid out straight from the simulation's own hex grid ([`crate::sim::hex`]),
 //!   which is odd-q offset: columns run straight down and odd columns sit half a
@@ -37,28 +38,51 @@ fn corners(center: Pos2, size: f32, start_deg: f32) -> Vec<Pos2> {
         .collect()
 }
 
-/// Draw a filled, outlined *pointy-top* hexagon (a corner at the top). Used by
-/// the comb.
-pub fn draw_hex(painter: &Painter, center: Pos2, size: f32, fill: Color32, stroke: Stroke) {
-    painter.add(Shape::convex_polygon(corners(center, size, -90.0), fill, stroke));
-}
-
 /// Draw a filled, outlined *flat-top* hexagon (a flat edge at the top). Used by
 /// the overworld.
 pub fn draw_hex_flat(painter: &Painter, center: Pos2, size: f32, fill: Color32, stroke: Stroke) {
-    painter.add(Shape::convex_polygon(corners(center, size, 0.0), fill, stroke));
+    painter.add(Shape::convex_polygon(
+        corners(center, size, 0.0),
+        fill,
+        stroke,
+    ));
+}
+
+/// The outline of a flat-top hexagon on its own, with no fill, so the
+/// overworld can lay its tile grid over the single batched mesh its fills go
+/// into rather than drawing each cell as a separate filled polygon.
+pub fn hex_outline_flat(center: Pos2, size: f32, stroke: Stroke) -> Shape {
+    Shape::convex_polygon(corners(center, size, 0.0), Color32::TRANSPARENT, stroke)
 }
 
 /// Append a filled flat-top hexagon to `mesh` — the cheap bulk path for the
-/// overworld, which can put tens of thousands of hexes on screen at once.
+/// overworld, which can put tens of thousands of hexes on screen at once. Six
+/// vertices and four triangles straight into one shared mesh: no per-shape
+/// allocation and no anti-aliased path building for the tessellator to redo
+/// every frame.
 ///
-/// Six vertices and four triangles, straight into one shared mesh: no outline,
-/// no per-shape allocation and no anti-aliased path building, which is what the
-/// tessellator would otherwise redo for every hex, every frame.
-pub fn hex_mesh(mesh: &mut Mesh, center: Pos2, size: f32, fill: Color32) {
+/// The fill is shaded *across* the hexagon rather than
+/// *across* the hexagon rather than laid down flat — each corner is brightened or darkened by how far it lies
+/// along `tilt`, a screen-space direction whose length says how hard.
+///
+/// This is what turns the map from a mosaic of coloured cells into ground with
+/// a surface to it. A tile on a slope is lighter on the uphill side and darker
+/// on the downhill one, so neighbouring hexes join into a continuous hillside
+/// instead of a staircase of flat chips — and it costs nothing, because the six
+/// vertices a hexagon already needs simply carry six colours instead of one.
+pub fn hex_mesh_tilted(mesh: &mut Mesh, center: Pos2, size: f32, fill: Color32, tilt: Vec2) {
     let base = mesh.vertices.len() as u32;
     for p in corners(center, size, 0.0) {
-        mesh.vertices.push(Vertex { pos: p, uv: WHITE_UV, color: fill });
+        // The corner's own direction from the centre, dotted with the tilt.
+        let d = (p - center) / size;
+        let f = 1.0 + (d.x * tilt.x + d.y * tilt.y);
+        let g = |x: u8| (x as f32 * f).clamp(0.0, 255.0) as u8;
+        let color = Color32::from_rgb(g(fill.r()), g(fill.g()), g(fill.b()));
+        mesh.vertices.push(Vertex {
+            pos: p,
+            uv: WHITE_UV,
+            color,
+        });
     }
     for i in 1..5 {
         mesh.add_triangle(base, base + i, base + i + 1);
@@ -75,17 +99,31 @@ pub fn offset_center(origin: Pos2, size: f32, col: usize, row: usize) -> Pos2 {
     pos2(x, y)
 }
 
-/// Continuous counterpart of [`offset_center`]: the screen point for a
-/// *fractional* comb position `(col, row)`, used to place crawling hall bees,
-/// loafing drones and the queen smoothly over the honeycomb. The odd-row
-/// half-cell shift is blended smoothly across rows — it matches
-/// [`offset_center`] exactly at integer rows — so a bee walking between rows
-/// glides instead of hopping half a cell sideways as it crosses each one.
-pub fn comb_point(origin: Pos2, size: f32, col: f32, row: f32) -> Pos2 {
+/// Where to draw something that is *moving over* the comb, rather than a cell
+/// of it.
+///
+/// The honeycomb's odd rows are staggered half a column across, and
+/// [`offset_center`] applies it with `row % 2`. For a cell that
+/// is exact, because its row is a whole number. A creature's row is continuous,
+/// though, and the version of this that creatures used took the stagger from a
+/// cosine of the row so as to blend the half-cell step smoothly between rows.
+/// A cosine of a continuous row is a *sine wave*: every bee walking
+/// up or down the comb was swept half a column from side to side, one full
+/// cycle every two rows, with the amplitude at its worst for the couriers who
+/// walk straight up from the entrance and straight back down.
+///
+/// That was the weave. It could never have been fixed in the simulation, or in
+/// the gait, or in the heading, because the path the bee was drawn along really
+/// was a wave and everything downstream was faithfully following it.
+///
+/// Creatures therefore sit on the stagger's average instead. A bee stands up to
+/// a quarter of a column off the exact centre of the cell she is on, which at
+/// the size these are drawn is not something you can see; the weave very much
+/// was.
+pub fn comb_creature_point(origin: Pos2, size: f32, col: f32, row: f32) -> Pos2 {
     let w = SQRT3 * size;
-    let stagger = 0.25 * (1.0 - (std::f32::consts::PI * row).cos());
     pos2(
-        origin.x + col * w + stagger * w + w * 0.5,
+        origin.x + col * w + 0.25 * w + w * 0.5,
         origin.y + row * 1.5 * size + size,
     )
 }

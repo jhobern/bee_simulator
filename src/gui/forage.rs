@@ -1,21 +1,31 @@
-//! The forage scene: a cartoony side-on portrait of a single overworld tile —
+//! The forage scene: a painted side-on portrait of a single overworld tile —
 //! the plant in bloom there, drawn differently for each kind of flora, or a
 //! watering hole for a water tile — with the colony's bees buzzing around its
 //! flowers (or alighting on its rocks and lily pads to drink), joined in season
 //! by Tasmania's native bees, hoverflies and butterflies. It is purely
 //! something nice to look at; it reads the simulation and changes nothing.
+//!
+//! Everything is lit from one source. [`Air`] works out where the sun stands
+//! from the clock and what colour it and the sky are at this hour, and every
+//! shape is coloured through it: faces turned toward the sun take its warm key,
+//! faces turned away take the sky's cool fill, and distance washes colour out
+//! toward the haze on the horizon. That single, shared light — rather than flat
+//! fills of each thing's own colour — is what keeps the scene from reading as a
+//! cartoon.
 
 mod pollinators;
 
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
 
-use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
+use egui::epaint::Mesh;
+use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, Vec2, pos2, vec2};
 
 use crate::App;
 use crate::sim::flora::GrowthForm;
 use crate::sim::world::{FlowerPatch, Terrain};
 
+use super::bee;
 use super::overlay;
 use super::palette::{lerp, terrain_color};
 
@@ -34,10 +44,319 @@ fn rnd(seed: u32, i: u32) -> f32 {
     hash01(seed.wrapping_add(i.wrapping_mul(2_654_435_761)))
 }
 
+/// Scale a colour's brightness.
+fn gain(c: Color32, f: f32) -> Color32 {
+    let g = |x: u8| (x as f32 * f).clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(g(c.r()), g(c.g()), g(c.b()))
+}
+
+/// Drain `t` of a colour's saturation, pulling it toward its own brightness.
+fn desat(c: Color32, t: f32) -> Color32 {
+    let y = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
+    let f = |x: u8| (x as f32 + (y - x as f32) * t.clamp(0.0, 1.0)).clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
+}
+
+/// Push `t` more saturation into a colour, away from its own brightness.
+fn sat(c: Color32, t: f32) -> Color32 {
+    let y = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
+    let f = |x: u8| (x as f32 + (x as f32 - y) * t.max(0.0)).clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
+}
+
+/// Nudge a colour's brightness by `k` (-1..1), used to vary one nominal colour
+/// — a species' blossom, say — over the many shapes drawn in it, so a mass of
+/// them reads as a mass of separate flowers rather than one printed tint.
+fn vary(c: Color32, k: f32) -> Color32 {
+    gain(c, (1.0 + k * 0.3).max(0.0))
+}
+
+/// The neutral mid-grey [`tint`] measures a light's colour against: a light of
+/// about this brightness leaves a surface's own colour alone.
+const NEUTRAL: f32 = 186.0;
+
+/// Tint `c` with the colour of the light falling on it — a soft multiply about
+/// [`NEUTRAL`], so warm light warms a surface rather than washing it out.
+fn tint(c: Color32, light: Color32, amount: f32) -> Color32 {
+    let f = |x: u8, l: u8| {
+        let m = x as f32 * (l as f32 / NEUTRAL);
+        (x as f32 + (m - x as f32) * amount).clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgb(
+        f(c.r(), light.r()),
+        f(c.g(), light.g()),
+        f(c.b(), light.b()),
+    )
+}
+
 /// Dim a colour toward night as `light` (0..1) falls, keeping a little
-/// visibility even at midnight so the scene never goes fully black.
+/// visibility even at midnight so the scene never goes fully black. Night does
+/// more than darken: the eye's colour vision gives out, so colours also drain
+/// and cool, and dusk slides to blue-grey rather than to a navy wash of the
+/// same hue it had at noon.
 fn shade(c: Color32, light: f32) -> Color32 {
-    lerp(Color32::from_rgb(14, 17, 30), c, light.clamp(0.28, 1.0))
+    let l = light.clamp(0.0, 1.0);
+    let night = 1.0 - l;
+    let c = desat(c, 0.5 * night);
+    let c = lerp(c, Color32::from_rgb(62, 82, 136), 0.38 * night);
+    // The eye adapts as the light falls, so the fall is compressed: a late
+    // afternoon still reads as bright, and only real dusk reads as dim.
+    gain(c, 0.30 + 0.70 * l.powf(0.55))
+}
+
+/// The frame's light and air: how bright it is, where the sun stands, what
+/// colour sunlight and the skylight filling its shadows are, and what colour
+/// distance washes toward. Every shape in the scene is coloured through this,
+/// so the whole picture keys off one light rather than each part choosing its
+/// own flat fill.
+#[derive(Clone, Copy)]
+struct Air {
+    /// Ambient daylight, 0 (night) .. 1 (noon).
+    light: f32,
+    /// Where the sun stands across the frame, 0 (left) .. 1 (right).
+    sun_x: f32,
+    /// How high it stands, 0 (on the horizon) .. 1 (overhead).
+    sun_h: f32,
+    /// How golden the light is: 1 near sunrise and sunset, 0 at noon.
+    warmth: f32,
+    /// The colour of direct sun striking a surface.
+    key: Color32,
+    /// The colour of the skylight that fills the shadows.
+    fill: Color32,
+    /// The sky at the horizon — what distance washes everything toward.
+    haze: Color32,
+    /// The sky overhead.
+    zenith: Color32,
+    /// Signed sun elevation, -1 (midnight) .. 1 (noon). Stays continuous
+    /// through sunset, unlike `light`.
+    elev: f32,
+}
+
+impl Air {
+    /// Work out the hour's light from the clock: `light` is the ambient level,
+    /// `time_of_day` (0..1) says which side of noon we are on and `elevation`
+    /// (-1..1) how high the sun is.
+    fn new(light: f32, time_of_day: f32, elevation: f32) -> Self {
+        let light = light.clamp(0.0, 1.0);
+        // The sun tracks a circular arc: it rises on the left, stands highest
+        // at noon and sets on the right.
+        let side = if time_of_day < 0.5 { -1.0 } else { 1.0 };
+        let elev = elevation.clamp(-1.0, 1.0);
+        let sun_x = 0.5 + side * (1.0 - elev * elev).max(0.0).sqrt() * 0.44;
+        let sun_h = elev.max(0.0);
+        // How lit the *sky* is. This is not the ambient light: the ground goes
+        // dark at sunset while the sky above it stays bright for a good while
+        // yet, and keying both off `light` is what makes a dusk scene read as a
+        // dim noon rather than as an evening.
+        let day = ((elev + 0.12) / 1.12).clamp(0.0, 1.0).powf(0.35);
+        // Light goes golden as the sun nears the horizon, from either side.
+        let warmth = (1.0 - (elev.abs() / 0.45).min(1.0)).powf(0.8) * day.powf(0.35);
+        let key = lerp(
+            Color32::from_rgb(255, 247, 226),
+            Color32::from_rgb(255, 156, 86),
+            warmth,
+        );
+        let fill = lerp(
+            Color32::from_rgb(148, 176, 216),
+            Color32::from_rgb(186, 152, 176),
+            warmth,
+        );
+        let day_hor = lerp(
+            Color32::from_rgb(198, 214, 228),
+            Color32::from_rgb(250, 168, 112),
+            warmth,
+        );
+        let day_zen = lerp(
+            Color32::from_rgb(76, 130, 200),
+            Color32::from_rgb(70, 86, 158),
+            warmth,
+        );
+        Self {
+            light,
+            sun_x,
+            sun_h,
+            warmth,
+            key,
+            fill,
+            haze: lerp(Color32::from_rgb(26, 32, 58), day_hor, day),
+            zenith: lerp(Color32::from_rgb(10, 13, 32), day_zen, day),
+            elev,
+        }
+    }
+
+    /// The colour of a surface whose own colour is `base`, turned `n` toward
+    /// the sun: 0 is fully in shade (lit only by the sky) and 1 square on to
+    /// it. Giving a shape's near and far faces different `n` is what gives it
+    /// roundness instead of a flat silhouette.
+    fn lit(&self, base: Color32, n: f32) -> Color32 {
+        let direct = self.light.powf(0.6) * n.clamp(0.0, 1.0);
+        let col = lerp(self.fill, self.key, direct);
+        // Sunlit surfaces go *more* saturated, not whiter: washing them toward
+        // the lamp colour is exactly what makes painted foliage look like pale
+        // plastic, so the tint is kept light and the colour pushed instead.
+        let c = sat(tint(base, col, 0.20), 0.10 + 0.34 * direct);
+        shade(gain(c, 0.48 + 0.92 * direct), self.light)
+    }
+
+    /// Wash a colour back into the distance. Far things lose their colour and
+    /// their contrast to the air in between, so a back row of trees reads as
+    /// far off rather than merely small. The falloff is deliberately steep:
+    /// haze belongs on the horizon, not over the whole picture.
+    fn far(&self, c: Color32, depth: f32) -> Color32 {
+        let d = depth.clamp(0.0, 1.0);
+        lerp(desat(c, 0.42 * d), self.haze, 0.68 * d * d)
+    }
+
+    /// Which way, and how strongly, light falls across the frame: positive x is
+    /// lit from the left. Highlights are offset along this and shadows against.
+    fn slant(&self) -> f32 {
+        (self.sun_x - 0.5) * -2.0
+    }
+
+    /// Lay a cast shadow on the ground beneath something `w` wide standing at
+    /// `foot`, stretched away from the sun and longer as the sun sinks. Built
+    /// from a few stacked passes so its edge is soft — one hard ellipse reads
+    /// as a sticker lying on the grass.
+    fn cast_shadow(&self, painter: &Painter, foot: Pos2, w: f32, h: f32) {
+        if self.light <= 0.05 {
+            return;
+        }
+        let reach = h * (0.18 + 0.32 * (1.0 - self.sun_h));
+        let dx = self.slant() * reach;
+        for k in 0..3 {
+            let f = 1.0 - k as f32 * 0.28;
+            let a = (13.0 * self.light * (0.4 + 0.6 * self.sun_h)) as u8;
+            fill_ellipse(
+                painter,
+                foot + vec2(dx * 0.5, 0.0),
+                (w * 0.6 + dx.abs() * 0.4).max(2.0) * f,
+                (w * 0.14).max(1.2) * f,
+                Color32::from_black_alpha(a),
+            );
+        }
+    }
+}
+
+/// A smooth vertical gradient through `stops` (each a fraction down `rect` and
+/// the colour there), drawn as one vertex-coloured mesh. egui interpolates the
+/// colours across the triangles, so the sky and the ground come out smooth
+/// instead of banded the way a stack of filled rectangles leaves them.
+fn vertical_gradient(painter: &Painter, rect: Rect, stops: &[(f32, Color32)]) {
+    let mut mesh = egui::Mesh::default();
+    for (i, &(t, c)) in stops.iter().enumerate() {
+        let y = rect.top() + rect.height() * t;
+        mesh.colored_vertex(pos2(rect.left(), y), c);
+        mesh.colored_vertex(pos2(rect.right(), y), c);
+        if i > 0 {
+            let b = (i as u32 - 1) * 2;
+            mesh.add_triangle(b, b + 1, b + 2);
+            mesh.add_triangle(b + 1, b + 3, b + 2);
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// A soft, irregular closed blob — a circle whose radius breathes in and out
+/// around the ring. Foliage, rocks and bush mounds are built from these rather
+/// than from plain circles, which are what read as cartoon stickers.
+fn blob(painter: &Painter, c: Pos2, rx: f32, ry: f32, wobble: f32, seed: u32, fill: Color32) {
+    let n = 16;
+    // Two slow waves at incommensurate rates keep the outline lumpy but still
+    // nearly convex, so egui's convex fill renders it cleanly.
+    let (p1, p2) = (rnd(seed, 1) * TAU, rnd(seed, 2) * TAU);
+    let (k1, k2) = (
+        2.0 + (rnd(seed, 3) * 2.0).floor(),
+        3.0 + (rnd(seed, 4) * 3.0).floor(),
+    );
+    let pts: Vec<Pos2> = (0..n)
+        .map(|i| {
+            let a = i as f32 / n as f32 * TAU;
+            let r = 1.0 + wobble * (0.6 * (a * k1 + p1).sin() + 0.4 * (a * k2 + p2).sin());
+            pos2(c.x + a.cos() * rx * r, c.y + a.sin() * ry * r)
+        })
+        .collect();
+    painter.add(Shape::convex_polygon(pts, fill, Stroke::NONE));
+}
+
+/// A filled ellipse turned through `angle`, for wings and other shapes that
+/// need to lie along a direction rather than square to the frame.
+fn fill_ellipse_rot(painter: &Painter, c: Pos2, rx: f32, ry: f32, angle: f32, fill: Color32) {
+    let (sa, ca) = angle.sin_cos();
+    let n = 16;
+    let pts: Vec<Pos2> = (0..n)
+        .map(|i| {
+            let a = i as f32 / n as f32 * TAU;
+            let (x, y) = (a.cos() * rx, a.sin() * ry);
+            pos2(c.x + x * ca - y * sa, c.y + x * sa + y * ca)
+        })
+        .collect();
+    painter.add(Shape::convex_polygon(pts, fill, Stroke::NONE));
+}
+
+/// A soft glow: many translucent discs stacked smallest-brightest, standing in
+/// for the radial gradient egui has no primitive for. Enough rings that the
+/// falloff reads as a haze rather than as a target.
+fn glow(painter: &Painter, c: Pos2, r: f32, col: Color32, alpha: f32) {
+    let rings = 18;
+    for i in (0..rings).rev() {
+        let f = (i + 1) as f32 / rings as f32;
+        // Alpha per ring falls off with the square of the radius, and is
+        // divided among the rings so the stack sums to roughly `alpha`.
+        let a = (alpha * 255.0 * 2.0 / rings as f32 * (1.0 - f).powi(2)).clamp(0.0, 255.0) as u8;
+        painter.circle_filled(
+            c,
+            r * f,
+            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), a),
+        );
+    }
+}
+
+/// A single curved, tapering grass blade: a few short strokes arcing over and
+/// thinning toward the tip. Returns the tip, which is where a flower sits.
+/// Straight vertical lines are the giveaway of a toy meadow; a blade that bends
+/// under its own weight is not.
+fn draw_blade(painter: &Painter, base: Pos2, h: f32, lean: f32, w: f32, col: Color32) -> Pos2 {
+    let segs = 4;
+    let at = |t: f32| pos2(base.x + lean * t * t, base.y - h * t);
+    let mut prev = base;
+    for i in 1..=segs {
+        let t = i as f32 / segs as f32;
+        let p = at(t);
+        painter.line_segment([prev, p], Stroke::new((w * (1.0 - 0.75 * t)).max(0.6), col));
+        prev = p;
+    }
+    prev
+}
+
+/// A blossom: a little ring of petals about a darker eye, turned to its own
+/// angle and shaded so the petals catching the light are brighter than those
+/// turned away. Below a couple of pixels there is no room for petals and it
+/// falls back to a single dot, which is all a distant flower is anyway.
+fn draw_blossom(painter: &Painter, air: &Air, p: Pos2, r: f32, base: Color32, seed: u32) {
+    let col = vary(base, rnd(seed, 70) * 2.0 - 1.0);
+    if r < 2.2 {
+        painter.circle_filled(p, r.max(1.0), air.lit(col, 0.6));
+        return;
+    }
+    let petals = 5;
+    let spin = rnd(seed, 71) * TAU;
+    let slant = air.slant();
+    for i in 0..petals {
+        let a = spin + i as f32 / petals as f32 * TAU;
+        let (sa, ca) = a.sin_cos();
+        // Petals facing the sun are lit; those on the far side fall into shade.
+        let face = 0.5 + 0.5 * (ca * slant - sa * 0.6);
+        let d = r * 0.56;
+        fill_ellipse_rot(
+            painter,
+            p + vec2(ca * d, sa * d * 0.85),
+            r * 0.58,
+            r * 0.4,
+            a,
+            air.lit(col, face),
+        );
+    }
+    painter.circle_filled(p, r * 0.3, air.lit(gain(desat(col, 0.35), 0.72), 0.3));
 }
 
 /// Draw the forage scene for the currently selected resource tile. `sub_tick`
@@ -51,40 +370,62 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
     let rect = resp.rect;
 
     let light = app.clock.light();
-    let horizon = rect.top() + rect.height() * 0.6;
+    let air = Air::new(light, app.clock.time_of_day(), app.clock.sun_elevation());
+    // A slightly high horizon leaves room for the ground to recede, which is
+    // most of what sells the depth.
+    let horizon = rect.top() + rect.height() * 0.56;
     let seed = (tx as u32).wrapping_mul(73_856_093) ^ (ty as u32).wrapping_mul(19_349_663);
 
-    draw_sky(&painter, rect, horizon, light);
+    draw_sky(&painter, rect, horizon, &air, seed, time);
 
     let tile = app.world.get(tx, ty).cloned();
     let terrain = tile.as_ref().map(|t| t.terrain);
-    let ground_base = terrain.map(terrain_color).unwrap_or(Color32::from_rgb(96, 150, 74));
-    draw_ground(&painter, rect, horizon, light, ground_base);
+    let ground_base = terrain
+        .map(terrain_color)
+        .unwrap_or(Color32::from_rgb(96, 150, 74));
+    let water = terrain == Some(Terrain::Water);
+    // The watering hole lays its own surface right up to the far bank, so the
+    // land behind it is only the ridges standing above the waterline.
+    draw_hills(&painter, rect, horizon, &air, seed);
+    if !water {
+        draw_ground(&painter, rect, horizon, &air, ground_base, seed);
+    }
 
     let explored = tile.as_ref().map(|t| t.explored).unwrap_or(false);
     let patch = tile.as_ref().and_then(|t| t.flowers);
     // A flowering site keeps its patch year-round; it only reads as *in bloom*
     // (blossoms + working bees) while its plant is in season this month. Out of
     // season the plant is still drawn — in its right form — but bare.
-    let blooming = patch.as_ref().is_some_and(|f| f.in_bloom(app.clock.month()));
+    let blooming = patch
+        .as_ref()
+        .is_some_and(|f| f.in_bloom(app.clock.month()));
 
     if !explored {
         centre_note(&painter, rect, "Unexplored — send a scout here first");
     } else {
         // Pick the scene from the flora growing here; with no flowers fall back
         // to the terrain so a forest still shows trees and open ground a meadow.
-        let anchors =
-            draw_scene(&painter, rect, horizon, patch.as_ref(), blooming, terrain, seed, light);
+        let anchors = draw_scene(
+            &painter,
+            rect,
+            horizon,
+            patch.as_ref(),
+            blooming,
+            terrain,
+            seed,
+            &air,
+        );
 
         // Bees only work a tile that is actually blooming; when it is, seat the
         // residents on its blossoms and animate foragers gliding in and out.
         // Water tiles are worked whenever explored — foragers collect water to
         // cool the nest and dilute stores — so they too get their busy crowd.
-        if blooming || terrain == Some(Terrain::Water) {
+        if blooming || water {
             // The flights in and out are timed on the wall clock by a tracker
             // kept between frames, not by the simulation's legs.
             let id = egui::Id::new("forage_flights");
-            let mut flights: Flights = ui.data_mut(|d| std::mem::take(d.get_temp_mut_or_default(id)));
+            let mut flights: Flights =
+                ui.data_mut(|d| std::mem::take(d.get_temp_mut_or_default(id)));
             flights.update(
                 (tx, ty),
                 ui.input(|i| i.time),
@@ -92,7 +433,7 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
                 &super::bees_inbound(app, (tx, ty), sub_tick),
                 &super::pollen_loads(app, (tx, ty)),
             );
-            let stage = Stage::new(rect, horizon, &anchors, time, light);
+            let stage = Stage::new(rect, horizon, &anchors, time, air);
             // Native visitors only work flowers — the watering hole is left to
             // the honeybees.
             if blooming && let Some(patch) = patch.as_ref() {
@@ -109,7 +450,14 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
             draw_bees(&painter, &stage, &flights);
             ui.data_mut(|d| d.insert_temp(id, flights));
         }
+        // A dark, close rim of growth along the bottom edge: the viewer is
+        // crouched in the patch, not floating in front of a diorama.
+        draw_foreground(&painter, rect, &air, seed, water);
     }
+
+    // A gentle darkening at the edges settles the eye in the middle of the
+    // frame and takes the poster-flat evenness off the whole picture.
+    draw_vignette(&painter, rect, &air);
 
     // Title strip.
     let terrain_name = terrain.map(|t| t.name()).unwrap_or("?");
@@ -127,51 +475,409 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
         ),
         None => format!("Forage · ({tx}, {ty}) · {terrain_name}"),
     };
-    painter.text(
+    // Labels sit over a painted scene now, so they carry their own shadow.
+    shadowed_text(
+        &painter,
         rect.left_top() + vec2(8.0, 6.0),
         Align2::LEFT_TOP,
-        title,
-        FontId::proportional(14.0),
-        Color32::from_rgb(235, 224, 200),
+        &title,
+        14.0,
+        Color32::from_rgb(242, 234, 216),
     );
-    painter.text(
+    shadowed_text(
+        &painter,
         rect.left_bottom() + vec2(8.0, -20.0),
         Align2::LEFT_BOTTOM,
         "s / Esc — back to the map",
-        FontId::proportional(12.0),
-        Color32::from_rgb(200, 206, 220),
+        12.0,
+        Color32::from_rgb(206, 212, 224),
     );
 
     // Weather drawn in front, matching the map.
     overlay::precip(&painter, rect, app.weather().sky, time as f64);
 }
 
-fn draw_sky(painter: &Painter, rect: Rect, horizon: f32, light: f32) {
-    let top_day = Color32::from_rgb(92, 148, 224);
-    let hor_day = Color32::from_rgb(196, 216, 232);
-    let night = Color32::from_rgb(12, 16, 40);
-    let bands = 20;
-    for b in 0..bands {
-        let f = b as f32 / (bands as f32 - 1.0);
-        let day = lerp(top_day, hor_day, f);
-        let col = lerp(night, day, light.clamp(0.14, 1.0));
-        let y0 = rect.top() + (horizon - rect.top()) * (b as f32 / bands as f32);
-        let y1 = rect.top() + (horizon - rect.top()) * ((b + 1) as f32 / bands as f32);
-        painter.rect_filled(
-            Rect::from_min_max(pos2(rect.left(), y0), pos2(rect.right(), y1)),
-            0.0,
-            col,
+/// Text with a soft drop shadow, so a label stays readable over bright sky or
+/// pale blossom alike.
+fn shadowed_text(painter: &Painter, pos: Pos2, align: Align2, text: &str, size: f32, col: Color32) {
+    let font = FontId::proportional(size);
+    painter.text(
+        pos + vec2(1.0, 1.0),
+        align,
+        text,
+        font.clone(),
+        Color32::from_black_alpha(170),
+    );
+    painter.text(pos, align, text, font, col);
+}
+
+/// The sky: a smooth gradient from the zenith down to the haze at the horizon,
+/// the sun (or moon) and the glow it throws around itself, a bank or two of
+/// cloud lit from the sun's side, and stars once it is dark enough to see them.
+/// The lit part of a disc of radius `r` at `c` whose terminator is a circle of
+/// radius `rs` centred `off` away: the region inside the first and outside the
+/// second, built as a real shape.
+///
+/// Drawing a crescent the obvious way — a bright disc with a sky-coloured disc
+/// laid over the top — only works where the backdrop is a single flat colour.
+/// The sky here is a gradient, and the moon sits inside its own glow, so the
+/// covering disc never matched what it was meant to be hiding and read as a
+/// dark blot stuck to the moon. Filling the lune itself leaves whatever is
+/// behind the moon alone.
+fn crescent(painter: &Painter, c: Pos2, r: f32, off: Vec2, rs: f32, fill: Color32) {
+    let d = off.length();
+    if d <= 1e-3 || d >= r + rs {
+        painter.circle_filled(c, r, fill); // nothing bitten out of it: full moon
+        return;
+    }
+    if d + r <= rs {
+        return; // swallowed whole: new moon
+    }
+    // Where the two circles cross. `a` is how far along `off` the crossing
+    // chord lies and `hh` is half its length, so the two crossings sit
+    // symmetrically either side of the axis through both centres.
+    let a = (r * r - rs * rs + d * d) / (2.0 * d);
+    let hh = (r * r - a * a).max(0.0).sqrt();
+    let axis = off.y.atan2(off.x);
+    // Each boundary is then the arc running from one crossing, round the far
+    // side from the other circle, to the other crossing.
+    let outer = hh.atan2(a);
+    let inner = hh.atan2(a - d);
+    let c2 = c + off;
+    let mut mesh = Mesh::default();
+    const STEPS: u32 = 48;
+    for k in 0..=STEPS {
+        let s = k as f32 / STEPS as f32;
+        let to = axis + outer + s * (TAU - 2.0 * outer);
+        let ti = axis + inner + s * (TAU - 2.0 * inner);
+        mesh.colored_vertex(c + vec2(to.cos(), to.sin()) * r, fill);
+        mesh.colored_vertex(c2 + vec2(ti.cos(), ti.sin()) * rs, fill);
+    }
+    for k in 0..STEPS {
+        mesh.add_triangle(k * 2, k * 2 + 1, k * 2 + 2);
+        mesh.add_triangle(k * 2 + 1, k * 2 + 3, k * 2 + 2);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+fn draw_sky(painter: &Painter, rect: Rect, horizon: f32, air: &Air, seed: u32, time: f32) {
+    // The sky holds its deep colour overhead and brightens only near the
+    // horizon, as a real one does.
+    let top = rect.top();
+    let stops: Vec<(f32, Color32)> = (0..14)
+        .map(|b| {
+            let f = b as f32 / 13.0;
+            (f, lerp(air.zenith, air.haze, f * f))
+        })
+        .collect();
+    vertical_gradient(
+        painter,
+        Rect::from_min_max(pos2(rect.left(), top), pos2(rect.right(), horizon + 1.0)),
+        &stops,
+    );
+
+    // Stars, fading in as the sky darkens.
+    let dark = (1.0 - (air.elev + 0.10) * 6.0).clamp(0.0, 1.0);
+    if dark > 0.02 {
+        for i in 0..70u32 {
+            let x = rect.left() + rect.width() * rnd(seed, i + 2000);
+            let y = top + (horizon - top) * rnd(seed, i + 2100).powf(1.4) * 0.92;
+            let tw =
+                0.6 + 0.4 * (time * (0.7 + rnd(seed, i + 2200)) + rnd(seed, i + 2300) * TAU).sin();
+            let a = (dark * tw * (90.0 + 120.0 * rnd(seed, i + 2400))).clamp(0.0, 255.0) as u8;
+            painter.circle_filled(
+                pos2(x, y),
+                0.9 + 0.8 * rnd(seed, i + 2500),
+                Color32::from_white_alpha(a),
+            );
+        }
+    }
+
+    // The sun by day, the moon by night, each riding the same arc: up from the
+    // horizon on one side, across, and down the other.
+    let arc = |x: f32, h: f32| {
+        pos2(
+            rect.left() + rect.width() * x,
+            horizon - (horizon - top) * (0.08 + 0.84 * h.clamp(0.0, 1.0)),
+        )
+    };
+    let r = rect.width().min(rect.height()) * 0.032;
+    if air.elev > -0.04 {
+        // Low sun sits larger, redder and more diffuse, and the glow it throws
+        // across the sky is what sells the hour.
+        let at = arc(air.sun_x, air.sun_h);
+        let low = (1.0 - (air.elev / 0.35).clamp(0.0, 1.0)).powf(1.2);
+        let disc = lerp(
+            Color32::from_rgb(255, 252, 238),
+            Color32::from_rgb(255, 158, 84),
+            air.warmth,
         );
+        glow(painter, at, r * (8.0 + 18.0 * low), disc, 0.26 + 0.30 * low);
+        painter.circle_filled(at, r * (1.0 + 0.35 * low), disc);
+    }
+    // The moon stands opposite the sun and climbs as the sun sinks, so it rides
+    // the mirror of the same arc and is highest at midnight. It is faded in and
+    // out across twilight rather than switched, so that it rises and sets at
+    // the horizon instead of blinking out halfway up the sky.
+    let moon = ((0.02 - air.elev) / 0.14).clamp(0.0, 1.0);
+    if moon > 0.01 {
+        let at = arc(1.0 - air.sun_x, -air.elev);
+        let a = |c: Color32, k: f32| {
+            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (255.0 * moon * k) as u8)
+        };
+        glow(
+            painter,
+            at,
+            r * 6.0,
+            Color32::from_rgb(214, 226, 248),
+            0.16 * moon,
+        );
+        crescent(
+            painter,
+            at,
+            r * 0.8,
+            vec2(r * 0.3, -r * 0.2),
+            r * 0.72,
+            a(Color32::from_rgb(228, 234, 248), 1.0),
+        );
+    }
+
+    // Cloud banks: many small blobs massed together, dark underneath and
+    // catching the light on the side facing the sun, each laid down with some
+    // transparency so the bank has soft edges rather than a cut-out outline.
+    let slant = air.slant();
+    for c in 0..4u32 {
+        let drift =
+            (time * (2.0 + 3.0 * rnd(seed, c + 2600)) + rnd(seed, c + 2700) * 4000.0) * 0.06;
+        let cx = rect.left() + (drift % (rect.width() + 240.0)) - 120.0;
+        let cy = rect.top() + (horizon - rect.top()) * (0.08 + 0.4 * rnd(seed, c + 2800));
+        let w = rect.width() * (0.09 + 0.09 * rnd(seed, c + 2900));
+        let h = w * 0.26;
+        let base = lerp(air.haze, Color32::from_rgb(252, 248, 244), 0.4);
+        let soft =
+            |col: Color32, a: u8| Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), a);
+        let under = soft(air.lit(lerp(base, air.fill, 0.6), 0.1), 52);
+        let top_lit = soft(air.lit(base, 1.0), 64);
+        for k in 0..16u32 {
+            let f = (k as f32 + 0.5) / 16.0;
+            let bx = cx + (f - 0.5) * w * 2.6;
+            let by = cy + (rnd(seed, c * 20 + k + 3000) - 0.5) * h * 0.9;
+            let br = h * (0.55 + 0.7 * rnd(seed, c * 20 + k + 3100)) * (1.0 - (f - 0.5).abs());
+            blob(
+                painter,
+                pos2(bx, by),
+                br * 1.7,
+                br,
+                0.2,
+                seed + c * 20 + k,
+                under,
+            );
+        }
+        for k in 0..13u32 {
+            let f = (k as f32 + 0.5) / 13.0;
+            let bx = cx + (f - 0.5) * w * 2.1 + slant * h * 0.5;
+            let by = cy - h * 0.38 + (rnd(seed, c * 20 + k + 3200) - 0.5) * h * 0.35;
+            let br = h * (0.45 + 0.6 * rnd(seed, c * 20 + k + 3300)) * (1.0 - (f - 0.5).abs());
+            blob(
+                painter,
+                pos2(bx, by),
+                br * 1.7,
+                br * 0.9,
+                0.2,
+                seed + c * 20 + k + 7,
+                top_lit,
+            );
+        }
     }
 }
 
-fn draw_ground(painter: &Painter, rect: Rect, horizon: f32, light: f32, base: Color32) {
-    let col = shade(base, light);
-    painter.rect_filled(
+/// Distant ridges standing behind the horizon, each further one paler and
+/// bluer than the last. Nothing sets depth as cheaply as a few layers of hill
+/// receding into the haze.
+fn draw_hills(painter: &Painter, rect: Rect, horizon: f32, air: &Air, seed: u32) {
+    let ridges = 3;
+    for r in 0..ridges {
+        // The furthest ridge is drawn first, highest and most washed out.
+        let depth = 1.0 - (r as f32 + 0.6) / ridges as f32;
+        let base = air.lit(Color32::from_rgb(74, 104, 86), 0.35);
+        let col = air.far(base, 0.5 + 0.45 * depth);
+        let amp = rect.height() * (0.03 + 0.05 * depth);
+        let lift = rect.height() * (0.015 + 0.075 * depth);
+        let steps = 48;
+        let mut pts: Vec<Pos2> = (0..=steps)
+            .map(|i| {
+                let f = i as f32 / steps as f32;
+                let x = rect.left() + rect.width() * f;
+                let a = rnd(seed, r + 3400) * TAU;
+                let b = rnd(seed, r + 3500) * TAU;
+                let k = 1.0 + rnd(seed, r + 3600);
+                let y = horizon
+                    - lift
+                    - amp * (0.6 * (f * TAU * k + a).sin() + 0.4 * (f * TAU * (k * 2.3) + b).sin());
+                pos2(x, y)
+            })
+            .collect();
+        pts.push(pos2(rect.right(), horizon + 2.0));
+        pts.push(pos2(rect.left(), horizon + 2.0));
+        painter.add(Shape::convex_polygon(pts, col, Stroke::NONE));
+    }
+}
+
+/// The ground running back to the horizon: far ground washed out by the air
+/// over it, near ground darker, warmer and stronger, the join broken by a band
+/// of distant scrub so the waterline-straight horizon doesn't read as a ruled
+/// edge.
+fn draw_ground(painter: &Painter, rect: Rect, horizon: f32, air: &Air, base: Color32, seed: u32) {
+    let near = air.lit(gain(base, 0.78), 0.3);
+    let lit_far = air.lit(base, 0.5);
+    let stops: Vec<(f32, Color32)> = (0..16)
+        .map(|b| {
+            let f = b as f32 / 15.0;
+            // Depth falls away fast just past the horizon, so the haze stays up
+            // near the skyline instead of bleaching the whole field.
+            (
+                f,
+                air.far(lerp(lit_far, near, f), (1.0 - f).powf(2.6) * 0.86),
+            )
+        })
+        .collect();
+    vertical_gradient(
+        painter,
         Rect::from_min_max(pos2(rect.left(), horizon), rect.right_bottom()),
-        0.0,
-        col,
+        &stops,
     );
+
+    // A fringe of far-off scrub along the skyline, hazed almost to nothing, so
+    // the join between land and sky is a texture rather than a ruled line.
+    let scrub = air.far(air.lit(gain(base, 0.72), 0.3), 0.92);
+    for i in 0..150u32 {
+        let x = rect.left() + rect.width() * rnd(seed, i + 3700);
+        let h = 1.2 + 3.2 * rnd(seed, i + 3800);
+        let y = horizon + (rnd(seed, i + 3850) - 0.4) * 2.5;
+        blob(
+            painter,
+            pos2(x, y - h * 0.25),
+            h * 1.3,
+            h * 0.45,
+            0.3,
+            seed + i,
+            scrub,
+        );
+    }
+
+    // Turf: a scatter of small tufts growing with nearness, half of them
+    // catching the sun and half in their own shade. Without this the ground is
+    // a bare wash of colour, which is most of what makes a scene look flat.
+    let slant = air.slant();
+    let depth = rect.bottom() - horizon;
+    if depth <= 1.0 {
+        return;
+    }
+    for i in 0..520u32 {
+        // Bias the scatter downward so tufts crowd toward the viewer in the
+        // same way perspective would crowd them.
+        let f = rnd(seed, i + 4300).powf(0.55);
+        let y = horizon + depth * f;
+        let x = rect.left() + rect.width() * rnd(seed, i + 4400);
+        let s = depth * 0.055 * (0.06 + f * 0.6);
+        let turn = rnd(seed, i + 4500);
+        let tint = vary(base, (rnd(seed, i + 4600) - 0.5) * 0.24);
+        let col = air.far(
+            air.lit(gain(tint, 0.74 + 0.22 * turn), 0.15 + 0.5 * turn),
+            (1.0 - f).powf(1.8),
+        );
+        for b in 0..3u32 {
+            let bx = x + (rnd(seed, i * 4 + b + 4700) - 0.5) * s * 1.6;
+            draw_blade(
+                painter,
+                pos2(bx, y),
+                s * (0.7 + 0.9 * rnd(seed, i * 4 + b + 4800)),
+                (rnd(seed, i * 4 + b + 4900) - 0.5) * 0.9 + slant * 0.25,
+                s * 0.22,
+                col,
+            );
+        }
+    }
+}
+
+/// A dark, close rim of growth along the bottom of the frame, thrown out of
+/// focus by its nearness: a few big soft leaves and blades the viewer is
+/// crouched behind. It frames the picture and puts the scene at a distance,
+/// rather than pressed flat against the glass.
+fn draw_foreground(painter: &Painter, rect: Rect, air: &Air, seed: u32, water: bool) {
+    let tone = if water {
+        Color32::from_rgb(38, 66, 60)
+    } else {
+        Color32::from_rgb(40, 62, 36)
+    };
+    let col = air.lit(tone, 0.18);
+    // Near things out of focus lose their edge, so each blade is laid down as
+    // overlapping translucent passes rather than as one hard shape, and a dense
+    // fringe of them reads as a soft band rather than a row of scratches.
+    let y = rect.bottom();
+    for i in 0..46u32 {
+        let x = rect.left() + rect.width() * rnd(seed, i + 3900);
+        let h = rect.height() * (0.05 + 0.12 * rnd(seed, i + 4000));
+        let lean = (rnd(seed, i + 4100) - 0.5) * h * 1.2;
+        let w = 3.0 + 6.0 * rnd(seed, i + 4200);
+        for pass in 0..3 {
+            let k = 1.0 + pass as f32 * 0.55;
+            let a = 46 - pass * 12;
+            let soft = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), a as u8);
+            draw_blade(painter, pos2(x, y + 6.0), h, lean, w * k, soft);
+        }
+    }
+    // The corners are closest of all, so they go furthest toward silhouette.
+    let deep = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 60);
+    for &(cx, dir) in &[(rect.left(), 1.0f32), (rect.right(), -1.0)] {
+        for i in 0..6u32 {
+            let x = cx + dir * rect.width() * 0.035 * i as f32;
+            let h = rect.height() * (0.1 + 0.13 * rnd(seed, i + 4300));
+            for pass in 0..3 {
+                draw_blade(
+                    painter,
+                    pos2(x, y + 8.0),
+                    h,
+                    dir * h * 0.5,
+                    9.0 + 5.0 * pass as f32,
+                    deep,
+                );
+            }
+        }
+    }
+}
+
+/// A soft darkening around the edges of the frame. egui has no radial
+/// gradient, so it is built from nested translucent rings — enough to settle
+/// the eye in the middle without being seen as an effect.
+fn draw_vignette(painter: &Painter, rect: Rect, air: &Air) {
+    let (nx, ny) = (20usize, 14usize);
+    // Daylight needs more of it than night, which is already dark at the edges.
+    let strength = 52.0 + 32.0 * air.light;
+    let mut mesh = egui::Mesh::default();
+    for j in 0..=ny {
+        for i in 0..=nx {
+            let (u, v) = (i as f32 / nx as f32, j as f32 / ny as f32);
+            // Distance from the middle, 0 at the centre and 1 in the corners.
+            let d = (((u - 0.5) * 2.0).powi(2) + ((v - 0.5) * 2.0).powi(2)).sqrt() / 2.0f32.sqrt();
+            let a = strength * smoothstep(((d - 0.42) / 0.58).clamp(0.0, 1.0));
+            mesh.colored_vertex(
+                pos2(
+                    rect.left() + rect.width() * u,
+                    rect.top() + rect.height() * v,
+                ),
+                Color32::from_black_alpha(a as u8),
+            );
+        }
+    }
+    let at = |i: usize, j: usize| (j * (nx + 1) + i) as u32;
+    for j in 0..ny {
+        for i in 0..nx {
+            mesh.add_triangle(at(i, j), at(i + 1, j), at(i, j + 1));
+            mesh.add_triangle(at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
+        }
+    }
+    painter.add(Shape::mesh(mesh));
 }
 
 fn centre_note(painter: &Painter, rect: Rect, text: &str) {
@@ -200,35 +906,38 @@ fn draw_scene(
     blooming: bool,
     terrain: Option<Terrain>,
     seed: u32,
-    light: f32,
+    air: &Air,
 ) -> Vec<Perch> {
     // Water isn't foraged for nectar — bees collect water here — so it gets its
     // own watering-hole scene rather than a plant, whatever (if anything) grows.
     if terrain == Some(Terrain::Water) {
-        return draw_water(painter, rect, horizon, seed, light);
+        return draw_water(painter, rect, horizon, seed, air);
     }
     let form = patch.map(|p| p.species.form()).unwrap_or(match terrain {
         Some(Terrain::Forest) => GrowthForm::Tree,
         _ => GrowthForm::Meadow,
     });
     match form {
-        GrowthForm::Tree => draw_forest(painter, rect, horizon, patch, blooming, seed, light),
-        GrowthForm::Bush => draw_bush(painter, rect, horizon, patch, blooming, seed, light),
-        GrowthForm::Rows => draw_rows(painter, rect, horizon, patch, blooming, seed, light),
-        GrowthForm::Meadow => draw_meadow(painter, rect, horizon, patch, blooming, seed, light),
+        GrowthForm::Tree => draw_forest(painter, rect, horizon, patch, blooming, seed, air),
+        GrowthForm::Bush => draw_bush(painter, rect, horizon, patch, blooming, seed, air),
+        GrowthForm::Rows => draw_rows(painter, rect, horizon, patch, blooming, seed, air),
+        GrowthForm::Meadow => draw_meadow(painter, rect, horizon, patch, blooming, seed, air),
     }
 }
 
-fn bloom_color(patch: &FlowerPatch, light: f32) -> Color32 {
+/// A species' blossom colour, left raw: [`draw_blossom`] lights each flower
+/// itself, so that petals turned toward the sun come out brighter than those
+/// turned away.
+fn bloom_color(patch: &FlowerPatch) -> Color32 {
     let (r, g, b) = patch.color;
-    shade(Color32::from_rgb(r, g, b), light)
+    Color32::from_rgb(r, g, b)
 }
 
-/// A little forest: a receding back row of small, dim trees, a mid row flanking
-/// the centre and one big main tree, so a wooded tile reads as a stand of trees
-/// rather than a lone specimen. Each tree wears the species' canopy tint and,
-/// when the tile is in bloom, a scatter of blossoms; the mid and main trees'
-/// blossoms are returned as the anchors the bees work.
+/// A little forest: a receding back row of small, hazy trees, a scattered mid
+/// row and one big main tree set off-centre, so a wooded tile reads as a stand
+/// of trees rather than a lone specimen on a stage. Each tree wears the
+/// species' canopy tint and, when the tile is in bloom, a scatter of blossoms;
+/// the mid and main trees' blossoms are returned as the anchors the bees work.
 fn draw_forest(
     painter: &Painter,
     rect: Rect,
@@ -236,7 +945,7 @@ fn draw_forest(
     patch: Option<&FlowerPatch>,
     blooming: bool,
     seed: u32,
-    light: f32,
+    air: &Air,
 ) -> Vec<Perch> {
     let ground = horizon;
     let span = rect.width().min(rect.height());
@@ -246,48 +955,92 @@ fn draw_forest(
         .unwrap_or(Color32::from_rgb(66, 132, 72));
     let mut anchors = Vec::new();
 
-    // Distant back row, small and dim, just above the horizon.
-    let bg = 7;
+    // Distant back row, small and washed into the haze just above the horizon.
+    let bg = 9;
     for i in 0..bg {
-        let f = (i as f32 + 0.5) / bg as f32;
-        let x = rect.left() + rect.width() * (0.04 + 0.92 * f);
-        let h = rect.height() * (0.12 + 0.05 * rnd(seed, i + 410));
-        let cr = (span * 0.09).max(12.0) * (0.8 + 0.4 * rnd(seed, i + 420));
-        let bl = light * 0.7;
+        let f = (i as f32 + 0.5) / bg as f32 + (rnd(seed, i + 400) - 0.5) * 0.09;
+        let x = rect.left() + rect.width() * (0.02 + 0.96 * f);
+        let h = rect.height() * (0.11 + 0.06 * rnd(seed, i + 410));
+        let cr = (span * 0.085).max(11.0) * (0.75 + 0.5 * rnd(seed, i + 420));
         draw_one_tree(
-            painter, x, ground, h, cr, tint, patch, blooming, seed ^ i.wrapping_mul(1009), bl,
-            None, &mut anchors,
+            painter,
+            x,
+            ground + 2.0,
+            h,
+            cr,
+            tint,
+            patch,
+            blooming,
+            seed ^ i.wrapping_mul(1009),
+            air,
+            0.62,
+            None,
+            &mut anchors,
         );
     }
 
-    // Mid row flanking the centre, bearing blossoms the bees can work.
-    for (k, &fx) in [0.2f32, 0.8, 0.34, 0.66].iter().enumerate() {
+    // The main tree sits off to one side of the frame — dead centre is what
+    // makes a picture look posed — and the mid row fills the other side.
+    let left = rnd(seed, 460) < 0.5;
+    let main_fx = if left { 0.33 } else { 0.67 };
+    let mut mid: Vec<f32> = (0..4)
+        .map(|k| {
+            let span = if left { (0.58, 0.98) } else { (0.02, 0.42) };
+            span.0 + (span.1 - span.0) * ((k as f32 + 0.5) / 4.0 + (rnd(seed, k + 470) - 0.5) * 0.2)
+        })
+        .collect();
+    mid.push(main_fx + if left { -0.22 } else { 0.22 });
+    for (k, &fx) in mid.iter().enumerate() {
         let i = k as u32;
-        let x = rect.left() + rect.width() * fx;
-        let h = rect.height() * (0.22 + 0.05 * rnd(seed, i + 430));
-        let cr = (span * 0.14).max(20.0);
-        let bl = light * 0.9;
+        let x = rect.left() + rect.width() * fx.clamp(0.02, 0.98);
+        let h = rect.height() * (0.20 + 0.08 * rnd(seed, i + 430));
+        let cr = (span * 0.13).max(18.0) * (0.85 + 0.3 * rnd(seed, i + 440));
         draw_one_tree(
-            painter, x, ground, h, cr, tint, patch, blooming,
-            seed.wrapping_add(i.wrapping_mul(2003)), bl, Some(0.75), &mut anchors,
+            painter,
+            x,
+            ground + 6.0,
+            h,
+            cr,
+            tint,
+            patch,
+            blooming,
+            seed.wrapping_add(i.wrapping_mul(2003)),
+            air,
+            0.28,
+            Some(0.75),
+            &mut anchors,
         );
     }
 
-    // The main tree, front and centre, heaviest with blossom.
-    let cx = rect.center().x;
-    let h = rect.height() * 0.34;
-    let cr = (span * 0.2).max(28.0);
+    // The main tree, nearest the viewer and heaviest with blossom.
+    let cx = rect.left() + rect.width() * main_fx;
+    let h = rect.height() * 0.36;
+    let cr = (span * 0.21).max(28.0);
     draw_one_tree(
-        painter, cx, ground, h, cr, tint, patch, blooming, seed, light, Some(1.0), &mut anchors,
+        painter,
+        cx,
+        ground + 14.0,
+        h,
+        cr,
+        tint,
+        patch,
+        blooming,
+        seed,
+        air,
+        0.0,
+        Some(1.0),
+        &mut anchors,
     );
 
     anchors
 }
 
-/// Draw a single tree — trunk, a blobby canopy in `tint` and, when `patch` is
-/// blooming, a scatter of its blossoms — appending blossom anchors when
-/// `bear_anchors` is set. `light` dims the whole tree, so callers can push
-/// background trees back with a lower value.
+/// Draw a single tree: a cast shadow, a tapering trunk with a lit and a shaded
+/// side, a canopy massed from clumps of foliage — dark underneath, catching the
+/// sun on the side facing it — and, when `patch` is blooming, a scatter of its
+/// blossoms, appending anchors when `perch_scale` is set. `depth` (0 near, 1
+/// far) washes the whole tree back into the haze, which is what makes the back
+/// row read as distant rather than merely small.
 #[allow(clippy::too_many_arguments)]
 fn draw_one_tree(
     painter: &Painter,
@@ -299,35 +1052,138 @@ fn draw_one_tree(
     patch: Option<&FlowerPatch>,
     blooming: bool,
     seed: u32,
-    light: f32,
+    air: &Air,
+    depth: f32,
     perch_scale: Option<f32>,
     anchors: &mut Vec<Perch>,
 ) {
-    let tw = (canopy_r * 0.16).max(2.0);
+    let slant = air.slant();
+    let back = |c: Color32| air.far(c, depth);
     let trunk_top = ground - height;
-    painter.rect_filled(
-        Rect::from_min_max(pos2(cx - tw, trunk_top), pos2(cx + tw, ground)),
-        0.0,
-        shade(Color32::from_rgb(96, 68, 44), light),
-    );
+    if depth < 0.6 {
+        air.cast_shadow(painter, pos2(cx, ground), canopy_r * 1.1, height);
+    }
 
-    let canopy = pos2(cx, trunk_top - canopy_r * 0.4);
-    let green = shade(tint, light);
-    for i in 0..8 {
-        let ang = rnd(seed, i) * TAU;
-        let d = rnd(seed, i + 50) * canopy_r * 0.75;
-        let c = canopy + vec2(ang.cos() * d, ang.sin() * d * 0.7);
-        painter.circle_filled(c, canopy_r * (0.55 + 0.4 * rnd(seed, i + 90)), green);
+    // A trunk that tapers and leans a little, with the sunlit edge picked out
+    // down one side — a plain rectangle is what makes a tree look stuck on.
+    let bw = (canopy_r * 0.19).max(2.0);
+    let tw = bw * 0.55;
+    let lean = (rnd(seed, 500) - 0.5) * canopy_r * 0.25;
+    let bark = Color32::from_rgb(92, 72, 56);
+    painter.add(Shape::convex_polygon(
+        vec![
+            pos2(cx - bw, ground),
+            pos2(cx - tw + lean, trunk_top),
+            pos2(cx + tw + lean, trunk_top),
+            pos2(cx + bw, ground),
+        ],
+        back(air.lit(bark, 0.15)),
+        Stroke::NONE,
+    ));
+    if bw > 2.5 {
+        let edge = cx + slant.signum() * (bw - tw * 0.4);
+        painter.line_segment(
+            [pos2(edge, ground), pos2(edge + lean, trunk_top)],
+            Stroke::new((bw * 0.4).max(1.0), back(air.lit(bark, 0.85))),
+        );
+    }
+    // A couple of limbs reaching up into the canopy.
+    if canopy_r > 16.0 {
+        for b in 0..3u32 {
+            let f = 0.45 + 0.2 * b as f32;
+            let from = pos2(cx + lean * f, ground - height * f);
+            let dir = if b % 2 == 0 { -1.0 } else { 1.0 };
+            let to = from
+                + vec2(
+                    dir * canopy_r * (0.35 + 0.3 * rnd(seed, b + 510)),
+                    -height * 0.25,
+                );
+            painter.line_segment(
+                [from, to],
+                Stroke::new((bw * 0.45).max(1.0), back(air.lit(bark, 0.3))),
+            );
+        }
+    }
+
+    let canopy = pos2(cx + lean, trunk_top - canopy_r * 0.35);
+    // The canopy is a volume of leaf clumps, not three flat tones stacked up.
+    // Each clump is lit by where it sits in that volume — high and sunward is
+    // bright, low and away is in the mass's own shade — so the light falls
+    // across the tree continuously, and the clumps are drawn darkest-first so
+    // the sunlit ones sit on top.
+    let mass = back(air.lit(tint, 0.06));
+    for i in 0..10u32 {
+        let ang = rnd(seed, i + 600) * TAU;
+        let d = rnd(seed, i + 640).sqrt() * canopy_r * 0.52;
+        let c = canopy + vec2(ang.cos() * d, ang.sin() * d * 0.66);
+        let r = canopy_r * (0.40 + 0.22 * rnd(seed, i + 680));
+        blob(
+            painter,
+            c,
+            r * 1.15,
+            r * 0.9,
+            0.26,
+            seed.wrapping_add(i * 31),
+            mass,
+        );
+    }
+    let mut clumps: Vec<(f32, Pos2, f32, u32)> = (0..34u32)
+        .map(|i| {
+            let ang = rnd(seed, i + 700) * TAU;
+            let d = rnd(seed, i + 740).sqrt() * canopy_r * 0.78;
+            let off = vec2(ang.cos() * d, ang.sin() * d * 0.68);
+            let c = canopy + off;
+            // How far this clump is turned toward the light: mostly upward,
+            // partly toward whichever side the sun is on.
+            let up = (-off.y / (canopy_r * 0.7)).clamp(-1.0, 1.0);
+            let side = (off.x / (canopy_r * 0.8)).clamp(-1.0, 1.0) * slant;
+            let n = ((up * 0.62 + side * 0.30 + 0.34) * (0.75 + 0.5 * rnd(seed, i + 780)))
+                .clamp(0.0, 1.0);
+            (n, c, canopy_r * (0.16 + 0.17 * rnd(seed, i + 820)), i)
+        })
+        .collect();
+    clumps.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (n, c, r, i) in clumps {
+        let leaf = vary(tint, (rnd(seed, i + 860) - 0.5) * 0.3);
+        blob(
+            painter,
+            c,
+            r * 1.25,
+            r * 0.85,
+            0.34,
+            seed.wrapping_add(i * 71),
+            back(air.lit(leaf, n)),
+        );
+        // A few picked-out leaves on the clumps the sun really reaches.
+        if n > 0.72 && r > 5.0 {
+            let hi = back(air.lit(leaf, 1.0));
+            for k in 0..3u32 {
+                let p = c + vec2(
+                    (rnd(seed, i * 8 + k + 880) - 0.5) * r * 1.4 + slant * r * 0.3,
+                    (rnd(seed, i * 8 + k + 920) - 0.5) * r * 0.9 - r * 0.3,
+                );
+                blob(
+                    painter,
+                    p,
+                    r * 0.3,
+                    r * 0.2,
+                    0.4,
+                    seed.wrapping_add(i * 8 + k),
+                    hi,
+                );
+            }
+        }
     }
 
     if let Some(patch) = patch.filter(|_| blooming) {
-        let bloss = bloom_color(patch, light);
+        let bloss = back(bloom_color(patch));
         let count = (10.0 + patch.density * 44.0) as u32;
+        let r = (canopy_r * 0.075).max(1.2);
         for i in 0..count {
             let ang = rnd(seed, i + 200) * TAU;
             let d = rnd(seed, i + 300).sqrt() * canopy_r;
             let p = canopy + vec2(ang.cos() * d, ang.sin() * d * 0.7);
-            painter.circle_filled(p, (canopy_r * 0.06).max(1.5), bloss);
+            draw_blossom(painter, air, p, r, bloss, seed.wrapping_add(i * 17));
             if let Some(scale) = perch_scale.filter(|_| i % 3 == 0) {
                 anchors.push(Perch { pos: p, scale });
             }
@@ -344,88 +1200,227 @@ fn draw_bush(
     patch: Option<&FlowerPatch>,
     blooming: bool,
     seed: u32,
-    light: f32,
+    air: &Air,
 ) -> Vec<Perch> {
-    let cx = rect.center().x;
+    let cx = rect.center().x + (rnd(seed, 600) - 0.5) * rect.width() * 0.18;
     let ground = horizon;
     let bw = rect.width() * 0.55;
     let bh = rect.height() * 0.3;
     let centre = pos2(cx, ground - bh * 0.35);
-    let dark = shade(Color32::from_rgb(38, 74, 44), light);
-    for i in 0..14 {
-        let a = rnd(seed, i) * TAU;
-        let d = rnd(seed, i + 30);
-        let c = centre + vec2(a.cos() * bw * 0.5 * d, a.sin() * bh * 0.6 * d);
-        painter.circle_filled(c, bh * 0.4 * (0.5 + 0.5 * rnd(seed, i + 60)), dark);
+    let slant = air.slant();
+
+    // A few low thickets behind, washed back, so the bramble is part of a run
+    // of scrub rather than a single mound dropped on bare ground.
+    let far_leaf = Color32::from_rgb(46, 78, 50);
+    for i in 0..7u32 {
+        let x = rect.left() + rect.width() * rnd(seed, i + 610);
+        let y = horizon + (rect.bottom() - horizon) * 0.06 * rnd(seed, i + 620);
+        let r = bh * (0.18 + 0.14 * rnd(seed, i + 630));
+        blob(
+            painter,
+            pos2(x, y - r * 0.4),
+            r * 1.9,
+            r,
+            0.25,
+            seed + i + 9,
+            air.far(air.lit(far_leaf, 0.5), 0.55),
+        );
     }
 
-    let cane = Stroke::new(2.0, shade(Color32::from_rgb(74, 52, 40), light));
-    for i in 0..9 {
-        let x0 = cx - bw * 0.5 + bw * (i as f32 / 8.0);
+    air.cast_shadow(painter, pos2(cx, ground), bw * 0.55, bh);
+
+    // The mound, lit clump by clump: a bramble is a tangle of leaves at every
+    // angle, so each clump takes its tone from where it sits on the mound
+    // rather than from a flat pass over the whole thing.
+    let leaf = Color32::from_rgb(66, 106, 62);
+    for i in 0..12u32 {
+        let a = rnd(seed, i + 200) * TAU;
+        let d = rnd(seed, i + 230).sqrt();
+        let c = centre + vec2(a.cos() * bw * 0.44 * d, a.sin() * bh * 0.5 * d);
+        let r = bh * (0.26 + 0.16 * rnd(seed, i + 260));
+        blob(
+            painter,
+            c,
+            r * 1.5,
+            r,
+            0.26,
+            seed.wrapping_add(i * 13),
+            air.lit(leaf, 0.06),
+        );
+    }
+    let mut clumps: Vec<(f32, Pos2, f32, u32)> = (0..80u32)
+        .map(|i| {
+            let a = rnd(seed, i + 300) * TAU;
+            let d = rnd(seed, i + 340).sqrt();
+            let off = vec2(a.cos() * bw * 0.52 * d, a.sin() * bh * 0.62 * d);
+            let up = (-off.y / (bh * 0.6)).clamp(-1.0, 1.0);
+            let side = (off.x / (bw * 0.5)).clamp(-1.0, 1.0) * slant;
+            let n = ((up * 0.58 + side * 0.32 + 0.36) * (0.7 + 0.6 * rnd(seed, i + 380)))
+                .clamp(0.0, 1.0);
+            (n, centre + off, bh * (0.13 + 0.14 * rnd(seed, i + 420)), i)
+        })
+        .collect();
+    clumps.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (n, c, r, i) in clumps {
+        let tone = vary(leaf, (rnd(seed, i + 460) - 0.5) * 0.4);
+        blob(
+            painter,
+            c,
+            r * 1.45,
+            r * 0.8,
+            0.32,
+            seed.wrapping_add(i * 29),
+            air.lit(tone, n),
+        );
+    }
+
+    // Arching canes with their thorns and a scatter of leaves, lit along the
+    // top edge.
+    let cane_col = air.lit(Color32::from_rgb(86, 62, 46), 0.75);
+    let cane = Stroke::new(1.6, cane_col);
+    for i in 0..11u32 {
+        let x0 = cx - bw * 0.5 + bw * (i as f32 / 10.0) + (rnd(seed, i + 70) - 0.5) * 14.0;
         let base = pos2(x0, ground);
-        let tip = base + vec2((rnd(seed, i + 80) - 0.5) * 44.0, -bh * (0.8 + 0.6 * rnd(seed, i + 90)));
-        painter.line_segment([base, tip], cane);
+        let h = bh * (0.8 + 0.6 * rnd(seed, i + 90));
+        let lean = (rnd(seed, i + 80) - 0.5) * 70.0;
+        // Canes arch over rather than spiking straight out of the ground.
+        let tip = draw_blade(painter, base, h, lean, 2.0, cane_col);
         let mid = pos2((base.x + tip.x) * 0.5, (base.y + tip.y) * 0.5);
-        painter.line_segment([mid, mid + vec2(4.0, -4.0)], cane);
-        painter.line_segment([mid, mid + vec2(-4.0, -4.0)], cane);
+        painter.line_segment([mid, mid + vec2(3.0, -3.0)], cane);
+        painter.line_segment([mid, mid + vec2(-3.0, -3.0)], cane);
+        // Leaves along the cane, so it reads as growth rather than wire.
+        for k in 0..7u32 {
+            let t = 0.28 + 0.11 * k as f32;
+            let p = pos2(base.x + lean * t * t, base.y - h * t);
+            let lr = bh * 0.035 * (0.7 + 0.7 * rnd(seed, i * 8 + k + 500));
+            let dir = if (i + k) % 2 == 0 { -1.0 } else { 1.0 };
+            blob(
+                painter,
+                p + vec2(dir * lr * 1.1, -lr * 0.3),
+                lr * 1.4,
+                lr * 0.8,
+                0.3,
+                seed.wrapping_add(i * 8 + k + 77),
+                air.lit(leaf, 0.55 + 0.4 * rnd(seed, i * 8 + k + 540)),
+            );
+        }
     }
 
     let mut anchors = Vec::new();
     if let Some(patch) = patch.filter(|_| blooming) {
-        let bloss = bloom_color(patch, light);
-        let berry = shade(Color32::from_rgb(40, 20, 50), light);
+        let bloss = bloom_color(patch);
+        let berry = Color32::from_rgb(48, 24, 58);
         let count = (16.0 + patch.density * 40.0) as u32;
         for i in 0..count {
             let a = rnd(seed, i + 120) * TAU;
             let d = rnd(seed, i + 140);
             let p = centre + vec2(a.cos() * bw * 0.5 * d, a.sin() * bh * 0.7 * d);
+            // Blossoms low on the mound sit nearer the viewer.
+            let near = ((p.y - centre.y) / bh + 0.5).clamp(0.0, 1.0);
             if i % 4 == 0 {
-                painter.circle_filled(p, (bh * 0.06).max(2.0), berry);
+                let r = (bh * 0.055).max(2.0);
+                painter.circle_filled(p, r, air.lit(berry, 0.25));
+                // A wet little catchlight is what makes a berry read as a berry.
+                painter.circle_filled(
+                    p + vec2(slant * r * 0.35, -r * 0.35),
+                    r * 0.3,
+                    air.lit(Color32::from_rgb(170, 140, 190), 1.0),
+                );
             } else {
-                painter.circle_filled(p, (bh * 0.05).max(2.0), bloss);
-                // Blossoms low on the mound sit nearer the viewer.
-                let near = ((p.y - centre.y) / bh + 0.5).clamp(0.0, 1.0);
-                anchors.push(Perch { pos: p, scale: 0.85 + 0.25 * near });
+                draw_blossom(
+                    painter,
+                    air,
+                    p,
+                    (bh * 0.055).max(1.8) * (0.8 + 0.4 * near),
+                    bloss,
+                    seed.wrapping_add(i * 23),
+                );
+                anchors.push(Perch {
+                    pos: p,
+                    scale: 0.85 + 0.25 * near,
+                });
             }
         }
     }
     anchors
 }
 
-/// Neat cultivated rows of a crop (lavender, poppies, tulips) receding toward
-/// the horizon, nearer rows drawn larger. Blossom tops appear only when the
-/// tile is in bloom.
+/// Cultivated rows of a crop (lavender, poppies, tulips) receding toward the
+/// horizon, nearer rows drawn larger and the furthest washed into the haze.
+/// The rows keep their lines but every plant wanders a little off the grid and
+/// leans its own way — a perfect lattice is what reads as a toy farm. Blossom
+/// tops appear only when the tile is in bloom.
 fn draw_rows(
     painter: &Painter,
     rect: Rect,
     horizon: f32,
     patch: Option<&FlowerPatch>,
     blooming: bool,
-    _seed: u32,
-    light: f32,
+    seed: u32,
+    air: &Air,
 ) -> Vec<Perch> {
-    let bloss = patch.filter(|_| blooming).map(|p| bloom_color(p, light));
-    let stem = shade(Color32::from_rgb(60, 110, 60), light);
-    let nrows = 6;
+    let bloss = patch.filter(|_| blooming).map(bloom_color);
+    let foliage = Color32::from_rgb(68, 112, 62);
+    let nrows = 9;
+    let slant = air.slant();
     let mut anchors = Vec::new();
     for r in 0..nrows {
         let f = r as f32 / (nrows as f32 - 1.0);
-        let y = horizon + (rect.bottom() - horizon) * (0.1 + 0.85 * f);
-        let scale = 0.5 + f;
-        let per = (10.0 + f * 14.0) as u32;
-        for c in 0..per {
-            let x = rect.left()
-                + rect.width() * ((c as f32 + 0.5 * (r % 2) as f32) / per as f32);
-            let stem_h = 10.0 * scale;
-            painter.line_segment(
-                [pos2(x, y), pos2(x, y - stem_h)],
-                Stroke::new((1.5 * scale).max(1.0), stem),
+        let y = horizon + (rect.bottom() - horizon) * (0.06 + 0.92 * f * f.max(0.55));
+        let scale = 0.4 + 1.3 * f;
+        let depth = (1.0 - f).powf(1.5) * 0.9;
+        // Each row casts its own soft shadow onto the bare earth behind it.
+        if air.light > 0.05 {
+            painter.rect_filled(
+                Rect::from_min_max(
+                    pos2(rect.left(), y - 1.0),
+                    pos2(rect.right(), y + 3.0 * scale),
+                ),
+                0.0,
+                Color32::from_black_alpha((26.0 * air.light) as u8),
             );
-            let top = pos2(x, y - stem_h);
+        }
+        let per = (14.0 + f * 16.0) as u32;
+        for c in 0..per {
+            let j = r * 97 + c;
+            let jitter = (rnd(seed, j + 700) - 0.5) * 0.7 / per as f32;
+            let x = rect.left()
+                + rect.width() * ((c as f32 + 0.5 * (r % 2) as f32) / per as f32 + jitter);
+            let yy = y + (rnd(seed, j + 710) - 0.5) * 3.0 * scale;
+            let stem_h = 11.0 * scale * (0.75 + 0.5 * rnd(seed, j + 720));
+            let lean = (rnd(seed, j + 730) - 0.5) * 7.0 * scale;
+            // A lit and a shaded blade to each plant gives the row some body.
+            draw_blade(
+                painter,
+                pos2(x, yy),
+                stem_h,
+                lean,
+                1.8 * scale,
+                air.far(air.lit(foliage, 0.2), depth),
+            );
+            let top = draw_blade(
+                painter,
+                pos2(x - slant * scale, yy),
+                stem_h * 0.92,
+                lean + slant * 2.0,
+                1.2 * scale,
+                air.far(air.lit(foliage, 0.9), depth),
+            );
             if let Some(bloss) = bloss {
-                painter.circle_filled(top, (3.0 * scale).max(1.5), bloss);
+                let r_px = (3.2 * scale).max(1.2);
+                draw_blossom(
+                    painter,
+                    air,
+                    top,
+                    r_px,
+                    air.far(bloss, depth),
+                    seed.wrapping_add(j),
+                );
                 if (r * 7 + c) % 3 == 0 {
-                    anchors.push(Perch { pos: top, scale: 0.55 + 0.6 * f });
+                    anchors.push(Perch {
+                        pos: top,
+                        scale: 0.5 + 0.7 * f,
+                    });
                 }
             }
         }
@@ -434,9 +1429,11 @@ fn draw_rows(
 }
 
 /// An open grassy meadow: tufts of grass scattered across the ground, topped
-/// with low flowers (clover, wildflowers) when the tile is in bloom. This is
-/// also the fallback for any unwooded tile with no flowers, so bare grassland
-/// still reads as a field rather than an empty plain.
+/// with low flowers (clover, wildflowers) when the tile is in bloom. Tufts are
+/// drawn far to near so the near ones overlap the far, and lose their colour
+/// into the haze with distance. This is also the fallback for any unwooded tile
+/// with no flowers, so bare grassland still reads as a field rather than an
+/// empty plain.
 fn draw_meadow(
     painter: &Painter,
     rect: Rect,
@@ -444,27 +1441,58 @@ fn draw_meadow(
     patch: Option<&FlowerPatch>,
     blooming: bool,
     seed: u32,
-    light: f32,
+    air: &Air,
 ) -> Vec<Perch> {
-    let bloss = patch.filter(|_| blooming).map(|p| bloom_color(p, light));
-    let stem = shade(Color32::from_rgb(70, 120, 64), light);
-    let count = (40.0 + patch.map(|p| p.density).unwrap_or(0.5) * 80.0) as u32;
+    let bloss = patch.filter(|_| blooming).map(bloom_color);
+    let grass = Color32::from_rgb(78, 126, 66);
+    let count = (110.0 + patch.map(|p| p.density).unwrap_or(0.5) * 150.0) as u32;
+    let slant = air.slant();
     let mut anchors = Vec::new();
-    for i in 0..count {
+    // Sort the tufts back to front so nearer growth overlaps what is behind it.
+    let mut order: Vec<u32> = (0..count).collect();
+    order.sort_by(|&a, &b| rnd(seed, a + 500).total_cmp(&rnd(seed, b + 500)));
+    for i in order {
         let fx = rnd(seed, i);
         let fy = rnd(seed, i + 500);
-        let y = horizon + (rect.bottom() - horizon) * (0.08 + 0.9 * fy);
-        let scale = 0.5 + fy;
+        let y = horizon + (rect.bottom() - horizon) * (0.04 + 0.94 * fy * fy.max(0.4));
+        let scale = 0.35 + 1.25 * fy;
+        let depth = (1.0 - fy).powf(1.5) * 0.9;
         let x = rect.left() + rect.width() * fx;
-        painter.line_segment(
-            [pos2(x, y), pos2(x, y - 8.0 * scale)],
-            Stroke::new((1.2 * scale).max(0.8), stem),
-        );
-        let top = pos2(x, y - 8.0 * scale);
+        // A tuft is a handful of blades fanning out, not a single upright line.
+        let blades = 3 + (rnd(seed, i + 520) * 3.0) as u32;
+        let mut tip = pos2(x, y - 8.0 * scale);
+        for b in 0..blades {
+            let k = (b as f32 + 0.5) / blades as f32 - 0.5;
+            let h = 9.0 * scale * (0.6 + 0.7 * rnd(seed, i * 7 + b + 530));
+            let lean = k * 11.0 * scale + (rnd(seed, i * 7 + b + 540) - 0.5) * 4.0;
+            // Blades leaning into the light catch more of it.
+            let n = 0.25 + 0.6 * (0.5 + 0.5 * (lean.signum() * slant));
+            let t = draw_blade(
+                painter,
+                pos2(x, y),
+                h,
+                lean,
+                1.5 * scale,
+                air.far(air.lit(grass, n), depth),
+            );
+            if b == blades / 2 {
+                tip = t;
+            }
+        }
         if let Some(bloss) = bloss {
-            painter.circle_filled(top, (2.6 * scale).max(1.5), bloss);
+            draw_blossom(
+                painter,
+                air,
+                tip,
+                (3.0 * scale).max(1.1),
+                air.far(bloss, depth),
+                seed.wrapping_add(i * 11),
+            );
             if i % 3 == 0 {
-                anchors.push(Perch { pos: top, scale: 0.55 + 0.6 * fy });
+                anchors.push(Perch {
+                    pos: tip,
+                    scale: 0.5 + 0.7 * fy,
+                });
             }
         }
     }
@@ -484,80 +1512,168 @@ fn fill_ellipse(painter: &Painter, center: Pos2, rx: f32, ry: f32, fill: Color32
     painter.add(Shape::convex_polygon(pts, fill, Stroke::NONE));
 }
 
-/// A watering hole: still water beneath the sky, with a reedy far bank, a few
-/// surface ripples, and rocks and lily pads breaking the surface. Bees gather
-/// water here (to cool the nest and thin their stores) rather than nectar, so
-/// the perches — the rock tops and pads they alight on to drink — are what the
-/// bees work; those points are returned as the anchors.
-fn draw_water(painter: &Painter, rect: Rect, horizon: f32, seed: u32, light: f32) -> Vec<Perch> {
-    let deep = shade(Color32::from_rgb(38, 92, 146), light);
-    let shallow = shade(Color32::from_rgb(92, 156, 198), light);
-    // Brighter, sky-catching water at the far shore fading to deeper foreground.
-    let bands = 16;
-    for b in 0..bands {
-        let f = b as f32 / (bands as f32 - 1.0);
-        let col = lerp(shallow, deep, f);
-        let y0 = horizon + (rect.bottom() - horizon) * (b as f32 / bands as f32);
-        let y1 = horizon + (rect.bottom() - horizon) * ((b + 1) as f32 / bands as f32);
-        painter.rect_filled(
-            Rect::from_min_max(pos2(rect.left(), y0), pos2(rect.right(), y1)),
-            0.0,
-            col,
-        );
+/// A watering hole: still water under the sky, taking the sky's own colour at
+/// the far shore and darkening toward the viewer, with a reedy far bank, a
+/// glittering path of sun across the surface, and rocks and lily pads breaking
+/// it. Bees gather water here (to cool the nest and thin their stores) rather
+/// than nectar, so the perches — the rock tops and pads they alight on to drink
+/// — are what the bees work; those points are returned as the anchors.
+fn draw_water(painter: &Painter, rect: Rect, horizon: f32, seed: u32, air: &Air) -> Vec<Perch> {
+    let deep = air.lit(Color32::from_rgb(30, 70, 104), 0.1);
+    // Water is mostly a mirror: the far surface is very nearly the sky itself.
+    let far = lerp(
+        air.haze,
+        air.lit(Color32::from_rgb(86, 142, 180), 0.8),
+        0.45,
+    );
+    let stops: Vec<(f32, Color32)> = (0..14)
+        .map(|b| {
+            let f = b as f32 / 13.0;
+            (f, lerp(far, deep, f.powf(0.7)))
+        })
+        .collect();
+    vertical_gradient(
+        painter,
+        Rect::from_min_max(pos2(rect.left(), horizon), rect.right_bottom()),
+        &stops,
+    );
+
+    // The sun lays a broadening path of broken light down the water beneath it;
+    // nothing says "this is a liquid surface" more cheaply.
+    if air.light > 0.03 {
+        let sx = rect.left() + rect.width() * air.sun_x;
+        let glint = lerp(air.key, Color32::WHITE, 0.3);
+        for i in 0..150u32 {
+            let f = rnd(seed, i + 1200);
+            let y = horizon + (rect.bottom() - horizon) * (0.02 + 0.96 * f * f);
+            let spread = rect.width() * (0.012 + 0.17 * f);
+            let x = sx + (rnd(seed, i + 1220) - 0.5) * 2.0 * spread;
+            // Near glints are long and lazy, far ones barely a speck, so the
+            // path tapers to the sun instead of reading as a ladder of dashes.
+            let w = (0.8 + 9.0 * f * f) * (0.3 + rnd(seed, i + 1240));
+            let a = (110.0 * air.light * (0.2 + 0.8 * rnd(seed, i + 1260))) as u8;
+            painter.line_segment(
+                [pos2(x - w, y), pos2(x + w, y)],
+                Stroke::new(
+                    0.7 + 1.4 * f,
+                    Color32::from_rgba_unmultiplied(glint.r(), glint.g(), glint.b(), a),
+                ),
+            );
+        }
     }
 
-    // A reedy far bank standing along the waterline.
-    let reed = shade(Color32::from_rgb(74, 122, 66), light);
-    for i in 0..44u32 {
+    // A reedy far bank standing along the waterline, with its reflection
+    // smeared into the water below it.
+    let reed = air.far(air.lit(Color32::from_rgb(68, 100, 62), 0.5), 0.45);
+    for i in 0..60u32 {
         let x = rect.left() + rect.width() * rnd(seed, i + 900);
-        let h = 5.0 + 12.0 * rnd(seed, i + 940);
-        let lean = (rnd(seed, i + 960) - 0.5) * 3.0;
+        let h = 5.0 + 14.0 * rnd(seed, i + 940);
+        let lean = (rnd(seed, i + 960) - 0.5) * 7.0;
+        draw_blade(painter, pos2(x, horizon + 1.0), h, lean, 1.6, reed);
+        let mirror = Color32::from_rgba_unmultiplied(reed.r(), reed.g(), reed.b(), 70);
         painter.line_segment(
-            [pos2(x, horizon + 1.0), pos2(x + lean, horizon - h)],
-            Stroke::new(1.4, reed),
+            [pos2(x, horizon + 1.0), pos2(x, horizon + h * 0.5)],
+            Stroke::new(1.2, mirror),
         );
     }
 
     // Gentle ripple lines catching the light across the surface.
-    let ripple = shade(Color32::from_rgb(158, 200, 226), light);
-    for i in 0..28u32 {
+    let ripple = air.lit(Color32::from_rgb(170, 206, 228), 0.9);
+    for i in 0..44u32 {
         let fy = rnd(seed, i + 1000);
-        let y = horizon + (rect.bottom() - horizon) * (0.12 + 0.84 * fy);
-        let w = rect.width() * (0.05 + 0.13 * rnd(seed, i + 1020));
+        let y = horizon + (rect.bottom() - horizon) * (0.1 + 0.86 * fy * fy);
+        let w = rect.width() * (0.03 + 0.1 * rnd(seed, i + 1020));
         let x = rect.left() + rect.width() * rnd(seed, i + 1040);
-        painter.line_segment([pos2(x, y), pos2(x + w, y)], Stroke::new(1.0, ripple));
+        let a = (70.0 * (0.3 + 0.7 * fy)) as u8;
+        painter.line_segment(
+            [pos2(x, y), pos2(x + w, y)],
+            Stroke::new(
+                0.8 + fy,
+                Color32::from_rgba_unmultiplied(ripple.r(), ripple.g(), ripple.b(), a),
+            ),
+        );
     }
 
     // Rocks and lily pads breaking the surface — the bees' perches. Nearer ones
     // (lower in the frame) are drawn larger for a little depth.
     let mut anchors = Vec::new();
     let perches = 7u32;
+    let slant = air.slant();
     for i in 0..perches {
         let slot = (i as f32 + 0.5) / perches as f32;
-        let x = rect.left() + rect.width() * (slot + (rnd(seed, i + 1100) - 0.5) * 0.1).clamp(0.05, 0.95);
+        let x = rect.left()
+            + rect.width() * (slot + (rnd(seed, i + 1100) - 0.5) * 0.1).clamp(0.05, 0.95);
         let depth = 0.18 + 0.72 * rnd(seed, i + 1120);
         let y = horizon + (rect.bottom() - horizon) * depth;
         let s = 0.7 + 1.0 * depth;
         if rnd(seed, i + 1140) < 0.5 {
-            // A rounded rock with a wet base shadow; the bee perches on its crown.
+            // A rounded rock, rough-edged, dark where it meets the water and
+            // bright on the face turned to the sun; the bee perches on its crown.
             let rw = 15.0 * s;
             let rh = 9.0 * s;
-            let base = shade(Color32::from_rgb(70, 104, 130), light);
-            let rock = shade(Color32::from_rgb(122, 122, 130), light);
-            let rock_hi = shade(Color32::from_rgb(158, 158, 166), light);
-            fill_ellipse(painter, pos2(x, y + rh * 0.35), rw * 1.05, rh * 0.5, base);
-            fill_ellipse(painter, pos2(x, y), rw, rh, rock);
-            fill_ellipse(painter, pos2(x - rw * 0.25, y - rh * 0.25), rw * 0.4, rh * 0.35, rock_hi);
-            anchors.push(Perch { pos: pos2(x, y - rh * 0.6), scale: 0.75 * s });
+            let stone = Color32::from_rgb(124, 122, 126);
+            // Wet reflection beneath, and the shadow it throws on the water.
+            fill_ellipse(
+                painter,
+                pos2(x, y + rh * 0.8),
+                rw * 0.9,
+                rh * 0.6,
+                Color32::from_black_alpha(44),
+            );
+            blob(
+                painter,
+                pos2(x, y),
+                rw,
+                rh,
+                0.16,
+                seed + i,
+                air.lit(stone, 0.2),
+            );
+            blob(
+                painter,
+                pos2(x + slant * rw * 0.3, y - rh * 0.3),
+                rw * 0.6,
+                rh * 0.5,
+                0.2,
+                seed + i + 3,
+                air.lit(stone, 0.75),
+            );
+            blob(
+                painter,
+                pos2(x + slant * rw * 0.4, y - rh * 0.45),
+                rw * 0.3,
+                rh * 0.28,
+                0.25,
+                seed + i + 5,
+                air.lit(stone, 1.0),
+            );
+            anchors.push(Perch {
+                pos: pos2(x, y - rh * 0.6),
+                scale: 0.75 * s,
+            });
         } else {
             // A flat lily pad, sometimes bearing a little bloom to alight beside.
             let pw = 16.0 * s;
             let ph = pw * 0.42;
-            let pad = shade(Color32::from_rgb(66, 148, 84), light);
-            let pad_dk = shade(Color32::from_rgb(44, 112, 66), light);
-            fill_ellipse(painter, pos2(x, y), pw, ph, pad);
+            let pad = Color32::from_rgb(72, 104, 72);
+            fill_ellipse(
+                painter,
+                pos2(x, y + ph * 0.5),
+                pw * 0.95,
+                ph * 0.7,
+                Color32::from_black_alpha(40),
+            );
+            fill_ellipse(painter, pos2(x, y), pw, ph, air.lit(pad, 0.45));
+            // A sunlit crescent along the upper edge lifts the pad off the water.
+            fill_ellipse(
+                painter,
+                pos2(x, y - ph * 0.3),
+                pw * 0.9,
+                ph * 0.45,
+                air.lit(pad, 0.85),
+            );
             // A wedge notch, drawn in the water colour, gives the classic pad cut.
-            let notch = shade(Color32::from_rgb(92, 156, 198), light);
+            let notch = lerp(far, deep, depth.powf(0.7));
             painter.add(Shape::convex_polygon(
                 vec![
                     pos2(x, y),
@@ -577,18 +1693,26 @@ fn draw_water(painter: &Painter, rect: Rect, horizon: f32, seed: u32, light: f32
                         })
                         .collect::<Vec<_>>()
                 },
-                Stroke::new(1.0, pad_dk),
+                Stroke::new(1.0, air.lit(Color32::from_rgb(44, 112, 66), 0.2)),
             ));
             if rnd(seed, i + 1160) < 0.5 {
-                let bloom = shade(Color32::from_rgb(240, 236, 246), light);
-                painter.circle_filled(pos2(x - pw * 0.35, y - ph * 0.2), (2.4 * s).max(1.6), bloom);
+                draw_blossom(
+                    painter,
+                    air,
+                    pos2(x - pw * 0.35, y - ph * 0.2),
+                    (3.0 * s).max(1.6),
+                    Color32::from_rgb(242, 238, 248),
+                    seed + i + 11,
+                );
             }
-            anchors.push(Perch { pos: pos2(x, y - ph * 0.7), scale: 0.75 * s });
+            anchors.push(Perch {
+                pos: pos2(x, y - ph * 0.7),
+                scale: 0.75 * s,
+            });
         }
     }
     anchors
 }
-
 
 /// A spot a visitor can settle on — a blossom, a rock crown, a lily pad — and
 /// how big a bee there is drawn, so bees on far trees and back rows read as
@@ -606,25 +1730,39 @@ struct Stage {
     perches: Vec<Perch>,
     routes: Vec<Vec<usize>>,
     time: f32,
-    light: f32,
+    air: Air,
 }
 
 impl Stage {
-    fn new(rect: Rect, horizon: f32, anchors: &[Perch], time: f32, light: f32) -> Self {
+    fn new(rect: Rect, horizon: f32, anchors: &[Perch], time: f32, air: Air) -> Self {
         // Fall back to a spot just above the ground if the plant somehow bears
         // no blossoms.
         let perches = if anchors.is_empty() {
-            vec![Perch { pos: pos2(rect.center().x, horizon - 12.0), scale: 1.0 }]
+            vec![Perch {
+                pos: pos2(rect.center().x, horizon - 12.0),
+                scale: 1.0,
+            }]
         } else {
             anchors.to_vec()
         };
-        let routes = (0..perches.len()).map(|h| nearby_blossoms(&perches, h)).collect();
-        Self { rect, perches, routes, time, light }
+        let routes = (0..perches.len())
+            .map(|h| nearby_blossoms(&perches, h))
+            .collect();
+        Self {
+            rect,
+            perches,
+            routes,
+            time,
+            air,
+        }
     }
 
     /// A point off the top of the frame where a visitor enters or leaves.
     fn sky_pt(&self, seed: u64) -> Pos2 {
-        pos2(self.rect.left() + self.rect.width() * h(seed, 1), self.rect.top() - 12.0)
+        pos2(
+            self.rect.left() + self.rect.width() * h(seed, 1),
+            self.rect.top() - 12.0,
+        )
     }
 
     /// Where a visitor working the patch is right now. It tends its home perch
@@ -642,7 +1780,11 @@ impl Stage {
             let a = self.perches[route[k]].pos;
             let b = self.perches[route[(k + 1) % legs]].pos;
             let dwell = gait.dwell.0 + (gait.dwell.1 - gait.dwell.0) * h(seed, 40 + k as u64);
-            let hop = if legs > 1 { ((a - b).length() / gait.speed).clamp(0.6, 2.5) } else { 0.0 };
+            let hop = if legs > 1 {
+                ((a - b).length() / gait.speed).clamp(0.6, 2.5)
+            } else {
+                0.0
+            };
             *d = (dwell, hop);
             cycle += dwell + hop;
         }
@@ -671,8 +1813,15 @@ impl Stage {
         let amp = (gait.sit_buzz + (gait.fly_buzz - gait.sit_buzz) * flying) * perch.scale;
         let ph = h(seed, 9) * 100.0;
         let time = self.time;
-        let buzz = vec2((time * 3.1 + ph).sin() * amp, (time * 2.4 + ph * 1.7).cos() * amp * 0.66);
-        Spot { pos: perch.pos + buzz, scale: perch.scale, flying }
+        let buzz = vec2(
+            (time * 3.1 + ph).sin() * amp,
+            (time * 2.4 + ph * 1.7).cos() * amp * 0.66,
+        );
+        Spot {
+            pos: perch.pos + buzz,
+            scale: perch.scale,
+            flying,
+        }
     }
 
     /// Where a visitor is on a flight between `sky` and the spot it works,
@@ -725,7 +1874,12 @@ struct Gait {
     fly_buzz: f32,
 }
 
-const HONEYBEE_GAIT: Gait = Gait { dwell: (1.5, 5.0), speed: 60.0, sit_buzz: 1.2, fly_buzz: 3.0 };
+const HONEYBEE_GAIT: Gait = Gait {
+    dwell: (1.5, 5.0),
+    speed: 60.0,
+    sit_buzz: 1.2,
+    fly_buzz: 3.0,
+};
 
 /// Seconds one honeybee takes to fly into or out of the scene, on the wall
 /// clock — the same at every game speed and however short the sim's leg.
@@ -734,6 +1888,25 @@ const FLIGHT_SECS: f32 = 3.0;
 /// Seconds over which a crowd's members set off, so a group standing in for one
 /// simulated forager trickles in and out one bee at a time.
 const CROWD_SPREAD: f32 = 2.5;
+
+/// Seconds a bee keeps working the blossom after it has finished landing,
+/// before the scene will start flying it out again.
+///
+/// The simulation and the scene keep different clocks. A forager's real stay is
+/// counted in game ticks — typically about one load of nectar, after which the
+/// blossom runs dry and it heads home — while the flight in and out is a fixed
+/// stretch of wall time. At 1x a typical stay is around five seconds, already
+/// shorter than the eleven the two flights can want, and every faster speed
+/// divides it again until at 16x it is a third of a second. Left alone the
+/// scene is told to fly a bee out before it has finished flying in, so nothing
+/// ever settles and the patch flickers.
+///
+/// So the scene lets a bee linger: once the simulation is done with it, it
+/// stays on its blossom until it has had this long settled, and only then
+/// leaves. Arrivals and departures become occasional and unhurried at any game
+/// speed, and because the wait is measured from the moment the last of the
+/// crowd touches down, a bee is always fully landed before it departs.
+const MIN_STAY: f32 = 6.0;
 
 /// Most simulated foragers shown at once (each drawn as a crowd). Whether a
 /// forager is shown is settled when it first appears and never changes, so
@@ -748,6 +1921,9 @@ struct Visit {
     arrive_at: Option<f64>,
     /// Wall time it began flying out, once the simulation has it gone.
     leave_at: Option<f64>,
+    /// Wall time the last of its crowd touches down, after which [`MIN_STAY`]
+    /// has to pass before it may leave.
+    settled_at: f64,
     shown: bool,
     /// Pollen-basket fill, remembered so a homebound load doesn't vanish once
     /// the simulation stops reporting the bee on this tile.
@@ -782,7 +1958,10 @@ impl Flights {
         // the bees already working it rather than flying them all in.
         let fresh = self.tile != Some(tile) || now - self.last > 0.5;
         if fresh {
-            *self = Flights { tile: Some(tile), ..Default::default() };
+            *self = Flights {
+                tile: Some(tile),
+                ..Default::default()
+            };
         }
         self.last = now;
         let total = FLIGHT_SECS + CROWD_SPREAD;
@@ -799,7 +1978,19 @@ impl Flights {
             let shown = this.shown < MAX_SHOWN;
             this.shown += shown as usize;
             let pollen = pollen.get(&seed).copied().unwrap_or(0.0);
-            this.visits.insert(seed, Visit { arrive_at, leave_at: None, shown, pollen });
+            // A bee seated as the scene opened is settled already; one flying
+            // in is settled once the slowest of its crowd has landed.
+            let settled_at = arrive_at.map_or(now, |a| a + total as f64);
+            this.visits.insert(
+                seed,
+                Visit {
+                    arrive_at,
+                    leave_at: None,
+                    settled_at,
+                    shown,
+                    pollen,
+                },
+            );
         };
         for &seed in resting {
             add(self, seed, (!fresh).then_some(now));
@@ -808,13 +1999,20 @@ impl Flights {
         // simulation lands; opening the scene catches flights already under way.
         for &(secs, seed) in inbound {
             if secs <= FLIGHT_SECS + CROWD_SPREAD * 0.5 {
-                let behind = if fresh { (FLIGHT_SECS + CROWD_SPREAD * 0.5 - secs) as f64 } else { 0.0 };
+                let behind = if fresh {
+                    (FLIGHT_SECS + CROWD_SPREAD * 0.5 - secs) as f64
+                } else {
+                    0.0
+                };
                 add(self, seed, Some(now - behind));
             }
         }
         let mut gone = 0;
         self.visits.retain(|seed, v| {
-            if !here.contains(seed) && v.leave_at.is_none() {
+            // The simulation is done with it, but it lingers on the blossom
+            // until it has had its stay — which also means it has landed.
+            let settled_for = now - v.settled_at;
+            if !here.contains(seed) && v.leave_at.is_none() && settled_for >= MIN_STAY as f64 {
                 v.leave_at = Some(now);
             }
             let done = v.leave_at.is_some_and(|l| now - l > total as f64);
@@ -826,31 +2024,60 @@ impl Flights {
 }
 
 fn draw_bees(painter: &Painter, stage: &Stage, flights: &Flights) {
+    /// How far along the flight to look to see which way a bee is going.
+    const LOOK: f32 = 0.02;
+    /// Which way a bee is pointing, given how fast she is crossing the scene.
+    /// Only a bee going nowhere in particular gets to pick for herself, so a
+    /// patch of settled bees still faces every which way without anything on
+    /// the wing flying backwards.
+    fn facing(dx: f32, seed: u64) -> f32 {
+        if dx.abs() < 0.05 {
+            if h(seed, 31) < 0.5 { -1.0 } else { 1.0 }
+        } else if dx > 0.0 {
+            1.0
+        } else {
+            -1.0
+        }
+    }
     let now = stage.time as f64;
     for (&bseed, v) in flights.visits.iter().filter(|(_, v)| v.shown) {
         for seed in crowd(bseed) {
             // Each member sets off at its own moment within the spread.
             let delay = (h(seed, 3) * CROWD_SPREAD) as f64;
-            let progress = |start: f64| ((now - start - delay) as f32 / FLIGHT_SECS).clamp(0.0, 1.0);
+            let progress =
+                |start: f64| ((now - start - delay) as f32 / FLIGHT_SECS).clamp(0.0, 1.0);
             let arrived = v.arrive_at.map_or(1.0, progress);
             let spot = stage.wander(seed, &HONEYBEE_GAIT);
             let pollen = v.pollen * (0.75 + 0.25 * h(seed, 21));
-            let (p, scale) = match v.leave_at {
+            let (p, scale, face) = match v.leave_at {
                 Some(l) => {
                     let gone = progress(l);
-                    // A member that hadn't yet set off when the bee left never
-                    // landed; it just never shows.
-                    if gone >= 1.0 || v.arrive_at.is_some_and(|a| l - a < delay) {
+                    if gone >= 1.0 {
                         continue;
                     }
                     let away = seed ^ 0x5151_5151;
-                    stage.approach(stage.sky_pt(away), spot, 1.0 - gone, away)
+                    let sky = stage.sky_pt(away);
+                    // Every member is down before the bee may leave (see
+                    // `MIN_STAY`), so a departure always begins on the blossom
+                    // rather than snapping there from mid-air.
+                    let t = 1.0 - gone;
+                    let (p, s) = stage.approach(sky, spot, t, away);
+                    // She flies back down the same path, so a little *earlier*
+                    // along it is where she is headed.
+                    let (q, _) = stage.approach(sky, spot, (t - LOOK).max(0.0), away);
+                    (p, s, facing(q.x - p.x, seed))
                 }
                 None if arrived <= 0.0 => continue,
-                None if arrived < 1.0 => stage.approach(stage.sky_pt(seed), spot, arrived, seed),
-                None => (spot.pos, spot.scale),
+                None if arrived < 1.0 => {
+                    let sky = stage.sky_pt(seed);
+                    let (p, s) = stage.approach(sky, spot, arrived, seed);
+                    let (q, _) = stage.approach(sky, spot, (arrived + LOOK).min(1.0), seed);
+                    (p, s, facing(q.x - p.x, seed))
+                }
+                // Settled on the blossom, where she may face either way.
+                None => (spot.pos, spot.scale, facing(0.0, seed)),
             };
-            draw_bee(painter, stage, p, scale, seed, pollen);
+            draw_bee(painter, stage, p, scale, seed, pollen, face);
         }
     }
 }
@@ -881,30 +2108,52 @@ fn crowd(bseed: u64) -> impl Iterator<Item = u64> {
     })
 }
 
-/// How dim a visitor drawn at `scale` is: night shading, plus a little haze
-/// pushing the far, small ones back.
-fn depth_light(stage: &Stage, scale: f32) -> f32 {
-    stage.light * (0.8 + 0.2 * scale.min(1.0))
-}
-
-/// A single honeybee: a little striped body with a flickering wing and, on a
-/// pollen forager, a pair of pollen baskets swelling with `pollen` (0..1).
-fn draw_bee(painter: &Painter, stage: &Stage, p: Pos2, scale: f32, seed: u64, pollen: f32) {
-    let light = depth_light(stage, scale);
-    let body = shade(Color32::from_rgb(24, 18, 8), light);
-    let stripe = shade(Color32::from_rgb(250, 210, 70), light);
-    let wing = Color32::from_rgba_unmultiplied(230, 240, 255, (150.0 * light.max(0.4)) as u8);
-    let ph = (seed & 0xff) as f32;
-    let flick = (((stage.time * 22.0 + ph).sin() * 1.6).abs() + 1.4) * scale;
-    painter.circle_filled(pos2(p.x, p.y - 2.0 * scale), flick, wing);
-    painter.circle_filled(p, 3.0 * scale, body);
-    painter.circle_filled(p, 1.9 * scale, stripe);
-    if pollen > 0.05 {
-        let r = (0.6 + 1.5 * pollen) * scale;
-        let col = shade(Color32::from_rgb(236, 160, 40), light);
-        painter.circle_filled(p + vec2(-1.9, 2.4) * scale, r, col);
-        painter.circle_filled(p + vec2(1.9, 2.4) * scale, r, col);
-    }
+/// A single honeybee seen side-on: a furry thorax, a banded abdomen tapering to
+/// a point, a head, wings blurred into an arc by their own beat, and — on a
+/// pollen forager — a pair of baskets on the hind legs swelling with `pollen`
+/// (0..1). Drawn as a body with a front and a back rather than as concentric
+/// circles, which is what read as a bee-shaped button before.
+fn draw_bee(
+    painter: &Painter,
+    stage: &Stage,
+    p: Pos2,
+    scale: f32,
+    seed: u64,
+    pollen: f32,
+    face: f32,
+) {
+    let air = &stage.air;
+    // Distance washes a bee back into the air like everything else, and out
+    // here "how far away" is simply how small it is drawn.
+    let far = (1.0 - scale).clamp(0.0, 1.0) * 0.4;
+    let lit = |c: Color32, n: f32| air.far(air.lit(c, n), far);
+    bee::draw(
+        painter,
+        p,
+        scale,
+        &bee::Bee {
+            lit: &lit,
+            light: air.light,
+            key_side: air.slant(),
+            // Which way it faces, so a patch of bees isn't all pointing one
+            // way. The forage scene is seen from the side, so that is the only
+            // choice there is to make — and for anything on the wing it is not
+            // a choice at all, but wherever it is actually going.
+            pose: bee::Pose::Side { dir: face },
+            beat: stage.time + (seed & 0xff) as f32,
+            pollen,
+            // In the air, so the wings are doing their work.
+            wing: 1.0,
+            // On the wing, so the legs hang still rather than stepping.
+            walk: 0.0,
+            // Her legs are not on the ground, so there is no gait to keep.
+            gait: 0.0,
+            // Nothing to feed on in mid-air, so her tongue is folded away.
+            tongue: 0.0,
+            coat: bee::Coat::WORKER,
+            long: 1.0,
+        },
+    );
 }
 
 /// A visitor's little foraging round: its home perch plus the two nearest
@@ -928,7 +2177,9 @@ fn nearby_blossoms(perches: &[Perch], home: usize) -> Vec<usize> {
 
 /// A stable `0.0..1.0` for visitor `seed`, one independent stream per `salt`.
 fn h(seed: u64, salt: u64) -> f32 {
-    let x = seed.wrapping_add(salt.wrapping_mul(0x9E37_79B9_7F4A_7C15)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let x = seed
+        .wrapping_add(salt.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .wrapping_mul(0xBF58_476D_1CE4_E5B9);
     hash01((x ^ (x >> 31) ^ (x >> 47)) as u32)
 }
 
@@ -959,7 +2210,11 @@ mod tests {
     fn bees_already_working_are_seated_when_the_scene_opens() {
         let mut f = Flights::default();
         update(&mut f, 10.0, &[1, 2], &[]);
-        assert!(f.visits.values().all(|v| v.arrive_at.is_none() && v.leave_at.is_none()));
+        assert!(
+            f.visits
+                .values()
+                .all(|v| v.arrive_at.is_none() && v.leave_at.is_none())
+        );
     }
 
     #[test]
@@ -968,21 +2223,53 @@ mod tests {
         update(&mut f, 0.0, &[7], &[]);
         // The simulation has the bee gone the very next frame…
         update(&mut f, 0.016, &[], &[]);
-        assert_eq!(f.visits[&7].leave_at, Some(0.016));
-        // …but the scene keeps flying it out on the wall clock.
-        let total = (FLIGHT_SECS + CROWD_SPREAD) as f64;
+        // …but the scene keeps it on the blossom for its stay before it goes.
+        assert_eq!(f.visits[&7].leave_at, None);
         let mut now = 0.016;
-        while now < total - 0.1 {
-            now += 0.1;
-            update(&mut f, now, &[], &[]);
-        }
+        let step_to = |f: &mut Flights, end: f64, now: &mut f64| {
+            while *now < end {
+                *now += 0.1;
+                update(f, *now, &[], &[]);
+            }
+        };
+        step_to(&mut f, MIN_STAY as f64 - 0.2, &mut now);
+        assert_eq!(f.visits[&7].leave_at, None);
+        step_to(&mut f, MIN_STAY as f64 + 0.2, &mut now);
+        let left = f.visits[&7]
+            .leave_at
+            .expect("the stay is over, so it flies out");
+        // Only then does it spend the wall clock flying out.
+        let total = (FLIGHT_SECS + CROWD_SPREAD) as f64;
+        step_to(&mut f, left + total - 0.2, &mut now);
         assert!(f.visits.contains_key(&7));
-        while now < total + 0.2 {
-            now += 0.1;
-            update(&mut f, now, &[], &[]);
-        }
+        step_to(&mut f, left + total + 0.2, &mut now);
         assert!(!f.visits.contains_key(&7));
         assert_eq!(f.shown, 0);
+    }
+
+    #[test]
+    fn a_bee_never_leaves_before_it_has_landed() {
+        let mut f = Flights::default();
+        // Open the scene on an empty tile, then send one bee in…
+        update(&mut f, 0.0, &[], &[]);
+        update(&mut f, 0.1, &[], &[(1.0, 9)]);
+        let arrived = f.visits[&9].arrive_at.expect("a flight is under way");
+        // …which the simulation drops again while it is still descending.
+        let mut now = 0.2;
+        while now < 20.0 {
+            now += 0.1;
+            update(&mut f, now, &[], &[]);
+            if let Some(v) = f.visits.get(&9) {
+                if let Some(left) = v.leave_at {
+                    // Departing mid-descent would snap it onto the blossom from
+                    // mid-air; it has to be fully down first.
+                    let landed = arrived + (FLIGHT_SECS + CROWD_SPREAD) as f64;
+                    assert!(left >= landed, "left at {left} but only lands at {landed}");
+                    return;
+                }
+            }
+        }
+        panic!("the bee never left");
     }
 
     #[test]
@@ -1004,7 +2291,12 @@ mod tests {
         let many: Vec<u64> = (0..MAX_SHOWN as u64 + 5).collect();
         update(&mut f, 0.0, &many, &[]);
         assert_eq!(f.visits.values().filter(|v| v.shown).count(), MAX_SHOWN);
-        let hidden: Vec<u64> = f.visits.iter().filter(|(_, v)| !v.shown).map(|(s, _)| *s).collect();
+        let hidden: Vec<u64> = f
+            .visits
+            .iter()
+            .filter(|(_, v)| !v.shown)
+            .map(|(s, _)| *s)
+            .collect();
         // One shown bee leaves; the hidden ones stay hidden rather than popping in.
         let shown_one = *f.visits.iter().find(|(_, v)| v.shown).unwrap().0;
         let rest: Vec<u64> = many.iter().copied().filter(|&s| s != shown_one).collect();

@@ -232,7 +232,11 @@ impl GameMenu {
                     .desired_width(120.0)
                     .hint_text("random"),
             );
-            if ui.button("\u{1F3B2}").on_hover_text("Roll a seed").clicked() {
+            if ui
+                .button("\u{1F3B2}")
+                .on_hover_text("Roll a seed")
+                .clicked()
+            {
                 self.seed_text = random_seed().to_string();
             }
         });
@@ -297,7 +301,10 @@ impl GameMenu {
                     Pending::NewGame => {
                         let seed = self.chosen_seed();
                         let map = if self.procedural {
-                            MapKind::Procedural { w: PROC_SIZE.0, h: PROC_SIZE.1 }
+                            MapKind::Procedural {
+                                w: PROC_SIZE.0,
+                                h: PROC_SIZE.1,
+                            }
                         } else {
                             MapKind::Tasmania
                         };
@@ -317,7 +324,10 @@ impl GameMenu {
 
     /// The seed a new game would use: whatever was typed, or a fresh one.
     fn chosen_seed(&self) -> u32 {
-        self.seed_text.trim().parse::<u32>().unwrap_or_else(|_| random_seed())
+        self.seed_text
+            .trim()
+            .parse::<u32>()
+            .unwrap_or_else(|_| random_seed())
     }
 }
 
@@ -339,7 +349,10 @@ mod tests {
     /// field can be left empty (or filled with nonsense) and still start a game.
     #[test]
     fn the_seed_field_falls_back_to_a_random_seed() {
-        let mut menu = GameMenu { seed_text: "  4242 ".to_string(), ..Default::default() };
+        let mut menu = GameMenu {
+            seed_text: "  4242 ".to_string(),
+            ..Default::default()
+        };
         assert_eq!(menu.chosen_seed(), 4242);
         menu.seed_text = "not a number".to_string();
         let a = menu.chosen_seed();
@@ -370,7 +383,10 @@ mod tests {
         let line = summary.line();
         let mut menu = GameMenu {
             open: true,
-            slots: vec![SlotInfo { slot: SaveSlot::Quick, state: Some(Ok(summary)) }],
+            slots: vec![SlotInfo {
+                slot: SaveSlot::Quick,
+                state: Some(Ok(summary)),
+            }],
             ..Default::default()
         };
         let mut app = App::new();
@@ -402,7 +418,8 @@ mod tests {
                 found = Some(text.galley.rect.width());
             }
         });
-        let width = found.unwrap_or_else(|| panic!("the description {line:?} was never drawn; saw {all:?}"));
+        let width = found
+            .unwrap_or_else(|| panic!("the description {line:?} was never drawn; saw {all:?}"));
         assert!(
             width > 200.0,
             "the slot description is squashed into {width}px"

@@ -1,14 +1,14 @@
 use noise::{Fbm, NoiseFn, Perlin};
-use rand::{rngs::StdRng, Rng, RngExt, SeedableRng};
+use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::flora::{
-    frac, landmark_applies, pick_species_form, procedural_flora, region_flora, seasonal_species,
-    Species, LANDMARKS,
+    Plot, Species, frac, landmark_plot, landmark_sites, pick_species_form, procedural_flora,
+    region_flora, seasonal_species,
 };
 use super::hex;
-use super::tasmania::{region_of, tile_of_lonlat, TAS_SCALE};
+use super::tasmania::{TAS_SCALE, region_of};
 use super::time::{Clock, Month, Season};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,7 +213,11 @@ impl World {
         let mut best: Option<((i32, i32), f32)> = None;
         for y in 0..self.h {
             for x in 0..self.w {
-                if self.get(x, y).map(|t| t.terrain == Terrain::Water).unwrap_or(false) {
+                if self
+                    .get(x, y)
+                    .map(|t| t.terrain == Terrain::Water)
+                    .unwrap_or(false)
+                {
                     let d = origin.dist(hex::center(x, y));
                     if best.map(|(_, bd)| d < bd).unwrap_or(true) {
                         best = Some(((x, y), d));
@@ -272,7 +276,10 @@ impl World {
         let mut keep = 0;
         for slot in 0..self.active.len() {
             let i = self.active[slot];
-            let still_regrowing = match self.tiles.get_mut(i as usize).and_then(|t| t.flowers.as_mut())
+            let still_regrowing = match self
+                .tiles
+                .get_mut(i as usize)
+                .and_then(|t| t.flowers.as_mut())
             {
                 Some(f) => {
                     let (want_n, want_p) = f.targets(month);
@@ -331,11 +338,23 @@ impl World {
             let Some(f) = tiles.get_mut(i as usize).and_then(|t| t.flowers.as_mut()) else {
                 continue;
             };
-            let (was_n, was_p) = (f.max_nectar * f.species.bloom(from), f.max_pollen * f.species.bloom(from));
-            let (now_n, now_p) = (f.max_nectar * f.species.bloom(to), f.max_pollen * f.species.bloom(to));
+            let (was_n, was_p) = (
+                f.max_nectar * f.species.bloom(from),
+                f.max_pollen * f.species.bloom(from),
+            );
+            let (now_n, now_p) = (
+                f.max_nectar * f.species.bloom(to),
+                f.max_pollen * f.species.bloom(to),
+            );
             // A patch that wasn't blooming has no draw-down to carry, so it
             // simply takes up its new ceiling.
-            let share = |level: f32, was: f32| if was > 0.0 { (level / was).clamp(0.0, 1.0) } else { 1.0 };
+            let share = |level: f32, was: f32| {
+                if was > 0.0 {
+                    (level / was).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                }
+            };
             f.nectar = now_n * share(f.nectar, was_n);
             f.pollen = now_p * share(f.pollen, was_p);
         }
@@ -366,7 +385,10 @@ impl World {
     /// from a patch is exactly what wakes it up.
     pub fn forage_mut(&mut self, x: i32, y: i32) -> Option<&mut FlowerPatch> {
         let idx = self.idx(x, y)?;
-        let fresh = self.tiles[idx].flowers.as_ref().is_some_and(|f| !f.regrowing);
+        let fresh = self.tiles[idx]
+            .flowers
+            .as_ref()
+            .is_some_and(|f| !f.regrowing);
         if fresh {
             self.active.push(idx as u32);
             if let Some(f) = self.tiles[idx].flowers.as_mut() {
@@ -411,26 +433,20 @@ impl World {
     }
 
     /// Swap each flowering tile to whichever of its staggered plants is most in
-    /// bloom in `month`. Landmark localities keep their signature crop all year
-    /// (bare off-season); every other tile draws its plant set from its region
-    /// menu, restricted to the tile's growth form. The tile's flower *density*
-    /// (coverage) is preserved across the swap — only the species, capacities
-    /// and colour change — so a rich field stays a rich field year-round.
+    /// bloom in `month`. Landmark crops stay put all year (bare off-season);
+    /// every other tile draws its plant set from its region menu, restricted to
+    /// the tile's growth form. The tile's flower *density* (coverage) is
+    /// preserved across the swap — only the species, capacities and colour
+    /// change — so a rich field stays a rich field year-round.
     fn reseat_seasonal_flora(&mut self, month: Month) {
         if self.flora_sites.is_empty() {
             return;
         }
         let (w, seed, on_tasmania) = (self.w, self.seed, self.on_tasmania);
         // Resolve the landmark footprints once, exactly as world-gen does, so a
-        // locality's signature crop is preserved through the seasonal swap.
-        let landmarks: Vec<(i32, i32, Species, i32)> = if on_tasmania {
-            LANDMARKS
-                .iter()
-                .map(|&(lon, lat, sp, r)| {
-                    let (lx, ly) = tile_of_lonlat(lon, lat);
-                    (lx, ly, sp, r * TAS_SCALE)
-                })
-                .collect()
+        // locality's signature crops are preserved through the seasonal swap.
+        let landmarks = if on_tasmania {
+            landmark_sites()
         } else {
             Vec::new()
         };
@@ -439,21 +455,16 @@ impl World {
             let idx = i as usize;
             let (x, y) = (i as i32 % w, i as i32 / w);
             let want_tree = matches!(self.tiles[idx].terrain, Terrain::Forest);
-            let active = landmarks
-                .iter()
-                .find(|(lx, ly, _, r)| {
-                    let (dx, dy) = (x - lx, y - ly);
-                    dx * dx + dy * dy <= r * r
-                })
-                .filter(|_| landmark_applies(tile_flora_seed(seed, i)))
-                .map(|&(_, _, sp, _)| sp)
+            let tile_seed = tile_flora_seed(seed, i);
+            let active = landmark_plot(&landmarks, seed, (x, y), tile_seed)
+                .and_then(|plot| plot.crop)
                 .or_else(|| {
                     let menu = if on_tasmania {
                         region_flora(region_of(x, y))
                     } else {
                         procedural_flora()
                     };
-                    seasonal_species(menu, tile_flora_seed(seed, i), want_tree, month)
+                    seasonal_species(menu, tile_seed, want_tree, month)
                 });
             if let (Some(sp), Some(f)) = (active, self.tiles[idx].flowers.as_mut())
                 && f.species != sp
@@ -488,11 +499,19 @@ impl World {
     /// starter colony is seeded in the apple country around Spreyton on the
     /// north coast (design §11.3).
     pub fn tasmania(seed: u32, rng: &mut impl Rng) -> World {
-        use super::tasmania::{land_mask, tile_of_lonlat, water_mask, TAS_COLS, TAS_ROWS};
+        use super::tasmania::{TAS_COLS, TAS_ROWS, land_mask, tile_of_lonlat, water_mask};
         let land = land_mask();
         let water = water_mask();
         let start = tile_of_lonlat(146.32, -41.25); // Spreyton
-        Self::build(TAS_COLS, TAS_ROWS, seed, rng, Some(&land), Some(&water), start)
+        Self::build(
+            TAS_COLS,
+            TAS_ROWS,
+            seed,
+            rng,
+            Some(&land),
+            Some(&water),
+            start,
+        )
     }
 
     /// Shared world builder. With `land = None` the whole grid is terrain
@@ -528,28 +547,19 @@ impl World {
         let mut tiles = Vec::with_capacity((w * h) as usize);
         let mut flora_sites: Vec<u32> = Vec::new();
 
-        // On the real Tasmania map, resolve each named locality's signature crop
-        // to a tile + radius so world-gen can paint Spreyton with apple blossom,
-        // Bridestowe with lavender, and so on. Empty on the procedural island.
+        // On the real Tasmania map, place each named locality on the grid so
+        // world-gen can plant Spreyton's orchards, Bridestowe's lavender, and so
+        // on. Empty on the procedural island.
         let on_tasmania = land.is_some();
-        let landmarks: Vec<(i32, i32, Species, i32)> = if on_tasmania {
-            LANDMARKS
-                .iter()
-                .map(|&(lon, lat, sp, r)| {
-                    let (lx, ly) = tile_of_lonlat(lon, lat);
-                    // Landmark radii are authored in native-mask tiles; scale
-                    // them up so a locality keeps its real-world footprint on
-                    // the upsampled world grid.
-                    (lx, ly, sp, r * TAS_SCALE)
-                })
-                .collect()
+        let landmarks = if on_tasmania {
+            landmark_sites()
         } else {
             Vec::new()
         };
 
         // Pass 1 (parallel, positional): everything that is a pure function of a
-        // tile's coordinates — the three FBM noise fields, terrain, and which
-        // named-landmark crop (if any) covers the tile. This is the bulk of
+        // tile's coordinates — the three FBM noise fields, terrain, and what (if
+        // anything) a named landmark plants on the tile. This is the bulk of
         // world-gen (≈9 Perlin evals per land tile) and it holds no RNG state,
         // so rayon fans it across cores. Ocean tiles off the land mask keep the
         // fast path (no noise lookups at all). The collected order is preserved.
@@ -592,14 +602,13 @@ impl World {
                 // paint it open water so the Tamar, Derwent and the western
                 // lakes read on the map.
                 let terrain = if is_water { Terrain::Water } else { terrain };
-                let landmark = lms
-                    .iter()
-                    .find(|(lx, ly, _, r)| {
-                        let (dx, dy) = (x - lx, y - ly);
-                        dx * dx + dy * dy <= r * r
-                    })
-                    .map(|&(_, _, sp, _)| sp);
-                TilePlan { terrain, elevation: e, bloom, landmark }
+                let landmark = landmark_plot(lms, seed, (x, y), tile_flora_seed(seed, i as u32));
+                TilePlan {
+                    terrain,
+                    elevation: e,
+                    bloom,
+                    landmark,
+                }
             })
             .collect();
 
@@ -610,34 +619,50 @@ impl World {
         // work above was parallelised. Water tiles never bloom and draw nothing.
         for (i, plan) in plans.iter().enumerate() {
             let terrain = plan.terrain;
+            let (x, y) = (i as i32 % w, i as i32 / w);
+            let menu = || {
+                if on_tasmania {
+                    region_flora(region_of(x, y))
+                } else {
+                    procedural_flora()
+                }
+            };
+            // A landmark's crop takes the place of whatever the regional mix
+            // would have grown. Every branch still makes the same RNG draws
+            // whatever the species, so the rest of the map is unaffected.
+            let crop = plan.landmark.and_then(|plot| plot.crop);
             let flowers = if matches!(terrain, Terrain::Water) {
                 None
-            } else if let Some(sp) = plan
-                .landmark
-                .filter(|_| landmark_applies(tile_flora_seed(seed, i as u32)))
-            {
-                // Signature crop: dense and reliable, and allowed to bloom even
-                // on plain grass so the locality reads clearly.
+            } else if plan.landmark.is_some_and(|plot| plot.dense) {
+                // Densely planted: thick and reliable, and allowed to bloom even
+                // on plain grass so the locality reads clearly. A break between
+                // orchard blocks is planted as thickly with the regional mix.
                 if rng.random::<f32>() < 0.85 {
+                    let sp = crop.unwrap_or_else(|| {
+                        let mut state = tile_flora_seed(seed, i as u32);
+                        let want_tree = matches!(terrain, Terrain::Forest);
+                        pick_species_form(menu(), frac(&mut state), want_tree)
+                    });
                     Some(make_patch(rng, sp, 0.45, 0.9))
                 } else {
                     None
                 }
             } else {
-                let (x, y) = (i as i32 % w, i as i32 / w);
-                let menu = if on_tasmania {
-                    region_flora(region_of(x, y))
-                } else {
-                    procedural_flora()
-                };
                 match terrain {
                     Terrain::Meadow if plan.bloom > 0.50 => {
                         let strength = ((plan.bloom - 0.50) / 0.50).clamp(0.0, 1.0);
-                        let sp = pick_species_form(menu, rng.random::<f32>(), false);
-                        Some(make_patch(rng, sp, 0.25 + 0.25 * strength, 0.4 + 0.5 * strength))
+                        let roll = rng.random::<f32>();
+                        let sp = crop.unwrap_or_else(|| pick_species_form(menu(), roll, false));
+                        Some(make_patch(
+                            rng,
+                            sp,
+                            0.25 + 0.25 * strength,
+                            0.4 + 0.5 * strength,
+                        ))
                     }
                     Terrain::Forest if plan.bloom > 0.58 && rng.random::<f32>() < 0.6 => {
-                        let sp = pick_species_form(menu, rng.random::<f32>(), true);
+                        let roll = rng.random::<f32>();
+                        let sp = crop.unwrap_or_else(|| pick_species_form(menu(), roll, true));
                         Some(make_patch(rng, sp, 0.1, 0.4))
                     }
                     _ => None,
@@ -646,7 +671,12 @@ impl World {
             if flowers.is_some() {
                 flora_sites.push(i as u32);
             }
-            tiles.push(Tile { terrain, elevation: plan.elevation, explored: false, flowers });
+            tiles.push(Tile {
+                terrain,
+                elevation: plan.elevation,
+                explored: false,
+                flowers,
+            });
         }
 
         let mut world = World {
@@ -802,7 +832,9 @@ impl World {
             hex::disc(x, y, WATER_REACH * TAS_SCALE)
                 .into_iter()
                 .any(|(tx, ty)| {
-                    self.get(tx, ty).map(|t| t.terrain == Terrain::Water).unwrap_or(false)
+                    self.get(tx, ty)
+                        .map(|t| t.terrain == Terrain::Water)
+                        .unwrap_or(false)
                 })
         };
         // Re-rank only the strongest handful by season coverage, since scanning
@@ -848,18 +880,22 @@ fn relax(cur: f32, target: f32, k: f32) -> f32 {
     let next = cur + (target - cur) * k;
     // Snap the last sliver so an out-of-season patch reaches a true zero rather
     // than trailing an asymptote forever.
-    if (target - next).abs() < 1e-3 { target } else { next }
+    if (target - next).abs() < 1e-3 {
+        target
+    } else {
+        next
+    }
 }
 
 /// Positional (RNG-free) result of world-gen's parallel pass 1 for one tile:
-/// its terrain, elevation, bloom-field strength and any named-landmark crop.
+/// its terrain, elevation, bloom-field strength and any named-landmark plot.
 /// Pass 2 walks these in order to add forage, keeping RNG draws deterministic.
 #[derive(Clone, Copy)]
 struct TilePlan {
     terrain: Terrain,
     elevation: f32,
     bloom: f32,
-    landmark: Option<Species>,
+    landmark: Option<Plot>,
 }
 
 /// A deterministic per-tile seed for the seasonal flora pass, mixing the world
@@ -893,7 +929,11 @@ fn reseat_patch(f: &mut FlowerPatch, seed: u32, i: u32, species: Species, month:
     // what stops a third of the year being spent re-settling the whole island.
     let was = f.species.bloom(month);
     let share = |level: f32, ceiling: f32| {
-        if ceiling > 0.0 { (level / ceiling).clamp(0.0, 1.0) } else { 1.0 }
+        if ceiling > 0.0 {
+            (level / ceiling).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
     };
     let n_share = share(f.nectar, f.max_nectar * was);
     let p_share = share(f.pollen, f.max_pollen * was);
@@ -951,10 +991,10 @@ pub fn season_flower_desc(season: Season) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::tasmania::tile_of_lonlat;
+    use super::*;
     use crate::sim::time::{Clock, DAYS_PER_MONTH, TICKS_PER_DAY};
-    use rand::{rngs::StdRng, SeedableRng};
+    use rand::{SeedableRng, rngs::StdRng};
 
     #[test]
     fn spreyton_is_apple_country() {
@@ -965,13 +1005,57 @@ mod tests {
         let mut apples = 0;
         for dy in -6..=6 {
             for dx in -6..=6 {
-                let sp = world.get(sx + dx, sy + dy).and_then(|t| t.flowers.as_ref()).map(|f| f.species);
+                let sp = world
+                    .get(sx + dx, sy + dy)
+                    .and_then(|t| t.flowers.as_ref())
+                    .map(|f| f.species);
                 if sp == Some(Species::AppleBlossom) {
                     apples += 1;
                 }
             }
         }
-        assert!(apples > 10, "Spreyton should be dense apple blossom, got {apples}");
+        assert!(
+            apples > 10,
+            "Spreyton should be dense apple blossom, got {apples}"
+        );
+    }
+
+    #[test]
+    fn huon_orchards_grow_cherries_beside_apples() {
+        let mut rng = StdRng::seed_from_u64(3);
+        let mut world = World::tasmania(3, &mut rng);
+        let sites = landmark_sites();
+        let huon = sites
+            .iter()
+            .find(|s| s.landmark.name == "Huon Valley")
+            .unwrap();
+        let ((cx, cy), r) = (huon.centre, huon.radius);
+        let count = |world: &World| {
+            let (mut apples, mut cherries) = (0, 0);
+            for y in cy - r..=cy + r {
+                for x in cx - r..=cx + r {
+                    match world
+                        .get(x, y)
+                        .and_then(|t| t.flowers.as_ref())
+                        .map(|f| f.species)
+                    {
+                        Some(Species::AppleBlossom) => apples += 1,
+                        Some(Species::CherryBlossom) => cherries += 1,
+                        _ => {}
+                    }
+                }
+            }
+            (apples, cherries)
+        };
+        // The cherries once lost every tile to the apples and never grew.
+        let (apples, cherries) = count(&world);
+        assert!(
+            apples > 2000 && cherries > 1000,
+            "the Huon grows {apples} apple and {cherries} cherry tiles"
+        );
+        // The seasonal reseat leaves the orchards where they are.
+        world.settle_flora(Month::January);
+        assert_eq!(count(&world), (apples, cherries));
     }
 
     #[test]
@@ -1005,8 +1089,12 @@ mod tests {
 
         // Midday in September (day 1) vs midday in deep winter/July (day 40).
         use super::super::time::{Month, TICKS_PER_DAY};
-        let spring_clock = Clock { tick: TICKS_PER_DAY + 1000 };
-        let winter_clock = Clock { tick: 40 * TICKS_PER_DAY + 1000 };
+        let spring_clock = Clock {
+            tick: TICKS_PER_DAY + 1000,
+        };
+        let winter_clock = Clock {
+            tick: 40 * TICKS_PER_DAY + 1000,
+        };
         assert_eq!(spring_clock.month(), Month::September);
         assert_eq!(winter_clock.month(), Month::July);
         for _ in 0..400 {
@@ -1015,8 +1103,17 @@ mod tests {
         }
         let s = spring.tiles[0].flowers.unwrap();
         let w = winter.tiles[0].flowers.unwrap();
-        assert!(s.nectar > w.nectar + 1.0, "spring nectar {} should beat winter {}", s.nectar, w.nectar);
-        assert!(w.nectar < 1.0, "apple blossom should be dormant in winter, got {}", w.nectar);
+        assert!(
+            s.nectar > w.nectar + 1.0,
+            "spring nectar {} should beat winter {}",
+            s.nectar,
+            w.nectar
+        );
+        assert!(
+            w.nectar < 1.0,
+            "apple blossom should be dormant in winter, got {}",
+            w.nectar
+        );
     }
 
     #[test]
@@ -1047,8 +1144,12 @@ mod tests {
             }
         };
         // Day 16 ≈ January (midsummer), day 40 ≈ July (midwinter).
-        let summer_clock = Clock { tick: 16 * TICKS_PER_DAY + 1000 };
-        let winter_clock = Clock { tick: 40 * TICKS_PER_DAY + 1000 };
+        let summer_clock = Clock {
+            tick: 16 * TICKS_PER_DAY + 1000,
+        };
+        let winter_clock = Clock {
+            tick: 40 * TICKS_PER_DAY + 1000,
+        };
         assert_eq!(summer_clock.month(), Month::January);
         assert_eq!(winter_clock.month(), Month::July);
 
@@ -1060,7 +1161,10 @@ mod tests {
         }
         let s = summer.tiles[0].flowers.unwrap();
         let w = winter.tiles[0].flowers.unwrap();
-        assert!(s.in_bloom(Month::January), "summer site should be in blossom");
+        assert!(
+            s.in_bloom(Month::January),
+            "summer site should be in blossom"
+        );
         assert!(
             !w.in_bloom(Month::July),
             "winter site should read bare (bloom {}, nectar {}, pollen {})",
@@ -1094,7 +1198,9 @@ mod tests {
             flora_month: None,
             active: Vec::new(),
         };
-        world.regenerate(&Clock { tick: 40 * TICKS_PER_DAY });
+        world.regenerate(&Clock {
+            tick: 40 * TICKS_PER_DAY,
+        });
         assert!((world.tiles[0].flowers.unwrap().density - density).abs() < 1e-6);
     }
 
@@ -1131,7 +1237,9 @@ mod tests {
         assert_eq!(world.flora_sites, vec![0], "the patch must be indexed");
 
         // Settle the species for the month first; reseating resets levels.
-        let noon = Clock { tick: TICKS_PER_DAY + 1000 };
+        let noon = Clock {
+            tick: TICKS_PER_DAY + 1000,
+        };
         world.regenerate(&noon);
         let cap = {
             let f = world.forage_mut(0, 0).unwrap();
@@ -1157,7 +1265,9 @@ mod tests {
         // flat rate. Heavier draw must settle a patch *proportionally* lower,
         // so that over-stocking a yard shows up as diminishing returns rather
         // than a cliff between "untouched" and "bare".
-        let noon = Clock { tick: TICKS_PER_DAY + 1000 };
+        let noon = Clock {
+            tick: TICKS_PER_DAY + 1000,
+        };
         let settle = |draw_frac: f32| -> f32 {
             let mut w = one_patch_world(Species::AppleBlossom);
             w.regenerate(&noon);
@@ -1193,13 +1303,14 @@ mod tests {
         );
     }
 
-
     #[test]
     fn a_worked_patch_joins_the_regrowth_queue_and_drops_out_when_full() {
         // The whole point of the queue: regeneration costs something only while
         // a patch is actually recovering. Taking from one puts it back on;
         // reaching its ceiling takes it off again.
-        let noon = Clock { tick: TICKS_PER_DAY + 1000 };
+        let noon = Clock {
+            tick: TICKS_PER_DAY + 1000,
+        };
         let mut w = one_patch_world(Species::AppleBlossom);
 
         // Run until the landscape has settled and the queue has drained.
@@ -1233,7 +1344,9 @@ mod tests {
     fn a_patch_worked_every_step_is_queued_only_once() {
         // Membership is mirrored on the patch so a tile under constant
         // foraging can't be pushed onto the queue again and again.
-        let noon = Clock { tick: TICKS_PER_DAY + 1000 };
+        let noon = Clock {
+            tick: TICKS_PER_DAY + 1000,
+        };
         let mut w = one_patch_world(Species::AppleBlossom);
         for _ in 0..100 {
             w.regenerate(&noon);
@@ -1252,7 +1365,9 @@ mod tests {
         // island would be off-target on the first of every month and the queue
         // would be full most of the year.
         let mut w = one_patch_world(Species::AppleBlossom);
-        let september = Clock { tick: TICKS_PER_DAY + 1000 };
+        let september = Clock {
+            tick: TICKS_PER_DAY + 1000,
+        };
         for _ in 0..600 {
             w.regenerate(&september);
         }
@@ -1262,10 +1377,15 @@ mod tests {
             before.species,
             before.nectar / (before.max_nectar * before.species.bloom(september.month())),
         );
-        assert!((ceiling_ratio - 1.0).abs() < 0.01, "an unworked patch sits at its ceiling");
+        assert!(
+            (ceiling_ratio - 1.0).abs() < 0.01,
+            "an unworked patch sits at its ceiling"
+        );
 
         // Four days per month, so this lands in the next one.
-        let october = Clock { tick: september.tick + TICKS_PER_DAY * DAYS_PER_MONTH };
+        let october = Clock {
+            tick: september.tick + TICKS_PER_DAY * DAYS_PER_MONTH,
+        };
         assert_ne!(october.month(), september.month(), "should be a new month");
         w.regenerate(&october);
 
@@ -1289,7 +1409,9 @@ mod tests {
         // worked down to a fraction of its ceiling is still at that fraction
         // after the season moves, and is still queued to recover.
         let mut w = one_patch_world(Species::AppleBlossom);
-        let september = Clock { tick: TICKS_PER_DAY + 1000 };
+        let september = Clock {
+            tick: TICKS_PER_DAY + 1000,
+        };
         for _ in 0..600 {
             w.regenerate(&september);
         }
@@ -1299,7 +1421,9 @@ mod tests {
         f.nectar *= 0.25;
         let species = f.species;
 
-        let october = Clock { tick: september.tick + TICKS_PER_DAY * DAYS_PER_MONTH };
+        let october = Clock {
+            tick: september.tick + TICKS_PER_DAY * DAYS_PER_MONTH,
+        };
         w.regenerate(&october);
 
         let after = w.tiles[0].flowers.as_ref().unwrap();
@@ -1319,6 +1443,4 @@ mod tests {
             );
         }
     }
-
 }
-

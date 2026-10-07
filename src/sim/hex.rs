@@ -102,7 +102,13 @@ pub fn distance(a: (i32, i32), b: (i32, i32)) -> i32 {
 /// world space.
 pub fn neighbors(col: i32, row: i32) -> [(i32, i32); 6] {
     let c = to_cube(col, row);
-    CUBE_DIRS.map(|(dx, dy, dz)| to_offset(Cube { x: c.x + dx, y: c.y + dy, z: c.z + dz }))
+    CUBE_DIRS.map(|(dx, dy, dz)| {
+        to_offset(Cube {
+            x: c.x + dx,
+            y: c.y + dy,
+            z: c.z + dz,
+        })
+    })
 }
 
 /// Every tile within `radius` steps of `(col, row)`, centre included, in a
@@ -117,7 +123,11 @@ pub fn disc(col: i32, row: i32, radius: i32) -> Vec<(i32, i32)> {
         let hi = radius.min(-dx + radius);
         for dy in lo..=hi {
             let dz = -dx - dy;
-            out.push(to_offset(Cube { x: c.x + dx, y: c.y + dy, z: c.z + dz }));
+            out.push(to_offset(Cube {
+                x: c.x + dx,
+                y: c.y + dy,
+                z: c.z + dz,
+            }));
         }
     }
     out
@@ -141,7 +151,11 @@ pub fn ring(col: i32, row: i32, radius: i32) -> Vec<(i32, i32)> {
     for &(dx, dy, dz) in CUBE_DIRS.iter() {
         for _ in 0..radius {
             out.push(to_offset(cur));
-            cur = Cube { x: cur.x + dx, y: cur.y + dy, z: cur.z + dz };
+            cur = Cube {
+                x: cur.x + dx,
+                y: cur.y + dy,
+                z: cur.z + dz,
+            };
         }
     }
     out
@@ -185,7 +199,11 @@ fn cube_round(x: f32, y: f32, z: f32) -> Cube {
     } else {
         rz = -rx - ry;
     }
-    Cube { x: rx as i32, y: ry as i32, z: rz as i32 }
+    Cube {
+        x: rx as i32,
+        y: ry as i32,
+        z: rz as i32,
+    }
 }
 
 /// A straight run of hexes from `a` to `b` (both tiles), used to fill any gap
@@ -410,7 +428,10 @@ mod tests {
         let (x0, y0, x1, y1) = bounds_of_disc(p, r);
         for t in disc(hex_at(p).0, hex_at(p).1, 3) {
             if center(t.0, t.1).dist(p) <= r {
-                assert!(t.0 >= x0 && t.0 <= x1 && t.1 >= y0 && t.1 <= y1, "{t:?} outside bounds");
+                assert!(
+                    t.0 >= x0 && t.0 <= x1 && t.1 >= y0 && t.1 <= y1,
+                    "{t:?} outside bounds"
+                );
             }
         }
     }

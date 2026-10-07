@@ -17,8 +17,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::hex;
-use crate::geometry::Vec2;
 use super::time::Climate;
+use crate::geometry::Vec2;
 
 /// How finely the world grid divides Tasmania, as a multiple of the reference
 /// [`BASE_ROWS`] resolution the game's distances were authored against.
@@ -132,7 +132,11 @@ fn unpack_mask(bytes: &[u8], magic: &[u8; 4], sample: Sample) -> Vec<bool> {
     debug_assert_eq!(&bytes[0..4], magic, "bad Tasmania mask magic");
     let cols = u16::from_le_bytes([bytes[4], bytes[5]]) as i32;
     let rows = u16::from_le_bytes([bytes[6], bytes[7]]) as i32;
-    debug_assert_eq!((cols, rows), (MASK_COLS, MASK_ROWS), "mask grid size drifted");
+    debug_assert_eq!(
+        (cols, rows),
+        (MASK_COLS, MASK_ROWS),
+        "mask grid size drifted"
+    );
     let bits = &bytes[8..];
     let native_len = (cols * rows) as usize;
     let native: Vec<bool> = (0..native_len)
@@ -247,17 +251,53 @@ impl Region {
     pub fn climate(self) -> Climate {
         match self {
             // Cool and very wet; rarely clear.
-            Region::WestCoast => Climate { temp_delta: -1.5, wet: 2.4, wind: 1.4, snow: 1.2, sun: 0.6 },
+            Region::WestCoast => Climate {
+                temp_delta: -1.5,
+                wet: 2.4,
+                wind: 1.4,
+                snow: 1.2,
+                sun: 0.6,
+            },
             // Cold uplands: frequent snow, below-average warmth.
-            Region::Highlands => Climate { temp_delta: -4.5, wet: 1.5, wind: 1.3, snow: 3.0, sun: 0.8 },
+            Region::Highlands => Climate {
+                temp_delta: -4.5,
+                wet: 1.5,
+                wind: 1.3,
+                snow: 3.0,
+                sun: 0.8,
+            },
             // Dry, sunny interior.
-            Region::Midlands => Climate { temp_delta: 1.0, wet: 0.6, wind: 0.9, snow: 0.7, sun: 1.4 },
+            Region::Midlands => Climate {
+                temp_delta: 1.0,
+                wet: 0.6,
+                wind: 0.9,
+                snow: 0.7,
+                sun: 1.4,
+            },
             // Mild and sunny, the driest coast.
-            Region::EastCoast => Climate { temp_delta: 1.5, wet: 0.55, wind: 1.0, snow: 0.4, sun: 1.5 },
+            Region::EastCoast => Climate {
+                temp_delta: 1.5,
+                wet: 0.55,
+                wind: 1.0,
+                snow: 0.4,
+                sun: 1.5,
+            },
             // Temperate and changeable.
-            Region::South => Climate { temp_delta: 0.0, wet: 1.1, wind: 1.0, snow: 0.8, sun: 1.0 },
+            Region::South => Climate {
+                temp_delta: 0.0,
+                wet: 1.1,
+                wind: 1.0,
+                snow: 0.8,
+                sun: 1.0,
+            },
             // Maritime: breezy and mild, seldom frosty or snowy.
-            Region::BassStrait => Climate { temp_delta: 0.5, wet: 1.2, wind: 2.0, snow: 0.3, sun: 1.0 },
+            Region::BassStrait => Climate {
+                temp_delta: 0.5,
+                wet: 1.2,
+                wind: 2.0,
+                snow: 0.3,
+                sun: 1.0,
+            },
         }
     }
 }
@@ -290,7 +330,7 @@ pub fn region_of(x: i32, y: i32) -> Region {
 mod tests {
     use super::*;
     use crate::sim::world::{Terrain, World};
-    use rand::{rngs::StdRng, SeedableRng};
+    use rand::{SeedableRng, rngs::StdRng};
 
     #[test]
     fn hex_footprints_cover_every_mask_cell() {
@@ -299,7 +339,11 @@ mod tests {
         // between two hexes and vanish. Checked at the shipped mask size and at
         // sizes either side of it, since the masks are deliberately free to be
         // baked finer than the grid.
-        for &(cols, rows) in &[(MASK_COLS, MASK_ROWS), (MASK_COLS * 2, MASK_ROWS * 2), (1000, 800)] {
+        for &(cols, rows) in &[
+            (MASK_COLS, MASK_ROWS),
+            (MASK_COLS * 2, MASK_ROWS * 2),
+            (1000, 800),
+        ] {
             let (px, py) = (cols as f32 / WORLD_W, rows as f32 / WORLD_H);
             for y in [0, 1, 137, TAS_ROWS / 2] {
                 let mut prev: Option<(i32, i32)> = None;
@@ -338,9 +382,7 @@ mod tests {
         );
         // Consecutive hex centres skip at least one mask column somewhere along
         // the row: those are the cells centre-sampling never sees.
-        let centres: Vec<i32> = (0..64)
-            .map(|x| (hex::center(x, 0).x * px) as i32)
-            .collect();
+        let centres: Vec<i32> = (0..64).map(|x| (hex::center(x, 0).x * px) as i32).collect();
         let skipped = centres.windows(2).filter(|w| w[1] - w[0] > 1).count();
         assert!(skipped > 0, "no mask column is skipped, so nothing to fix");
     }
@@ -353,7 +395,10 @@ mod tests {
         // Tasmania fills a decent chunk of the framed grid, but is far from the
         // whole thing (Bass Strait, Southern Ocean).
         assert!(land > 30_000, "too little land: {land}");
-        assert!(land < (TAS_COLS * TAS_ROWS) as usize / 2, "too much land: {land}");
+        assert!(
+            land < (TAS_COLS * TAS_ROWS) as usize / 2,
+            "too much land: {land}"
+        );
     }
 
     #[test]
@@ -374,8 +419,14 @@ mod tests {
         // further from a drink than a colony can fly.
         let wet = water.iter().filter(|&&w| w).count();
         let share = wet as f64 / water.len() as f64;
-        assert!(share > 0.0005, "too little inland water: {wet} ({share:.4})");
-        assert!(share < 0.09, "inland water swamped the map: {wet} ({share:.4})");
+        assert!(
+            share > 0.0005,
+            "too little inland water: {wet} ({share:.4})"
+        );
+        assert!(
+            share < 0.09,
+            "inland water swamped the map: {wet} ({share:.4})"
+        );
         // The Derwent runs inland from Hobart; this lower-estuary tile is baked
         // as fresh water sitting on the island (not open sea).
         let (dx, dy) = tile_of_lonlat(147.08, -42.79); // lower Derwent
@@ -391,7 +442,10 @@ mod tests {
             })
         });
         assert!(near_water, "Derwent not found in the water mask");
-        assert!(land[(dy * TAS_COLS + dx) as usize], "river tile should be on land");
+        assert!(
+            land[(dy * TAS_COLS + dx) as usize],
+            "river tile should be on land"
+        );
     }
 
     #[test]
@@ -401,7 +455,10 @@ mod tests {
         // Spreyton (starter locality) sits on land.
         let mask = land_mask();
         let (sx, sy) = tile_of_lonlat(146.32, -41.25);
-        assert!(mask[(sy * TAS_COLS + sx) as usize], "Spreyton should be on land");
+        assert!(
+            mask[(sy * TAS_COLS + sx) as usize],
+            "Spreyton should be on land"
+        );
     }
 
     #[test]
@@ -413,8 +470,14 @@ mod tests {
         let home = world.get(world.hive_pos.0, world.hive_pos.1).unwrap();
         assert_ne!(home.terrain, Terrain::Water, "hive placed in the sea");
         // The island genuinely sits in water and carries forage.
-        assert!(world.tiles.iter().any(|t| t.terrain == Terrain::Water), "no sea");
-        assert!(world.tiles.iter().any(|t| t.terrain != Terrain::Water), "no land");
+        assert!(
+            world.tiles.iter().any(|t| t.terrain == Terrain::Water),
+            "no sea"
+        );
+        assert!(
+            world.tiles.iter().any(|t| t.terrain != Terrain::Water),
+            "no land"
+        );
         assert!(world.tiles.iter().any(|t| t.flowers.is_some()), "no forage");
         // Rivers/lakes are stamped as water *inland*: find a water tile whose
         // four neighbours are all dry land (open sea never is), proving the
@@ -450,13 +513,19 @@ mod tests {
         // in for (const fns can't call `cos`).
         let mid = (TAS_N + TAS_S) / 2.0;
         let km_per_deg_lon = 111.320 * (mid.to_radians()).cos().abs();
-        assert!((km_per_deg_lon - KM_PER_DEG_LON).abs() < 0.05, "{km_per_deg_lon}");
+        assert!(
+            (km_per_deg_lon - KM_PER_DEG_LON).abs() < 0.05,
+            "{km_per_deg_lon}"
+        );
 
         // Tasmania is about 400 km across and 470 km tall: taller than wide.
         // World space must carry that shape, since hexes are regular.
         let ground = MAP_W_KM / MAP_H_KM;
         let world = WORLD_W / WORLD_H;
-        assert!((world - ground).abs() < 1e-4, "world {world} vs ground {ground}");
+        assert!(
+            (world - ground).abs() < 1e-4,
+            "world {world} vs ground {ground}"
+        );
         assert!(world < 1.0, "the island should be taller than it is wide");
 
         // And the land itself, as sampled onto hexes, has that shape too.

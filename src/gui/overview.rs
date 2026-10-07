@@ -9,11 +9,11 @@
 //! fog-of-war progress still shows through without the per-frame cost.
 
 use egui::{
-    ColorImage, Context, TextureFilter, TextureHandle, TextureId, TextureOptions,
-    TextureWrapMode,
+    ColorImage, Context, TextureFilter, TextureHandle, TextureId, TextureOptions, TextureWrapMode,
 };
 
-use super::palette::{BLOOM, OCEAN, lerp, shadowed, terrain_color};
+use super::palette::{OCEAN, lerp, shadowed};
+use super::terrain;
 use crate::sim::hex;
 use crate::sim::time::Month;
 use crate::sim::world::World;
@@ -103,11 +103,16 @@ impl MapOverview {
                         // view — so the island's shape stays visible instead of
                         // dissolving into sea at the overview threshold. Only
                         // genuine off-map space (beyond the world edge) is water.
-                        let base = terrain_color(t.terrain);
+                        // Coloured by the same ramp the hexes use — terrain and
+                        // height together — or the island would change palette
+                        // at the moment it stopped being drawn as hexes.
+                        let base =
+                            terrain::ground(t.terrain, t.elevation, terrain::jitter(x, y, 0x5EED));
                         if !t.explored {
                             shadowed(base)
-                        } else if t.flowers.as_ref().is_some_and(|f| f.in_bloom(month)) {
-                            lerp(base, BLOOM, 0.5)
+                        } else if let Some(f) = t.flowers.as_ref().filter(|f| f.in_bloom(month)) {
+                            let (r, g, b) = f.species.color();
+                            lerp(base, egui::Color32::from_rgb(r, g, b), 0.32)
                         } else {
                             base
                         }

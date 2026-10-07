@@ -162,6 +162,17 @@ pub const CAPPED_TICKS: u32 = 5000;
 /// load the renderer can shade.
 pub const CELL_UNITS: f32 = 6.0;
 
+/// Units of pollen a single cell holds when packed full.
+///
+/// Pollen is not poured in like nectar: a forager parks over the cell, kicks
+/// her two loads off her legs and a house bee rams them down with her head,
+/// then the next load is rammed on top of that. A cell takes many loads before
+/// it is full, which is why a pollen band builds slowly and solidly rather than
+/// one cell appearing finished per returning forager. Held as a multiple of
+/// [`CELL_UNITS`] so a pollen cell is worth several cells of open stores, and
+/// the economy's unit book-keeping (a load is still a load) is untouched.
+pub const POLLEN_CELL_UNITS: f32 = 24.0;
+
 // `f32` payloads mean `Cell` can't be `Eq`/`Hash`; nothing keys a map on it, so
 // `PartialEq` (for the odd direct comparison and tests) is all we need.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -178,16 +189,31 @@ pub enum Cell {
     CappedHoney(f32),
     /// Fresh, uncapped nectar — the `f32` is how many units the cell holds.
     Nectar(f32),
-    /// Stored pollen ("bee bread") — the `f32` is how many units the cell holds.
+    /// Stored pollen, loose as the foragers left it — the `f32` is how many
+    /// units the cell holds. Rammed down but not yet cured, so it is still
+    /// perishable and the bees have to work it before it keeps.
     Pollen(f32),
-    Egg { age: u32 },
-    Larva { age: u32 },
-    Capped { age: u32 },
+    Egg {
+        age: u32,
+    },
+    Larva {
+        age: u32,
+    },
+    Capped {
+        age: u32,
+    },
     /// Sugar syrup the beekeeper fed, stored as the colony's own food. Bees eat
     /// it like any open store, but it never ripens into honey and the
     /// extractor leaves it behind, so feeding can't come back out as crop.
     /// Kept last so saves written before it existed still decode.
     Syrup(f32),
+    /// Bee bread: a packed pollen cell the house bees have glazed with honey
+    /// and left to ferment. The lactic cure is what makes pollen keep through
+    /// a winter and what makes it digestible to a nurse bee, so this — not the
+    /// raw pollen beside it — is the colony's real brood food. Added after
+    /// `Syrup` for the same reason: new variants go on the end so older saves
+    /// still decode.
+    BeeBread(f32),
 }
 
 impl Cell {
@@ -198,7 +224,10 @@ impl Cell {
         matches!(self, Cell::Bare)
     }
     pub fn is_brood(self) -> bool {
-        matches!(self, Cell::Egg { .. } | Cell::Larva { .. } | Cell::Capped { .. })
+        matches!(
+            self,
+            Cell::Egg { .. } | Cell::Larva { .. } | Cell::Capped { .. }
+        )
     }
     pub fn is_honey(self) -> bool {
         matches!(self, Cell::Honey(_) | Cell::CappedHoney(_))
@@ -213,6 +242,15 @@ impl Cell {
     pub fn is_pollen(self) -> bool {
         matches!(self, Cell::Pollen(_))
     }
+    /// Cured, fermented pollen — brood food proper.
+    pub fn is_bee_bread(self) -> bool {
+        matches!(self, Cell::BeeBread(_))
+    }
+    /// Either form of stored pollen, raw or cured. What the nest's pollen band
+    /// is made of, and what the panels tally as "pollen".
+    pub fn is_pollen_store(self) -> bool {
+        matches!(self, Cell::Pollen(_) | Cell::BeeBread(_))
+    }
     pub fn is_syrup(self) -> bool {
         matches!(self, Cell::Syrup(_))
     }
@@ -220,7 +258,12 @@ impl Cell {
     pub fn is_store(self) -> bool {
         matches!(
             self,
-            Cell::Honey(_) | Cell::CappedHoney(_) | Cell::Nectar(_) | Cell::Pollen(_) | Cell::Syrup(_)
+            Cell::Honey(_)
+                | Cell::CappedHoney(_)
+                | Cell::Nectar(_)
+                | Cell::Pollen(_)
+                | Cell::BeeBread(_)
+                | Cell::Syrup(_)
         )
     }
     /// Units of stores this cell holds (0 for non-store cells).
@@ -230,14 +273,24 @@ impl Cell {
             | Cell::CappedHoney(a)
             | Cell::Nectar(a)
             | Cell::Pollen(a)
+            | Cell::BeeBread(a)
             | Cell::Syrup(a) => a,
             _ => 0.0,
+        }
+    }
+    /// Units this cell holds when full. Pollen packs far denser than an open
+    /// store does, so a pollen cell takes several loads to fill where a nectar
+    /// cell takes one.
+    pub fn capacity(self) -> f32 {
+        match self {
+            Cell::Pollen(_) | Cell::BeeBread(_) => POLLEN_CELL_UNITS,
+            _ => CELL_UNITS,
         }
     }
     /// How full a store cell is, 0..=1 (0 for non-store cells). Drives the
     /// renderer's fill shading.
     pub fn fill_frac(self) -> f32 {
-        (self.amount() / CELL_UNITS).clamp(0.0, 1.0)
+        (self.amount() / self.capacity()).clamp(0.0, 1.0)
     }
     /// A stable discriminant that ignores brood `age` and store fill level, so
     /// cells can be compared for a *category* change (e.g. Bare→Comb,
@@ -255,6 +308,7 @@ impl Cell {
             Cell::Capped { .. } => 7,
             Cell::CappedHoney(_) => 8,
             Cell::Syrup(_) => 9,
+            Cell::BeeBread(_) => 10,
         }
     }
     #[allow(dead_code)]
@@ -266,6 +320,7 @@ impl Cell {
             Cell::CappedHoney(_) => "capped honey",
             Cell::Nectar(_) => "open nectar",
             Cell::Pollen(_) => "pollen",
+            Cell::BeeBread(_) => "bee bread",
             Cell::Egg { .. } => "egg",
             Cell::Larva { .. } => "larva",
             Cell::Capped { .. } => "capped brood",
@@ -282,6 +337,39 @@ pub struct Frame {
     /// shallow boxes, where every frame was full-depth.
     #[serde(default = "default_frame_rows")]
     pub rows: usize,
+    /// How many bees have pupated and emerged from each cell, parallel to
+    /// `cells`.
+    ///
+    /// This is what makes comb go dark. A grub spins a cocoon before it
+    /// pupates and the cocoon stays behind when the bee walks out, so every
+    /// brood cycle leaves another skin of silk and droppings lining the cell.
+    /// Comb that has only ever held honey stays the pale gold it was drawn in
+    /// no matter how long the bees tramp over it; comb in the brood nest goes
+    /// gold, then tobacco, then nearly black over several seasons. Recording
+    /// it per cell is the only way to get that right — the darkness is a
+    /// record of what the cell has *done*, which is why it persists through
+    /// winters when there is no brood in it at all.
+    ///
+    /// Left empty by frames that have never raised brood, and only allocated
+    /// once there is something to put in it. Note that this is *not* optional
+    /// in a save: bincode is positional, so adding this field changed the
+    /// format for every frame and required a `SAVE_VERSION` bump.
+    pub cocoons: Vec<u8>,
+    /// Which flower the pollen in each cell was packed from, parallel to
+    /// `cells` and coded by [`crate::pollen::Source::code`]; `0` where the
+    /// cell holds no pollen or its history is not known.
+    ///
+    /// Bee bread keeps the colour it went in with, so this cannot be derived
+    /// from what is in bloom now: a frame is a calendar, and the lemon-yellow
+    /// wattle a colony packed in late winter is still sitting there under the
+    /// brown clover of the spring that followed. Recording it per cell is the
+    /// only way to show that.
+    ///
+    /// Left empty by frames that have never held pollen, and only allocated
+    /// once there is something to put in it. Like `cocoons`, this is *not*
+    /// optional in a save — bincode is positional, so adding it changed the
+    /// format for every frame and required a `SAVE_VERSION` bump.
+    pub pollen: Vec<u8>,
 }
 
 fn default_frame_rows() -> usize {
@@ -301,7 +389,12 @@ impl Frame {
 
     /// A frame with `rows` cell rows (all bare comb to start).
     pub fn with_rows(rows: usize) -> Self {
-        Frame { cells: vec![Cell::Bare; rows * FRAME_COLS], rows }
+        Frame {
+            cells: vec![Cell::Bare; rows * FRAME_COLS],
+            rows,
+            cocoons: Vec::new(),
+            pollen: Vec::new(),
+        }
     }
 
     pub fn idx(x: usize, y: usize) -> usize {
@@ -324,6 +417,56 @@ impl Frame {
     pub fn count(&self, pred: impl Fn(Cell) -> bool) -> usize {
         self.cells.iter().copied().filter(|c| pred(*c)).count()
     }
+
+    /// Cocoons left in cell `ci`, counting an unallocated or short list — an
+    /// old save, or a frame that has never raised brood — as a clean cell.
+    pub fn cocoons_at(&self, ci: usize) -> u8 {
+        self.cocoons.get(ci).copied().unwrap_or(0)
+    }
+
+    /// Record a bee emerging from cell `ci`, leaving its cocoon behind.
+    ///
+    /// Saturates: a cell that has raised 255 bees is as dark as comb gets, and
+    /// beyond that the beekeeper has long since cut it out and replaced it.
+    pub fn add_cocoon(&mut self, ci: usize) {
+        if self.cocoons.len() != self.cells.len() {
+            self.cocoons.resize(self.cells.len(), 0);
+        }
+        self.cocoons[ci] = self.cocoons[ci].saturating_add(1);
+    }
+
+    /// What the pollen in cell `ci` was packed from, if it is known.
+    pub fn pollen_at(&self, ci: usize) -> Option<crate::pollen::Source> {
+        crate::pollen::Source::from_code(self.pollen.get(ci).copied().unwrap_or(0))
+    }
+
+    /// Record what the pollen going into cell `ci` came from, or clear it when
+    /// the cell is emptied back to comb.
+    ///
+    /// A cell being topped up keeps the source it already had: a forager adds
+    /// her load to a cell that is already part full of something, and the
+    /// packed-down result reads as whatever is most of it. Clearing is the
+    /// only way the record changes, and that only happens when the last unit
+    /// leaves and there is nothing left to have a colour.
+    pub fn set_pollen(&mut self, ci: usize, from: Option<crate::pollen::Source>) {
+        let code = from.map(|f| f.code()).unwrap_or(0);
+        if code == 0 && self.pollen.is_empty() {
+            return;
+        }
+        if self.pollen.len() != self.cells.len() {
+            self.pollen.resize(self.cells.len(), 0);
+        }
+        self.pollen[ci] = code;
+    }
+
+    /// Put `n` cocoons into cell `ci` outright, for comb that arrives already
+    /// used rather than being drawn and worked in play.
+    pub fn seed_cocoons(&mut self, ci: usize, n: u8) {
+        if self.cocoons.len() != self.cells.len() {
+            self.cocoons.resize(self.cells.len(), 0);
+        }
+        self.cocoons[ci] = n;
+    }
 }
 
 /// Aggregate tallies of the whole hive's comb, recomputed cheaply from the
@@ -337,6 +480,10 @@ pub struct CombCounts {
     pub honey: u32,
     pub nectar: u32,
     pub pollen: u32,
+    /// Of that pollen, the units the house bees have cured into bee bread.
+    /// Skipped by serde (rebuilt by `recount` on load) like `syrup`.
+    #[serde(skip)]
+    pub bread: u32,
     /// Fed syrup, in units. Skipped by serde so the save format is unchanged;
     /// counts are rebuilt from the frames on load.
     #[serde(skip)]

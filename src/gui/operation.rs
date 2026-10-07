@@ -72,7 +72,11 @@ fn hours(ticks: u64) -> f32 {
 /// whether the operation is paying for itself.
 pub fn economy(ui: &mut egui::Ui, app: &App) {
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(format!("${}", app.wallet)).strong().color(WARN));
+        ui.label(
+            RichText::new(format!("${}", app.wallet))
+                .strong()
+                .color(WARN),
+        );
         if app.arrears > 0 {
             ui.label(RichText::new(format!("owing ${}", app.arrears)).color(BAD));
         }
@@ -83,7 +87,9 @@ pub fn economy(ui: &mut egui::Ui, app: &App) {
                         .strong()
                         .color(if cash >= 0.0 { GOOD } else { BAD }),
                 )
-                .on_hover_text(format!("Change in cash (less debt) over the last {days} days"));
+                .on_hover_text(format!(
+                    "Change in cash (less debt) over the last {days} days"
+                ));
                 ui.label(RichText::new(format!("honey {honey:+.0}/day")).color(DIM))
                     .on_hover_text("Honey on the comb, in bulk and in jars, across the operation");
             }
@@ -94,7 +100,9 @@ pub fn economy(ui: &mut egui::Ui, app: &App) {
     });
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(format!("fees ${}/season", app.season_fees())).color(DIM))
-            .on_hover_text("Hive levy on every colony plus a site fee on every yard, due as each season turns");
+            .on_hover_text(
+                "Hive levy on every colony plus a site fee on every yard, due as each season turns",
+            );
         ui.label(RichText::new(format!("round {:.0} jars/day", app.retail_demand())).color(DIM))
             .on_hover_text("Jars a day your customers will take. Keep them supplied and it grows");
     });
@@ -142,8 +150,21 @@ pub fn draw(ui: &mut egui::Ui, app: &App) -> Option<OpAction> {
             .striped(true)
             .spacing([14.0, 4.0])
             .show(ui, |ui| {
-                for h in ["Yard / hive", "Bees", "Stores", "Days", "Brood", "Seen", "Notes", ""] {
-                    ui.label(RichText::new(h).strong().color(Color32::from_rgb(180, 180, 195)));
+                for h in [
+                    "Yard / hive",
+                    "Bees",
+                    "Stores",
+                    "Days",
+                    "Brood",
+                    "Seen",
+                    "Notes",
+                    "",
+                ] {
+                    ui.label(
+                        RichText::new(h)
+                            .strong()
+                            .color(Color32::from_rgb(180, 180, 195)),
+                    );
                 }
                 ui.end_row();
 
@@ -164,15 +185,17 @@ pub fn draw(ui: &mut egui::Ui, app: &App) -> Option<OpAction> {
                     }
 
                     let pop = obs.population_measured(now, true_pop);
-                    ui.label(
-                        RichText::new(pop.label())
-                            .color(if obs.counter { INSTRUMENT } else { faded }),
-                    );
+                    ui.label(RichText::new(pop.label()).color(if obs.counter {
+                        INSTRUMENT
+                    } else {
+                        faded
+                    }));
                     let food = obs.food_measured(now, true_food);
-                    ui.label(
-                        RichText::new(food.label())
-                            .color(if obs.scale { INSTRUMENT } else { faded }),
-                    );
+                    ui.label(RichText::new(food.label()).color(if obs.scale {
+                        INSTRUMENT
+                    } else {
+                        faded
+                    }));
 
                     // Days of food: the figure that says whether to drive out
                     // with syrup, in days so a nucleus and a production hive
@@ -185,7 +208,10 @@ pub fn draw(ui: &mut egui::Ui, app: &App) -> Option<OpAction> {
                     };
                     ui.label(RichText::new(days).color(days_color));
                     ui.label(RichText::new(obs.brood(now).label()).color(faded));
-                    let seen = obs.days_since(now).map(ago).unwrap_or_else(|| "never".into());
+                    let seen = obs
+                        .days_since(now)
+                        .map(ago)
+                        .unwrap_or_else(|| "never".into());
                     ui.label(RichText::new(seen).color(DIM));
 
                     ui.horizontal(|ui| {

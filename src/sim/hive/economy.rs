@@ -47,6 +47,10 @@ impl Hive {
                         let a = age + ECON_INTERVAL as u32;
                         if a >= CAPPED_TICKS {
                             emerged += 1;
+                            // The bee walks out and leaves her cocoon glued
+                            // inside the cell; that lining is what darkens
+                            // brood comb over the seasons.
+                            self.frames[fi].add_cocoon(ci);
                             Some(Cell::Comb)
                         } else {
                             Some(Cell::Capped { age: a })
@@ -146,6 +150,18 @@ impl Hive {
             self.ripen_acc -= spent;
         }
 
+        // Cure packed pollen into bee bread. Like ripening, only a finished
+        // cell is worth the work, so the budget is carried between steps; the
+        // rate is set so the cells behind the working edge of the pollen band
+        // are cured well ahead of the nurses needing them, leaving a rim of
+        // raw pollen where the foragers are still filling.
+        self.bread_acc += (1.0 + pop / 20.0) * dt_days * 10.0;
+        self.bread_acc = self.bread_acc.min(POLLEN_CELL_UNITS * 16.0);
+        if self.bread_acc >= POLLEN_CELL_UNITS - 0.5 {
+            let spent = self.cure_bee_bread(self.bread_acc);
+            self.bread_acc -= spent;
+        }
+
         // Draw new comb from house-bee effort (costs food). The indoor pool
         // only works toward the season's target of empty drawn comb: once that
         // many cells are already empty and waiting, they stop so no honey is
@@ -211,7 +227,11 @@ impl Hive {
         let winter = clock.season() == Season::Winter;
         let mut fed_fully = true;
         while self.feed_debt >= 1.0 {
-            let ate = if winter { self.take_food_centre() } else { self.take_food() };
+            let ate = if winter {
+                self.take_food_centre()
+            } else {
+                self.take_food()
+            };
             if ate {
                 self.feed_debt -= 1.0;
             } else {

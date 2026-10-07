@@ -1,20 +1,20 @@
+use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::Block;
-use ratatui::Frame;
 
 use crate::app::App;
 use crate::sim::interior::{
-    frame_box, BoxKind, Cell, Frame as CombFrame, Material, CELL_UNITS, ENTRANCE_DEPTH,
-    FRAMES_PER_BOX, FRAME_COLS, MAX_BOXES,
+    BoxKind, CELL_UNITS, Cell, ENTRANCE_DEPTH, FRAME_COLS, FRAMES_PER_BOX, Frame as CombFrame,
+    MAX_BOXES, Material, POLLEN_CELL_UNITS, frame_box,
 };
+use crate::sim::{DAYS_PER_SEASON, Hive, Season};
 use crate::sim::{HallJob, Resource};
-use crate::sim::{Hive, Season, DAYS_PER_SEASON};
 
 use super::theme::{
-    cell_style, pollen_color, pollen_legend_hues, BARE, BEE, BROOD, COMB, DRONE, HONEY, NECTAR,
-    POLLEN, QUEEN, SYRUP, WAGGLE,
+    BARE, BEE, BROOD, COMB, DRONE, HONEY, NECTAR, POLLEN, QUEEN, SYRUP, WAGGLE, bee_bread_color,
+    cell_style, pollen_color, pollen_legend_hues,
 };
 
 pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
@@ -191,7 +191,13 @@ pub(super) fn draw_split(frame: &mut Frame, area: Rect, app: &App) {
         .add_modifier(Modifier::BOLD);
     let fx = foot.x + 1;
     print(buf, fx, foot.y, "Bees leaving ", dim);
-    print(buf, fx + 13, foot.y, &format!("{moving}/{bees} (half)"), val);
+    print(
+        buf,
+        fx + 13,
+        foot.y,
+        &format!("{moving}/{bees} (half)"),
+        val,
+    );
     print(buf, fx, foot.y + 1, "Frames to nuc ", dim);
     print(
         buf,
@@ -312,10 +318,10 @@ const ORIENT_MAX: u32 = 4;
 fn drone_factor(season: Season, day_of_season: u64, days_per_season: u64) -> f32 {
     let p = (day_of_season as f32 + 0.5) / days_per_season as f32; // 0..1 through the season
     match season {
-        Season::Spring => 0.25 + 0.65 * p, // building up
-        Season::Summer => 1.0,             // full drone congregation
+        Season::Spring => 0.25 + 0.65 * p,    // building up
+        Season::Summer => 1.0,                // full drone congregation
         Season::Autumn => (1.0 - p).max(0.0), // the drone eviction
-        Season::Winter => 0.0,             // no drones overwinter
+        Season::Winter => 0.0,                // no drones overwinter
     }
 }
 
@@ -599,10 +605,35 @@ pub(super) fn draw_hive_stack(buf: &mut Buffer, area: Rect, hive: &Hive, o: &Sta
     // Base / stand at the very bottom, in the floor's woodenware colour.
     let base_top = top_row(0, base_h);
     let (base_fill, base_edge) = (mat_fill(hive.floor), mat_dark(hive.floor));
-    hfill(buf, area, wall_l, wall_r + 1, base_top, ' ', base_edge, base_fill);
+    hfill(
+        buf,
+        area,
+        wall_l,
+        wall_r + 1,
+        base_top,
+        ' ',
+        base_edge,
+        base_fill,
+    );
     if base_h >= 2 {
-        vset(buf, area, wall_l + 1, base_top + 1, '\u{2588}', mat_dark(hive.floor), Color::Reset);
-        vset(buf, area, wall_r.saturating_sub(1), base_top + 1, '\u{2588}', mat_dark(hive.floor), Color::Reset);
+        vset(
+            buf,
+            area,
+            wall_l + 1,
+            base_top + 1,
+            '\u{2588}',
+            mat_dark(hive.floor),
+            Color::Reset,
+        );
+        vset(
+            buf,
+            area,
+            wall_r.saturating_sub(1),
+            base_top + 1,
+            '\u{2588}',
+            mat_dark(hive.floor),
+            Color::Reset,
+        );
     }
 
     for box_i in 0..boxes {
@@ -613,7 +644,16 @@ pub(super) fn draw_hive_stack(buf: &mut Buffer, area: Rect, hive: &Hive, o: &Sta
             // A plain block of the box's own woodenware colour, edges included.
             let fill = mat_fill(hive.box_material(box_i));
             for r in 0..bh {
-                hfill(buf, area, wall_l, wall_r + 1, band_top + r, ' ', Color::Reset, fill);
+                hfill(
+                    buf,
+                    area,
+                    wall_l,
+                    wall_r + 1,
+                    band_top + r,
+                    ' ',
+                    Color::Reset,
+                    fill,
+                );
             }
             // Entrance: a small dark slot centred along the very bottom lip of
             // the brood box, at ground level. An odd width keeps it centred on
@@ -631,7 +671,15 @@ pub(super) fn draw_hive_stack(buf: &mut Buffer, area: Rect, hive: &Hive, o: &Sta
             // is the last frame's separator).
             let wall = mat_wall(hive.box_material(box_i));
             for r in 0..bh {
-                vset(buf, area, wall_l, band_top + r, '\u{2502}', wall, Color::Reset);
+                vset(
+                    buf,
+                    area,
+                    wall_l,
+                    band_top + r,
+                    '\u{2502}',
+                    wall,
+                    Color::Reset,
+                );
             }
 
             // Box label to the left.
@@ -664,7 +712,9 @@ pub(super) fn draw_hive_stack(buf: &mut Buffer, area: Rect, hive: &Hive, o: &Sta
                     break;
                 }
                 let sx = bars_x + fpos as u16 * strip_w;
-                draw_frame_strip(buf, area, sx, band_top, strip_w, bh as u16, fi, fpos, hive, o);
+                draw_frame_strip(
+                    buf, area, sx, band_top, strip_w, bh as u16, fi, fpos, hive, o,
+                );
             }
         }
 
@@ -680,7 +730,16 @@ pub(super) fn draw_hive_stack(buf: &mut Buffer, area: Rect, hive: &Hive, o: &Sta
                 } else {
                     ('\u{2500}', WOOD_SEAM)
                 };
-                hfill(buf, area, wall_l, wall_r + 1, div_y, ch, fg, mat_fill(hive.box_material(box_i)));
+                hfill(
+                    buf,
+                    area,
+                    wall_l,
+                    wall_r + 1,
+                    div_y,
+                    ch,
+                    fg,
+                    mat_fill(hive.box_material(box_i)),
+                );
             } else {
                 let (ch, fg) = if is_excluder {
                     ('\u{2550}', Color::Rgb(160, 170, 185)) // steel grate
@@ -696,9 +755,27 @@ pub(super) fn draw_hive_stack(buf: &mut Buffer, area: Rect, hive: &Hive, o: &Sta
     let lid_vb = box_vb[boxes - 1] + heights[boxes - 1];
     let lid_top = top_row(lid_vb, lid_h);
     let (roof_c, lid_fill) = (mat_dark(hive.lid), mat_fill(hive.lid));
-    hfill(buf, area, wall_l.saturating_sub(1), wall_r + 2, lid_top, ' ', Color::Reset, roof_c);
+    hfill(
+        buf,
+        area,
+        wall_l.saturating_sub(1),
+        wall_r + 2,
+        lid_top,
+        ' ',
+        Color::Reset,
+        roof_c,
+    );
     if lid_h >= 2 {
-        hfill(buf, area, wall_l, wall_r + 1, lid_top + 1, ' ', Color::Reset, lid_fill);
+        hfill(
+            buf,
+            area,
+            wall_l,
+            wall_r + 1,
+            lid_top + 1,
+            ' ',
+            Color::Reset,
+            lid_fill,
+        );
     }
 }
 
@@ -721,7 +798,7 @@ fn draw_frame_strip(
     let f = &hive.frames[fi];
     let honey = f.count(|c| c.is_honey());
     let nectar = f.count(|c| c.is_nectar());
-    let pollen = f.count(|c| c.is_pollen());
+    let pollen = f.count(|c| c.is_pollen_store());
     let syrup = f.count(|c| c.is_syrup());
     let brood = f.count(|c| c.is_brood());
     let comb = f.count(|c| c.is_comb());
@@ -784,11 +861,27 @@ fn draw_frame_strip(
     let held = o.show_selection && o.held_frame == Some(fi);
     if held {
         for dx in 0..bar_w {
-            vset(buf, area, sx + dx, band_top, '\u{2580}', Color::Rgb(120, 220, 235), Color::Reset);
+            vset(
+                buf,
+                area,
+                sx + dx,
+                band_top,
+                '\u{2580}',
+                Color::Rgb(120, 220, 235),
+                Color::Reset,
+            );
         }
     } else if selected {
         for dx in 0..bar_w {
-            vset(buf, area, sx + dx, band_top, '\u{2580}', Color::Rgb(240, 220, 130), Color::Reset);
+            vset(
+                buf,
+                area,
+                sx + dx,
+                band_top,
+                '\u{2580}',
+                Color::Rgb(240, 220, 130),
+                Color::Reset,
+            );
         }
     }
     if o.show_labels {
@@ -817,7 +910,11 @@ pub(super) fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_
     let f: &CombFrame = &app.current_hive().frames[sel];
     let frame_rows = f.rows;
 
-    let cell_w: u16 = if area.width >= (FRAME_COLS as u16) * 2 + 2 { 2 } else { 1 };
+    let cell_w: u16 = if area.width >= (FRAME_COLS as u16) * 2 + 2 {
+        2
+    } else {
+        1
+    };
     let grid_w = FRAME_COLS as u16 * cell_w;
     let grid_h = frame_rows as u16;
     if area.width < grid_w || area.height < grid_h {
@@ -841,15 +938,20 @@ pub(super) fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_
             // it has finished loitering (see WorkSpot).
             let shown = app.current_hive().shown_cell(sel, x, y);
             let (ch, fg, bg) = cell_style(shown);
-            // Stored pollen ("bee bread") is drawn in a patchwork of natural
-            // hues keyed to cell position, so a pollen frame reads as the most
-            // colourful comb in the hive.
-            let bg = if let Cell::Pollen(_) = shown {
-                crate::ui::theme::fill_shade(
-                    crate::ui::theme::COMB,
-                    pollen_color(sel, x, y),
-                    shown.fill_frac(),
-                )
+            // Stored pollen ("bee bread") is drawn in the colour of the flower
+            // it was packed from, so a pollen frame reads as the most colourful
+            // comb in the hive and as a record of what the colony has been
+            // working. Raw pollen keeps the flower's own hue; cured bee bread
+            // is the same hue darkened by the ferment and its honey glaze.
+            let bg = if shown.is_pollen_store() {
+                let from = app.current_hive().frames[sel]
+                    .pollen_at(crate::sim::interior::Frame::idx(x, y));
+                let hue = if shown.is_bee_bread() {
+                    bee_bread_color(from, sel, x, y)
+                } else {
+                    pollen_color(from, sel, x, y)
+                };
+                crate::ui::theme::fill_shade(crate::ui::theme::COMB, hue, shown.fill_frac())
             } else {
                 bg
             };
@@ -884,24 +986,28 @@ pub(super) fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_
         if b.frame != sel {
             continue;
         }
-        let (mut bx, mut by) = b.pos(tick);
-        // A waggle dancer loops a tight figure-eight over its dance-floor cell
-        // instead of holding still, so recruitment is visible in the hive.
-        if let HallJob::Dancing { .. } = b.job {
-            let phase = (b.depart % 64) as f32 * 0.1;
-            let tt = tick.saturating_sub(b.depart) as f32 * 0.16 + phase;
-            bx += (tt * 2.0).sin() * 1.3;
-            by += tt.sin() * 1.1;
+        let (mut bx, mut by) = b.pos(tick as f32);
+        // A waggle dancer runs her figure-eight over the dance floor instead of
+        // holding still, so recruitment is visible in the hive. The angle and
+        // length of the run are read off the patch she is advertising.
+        if let Some(d) = app.current_hive().dance(b, &app.clock) {
+            let (dx, dy) = d.offset(tick.saturating_sub(b.depart) as f32);
+            bx += dx;
+            // `offset` is isotropic in comb columns, and a column is two
+            // characters wide against a row's one.
+            by += dy * cell_w as f32 * 0.5;
         }
         if bx < 0.0 || by < 0.0 || bx >= FRAME_COLS as f32 || by >= frame_rows as f32 {
             continue;
         }
         let sx = gx0 + (bx * cell_w as f32) as u16;
         let sy = gy0 + by as u16;
-        let fg = match b.job {
-            HallJob::Deliver(Resource::Pollen) => POLLEN,
-            HallJob::Deliver(_) => NECTAR,
-            HallJob::Dancing { .. } => WAGGLE,
+        // Read off the load she is carrying, not off her errand, so the
+        // couriers who actually fill a cell are coloured like foragers too.
+        let fg = match (b.job, b.load) {
+            (HallJob::Dancing { .. }, _) => WAGGLE,
+            (_, Some(Resource::Pollen)) => POLLEN,
+            (_, Some(_)) => NECTAR,
             _ => BEE,
         };
         if let Some(cell) = buf.cell_mut((sx, sy)) {
@@ -937,7 +1043,10 @@ pub(super) fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_
     if box_top > area.y {
         let (msg, style) = if app.current_hive().nest_overheating() {
             (
-                format!("\u{25b2} Nest overheating {:.0}\u{b0}C \u{2014} fetch water", app.current_hive().hive_temp),
+                format!(
+                    "\u{25b2} Nest overheating {:.0}\u{b0}C \u{2014} fetch water",
+                    app.current_hive().hive_temp
+                ),
                 Style::default()
                     .fg(Color::Rgb(255, 120, 90))
                     .add_modifier(Modifier::BOLD),
@@ -996,7 +1105,8 @@ fn draw_legend(buf: &mut Buffer, area: Rect, start_y: u16) {
         Cell::Honey(CELL_UNITS),
         Cell::CappedHoney(CELL_UNITS),
         Cell::Nectar(CELL_UNITS),
-        Cell::Pollen(CELL_UNITS),
+        Cell::Pollen(POLLEN_CELL_UNITS),
+        Cell::BeeBread(POLLEN_CELL_UNITS),
         Cell::Egg { age: 0 },
         Cell::Larva { age: 0 },
         Cell::Capped { age: 0 },
@@ -1021,8 +1131,10 @@ fn draw_legend(buf: &mut Buffer, area: Rect, start_y: u16) {
         // multi-coloured swatch instead of a single block — matching how a
         // pollen frame actually renders. Falls back to the plain swatch if the
         // wider sample would overrun the column.
-        if matches!(item, Cell::Pollen(_)) {
-            let hues = pollen_legend_hues();
+        if item.is_pollen_store() {
+            // Bee bread is the same patchwork seen through its cure, so its
+            // key entry is the cured form of the same hues.
+            let hues = pollen_legend_hues(item.is_bee_bread());
             let n = hues.len() as u16;
             if x + n + 2 + item.label().len() as u16 <= max_x {
                 for (k, c) in hues.iter().enumerate() {
@@ -1108,7 +1220,7 @@ fn draw_landing(buf: &mut Buffer, area: Rect, app: &App) {
         if b.frame != sel || matches!(b.job, HallJob::Resident | HallJob::Working { .. }) {
             continue;
         }
-        let (bx, by) = b.pos(tick);
+        let (bx, by) = b.pos(tick as f32);
         if by < frame_rows {
             continue;
         }
@@ -1116,10 +1228,10 @@ fn draw_landing(buf: &mut Buffer, area: Rect, app: &App) {
         let ry = (top_row + (depth * row_span as f32).round() as u16).min(bottom_row);
         let frac = (bx / FRAME_COLS as f32).clamp(0.0, 1.0);
         let sx = area.x + (frac * area.width.saturating_sub(1) as f32) as u16;
-        let fg = match b.job {
-            HallJob::Deliver(Resource::Pollen) => POLLEN,
-            HallJob::Deliver(_) => NECTAR,
-            _ => BEE,
+        let fg = match b.load {
+            Some(Resource::Pollen) => POLLEN,
+            Some(_) => NECTAR,
+            None => BEE,
         };
         if let Some(cell) = buf.cell_mut((sx, ry)) {
             cell.set_char('\u{2022}');

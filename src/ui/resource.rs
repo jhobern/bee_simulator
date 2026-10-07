@@ -1,10 +1,10 @@
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 use ratatui::widgets::Block;
-use ratatui::Frame;
 
 use crate::app::App;
 use crate::sim::flora::GrowthForm;
@@ -12,7 +12,7 @@ use crate::sim::flora::Species;
 use crate::sim::world::{FlowerPatch, Tile};
 use crate::sim::{Season, Terrain};
 
-use super::theme::{night_shade, BEE};
+use super::theme::{BEE, night_shade};
 
 const BEE_GLYPH: char = '\u{25cf}'; // ●
 
@@ -43,8 +43,12 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     let here = app.current_hive().bees_on_tile((tx, ty));
     let resting = app.current_hive().bees_resting((tx, ty));
     let incoming = app.current_hive().bees_incoming((tx, ty));
-    let arriving = app.current_hive().bees_arriving((tx, ty), app.clock.tick as f64);
-    let departing = app.current_hive().bees_departing((tx, ty), app.clock.tick as f64);
+    let arriving = app
+        .current_hive()
+        .bees_arriving((tx, ty), app.clock.tick as f64);
+    let departing = app
+        .current_hive()
+        .bees_departing((tx, ty), app.clock.tick as f64);
     let terrain_name = tile.as_ref().map(|t| t.terrain.name()).unwrap_or("?");
     // Name the crop in bloom here, so the resource view reads as a real place
     // (a field of apple blossom, a leatherwood stand, and so on).
@@ -123,7 +127,11 @@ fn draw_sky_and_ground(buf: &mut Buffer, inner: Rect, light: f32) {
         for x in inner.x..inner.x + inner.width {
             let color = if y >= gtop {
                 // Grass on top of the soil.
-                if y == gtop { (70, 120, 50) } else { (86, 66, 42) }
+                if y == gtop {
+                    (70, 120, 50)
+                } else {
+                    (86, 66, 42)
+                }
             } else {
                 // Vertical sky gradient: paler toward the horizon.
                 let f = (y - inner.y) as f32 / (gtop.saturating_sub(inner.y).max(1)) as f32;
@@ -133,7 +141,14 @@ fn draw_sky_and_ground(buf: &mut Buffer, inner: Rect, light: f32) {
                 (mix(top.0, hor.0), mix(top.1, hor.1), mix(top.2, hor.2))
             };
             let (r, g, b) = color;
-            set(buf, x, y, ' ', Color::Reset, night_shade(Color::Rgb(r, g, b), light));
+            set(
+                buf,
+                x,
+                y,
+                ' ',
+                Color::Reset,
+                night_shade(Color::Rgb(r, g, b), light),
+            );
         }
     }
 }
@@ -241,22 +256,39 @@ struct TreeProfile {
 fn tree_profile(sp: Option<Species>) -> TreeProfile {
     match sp {
         // Tall, full, densely creamy-white.
-        Some(Species::Leatherwood) => {
-            TreeProfile { cy_frac: 0.32, rx_frac: 0.34, ry_frac: 0.35, blossom: 0.55 }
-        }
+        Some(Species::Leatherwood) => TreeProfile {
+            cy_frac: 0.32,
+            rx_frac: 0.34,
+            ry_frac: 0.35,
+            blossom: 0.55,
+        },
         // Tall and open; only lightly flecked with blossom.
-        Some(Species::BlueGum) => {
-            TreeProfile { cy_frac: 0.30, rx_frac: 0.33, ry_frac: 0.33, blossom: 0.16 }
-        }
+        Some(Species::BlueGum) => TreeProfile {
+            cy_frac: 0.30,
+            rx_frac: 0.33,
+            ry_frac: 0.33,
+            blossom: 0.16,
+        },
         // Low, wide and bushy, smothered in golden bloom.
-        Some(Species::Wattle) => {
-            TreeProfile { cy_frac: 0.47, rx_frac: 0.47, ry_frac: 0.34, blossom: 0.62 }
-        }
+        Some(Species::Wattle) => TreeProfile {
+            cy_frac: 0.47,
+            rx_frac: 0.47,
+            ry_frac: 0.34,
+            blossom: 0.62,
+        },
         // Rounded orchard tree heavy with spring blossom.
-        Some(Species::AppleBlossom) | Some(Species::CherryBlossom) => {
-            TreeProfile { cy_frac: 0.42, rx_frac: 0.40, ry_frac: 0.30, blossom: 0.5 }
-        }
-        _ => TreeProfile { cy_frac: 0.38, rx_frac: 0.40, ry_frac: 0.30, blossom: 0.28 },
+        Some(Species::AppleBlossom) | Some(Species::CherryBlossom) => TreeProfile {
+            cy_frac: 0.42,
+            rx_frac: 0.40,
+            ry_frac: 0.30,
+            blossom: 0.5,
+        },
+        _ => TreeProfile {
+            cy_frac: 0.38,
+            rx_frac: 0.40,
+            ry_frac: 0.30,
+            blossom: 0.28,
+        },
     }
 }
 
@@ -307,7 +339,11 @@ fn draw_tree(
                     let dx = (x as f32 - cxf) / rx.max(1.0);
                     let dy = (y as f32 - canopy_cy) / ry.max(1.0);
                     if dx * dx + dy * dy <= 1.0 {
-                        let leaf = if rng.random::<f32>() < 0.5 { foliage } else { foliage_dark };
+                        let leaf = if rng.random::<f32>() < 0.5 {
+                            foliage
+                        } else {
+                            foliage_dark
+                        };
                         set(buf, x, y, ' ', Color::Reset, leaf);
                         foliage_cells.push((x, y));
                         if let Some(f) = flowers {
@@ -323,7 +359,15 @@ fn draw_tree(
                 }
             }
             place_bees(
-                buf, inner, resting, &blossoms, &foliage_cells, arriving, departing, tick, light,
+                buf,
+                inner,
+                resting,
+                &blossoms,
+                &foliage_cells,
+                arriving,
+                departing,
+                tick,
+                light,
             );
         }
         // Winter: a bare tree — taller trunk with a few forking branches.
@@ -391,9 +435,18 @@ fn draw_meadow(
             set(buf, x, y, '\u{2502}', stem_color, Color::Reset);
         }
         // Blossom on top only if this tile has flowers (density-weighted).
-        let blooming = flowers.map(|f| rng.random::<f32>() < f.density).unwrap_or(false);
+        let blooming = flowers
+            .map(|f| rng.random::<f32>() < f.density)
+            .unwrap_or(false);
         if let (true, Some(f)) = (blooming, flowers) {
-            set(buf, x, top, f.species.glyph(), flower_color(f, light), Color::Reset);
+            set(
+                buf,
+                x,
+                top,
+                f.species.glyph(),
+                flower_color(f, light),
+                Color::Reset,
+            );
             blossoms.push((x, top));
         } else {
             set(buf, x, top, '\u{2502}', stem_color, Color::Reset);
@@ -479,14 +532,32 @@ fn draw_bush(
             place(buf, x, y, glyph, cane, false);
             // Leaves either side of the cane.
             if rng.random::<f32>() < 0.6 {
-                let leaf = if rng.random::<f32>() < 0.5 { leaf_a } else { leaf_b };
-                place(buf, x + if dir > 0.0 { -1 } else { 1 }, y, '\u{2740}', leaf, false);
+                let leaf = if rng.random::<f32>() < 0.5 {
+                    leaf_a
+                } else {
+                    leaf_b
+                };
+                place(
+                    buf,
+                    x + if dir > 0.0 { -1 } else { 1 },
+                    y,
+                    '\u{2740}',
+                    leaf,
+                    false,
+                );
             }
             // Blossom or a dark berry hung on the cane.
             if let Some(f) = flowers {
                 let r = rng.random::<f32>();
                 if r < 0.22 {
-                    place(buf, x, y - 1, f.species.glyph(), flower_color(f, light), true);
+                    place(
+                        buf,
+                        x,
+                        y - 1,
+                        f.species.glyph(),
+                        flower_color(f, light),
+                        true,
+                    );
                 } else if r < 0.30 {
                     place(buf, x, y - 1, '\u{25cf}', berry, false);
                 }
@@ -499,7 +570,15 @@ fn draw_bush(
         leaf_cells.push((cxf as u16, base_y as u16));
     }
     place_bees(
-        buf, inner, resting, &blossoms, &leaf_cells, arriving, departing, tick, light,
+        buf,
+        inner,
+        resting,
+        &blossoms,
+        &leaf_cells,
+        arriving,
+        departing,
+        tick,
+        light,
     );
 }
 
@@ -543,7 +622,14 @@ fn draw_rows(
             set(buf, x, y, '\u{2502}', stem_color, Color::Reset);
         }
         if let Some(f) = flowers {
-            set(buf, x, top, f.species.glyph(), flower_color(f, light), Color::Reset);
+            set(
+                buf,
+                x,
+                top,
+                f.species.glyph(),
+                flower_color(f, light),
+                Color::Reset,
+            );
             blossoms.push((x, top));
         } else {
             set(buf, x, top, '\u{2502}', stem_color, Color::Reset);

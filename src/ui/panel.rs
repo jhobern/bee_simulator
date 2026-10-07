@@ -1,14 +1,14 @@
+use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
-use ratatui::Frame;
 
 use crate::app::{App, SettingField, ViewMode};
 use crate::sim::interior::{
-    frame_box, is_brood_frame, is_honey_frame, is_pollen_frame, Cell, MAX_BOXES,
+    Cell, MAX_BOXES, frame_box, is_brood_frame, is_honey_frame, is_pollen_frame,
 };
-use crate::sim::{season_flower_desc, Season, MAX_HIVES_PER_APIARY, TICKS_PER_DAY};
+use crate::sim::{MAX_HIVES_PER_APIARY, Season, TICKS_PER_DAY, season_flower_desc};
 
 use super::theme::terrain_color;
 
@@ -17,11 +17,19 @@ fn label(s: &str) -> Span<'_> {
 }
 
 fn value(s: String) -> Span<'static> {
-    Span::styled(s, Style::default().fg(Color::White).add_modifier(Modifier::BOLD))
+    Span::styled(
+        s,
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
+    )
 }
 
 fn heading(s: &str) -> Line<'_> {
-    Line::from(Span::styled(s, Style::default().fg(Color::Rgb(120, 120, 130))))
+    Line::from(Span::styled(
+        s,
+        Style::default().fg(Color::Rgb(120, 120, 130)),
+    ))
 }
 
 pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
@@ -32,7 +40,11 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     let clock = &app.clock;
     let (hh, mm) = clock.hhmm();
     let season = clock.season();
-    let daynight = if clock.is_day() { "\u{2600} day" } else { "\u{263e} night" };
+    let daynight = if clock.is_day() {
+        "\u{2600} day"
+    } else {
+        "\u{263e} night"
+    };
     let temp = app.weather().temperature(clock);
 
     let mut lines: Vec<Line> = Vec::new();
@@ -41,7 +53,11 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
         label("Season "),
         value(season.name().to_string()),
         Span::raw("  "),
-        value(format!("{} {}", clock.month().name(), clock.day_of_month() + 1)),
+        value(format!(
+            "{} {}",
+            clock.month().name(),
+            clock.day_of_month() + 1
+        )),
     ]));
     lines.push(Line::from(vec![
         label("Time "),
@@ -84,9 +100,9 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
             MsgLevel::Info => Color::Rgb(150, 200, 235),
         };
         let icon = match level {
-            MsgLevel::Alert => '\u{26a0}',   // warning sign
-            MsgLevel::Notice => '\u{2691}',  // flag
-            MsgLevel::Info => '\u{2139}',    // info
+            MsgLevel::Alert => '\u{26a0}',  // warning sign
+            MsgLevel::Notice => '\u{2691}', // flag
+            MsgLevel::Info => '\u{2139}',   // info
         };
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
@@ -111,7 +127,9 @@ fn selected_tile_section(lines: &mut Vec<Line>, app: &App) {
                 label("Terrain "),
                 Span::styled(
                     t.terrain.name().to_string(),
-                    Style::default().fg(terrain_color(t.terrain)).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(terrain_color(t.terrain))
+                        .add_modifier(Modifier::BOLD),
                 ),
             ]));
             if !t.explored {
@@ -163,7 +181,10 @@ fn selected_tile_section(lines: &mut Vec<Line>, app: &App) {
         )));
     } else if app.can_place_apiary_here() {
         lines.push(Line::from(Span::styled(
-            format!("press a to buy an apiary here (${})", crate::sim::APIARY_COST),
+            format!(
+                "press a to buy an apiary here (${})",
+                crate::sim::APIARY_COST
+            ),
             Style::default().fg(Color::Rgb(120, 180, 120)),
         )));
     }
@@ -185,10 +206,7 @@ fn apiary_section(lines: &mut Vec<Line>, app: &App) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw("  "),
-        Span::styled(
-            "$ shop",
-            Style::default().fg(Color::Rgb(120, 120, 130)),
-        ),
+        Span::styled("$ shop", Style::default().fg(Color::Rgb(120, 120, 130))),
     ]));
     let mut hives_line = vec![
         label("Hives "),
@@ -271,7 +289,11 @@ fn selected_frame_section(lines: &mut Vec<Line>, app: &App) {
         value(format!("#{} \u{2014} {}", fi + 1, role)),
         Span::raw("  "),
         label("Box "),
-        value(format!("{}/{}", frame_box(fi) + 1, app.current_hive().boxes())),
+        value(format!(
+            "{}/{}",
+            frame_box(fi) + 1,
+            app.current_hive().boxes()
+        )),
     ]));
 
     let frame = &app.current_hive().frames[fi];
@@ -300,7 +322,7 @@ fn selected_frame_section(lines: &mut Vec<Line>, app: &App) {
         value(format!("{}", units(|x| x.is_nectar()))),
         Span::raw("  "),
         label("Pollen "),
-        value(format!("{}", units(|x| x.is_pollen()))),
+        value(format!("{}", units(|x| x.is_pollen_store()))),
     ]));
     lines.push(Line::from(vec![
         label("Brood "),
@@ -333,7 +355,11 @@ fn selected_frame_section(lines: &mut Vec<Line>, app: &App) {
                 Style::default().fg(Color::Rgb(150, 210, 150)),
             ),
             Span::styled(
-                if has_ext { "  extract (X)" } else { "  extract needs \u{24e7}" },
+                if has_ext {
+                    "  extract (X)"
+                } else {
+                    "  extract needs \u{24e7}"
+                },
                 Style::default().fg(Color::Rgb(120, 120, 130)),
             ),
         ]));
@@ -372,10 +398,7 @@ fn woodenware_section(lines: &mut Vec<Line>, app: &App) {
     let mats: Vec<String> = (0..hive.boxes())
         .map(|bi| hive.box_material(bi).name().to_string())
         .collect();
-    lines.push(Line::from(vec![
-        label("Boxes "),
-        value(mats.join(", ")),
-    ]));
+    lines.push(Line::from(vec![label("Boxes "), value(mats.join(", "))]));
     lines.push(Line::from(vec![
         label("Build "),
         value(app.build_material().name().to_string()),
@@ -398,7 +421,7 @@ fn stores_section(lines: &mut Vec<Line>, app: &App) {
         value(format!("{}", c.honey)),
         Span::raw("  "),
         label("Pollen "),
-        value(format!("{}", c.pollen)),
+        value(format!("{} ({} bread)", c.pollen, c.bread)),
     ]));
     lines.push(Line::from(vec![
         label("Comb "),
@@ -409,7 +432,10 @@ fn stores_section(lines: &mut Vec<Line>, app: &App) {
     ]));
     lines.push(Line::from(vec![
         label("Brood "),
-        value(format!("{} eggs  {} larvae  {} capped", c.eggs, c.larvae, c.capped)),
+        value(format!(
+            "{} eggs  {} larvae  {} capped",
+            c.eggs, c.larvae, c.capped
+        )),
     ]));
     lines.push(Line::from(vec![
         label("Bees "),
@@ -523,7 +549,12 @@ fn settings_season_row(lines: &mut Vec<Line>, selected: bool, edit: Season, live
         Span::styled(format!("{:<9}", "Plan for"), name_style),
         Span::raw(" "),
     ];
-    for season in [Season::Spring, Season::Summer, Season::Autumn, Season::Winter] {
+    for season in [
+        Season::Spring,
+        Season::Summer,
+        Season::Autumn,
+        Season::Winter,
+    ] {
         let tag = &season.name()[..3];
         let style = if season == edit {
             Style::default()
@@ -559,7 +590,10 @@ fn settings_section(lines: &mut Vec<Line>, app: &App) {
 
         let marker = if selected { "\u{25b8} " } else { "  " };
         let name_style = if selected {
-            Style::default().fg(Color::Black).bg(Color::Rgb(230, 200, 120)).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Rgb(230, 200, 120))
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(Color::Rgb(150, 150, 160))
         };

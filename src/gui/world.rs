@@ -17,19 +17,48 @@ use egui::epaint::Mesh;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2, pos2, vec2};
 
 use crate::App;
-use crate::sim::flora::Species;
 use crate::sim::hive::BeeState;
 use crate::sim::time::Month;
-use crate::sim::world::World;
+use crate::sim::world::{Terrain, World};
 
 use crate::sim::hex;
 
-use super::hex::{HexView, draw_hex_flat};
 use super::flower;
+use super::hex::{HexView, draw_hex_flat};
 use super::overlay;
 use super::overview::MapOverview;
+use super::palette::{OCEAN, lerp, shadowed};
 use super::summary::MapSummary;
-use super::palette::{BLOOM, OCEAN, lerp, shadowed, terrain_color};
+use super::terrain::{Relief, Sun};
+
+/// The pale green-blue of shallow water, which both the shoals and the beaches
+/// they lap are drawn toward. A coastline is the single strongest line on any
+/// map, and a hard join between flat blue and flat green is what made this one
+/// read as a board game rather than an island.
+const SHOAL: Color32 = Color32::from_rgb(116, 158, 156);
+/// Water with the bottom close under it: a river, a creek, a pond. Kept near
+/// the pasture around it in value so a watercourse reads by its hue rather than
+/// by punching a hole in the country it crosses.
+const SHALLOW: Color32 = Color32::from_rgb(120, 150, 138);
+
+/// How strongly shallow water takes that colour. Measured against fogged
+/// Tasmanian heath at tile scale: the old blue sat 20 points apart from the
+/// land on the blue-yellow axis while matching it for brightness, so the creeks
+/// read as a glowing web no matter how the value was tuned. This halves that
+/// separation and keeps the brightness parity.
+const SHALLOW_AMOUNT: f32 = 0.8;
+
+/// How hard a tile's slope tilts the shading across its own hexagon. Separate
+/// from the relief's own exaggeration because the two do different jobs: the
+/// relief says how bright the tile is, this says how much it rounds off toward
+/// its neighbours.
+const TILT: f32 = 1.3;
+
+/// Scale a colour's brightness, for applying a relief shade.
+fn scale(c: Color32, f: f32) -> Color32 {
+    let g = |x: u8| (x as f32 * f).clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(g(c.r()), g(c.g()), g(c.b()))
+}
 
 /// Smallest a drawn hexagon is allowed to get, as a centre-to-corner radius in
 /// pixels. Zooming out past this doesn't shrink the hexes — it merges them (see
@@ -60,7 +89,7 @@ const MAX_LOD: i32 = 40;
 /// coarse cell's edge is not one: outlining merged clumps drew a crisp lattice
 /// around country that no longer had cells in it, so zooming out past the
 /// merge point made the map appear to snap back into bigger tiles.
-const EDGE_SIZE: f32 = 7.0;
+const EDGE_SIZE: f32 = 11.0;
 
 /// At or above this hex radius forage in blossom gets its own distinct mark.
 /// The bloom cue is *information*, not decoration, so it is kept down to a much
@@ -139,12 +168,125 @@ fn detail_for(size: f32, lod: i32) -> Detail {
 struct Patch {
     /// Terrain colour, dimmed where the ground is still under fog of war.
     fill: Color32,
-    /// The species in blossom here and its colour, if any tile in the block is
-    /// flowering this month.
-    bloom: Option<(Species, Color32)>,
-    /// Share of the block in blossom, 0..=1. One at `lod == 1`, where the cell
-    /// *is* a tile and a flowering tile is wholly in flower.
-    bloom_cover: f32,
+    /// The forage in blossom here and its colour, if any tile in the block is
+    /// flowering this month. The stand's `vigour` doubles as the share of the
+    /// cell in flower, which is what decides how hard the species' colour
+    /// washes through a cell too small to carry a mark of its own.
+    bloom: Option<(flower::Stand, Color32)>,
+    /// The lie of the land through the cell: how fast the ground rises to the
+    /// east and to the south, in height per tile. This is what the relief is
+    /// shaded from.
+    slope: (f32, f32),
+}
+
+/// The height of a tile for shading purposes, with off-map tiles reading as the
+/// sea they are. Clamped rather than optional so a coastal tile shades against
+/// real water instead of against a hole.
+fn height_at(world: &World, x: i32, y: i32) -> f32 {
+    world.get(x, y).map(|t| t.elevation).unwrap_or(0.0)
+}
+
+/// A tile's colour before fog, and — for water — how much open water lies
+/// around it: 0 for a thread of creek, 1 for the middle of a bay.
+///
+/// Shared by both zoom paths deliberately. The zoomed-out map used to average
+/// the *raw* terrain ramp instead, so every creek contributed full ocean blue
+/// to its block no matter how the close view had been tuned; the rivers could
+/// be fixed at tile scale and still swamp the map a zoom step out. Colour a
+/// tile once, here, and the two views cannot drift apart again.
+pub(super) fn ground_at(world: &World, cx: i32, cy: i32) -> Option<(Color32, Option<f32>)> {
+    let tile = world.get(cx, cy)?;
+    let base = super::terrain::ground(
+        tile.terrain,
+        tile.elevation,
+        super::terrain::jitter(cx, cy, 0x5EED),
+    );
+    // Shallows: water next to land shoals, and the shore it laps at is bleached
+    // by it. Both are read from the same neighbourhood, so a coastline costs one
+    // pass rather than two.
+    //
+    // Touching land is necessary but nowhere near sufficient. A river is a
+    // single tile wide, so every tile along it touches land — and a *bend*
+    // touches land on two sides, which is exactly where any "how mixed is this
+    // tile's edge" measure peaks. Keying the wash off the four neighbours alone
+    // therefore paints the full coastline bleach down every creek and puts the
+    // brightest spot of all on every corner. What actually separates a shore
+    // from a river is the body of water behind it, so the wash is gated on the
+    // water share of the surrounding 5x5 as well: a thread of river never has
+    // enough open water around it to shoal, however it bends.
+    let wet = tile.terrain == Terrain::Water;
+    let is_wet = |dx, dy| {
+        world
+            .get(cx + dx, cy + dy)
+            .map(|t| t.terrain == Terrain::Water)
+            .unwrap_or(true)
+    };
+    let mut touching = 0;
+    for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        if is_wet(dx, dy) != wet {
+            touching += 1;
+        }
+    }
+    // Dry land well away from any water needs neither of the measures below —
+    // it takes no shoal and has no depth — so it never pays for the 5x5 scan.
+    // That is the great majority of the map, and the pyramid calls this for
+    // every tile it summarises, so the saving is the difference between a
+    // refresh step the player feels and one they do not.
+    if !wet && touching == 0 {
+        return Some((base, None));
+    }
+
+    // The water share of the surrounding 5x5: how much of a body of water this
+    // tile belongs to. It answers both questions below, so it is counted once.
+    //
+    // Depth is read from it for *every* water tile, not just those with a land
+    // edge. Gating it on touching land left the middle of a wide reach, and
+    // every pond bigger than a single cell, at full ocean darkness while the
+    // channels either side of them were lifted — so the map showed a chain of
+    // dark blobs with pale threads running between them. Having no land
+    // neighbour says nothing about depth; the 5x5 share says it for all of
+    // them, and open sea still scores 24 and keeps its full darkness.
+    let mut near = 0;
+    for dy in -2..=2 {
+        for dx in -2..=2 {
+            if (dx, dy) != (0, 0) && is_wet(dx, dy) {
+                near += 1;
+            }
+        }
+    }
+    let smoothstep = |lo: f32, hi: f32| {
+        let t = ((near as f32 / 24.0 - lo) / (hi - lo)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    // Shoaling is a coastal effect and does need the land edge. Open water
+    // either side of the band is left alone: below it there is only a
+    // watercourse, above it the tile is already offshore.
+    let base = if touching > 0 {
+        let body = smoothstep(0.30, 0.55);
+        let edge = (touching as f32 / 4.0).min(1.0);
+        lerp(base, SHOAL, if wet { 0.6 } else { 0.26 } * edge * body)
+    } else {
+        base
+    };
+    // Depth, which elevation cannot supply. A river is cut at the height of the
+    // land it runs through, and on this map that height overlaps the open sea's
+    // almost exactly, so the terrain ramp hands a creek the same near-black it
+    // hands a bay — a dark gash through bright country, which dominates a close
+    // view every bit as much as a garish one would. What does separate them is
+    // the water around them: a tile with little is a watercourse and is shallow.
+    //
+    // Depth needs its own, gentler curve. Sharing the shoal gate made a creek
+    // flicker between shallow and deep tile by tile wherever it widened by a
+    // single cell, because that gate is deliberately abrupt — it is looking for
+    // the edge of a bay. Depth changes gradually, so it is read over a wider
+    // band.
+    let base = if wet {
+        let (col, amt) = (SHALLOW, SHALLOW_AMOUNT);
+        lerp(base, col, amt * (1.0 - smoothstep(0.40, 0.85)))
+    } else {
+        base
+    };
+    Some((base, wet.then_some(near as f32 / 24.0)))
 }
 
 /// Sample the level-of-detail cell `(cx, cy)` — the block of `lod × lod` tiles
@@ -170,14 +312,38 @@ fn sample_patch(
 ) -> Option<Patch> {
     if lod > 1 {
         let block = summary.block(cx, cy, lod)?;
-        let bloom = block.bloom.map(|s| {
-            let (r, g, b) = s.color();
-            (s, Color32::from_rgb(r, g, b))
+        // A coarse cell stands for a whole block of country, so it never draws
+        // a mark of its own (see `Detail::mark`) — only the wash. Its stand is
+        // therefore just the species and how much of the block is in flower.
+        let bloom = block.bloom.map(|sp| {
+            let (r, g, b) = sp.color();
+            let stand = flower::Stand {
+                species: sp,
+                vigour: block.bloom_cover,
+                standing: 1.0,
+            };
+            (stand, Color32::from_rgb(r, g, b))
         });
-        return Some(Patch { fill: block.fill, bloom, bloom_cover: block.bloom_cover });
+        // No shoal wash is added here. The pyramid now averages the colour
+        // `ground_at` gives each tile, shoals and river shallows included, so
+        // a coastal block already carries its shore — adding a second wash on
+        // top double-counted it, and because the close view has no such wash,
+        // the extra appeared all at once the moment tiles merged. That was the
+        // one zoom step that read as a cut rather than a slide.
+        //
+        // Averaging also keeps the island's outline from staircasing, which is
+        // what the wash was originally for: a block half land and half sea
+        // comes out between the two of its own accord.
+        let fill = block.fill;
+        return Some(Patch {
+            fill,
+            bloom,
+            slope: summary.slope(cx, cy, lod),
+        });
     }
     let tile = world.get(cx, cy)?;
-    let base = terrain_color(tile.terrain);
+    let (base, open) = ground_at(world, cx, cy)?;
+    let wet = open.is_some();
     let fill = if tile.explored { base } else { shadowed(base) };
     // Only tiles whose flowers are actually in blossom this month carry the
     // bloom cue; off-season sites read bare.
@@ -187,9 +353,39 @@ fn sample_patch(
         .filter(|f| tile.explored && f.in_bloom(month))
         .map(|f| {
             let (r, g, b) = f.species.color();
-            (f.species, Color32::from_rgb(r, g, b))
+            // What is actually left on the patch, as a share of what it holds
+            // when full. Whichever of the two the plant trades in: a poppy
+            // offers no nectar at all and a leatherwood barely any pollen, so
+            // taking the larger keeps a patch from reading as stripped merely
+            // because it never had one of them to give.
+            let share = |have: f32, full: f32| if full > 0.0 { have / full } else { 0.0 };
+            let standing = share(f.nectar, f.max_nectar)
+                .max(share(f.pollen, f.max_pollen))
+                .clamp(0.0, 1.0);
+            // How much of the tile is in flower: how thickly the patch grows,
+            // tempered by the season. A patch out of its window but still
+            // holding forage is kept visible by `standing` — that is forage the
+            // player can send bees to, so the map has to show it.
+            let vigour = (f.density * f.species.bloom(month).max(standing)).clamp(0.0, 1.0);
+            let stand = flower::Stand {
+                species: f.species,
+                vigour,
+                standing,
+            };
+            (stand, Color32::from_rgb(r, g, b))
         });
-    Some(Patch { fill, bloom, bloom_cover: if bloom.is_some() { 1.0 } else { 0.0 } })
+    // Central differences through the tile. Water is left flat: the sea has no
+    // relief to shade, and shading the elevation world-gen happened to leave
+    // under it would ripple the ocean like a ploughed field.
+    let slope = if wet {
+        (0.0, 0.0)
+    } else {
+        (
+            (height_at(world, cx + 1, cy) - height_at(world, cx - 1, cy)) * 0.5,
+            (height_at(world, cx, cy + 1) - height_at(world, cx, cy - 1)) * 0.5,
+        )
+    };
+    Some(Patch { fill, bloom, slope })
 }
 
 /// Draw the overworld. `cam` is the world-space point shown at screen centre,
@@ -210,7 +406,6 @@ pub fn draw_overworld(
     let avail = ui.available_size();
     let (resp, painter) = ui.allocate_painter(avail, Sense::click_and_drag());
     let rect = resp.rect;
-    painter.rect_filled(rect, 0.0, OCEAN);
 
     // The flat-top, offset hex transform for this frame; `cam` is shown centred.
     let view = HexView::new(rect.center(), cam, size);
@@ -249,11 +444,37 @@ pub fn draw_overworld(
     // out. Every per-tile cue below is gated the same way, so the map loses
     // detail steadily as it zooms out and never regains it.
     let detail = detail_for(size, lod);
+    // The hexes used to be ruled off in near-black, which drew a hard graph-
+    // paper lattice over the country and was the loudest thing on the map. The
+    // grid is still worth showing up close — it is the unit the player moves
+    // and forages in — but as a hairline shadow between cells, not a cage.
     let edge = if detail.edge {
-        Stroke::new((cell * 0.05).max(0.25), Color32::from_rgb(8, 10, 14))
+        Stroke::new(
+            (cell * 0.035).max(0.5),
+            Color32::from_rgba_unmultiplied(16, 24, 26, 40),
+        )
     } else {
         Stroke::NONE
     };
+
+    // The hour's own light. Made before anything is painted because the sea
+    // beyond the map's edge has to be lit by it too.
+    let sun = Sun::new(app.clock.sun_elevation());
+
+    // The backdrop is the sea the map's own unexplored deep water is drawn as
+    // (`OCEAN` is held equal to it by a test in `palette`), so panning off the
+    // island runs on into more unknown ocean instead of stopping at a visible
+    // rim. It has to take the hour's light exactly as the grid's own tiles do,
+    // or the two agree by day and part company after dark — which drew a bright
+    // edge down the side of the world at night. The raster branch is the one
+    // exception: it lays a single night scrim over everything afterwards, so
+    // its backdrop must go down unlit and be dimmed along with the picture.
+    let backdrop = if lod > MAX_LOD {
+        OCEAN
+    } else {
+        sun.apply(OCEAN)
+    };
+    painter.rect_filled(rect, 0.0, backdrop);
 
     if lod > MAX_LOD {
         // Beyond this the mosaic is coarser than the cached raster of the whole
@@ -271,8 +492,17 @@ pub fn draw_overworld(
         let b = view.to_screen(vec2(span_w, span_h) - o);
         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         painter.image(tex, Rect::from_two_pos(a, b), uv, Color32::WHITE);
+        // The raster is baked at full daylight, so it needs the night laid over
+        // it. The hex path below colours each tile by the hour instead, which
+        // is finer than a flat scrim can be.
+        overlay::day_night(&painter, rect, app.clock.light());
     } else {
         let month = app.clock.month();
+        // The fixed north-west lamp the relief is shaded by. Coarse cells
+        // average a whole block of country, so their slopes are gentler than
+        // any single tile's — the shading is leaned on harder to compensate,
+        // which keeps the island looking like the same island at every zoom.
+        let relief = Relief::new(if lod > 1 { 1.45 } else { 1.0 });
         if lod > 1 {
             // Coarse cells read the cached pyramid rather than the tiles under
             // them, so bring it up to date first — a band at a time, on a timer.
@@ -283,13 +513,21 @@ pub fn draw_overworld(
         // of background between neighbours — a dark lattice that swallows the
         // terrain colour just as the hexes get small — so unoutlined hexes are
         // drawn a touch oversized and tile solidly.
-        let draw_size = if edge == Stroke::NONE { cell * 1.02 } else { cell * 0.98 };
+        let draw_size = if edge == Stroke::NONE {
+            cell * 1.02
+        } else {
+            cell * 0.98
+        };
         // Fills and blossoms each go into one mesh: a wide view can hold tens of
         // thousands of hexes, and a handful of flat triangles apiece is what
         // keeps that affordable where per-shape polygons and circles would not.
         let terrain_cull = rect.expand(cell * 2.0);
         let mut fills = Mesh::default();
         let mut blossoms = Mesh::default();
+        // Tile outlines are collected rather than painted as they are met, so
+        // they can be laid over the single batched fill mesh afterwards —
+        // painting them inside the loop would bury them under it.
+        let mut edges: Vec<Shape> = Vec::new();
         // Coarse lattice indices covering the visible window (one extra ring to
         // cover the half-cell stagger and partly-visible edge cells).
         let (cx0, cy0) = (x0 / lod - 1, y0 / lod - 1);
@@ -314,9 +552,14 @@ pub fn draw_overworld(
                 // merged. The square root keeps a small patch visible from a
                 // distance — the point of showing it at all — while letting a
                 // full field reach the same strength it has close up.
-                if let Some((_, col)) = petals.filter(|_| !detail.mark) {
-                    let wash = patch.bloom_cover.clamp(0.0, 1.0).sqrt() * 0.5;
-                    fill = lerp(fill, lerp(col, BLOOM, 0.35), wash);
+                //
+                // The wash is toward the species' own colour, not toward a pale
+                // blossom white: washing to white bleached a whole island of
+                // mixed country to one shade of cream at the far zoom, which
+                // hid the very terrain the relief is there to show.
+                if let Some((stand, col)) = petals.filter(|_| !detail.mark) {
+                    let wash = stand.vigour.clamp(0.0, 1.0).powf(0.75) * 0.32;
+                    fill = lerp(fill, col, wash);
                 }
                 // The coarse lattice is a hex grid in its own right — columns
                 // `lod · COL_STEP` apart, odd ones half a coarse row lower — so
@@ -327,35 +570,71 @@ pub fn draw_overworld(
                 if !terrain_cull.contains(c) {
                     continue;
                 }
-                if edge == Stroke::NONE {
-                    super::hex::hex_mesh(&mut fills, c, draw_size, fill);
-                } else {
-                    draw_hex_flat(&painter, c, draw_size, fill, edge);
+                // Light the ground: shade it for the lie of the land, then
+                // give it the hour's own colour.
+                let (dzdx, dzdy) = patch.slope;
+                // Shaded for the lie of the land. The hour's own light is laid
+                // on afterwards — over the blossoms too, in one pass across the
+                // finished meshes, so a field and the flowers standing in it
+                // are lit by the same sun instead of only the ground dimming
+                // at dusk.
+                let fill = scale(fill, relief.shade(dzdx, dzdy));
+                // The same slope, as a shading gradient *across* the hexagon,
+                // so neighbouring tiles blend into one hillside instead of
+                // reading as a staircase of flat chips. Capped, or a cliff
+                // turns one tile into a black-and-white wedge.
+                let tilt = vec2(
+                    (-dzdx * TILT).clamp(-0.14, 0.14),
+                    (-dzdy * TILT).clamp(-0.14, 0.14),
+                );
+                super::hex::hex_mesh_tilted(&mut fills, c, draw_size, fill, tilt);
+                if edge != Stroke::NONE {
+                    edges.push(super::hex::hex_outline_flat(c, draw_size, edge));
                 }
-                if let Some((species, col)) = petals.filter(|_| detail.mark) {
+                if let Some((stand, col)) = petals.filter(|_| detail.mark) {
                     if detail.flower {
                         // Room for petals: draw the species' own blossom, sized
                         // to sit inside its tile with ground showing around it,
                         // and softened onto the terrain it stands on.
-                        let r = cell * 0.38;
-                        flower::add(&mut blossoms, c, r, species, flower::tile_rot(cx, cy), fill);
+                        // Nudged and resized per tile. Identical blossoms
+                        // stamped dead centre of every hex read as a decal
+                        // sheet; a field wants its flowers standing where they
+                        // happened to come up.
+                        let jx = super::terrain::jitter(cx, cy, 0xB10_5500) - 0.5;
+                        let jy = super::terrain::jitter(cx, cy, 0x50FA_11E0) - 0.5;
+                        let jr = super::terrain::jitter(cx, cy, 0x01EA_F1E5);
+                        let r = cell * (0.33 + 0.12 * jr);
+                        let at = c + vec2(jx, jy) * cell * 0.26;
+                        flower::add(&mut blossoms, at, r, stand, flower::tile_rot(cx, cy), fill);
                     } else {
-                        painter.circle_filled(c, (cell * 0.2).max(1.0), col);
+                        // Too small for petals, but the dot can still carry how
+                        // much is on offer: a thin or worked-over patch makes a
+                        // smaller mark than a field in full flow.
+                        let weight = (0.55 + 0.45 * stand.vigour) * (0.7 + 0.3 * stand.standing);
+                        painter.circle_filled(c, (cell * 0.22 * weight).max(1.0), sun.apply(col));
                     }
                 }
             }
         }
         if !fills.is_empty() {
+            for v in &mut fills.vertices {
+                v.color = sun.apply(v.color);
+            }
             painter.add(Shape::mesh(fills));
         }
+        if !edges.is_empty() {
+            painter.extend(edges);
+        }
         if !blossoms.is_empty() {
+            // One sweep of the hour's light over every blossom vertex: cheaper
+            // than lighting each petal as it is built, and it guarantees the
+            // flowers and the ground they stand on agree about the time of day.
+            for v in &mut blossoms.vertices {
+                v.color = sun.apply(v.color);
+            }
             painter.add(Shape::mesh(blossoms));
         }
     }
-
-    // Dim the land toward night by the current daylight; drawn over the terrain
-    // but under bees and markers so foragers stay legible after dark.
-    overlay::day_night(&painter, rect, app.clock.light());
 
     // Apiary markers (the selected one highlighted) and their bees.
     for (i, ap) in app.apiaries.iter().enumerate() {
@@ -393,10 +672,18 @@ pub fn draw_overworld(
                     // Bees at home are inside the box, out of sight; skipping them
                     // keeps a big operation from painting tens of thousands of dots
                     // stacked on the apiary marker every frame.
-                    BeeState::InHive { .. } | BeeState::Unloading { .. } | BeeState::HoldingWater => {
+                    BeeState::InHive { .. }
+                    | BeeState::Unloading { .. }
+                    | BeeState::HoldingWater => {
                         continue;
                     }
-                    BeeState::Traveling { from, to, depart, arrive, .. } => {
+                    BeeState::Traveling {
+                        from,
+                        to,
+                        depart,
+                        arrive,
+                        ..
+                    } => {
                         let denom = (arrive.saturating_sub(depart)).max(1) as f64;
                         let elapsed =
                             app.clock.tick.saturating_sub(depart) as f64 + sub_tick as f64;
@@ -408,7 +695,11 @@ pub fn draw_overworld(
                 };
                 if cull.contains(bc) {
                     painter.circle_filled(bc, (size * 0.16).max(2.0), Color32::from_rgb(20, 16, 8));
-                    painter.circle_filled(bc, (size * 0.1).max(1.2), Color32::from_rgb(250, 226, 90));
+                    painter.circle_filled(
+                        bc,
+                        (size * 0.1).max(1.2),
+                        Color32::from_rgb(250, 226, 90),
+                    );
                 }
             }
         }
@@ -432,7 +723,13 @@ pub fn draw_overworld(
     // HUD corner: world position of the cursor + its terrain.
     let terr = world
         .get(app.cursor.0, app.cursor.1)
-        .map(|t| if t.explored { t.terrain.name() } else { "unexplored" })
+        .map(|t| {
+            if t.explored {
+                t.terrain.name()
+            } else {
+                "unexplored"
+            }
+        })
         .unwrap_or("—");
     painter.text(
         rect.left_top() + vec2(8.0, 6.0),
@@ -482,9 +779,15 @@ fn draw_hive_marker(painter: &egui::Painter, c: Pos2, size: f32, selected: bool)
     let w = (size * 0.7).max(5.0);
     let h = (size * 0.6).max(4.0);
     let (body, lid) = if selected {
-        (Color32::from_rgb(196, 146, 82), Color32::from_rgb(150, 108, 58))
+        (
+            Color32::from_rgb(196, 146, 82),
+            Color32::from_rgb(150, 108, 58),
+        )
     } else {
-        (Color32::from_rgb(158, 118, 68), Color32::from_rgb(120, 88, 48))
+        (
+            Color32::from_rgb(158, 118, 68),
+            Color32::from_rgb(120, 88, 48),
+        )
     };
     let edge = Stroke::new((size * 0.05).max(0.8), Color32::from_rgb(72, 50, 26));
 
@@ -523,7 +826,11 @@ fn tile_info(app: &App, x: i32, y: i32) -> Vec<String> {
             out.push(t.terrain.name().to_string());
             if let Some(f) = &t.flowers {
                 let month = app.clock.month();
-                out.push(format!("{} · {:.0}% cover", f.species.name(), f.density * 100.0));
+                out.push(format!(
+                    "{} · {:.0}% cover",
+                    f.species.name(),
+                    f.density * 100.0
+                ));
                 if f.in_bloom(month) {
                     out.push(format!("Nectar {:.0}/{:.0}", f.nectar, f.max_nectar));
                     out.push(format!("Pollen {:.0}/{:.0}", f.pollen, f.max_pollen));
@@ -548,6 +855,98 @@ mod tests {
     use crate::sim::hex;
     use crate::sim::world::{Terrain, Tile};
 
+    /// Grass with a round bay in one corner and a few creeks threading it —
+    /// the mixture that showed the seam.
+    fn coastal_world() -> World {
+        let (w, h) = (64, 64);
+        let mut world = World {
+            w,
+            h,
+            tiles: vec![
+                Tile {
+                    terrain: Terrain::Grass,
+                    elevation: 0.5,
+                    explored: true,
+                    flowers: None
+                };
+                (w * h) as usize
+            ],
+            hive_pos: (0, 0),
+            seed: 1,
+            on_tasmania: false,
+            flora_sites: Vec::new(),
+            flora_month: None,
+            active: Vec::new(),
+        };
+        let mut put = |x: i32, y: i32| {
+            world.tiles[(y * w + x) as usize].terrain = Terrain::Water;
+            world.tiles[(y * w + x) as usize].elevation = 0.2;
+        };
+        for y in 0..h {
+            for x in 0..w {
+                if ((x - 16).pow(2) + (y - 16).pow(2)) < 144 {
+                    put(x, y);
+                }
+            }
+        }
+        for y in 0..h {
+            put(40, y);
+            put(52, y);
+        }
+        for x in 0..w {
+            put(x, 44);
+        }
+        world
+    }
+
+    #[test]
+    fn the_map_does_not_jump_when_tiles_merge() {
+        // Crossing from full detail into merged cells is the one zoom step the
+        // player sees as a cut rather than a slide, because it swaps where the
+        // colour comes from. A coarse cell must therefore land close to the
+        // average of the tiles it stands for.
+        let world = coastal_world();
+        let mut summary = MapSummary::new();
+        summary.refresh(&world, 0, Month::January);
+        let (mut worst, mut total, mut n) = (0.0f32, 0.0f32, 0.0f32);
+        for cy in 1..31 {
+            for cx in 1..31 {
+                let mut fine = [0.0f32; 3];
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let p = sample_patch(
+                            &world,
+                            &summary,
+                            cx * 2 + dx,
+                            cy * 2 + dy,
+                            1,
+                            Month::January,
+                        )
+                        .unwrap();
+                        for (k, v) in [p.fill.r(), p.fill.g(), p.fill.b()].into_iter().enumerate() {
+                            fine[k] += v as f32 / 4.0;
+                        }
+                    }
+                }
+                let c = sample_patch(&world, &summary, cx, cy, 2, Month::January).unwrap();
+                let d = [c.fill.r(), c.fill.g(), c.fill.b()]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(k, v)| (v as f32 - fine[k]).abs())
+                    .fold(0.0f32, f32::max);
+                worst = worst.max(d);
+                total += d;
+                n += 1.0;
+            }
+        }
+        let mean = total / n;
+        println!("seam: worst {worst:.1}  mean {mean:.1}");
+        assert!(
+            worst <= 4.0 && mean <= 2.0,
+            "merging tiles shifts the map by up to {worst:.0} (mean {mean:.1}) per channel"
+        );
+    }
+
     #[test]
     fn a_single_tile_is_drawn_as_itself() {
         // At full detail a cell *is* a tile, so it is read straight from the
@@ -571,9 +970,125 @@ mod tests {
         };
         let summary = super::super::summary::MapSummary::new();
         let at = |x| sample_patch(&world, &summary, x, 0, 1, Month::January).map(|p| p.fill);
-        assert_eq!(at(0), Some(terrain_color(Terrain::Forest)));
-        assert_eq!(at(1), Some(shadowed(terrain_color(Terrain::Forest))));
+        // The two tiles differ in their per-tile variation, so they are
+        // compared by brightness rather than by exact colour: the fogged one
+        // must read as a shadow of the lit one.
+        let lum = |c: Color32| c.r() as f32 + c.g() as f32 + c.b() as f32;
+        let lit = lum(at(0).expect("the hive's own tile is on the map"));
+        let fogged = lum(at(1).expect("the tile beside it is on the map too"));
+        assert!(
+            fogged < lit * 0.6,
+            "fog dims the tile it covers: {fogged} vs {lit}"
+        );
         assert_eq!(at(2), None, "off the map is open sea");
+    }
+
+    #[test]
+    fn a_river_is_never_shoaled_even_where_it_bends() {
+        // Shoaling is a coastal effect. A river is one tile wide, so every tile
+        // along it touches land, and a *bend* touches land on two sides — the
+        // peak of any "how mixed is this tile's edge" measure. Neither may be
+        // given the coastline's pale wash; it was that bleach leaking onto
+        // them that made inland water glare. Meanwhile a real shore still has
+        // to shoal, or the wash has simply been switched off.
+        //
+        // A river is however deliberately *lighter* than the open sea — it is
+        // shallow, and the depth lift is what stops it reading as a black gash
+        // through bright country. So the test cannot just ask whether the
+        // river is bright; it computes what each tile should be with the depth
+        // lift alone, and checks that nothing else was added on top.
+        let n = 11usize;
+        let mut tiles = vec![
+            Tile {
+                terrain: Terrain::Grass,
+                elevation: 0.4,
+                explored: true,
+                flowers: None,
+            };
+            n * n
+        ];
+        let mut wet = |x: usize, y: usize| {
+            tiles[y * n + x].terrain = Terrain::Water;
+        };
+        // An L-shaped river: down column 2, then right along row 5. The corner
+        // at (2, 5) is the bend under test.
+        for y in 0..=5 {
+            wet(2, y);
+        }
+        for x in 2..n {
+            wet(x, 5);
+        }
+        // A body of open water filling the bottom-left, so there is a genuine
+        // shore to compare against.
+        for y in 8..n {
+            for x in 0..5 {
+                wet(x, y);
+            }
+        }
+        let world = World {
+            w: n as i32,
+            h: n as i32,
+            tiles,
+            hive_pos: (0, 0),
+            seed: 1,
+            on_tasmania: false,
+            flora_sites: Vec::new(),
+            flora_month: None,
+            active: Vec::new(),
+        };
+        let summary = super::super::summary::MapSummary::new();
+        let at = |x, y| {
+            sample_patch(&world, &summary, x, y, 1, Month::January)
+                .expect("inside the map")
+                .fill
+        };
+        // What a water tile should look like with the shallow lift and nothing
+        // else — worked out here independently of the code under test.
+        let unwashed = |x: i32, y: i32| {
+            let base = super::super::terrain::ground(
+                Terrain::Water,
+                0.4,
+                super::super::terrain::jitter(x, y, 0x5EED),
+            );
+            let mut near = 0;
+            for dy in -2..=2i32 {
+                for dx in -2..=2i32 {
+                    let wet = world
+                        .get(x + dx, y + dy)
+                        .map(|t| t.terrain == Terrain::Water)
+                        .unwrap_or(true);
+                    if (dx, dy) != (0, 0) && wet {
+                        near += 1;
+                    }
+                }
+            }
+            let t = ((near as f32 / 24.0 - 0.40) / 0.45).clamp(0.0, 1.0);
+            lerp(
+                base,
+                SHALLOW,
+                SHALLOW_AMOUNT * (1.0 - t * t * (3.0 - 2.0 * t)),
+            )
+        };
+        for (x, y, what) in [(2, 3, "a straight reach"), (2, 5, "the bend")] {
+            assert_eq!(
+                at(x, y),
+                unwashed(x, y),
+                "{what} of the river was given the coastline's wash"
+            );
+        }
+        // A bend must look like the reach it turns out of, give or take the
+        // per-tile jitter every water tile carries, or the wash is keying off
+        // the neighbour count again.
+        let (bend, reach) = (at(2, 5), at(2, 3));
+        let apart = (bend.r() as i32 - reach.r() as i32).abs()
+            + (bend.g() as i32 - reach.g() as i32).abs()
+            + (bend.b() as i32 - reach.b() as i32).abs();
+        assert!(
+            apart <= 6,
+            "the bend does not match a straight reach: {bend:?} vs {reach:?}"
+        );
+        // The shore of the open water must still shoal, or the wash is dead.
+        assert_ne!(at(2, 8), unwashed(2, 8), "a real shore stopped shoaling");
     }
 
     #[test]
@@ -629,11 +1144,18 @@ mod tests {
             size *= 0.99;
             steps += 1;
         }
-        assert!(steps > 500, "the sweep should be fine-grained ({steps} steps)");
+        assert!(
+            steps > 500,
+            "the sweep should be fine-grained ({steps} steps)"
+        );
         // ...and by the far end everything has gone.
         assert_eq!(
             detail_for(0.05, lod_for(0.05, 10_000_000)),
-            Detail { edge: false, mark: false, flower: false }
+            Detail {
+                edge: false,
+                mark: false,
+                flower: false
+            }
         );
     }
 
@@ -646,7 +1168,11 @@ mod tests {
                 let d = detail_for(size, lod);
                 assert_eq!(
                     d,
-                    Detail { edge: false, mark: false, flower: false },
+                    Detail {
+                        edge: false,
+                        mark: false,
+                        flower: false
+                    },
                     "lod {lod} at size {size} dressed a clump up as a tile"
                 );
             }
