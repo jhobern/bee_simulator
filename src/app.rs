@@ -33,18 +33,39 @@ const SAVE_MAGIC: &[u8; 4] = b"BEEB";
 /// map, whose column count) changed, so older files can't be read across.
 /// Bumped to 14 when forage levels shrank from two bytes to one.
 /// Bumped to 15 when frames began recording a per-cell cocoon tally.
+/// Bumped to 17 when the payload became MessagePack rather than bincode.
 ///
-/// **Bump this for any change to what is written, anywhere in the graph.**
-/// Saves are bincode, which is positional and carries no field names, so a
-/// reader simply takes the next bytes in order and calls them whatever the
-/// current struct says comes next. Adding, removing or reordering a single
-/// field — however deep — therefore does not degrade gracefully: it slides
-/// everything after it along and the rest of the file decodes as nonsense,
-/// usually surfacing as a baffling complaint about some unrelated value much
-/// further on. `#[serde(default)]` does *not* rescue this; it only applies to
-/// self-describing formats, which this is not. The version byte is the only
-/// thing standing between a format change and a corrupt load.
-const SAVE_VERSION: u8 = 16;
+/// **Bump this only when the *meaning* of what is written changes** — not
+/// merely because a field was added or dropped.
+///
+/// Saves used to be bincode, which is positional and carries no field names: a
+/// reader simply took the next bytes in order and called them whatever the
+/// current struct said came next, so adding, removing or reordering a single
+/// field — however deep — slid everything after it along and the rest of the
+/// file decoded as nonsense. Every change, however small, therefore had to
+/// bump this byte and throw away the player's games, which made a long-running
+/// apiary impossible to keep across a day's work.
+///
+/// The payload is now MessagePack written with named fields (structs as maps,
+/// enum variants by name), which is self-describing, so the format tolerates
+/// the ordinary run of changes on its own:
+///
+/// * **A new field** is simply absent from older saves. Mark it
+///   `#[serde(default)]` (or `default = "…"`) and old files load with it at
+///   its default — this is now the *rule* for every field added to anything
+///   reachable from [`SaveGame`], and the only thing the compiler can't
+///   enforce for you.
+/// * **A dropped field** is still present in older saves and is ignored.
+/// * **Reordering** fields, or enum variants, no longer matters at all; a
+///   variant is written by name, so new ones can be added anywhere.
+///
+/// What it does *not* survive is a change of meaning: renaming a field or
+/// variant, changing a field's type, or keeping the shape while changing how
+/// the numbers in it are read (the hex-grid rework, or forage levels shrinking
+/// from two bytes to one). Those still need this byte bumped, because a save
+/// that decodes cleanly into the wrong world is far worse than one that is
+/// turned away at the door.
+const SAVE_VERSION: u8 = 17;
 
 /// How many numbered save slots the menu offers, alongside the quick save and
 /// the autosave. Five is enough to keep a few seasons or a few experiments
@@ -559,6 +580,14 @@ pub struct BoxRef {
 
 /// The persistable slice of the game — everything needed to restore play,
 /// leaving out purely-runtime bits like the RNG and the quit flag.
+///
+/// Fields are written under their own names (see [`SAVE_VERSION`]), so
+/// anything added here — or anywhere below it — must carry `#[serde(default)]`
+/// to keep older saves loadable. The handful left without one are the fields
+/// whose absence would quietly restore the *wrong* game rather than a slightly
+/// emptier one: the seed and map the whole world is rebuilt from, the colonies
+/// themselves, and the clock they live by. A save missing those is better
+/// turned away than loaded.
 #[derive(Serialize, Deserialize)]
 pub struct SaveGame {
     /// The world seed + map kind the tile grid is regenerated from on load,
@@ -567,6 +596,10 @@ pub struct SaveGame {
     map: MapKind,
     /// The fog-of-war overlay: one bit per tile (row-major), the only per-tile
     /// *terrain* state the player changes.
+    ///
+    /// Taken as "nothing explored yet" if absent, which costs the player their
+    /// scouting rather than their apiary.
+    #[serde(default)]
     explored: Vec<u8>,
     /// Standing nectar and pollen stocks, quantised to a fraction of each
     /// patch's capacity, for the flowering tiles in `World::flora_sites` order
@@ -599,11 +632,20 @@ pub struct SaveGame {
     #[serde(default)]
     market: Market,
     clock: Clock,
+    /// Where the player had left the cursor and the view — pure convenience,
+    /// so they default happily rather than standing between an old save and
+    /// the colony inside it.
+    #[serde(default)]
     cursor: (i32, i32),
+    #[serde(default)]
     zoom: u16,
+    #[serde(default = "default_view")]
     view: ViewMode,
+    #[serde(default = "default_speed")]
     speed: Speed,
+    #[serde(default)]
     settings_mode: bool,
+    #[serde(default)]
     selected_setting: usize,
     #[serde(default = "default_edit_season")]
     edit_season: Season,
@@ -613,12 +655,60 @@ fn default_edit_season() -> Season {
     Season::Spring
 }
 
+/// Where a save that doesn't say drops the player: the overworld, which is
+/// where a new game starts and the one view that is always available.
+fn default_view() -> ViewMode {
+    ViewMode::Overworld
+}
+
+/// A save that doesn't say what speed it was running at is picked up paused,
+/// so the player chooses when the season starts moving again.
+fn default_speed() -> Speed {
+    Speed::Paused
+}
+
 impl SaveGame {
     /// Drop the forage stocks, reproducing a save written before they were
     /// persisted, so the backwards-compatibility path can be exercised.
     #[cfg(test)]
     pub(crate) fn clear_forage_for_test(&mut self) {
         self.forage.clear();
+    }
+}
+
+/// The same game as some *other* build of it would have written: several of
+/// this build's fields missing, and a couple it has never heard of in their
+/// place. It stands in, in the tests, for the ordinary churn the save format
+/// now has to absorb without costing anyone their apiary — a field added last
+/// week, a field dropped next week — and it lives here rather than with the
+/// tests because the fields it copies are this module's own.
+#[cfg(test)]
+#[derive(Serialize)]
+pub(crate) struct SaveFromAnotherBuild {
+    seed: u32,
+    map: MapKind,
+    apiaries: Vec<Apiary>,
+    clock: Clock,
+    wallet: u64,
+    /// Fields no build of this game has ever had. A reader must step over
+    /// them without complaint, the way a future build will step over the ones
+    /// we drop.
+    hive_scales: Vec<(usize, f32)>,
+    weather_station: bool,
+}
+
+#[cfg(test)]
+impl SaveFromAnotherBuild {
+    pub(crate) fn from_snapshot(snap: &SaveGame) -> Self {
+        Self {
+            seed: snap.seed,
+            map: snap.map,
+            apiaries: snap.apiaries.clone(),
+            clock: snap.clock,
+            wallet: snap.wallet,
+            hive_scales: vec![(0, 42.5), (1, 38.25)],
+            weather_station: true,
+        }
     }
 }
 
@@ -982,25 +1072,42 @@ impl App {
     }
 
     /// Encode the current game into the compact binary save format: a small
-    /// magic/version header followed by gzip-compressed bincode. This is far
-    /// smaller than the old JSON (the world grid compresses especially well).
+    /// magic/version header followed by gzip-compressed MessagePack. This is
+    /// far smaller than the old JSON (the world grid compresses especially
+    /// well), and unlike the bincode it replaced it carries field names, so
+    /// saves survive the ordinary run of changes (see [`SAVE_VERSION`]).
     pub fn encode_save(&self) -> Result<Vec<u8>, String> {
         Self::encode_snapshot(&self.save_snapshot())
     }
 
     /// Encode an explicit snapshot — shared by [`encode_save`] and tests.
     pub fn encode_snapshot(snap: &SaveGame) -> Result<Vec<u8>, String> {
+        Self::encode_payload(snap)
+    }
+
+    /// The header-and-gzip wrapper around any serialisable payload. Generic
+    /// only so the tests can write a *differently shaped* save — one with a
+    /// field missing or an unknown one added — through the very same pipeline
+    /// a future build would.
+    fn encode_payload<T: Serialize>(payload: &T) -> Result<Vec<u8>, String> {
         use flate2::Compression;
         use flate2::write::GzEncoder;
-        use std::io::Write;
 
-        let raw = bincode::serialize(snap).map_err(|e| e.to_string())?;
-        let mut out = Vec::with_capacity(raw.len() / 2 + 8);
+        let mut out = Vec::with_capacity(1 << 16);
         out.extend_from_slice(SAVE_MAGIC);
         out.push(SAVE_VERSION);
-        let mut gz = GzEncoder::new(out, Compression::default());
-        gz.write_all(&raw).map_err(|e| e.to_string())?;
-        gz.finish().map_err(|e| e.to_string())
+        // Structs as maps, so every field travels under its own name.
+        let gz = GzEncoder::new(out, Compression::default());
+        let mut ser = rmp_serde::Serializer::new(gz).with_struct_map();
+        payload.serialize(&mut ser).map_err(|e| e.to_string())?;
+        ser.into_inner().finish().map_err(|e| e.to_string())
+    }
+
+    /// Encode an arbitrarily-shaped payload as if it were a save, so the
+    /// tolerance of the format to added and removed fields can be tested.
+    #[cfg(test)]
+    pub(crate) fn encode_foreign_shape<T: Serialize>(payload: &T) -> Result<Vec<u8>, String> {
+        Self::encode_payload(payload)
     }
 
     /// Decode bytes produced by [`encode_save`] back into a snapshot, checking
@@ -1029,7 +1136,7 @@ impl App {
         let mut gz = GzDecoder::new(&bytes[5..]);
         let mut raw = Vec::new();
         gz.read_to_end(&mut raw).map_err(|e| e.to_string())?;
-        bincode::deserialize(&raw).map_err(|e| e.to_string())
+        rmp_serde::from_slice(&raw).map_err(|e| e.to_string())
     }
 
     /// Serialise the game to `SAVE_PATH`, using `ok_msg` as the toast text on

@@ -351,9 +351,9 @@ pub struct Frame {
     /// winters when there is no brood in it at all.
     ///
     /// Left empty by frames that have never raised brood, and only allocated
-    /// once there is something to put in it. Note that this is *not* optional
-    /// in a save: bincode is positional, so adding this field changed the
-    /// format for every frame and required a `SAVE_VERSION` bump.
+    /// once there is something to put in it — which is also what a frame from
+    /// a save written before cells counted cocoons comes back as.
+    #[serde(default)]
     pub cocoons: Vec<u8>,
     /// Which flower the pollen in each cell was packed from, parallel to
     /// `cells` and coded by [`crate::pollen::Source::code`]; `0` where the
@@ -366,9 +366,10 @@ pub struct Frame {
     /// only way to show that.
     ///
     /// Left empty by frames that have never held pollen, and only allocated
-    /// once there is something to put in it. Like `cocoons`, this is *not*
-    /// optional in a save — bincode is positional, so adding it changed the
-    /// format for every frame and required a `SAVE_VERSION` bump.
+    /// once there is something to put in it. Like `cocoons`, an older save
+    /// that has no such field for a frame simply restores it empty, and the
+    /// comb loses only the memory of which flower its stores came from.
+    #[serde(default)]
     pub pollen: Vec<u8>,
 }
 
