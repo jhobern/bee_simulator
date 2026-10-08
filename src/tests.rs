@@ -3971,16 +3971,17 @@ fn operation_economics_report() {
     }
 }
 
-/// A save from another build is turned away by the header, not by bincode.
+/// A save from another build is turned away by the header, not by the codec.
 ///
-/// Saves are positional bincode, so a file written by a build whose structs
-/// differ by even one field does not read as "mostly right": every value after
-/// the change is taken from the wrong offset. Left to bincode, that surfaces as
-/// whatever nonsense the misaligned bytes happen to spell — a real one was
+/// The payload is self-describing now, so most changes pass straight through
+/// (see the test below); the version byte is reserved for the ones that don't,
+/// where the bytes still decode but no longer *mean* the same thing. Back when
+/// saves were positional bincode, letting one of those through surfaced as
+/// whatever nonsense the misaligned bytes happened to spell — a real one was
 /// "invalid value: integer `14`, expected variant index 0 <= i < 11", which
-/// tells a player nothing and sent us looking at the cell enum rather than at
-/// the frame field that had actually been added. The version byte has to catch
-/// it first, and say plainly what is wrong.
+/// told a player nothing and sent us looking at the cell enum rather than at
+/// the frame field that had actually been added. Whatever the codec, a save
+/// this build can't read has to be caught at the door and said plainly.
 #[test]
 fn a_save_from_a_different_build_is_refused_with_a_plain_explanation() {
     let app = App::with_seed(7);
@@ -4004,4 +4005,60 @@ fn a_save_from_a_different_build_is_refused_with_a_plain_explanation() {
         panic!("junk must not decode");
     };
     assert!(err.contains("not a bee save"), "got: {err}");
+}
+
+/// A save written by a build whose fields differ from ours still hands back
+/// the colonies inside it.
+///
+/// This is the whole reason the payload carries field names. Every save used
+/// to be positional, so a single new field anywhere in the graph — a tally on
+/// a cell, a setting on a hive — invalidated every file written before it, and
+/// the apiary a player had spent a season building went with it. Testing a
+/// change meant starting again. Now a reader takes the fields it recognises,
+/// steps over the ones it doesn't, and defaults the ones that aren't there, so
+/// only a change of *meaning* costs anybody a save.
+#[test]
+fn a_save_of_a_different_shape_still_hands_back_the_apiary() {
+    use crate::app::SaveFromAnotherBuild;
+
+    let mut app = App::with_seed(100);
+    // Long enough for the colony to have laid, capped and stored something, so
+    // the frames being carried across are full of real per-cell detail.
+    for _ in 0..3000 {
+        app.tick();
+    }
+    app.wallet = 4321;
+    let hives = app.apiaries[0].hives.len();
+    let population = app.current_hive().population();
+    let honey = app.current_hive().counts.honey;
+
+    let other = SaveFromAnotherBuild::from_snapshot(&app.save_snapshot());
+    let bytes = App::encode_foreign_shape(&other).expect("the other build's save should encode");
+
+    let save = App::decode_save(&bytes).expect("a save of another shape should still load");
+    let mut loaded = App::with_seed(1);
+    loaded.apply_snapshot(save);
+
+    // What the other build did write came through, down to the comb.
+    assert_eq!(loaded.apiaries[0].hives.len(), hives, "hives should survive");
+    assert_eq!(
+        loaded.current_hive().population(),
+        population,
+        "the colony should survive a save of a different shape"
+    );
+    assert_eq!(
+        loaded.current_hive().counts.honey,
+        honey,
+        "capped stores should survive cell for cell"
+    );
+    assert_eq!(loaded.wallet, 4321, "the wallet should survive");
+
+    // What it didn't write is defaulted rather than refused: the fog of war
+    // comes back unexplored, and the game is picked up paused.
+    assert_eq!(loaded.speed, crate::app::Speed::Paused);
+    assert_eq!(loaded.view, crate::app::ViewMode::Overworld);
+    assert!(
+        !loaded.world.tiles.iter().any(|t| t.explored),
+        "a save with no fog-of-war overlay should load unexplored, not fail"
+    );
 }
