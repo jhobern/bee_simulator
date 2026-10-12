@@ -16,7 +16,13 @@ use super::yard::{box_units, wood_colors};
 // Frame-composition colours, matching the terminal theme (src/ui/theme.rs) so
 // the two front-ends read the same.
 const HONEY: Color32 = Color32::from_rgb(236, 190, 70);
+/// The pale wax capping over sealed honey. Sealed stores are the one thing a
+/// strip has to answer at a glance — a capped frame is a frame worth taking —
+/// so they are drawn as their own band rather than lumped in with open honey.
+const CAPPED: Color32 = Color32::from_rgb(242, 230, 198);
 const NECTAR: Color32 = Color32::from_rgb(206, 152, 44);
+/// Fed sugar syrup: clear and pale, so it never reads as the colony's honey.
+const SYRUP: Color32 = Color32::from_rgb(196, 210, 214);
 const POLLEN: Color32 = Color32::from_rgb(226, 142, 40);
 const BEE_BREAD: Color32 = Color32::from_rgb(158, 92, 30);
 const BROOD: Color32 = Color32::from_rgb(150, 120, 80);
@@ -577,37 +583,41 @@ fn draw_box_ghost(ui: &egui::Ui, hive: &Hive, bi: usize, p: Pos2) {
     );
 }
 
-/// One hanging frame as a thin vertical composition bar: stores and brood
-/// stacked from the bottom (honey → nectar → pollen → brood → drawn comb) over
-/// bare foundation, with a selection cap and a queen marker.
+/// One hanging frame as a thin vertical composition bar, read top to bottom:
+/// capped honey, open honey, syrup, nectar, bee bread, pollen, brood, empty
+/// drawn comb, and then bare foundation filling whatever is left at the bottom.
+/// A selection cap and a queen marker go over the top.
+///
+/// That order is the frame itself. Bees store their honey in an arch over the
+/// brood and work it up into the corners, keep the pollen in a band between
+/// the two, and raise brood in the middle and bottom of the comb — so a strip
+/// built downward from honey is a sketch of the frame the player would lift
+/// out. Stacking it upward from honey, as this used to, drew every frame
+/// upside down.
+///
+/// Syrup is counted. A colony fed through a dearth can hold most of a frame in
+/// it, and leaving it out made a frame you had just fed look as bare as one
+/// that was starving.
 fn draw_frame_strip(painter: &egui::Painter, r: Rect, hive: &Hive, fi: usize) {
     let f = &hive.frames[fi];
     let cap = f.capacity().max(1) as f32;
     let h = r.height();
-    let seg = |count: usize| count as f32 / cap * h;
-    let segments = [
-        (seg(f.count(|c| c.is_honey())), HONEY),
-        (seg(f.count(|c| c.is_nectar())), NECTAR),
-        (seg(f.count(|c| c.is_pollen())), POLLEN),
-        (seg(f.count(|c| c.is_bee_bread())), BEE_BREAD),
-        (seg(f.count(|c| c.is_brood())), BROOD),
-        (seg(f.count(|c| c.is_comb())), DRAWN),
-    ];
+    let segments = strip_bands(f).map(|(n, col)| (n as f32 / cap * h, col));
 
     painter.rect_filled(r, 0.0, BARE);
-    let mut y = r.bottom();
+    let mut y = r.top();
     for (sh, col) in segments {
         if sh <= 0.0 {
             continue;
         }
-        let top = (y - sh).max(r.top());
+        let bottom = (y + sh).min(r.bottom());
         painter.rect_filled(
-            Rect::from_min_max(pos2(r.left(), top), pos2(r.right(), y)),
+            Rect::from_min_max(pos2(r.left(), y), pos2(r.right(), bottom)),
             0.0,
             col,
         );
-        y = top;
-        if y <= r.top() {
+        y = bottom;
+        if y >= r.bottom() {
             break;
         }
     }
@@ -643,6 +653,22 @@ fn draw_frame_strip(painter: &egui::Painter, r: Rect, hive: &Hive, fi: usize) {
     }
 }
 
+/// The bands of a frame strip, as a cell count and a colour each, in the order
+/// they are drawn from the top of the frame downward. See
+/// [`draw_frame_strip`] for why that is the order.
+fn strip_bands(f: &crate::sim::interior::Frame) -> [(usize, Color32); 8] {
+    [
+        (f.count(|c| c.is_capped_honey()), CAPPED),
+        (f.count(|c| c.is_honey() && !c.is_capped_honey()), HONEY),
+        (f.count(|c| c.is_syrup()), SYRUP),
+        (f.count(|c| c.is_nectar()), NECTAR),
+        (f.count(|c| c.is_bee_bread()), BEE_BREAD),
+        (f.count(|c| c.is_pollen()), POLLEN),
+        (f.count(|c| c.is_brood()), BROOD),
+        (f.count(|c| c.is_comb()), DRAWN),
+    ]
+}
+
 /// Whether slot `fi` has had its frame lifted out (see [`StackOpts::vacant`]).
 fn is_vacant(opts: &StackOpts<'_>, fi: usize) -> bool {
     opts.vacant.is_some_and(|v| v.contains(&fi))
@@ -663,4 +689,71 @@ fn fill_block(painter: &egui::Painter, r: Rect, body: Color32, edge: Color32) {
         0.0,
         edge,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::interior::{CELL_UNITS, Cell, Frame};
+
+    fn frame_of(cells: &[(Cell, usize)]) -> Frame {
+        let mut f = Frame::new();
+        let mut i = 0;
+        for &(c, n) in cells {
+            for _ in 0..n {
+                f.cells[i] = c;
+                i += 1;
+            }
+        }
+        f
+    }
+
+    /// Syrup shows in a frame strip.
+    ///
+    /// A fed colony's frames are full of it over autumn, and the strip used to
+    /// count only honey, nectar, pollen, bee bread and brood — so a box the
+    /// bees had just taken two litres of sugar into read as empty drawn comb,
+    /// which is exactly the opposite of what the feeding decision needs.
+    #[test]
+    fn a_syruped_frame_does_not_read_as_empty() {
+        let f = frame_of(&[(Cell::Syrup(CELL_UNITS), 300), (Cell::Comb, 100)]);
+        let bands = strip_bands(&f);
+        let syrup = bands.iter().find(|&&(_, c)| c == SYRUP).unwrap().0;
+        assert_eq!(syrup, 300, "the syrup in the frame must be counted");
+    }
+
+    /// The bands are stacked the way a frame fills: honey over the top, the
+    /// brood nest below it, bare comb at the bottom.
+    #[test]
+    fn the_bands_run_honey_down_to_brood() {
+        let f = frame_of(&[
+            (Cell::CappedHoney(CELL_UNITS), 1),
+            (Cell::Honey(CELL_UNITS), 2),
+            (Cell::Syrup(CELL_UNITS), 3),
+            (Cell::Nectar(CELL_UNITS), 4),
+            (Cell::BeeBread(crate::sim::interior::POLLEN_CELL_UNITS), 5),
+            (Cell::Pollen(crate::sim::interior::POLLEN_CELL_UNITS), 6),
+            (Cell::Egg { age: 0 }, 7),
+            (Cell::Comb, 8),
+        ]);
+        let bands = strip_bands(&f);
+        let counts: Vec<usize> = bands.iter().map(|&(n, _)| n).collect();
+        assert_eq!(counts, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        let colours: Vec<Color32> = bands.iter().map(|&(_, c)| c).collect();
+        assert_eq!(
+            colours,
+            vec![
+                CAPPED, HONEY, SYRUP, NECTAR, BEE_BREAD, POLLEN, BROOD, DRAWN
+            ]
+        );
+    }
+
+    /// Capped honey is counted once, as capped — not again as open honey.
+    #[test]
+    fn capped_honey_is_not_counted_twice() {
+        let f = frame_of(&[(Cell::CappedHoney(CELL_UNITS), 40)]);
+        let bands = strip_bands(&f);
+        assert_eq!(bands[0].0, 40);
+        assert_eq!(bands[1].0, 0);
+    }
 }
