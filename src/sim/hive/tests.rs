@@ -3380,3 +3380,27 @@ fn a_nucleus_arrives_on_comb_already_filed_under_flowers() {
         known + bare
     );
 }
+
+/// The hive views paint the baskets of the bees carrying pollen up from the
+/// entrance, and nothing in the colony records what any one of those bees is
+/// holding. The last load through the door is a fair stand-in: a colony works
+/// one or two flows at a time, so the flow coming in is the colour to show.
+#[test]
+fn the_hive_remembers_the_flow_the_last_load_came_off() {
+    let mut rng = StdRng::seed_from_u64(5);
+    let mut hive = Hive::new((10, 10), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    assert_eq!(hive.last_pollen, None, "a fresh hive has seen no flow");
+
+    let clover = pollen::Source::Flower(crate::sim::flora::Species::WhiteClover);
+    hive.store(Resource::Pollen, 5, Some(clover));
+    assert_eq!(hive.last_pollen, Some(clover));
+
+    // Nectar carries no pollen colour, so it must not wipe the flow.
+    hive.store(Resource::Nectar, 5, None);
+    assert_eq!(hive.last_pollen, Some(clover));
+
+    let wattle = pollen::Source::Flower(crate::sim::flora::Species::Wattle);
+    hive.store(Resource::Pollen, 5, Some(wattle));
+    assert_eq!(hive.last_pollen, Some(wattle), "the newest flow shows");
+}

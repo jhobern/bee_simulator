@@ -33,7 +33,13 @@ use egui::{Color32, Pos2, vec2};
 use crate::sim::flora::{GrowthForm, Species};
 
 /// How a species' blossom is drawn.
-enum Bloom {
+///
+/// Shared with the forage scene, which paints the same flower large and from
+/// the side: a species has one shape, and the map symbol and the scene have to
+/// agree on it or the tile the player clicks is not the plant they then stand
+/// in. New species only need a line in [`bloom_of`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Bloom {
     /// Flat, open flower with `n` petals around a small eye — clover-family and
     /// orchard blossom, the shape most people picture as "flower".
     Star(usize),
@@ -47,7 +53,9 @@ enum Bloom {
     Filament,
 }
 
-fn bloom_of(sp: Species) -> Bloom {
+/// The shape `sp`'s blossom is drawn with, in both the map symbol and the
+/// forage scene.
+pub fn bloom_of(sp: Species) -> Bloom {
     match sp {
         Species::Wattle => Bloom::Puff,
         Species::BlueGum => Bloom::Filament,
