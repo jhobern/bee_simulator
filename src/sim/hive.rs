@@ -380,9 +380,15 @@ impl HallBee {
     /// plus renderer sub-tick), easing in and out of the leg so she starts and
     /// stops like a walking insect rather than at a constant glide, and holding
     /// on the far end through her dwell.
-    pub fn pos(&self, time: f32) -> (f32, f32) {
-        let span = self.arrive.saturating_sub(self.depart).max(1) as f32;
-        let t = ((time - self.depart as f32) / span).clamp(0.0, 1.0);
+    ///
+    /// `time` counts ticks from the start of the game, which is why it is
+    /// `f64`. At 2,000 ticks a game-day a three-year-old save is already past
+    /// 288,000, where an `f32` can only resolve about 1/32 of a tick and a
+    /// ten-year-old one 1/16; the sub-tick the renderer hands in is finer than
+    /// that, so in `f32` the whole crowd advances in visible steps.
+    pub fn pos(&self, time: f64) -> (f32, f32) {
+        let span = self.arrive.saturating_sub(self.depart).max(1) as f64;
+        let t = ((time - self.depart as f64) / span).clamp(0.0, 1.0) as f32;
         let e = t * t * (3.0 - 2.0 * t);
         (
             self.from.0 + (self.to.0 - self.from.0) * e,
@@ -480,9 +486,9 @@ impl QueenLeg {
     /// Frame-space position at fractional time `time`, easing in and out of
     /// each leg so she starts and stops like a walking insect rather than at a
     /// constant glide.
-    pub fn pos(&self, time: f32) -> (f32, f32) {
-        let span = self.arrive.saturating_sub(self.depart).max(1) as f32;
-        let t = ((time - self.depart as f32) / span).clamp(0.0, 1.0);
+    pub fn pos(&self, time: f64) -> (f32, f32) {
+        let span = self.arrive.saturating_sub(self.depart).max(1) as f64;
+        let t = ((time - self.depart as f64) / span).clamp(0.0, 1.0) as f32;
         let e = t * t * (3.0 - 2.0 * t);
         (
             self.from.0 + (self.to.0 - self.from.0) * e,
@@ -512,19 +518,19 @@ pub struct QueenAnim {
 
 impl QueenAnim {
     /// The leg she is on at fractional time `time`.
-    pub fn leg_at(&self, time: f32) -> Option<&QueenLeg> {
+    pub fn leg_at(&self, time: f64) -> Option<&QueenLeg> {
         if !self.ready {
             return None;
         }
         self.legs
             .iter()
-            .find(|l| time < l.until as f32)
+            .find(|l| time < l.until as f64)
             .or(self.legs.back())
     }
 
     /// Which frame face she is on, and where, at fractional time `time` (whole
     /// tick plus renderer sub-tick).
-    pub fn at(&self, time: f32) -> Option<(usize, (f32, f32))> {
+    pub fn at(&self, time: f64) -> Option<(usize, (f32, f32))> {
         self.leg_at(time).map(|l| (l.frame, l.pos(time)))
     }
 

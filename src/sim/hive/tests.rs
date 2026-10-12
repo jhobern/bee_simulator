@@ -1911,7 +1911,7 @@ fn queen_walks_onto_a_cell_before_the_egg_is_revealed() {
         "she stays put until the egg is revealed"
     );
     assert_eq!(
-        hive.queen_anim.at(spot.reveal_at as f32),
+        hive.queen_anim.at(spot.reveal_at as f64),
         Some((sel, (egg_col as f32, egg_row as f32))),
         "she is standing on the cell as its egg appears"
     );
@@ -1971,7 +1971,7 @@ fn queen_walks_round_the_frame_edge_instead_of_teleporting() {
         hive.economy_step(&clock, 20.0, &mut rng);
         hive.interior_step(&clock, 1.0, &mut rng);
         for k in 0..4 {
-            let time = clock.tick as f32 + k as f32 * 0.25;
+            let time = clock.tick as f64 + k as f64 * 0.25;
             let now = hive.queen_anim.at(time).expect("queen is placed");
             if let Some((pf, pp)) = prev {
                 if pf == now.0 {
@@ -2004,6 +2004,129 @@ fn queen_walks_round_the_frame_edge_instead_of_teleporting() {
     );
 }
 
+/// A worker staged onto a cell is sent to that cell's own coordinates, not to
+/// its corner. Everything else in the two views puts a bee resting on a cell at
+/// integer frame coordinates — the queen laying, `nearest_cell`, the drone
+/// spots — and the honeycomb's odd rows are staggered half a column across, so
+/// half a cell along each axis lands the worker over a neighbour.
+#[test]
+fn a_staged_worker_is_sent_to_the_cell_she_fills() {
+    let mut rng = StdRng::seed_from_u64(31);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    let sel = hive.selected_frame;
+    hive.reset_interior_anim();
+    let mut clock = Clock::new();
+    clock.tick += 1;
+    // First look takes the baseline snapshot; nothing is staged off it.
+    hive.interior_step(&clock, 1.0, &mut rng);
+
+    // Fill a scattering of cells, on both odd and even rows, and in the first
+    // and last columns where a half-cell offset would run off the comb.
+    let cells = [(0usize, 0usize), (1, 1), (7, 2), (FRAME_COLS - 1, 3)];
+    for &(x, y) in &cells {
+        hive.frames[sel].set(x, y, Cell::Nectar(CELL_UNITS));
+    }
+    hive.recount();
+    clock.tick += 1;
+    hive.interior_step(&clock, 1.0, &mut rng);
+
+    for &(x, y) in &cells {
+        let idx = Frame::idx(x, y);
+        assert!(
+            hive.work_spots
+                .iter()
+                .any(|w| w.frame == sel && w.idx == idx),
+            "filling ({x},{y}) should stage a worker onto it"
+        );
+        let bee = hive
+            .hall_bees
+            .iter()
+            .find(|b| b.frame == sel && b.to == (x as f32, y as f32))
+            .unwrap_or_else(|| panic!("no worker is walking to ({x},{y}) itself"));
+        assert_eq!(bee.to, (x as f32, y as f32));
+    }
+}
+
+/// A held cell goes back to showing its real contents the moment its reveal is
+/// due, whether or not anything has pruned the spot.
+///
+/// The frame bench draws comb while running as an *apiary* view, so
+/// `interior_step` — which is what retires expired spots — never runs for it.
+/// Without the check inside `shown_cell` the bench went on showing a cell's
+/// old contents for as long as it was left open.
+#[test]
+fn a_held_cell_reveals_itself_once_its_reveal_tick_passes() {
+    let mut rng = StdRng::seed_from_u64(32);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    let sel = hive.selected_frame;
+    hive.reset_interior_anim();
+    let mut clock = Clock::new();
+    clock.tick += 1;
+    hive.interior_step(&clock, 1.0, &mut rng);
+
+    let (x, y) = (4, 3);
+    hive.frames[sel].set(x, y, Cell::Nectar(CELL_UNITS));
+    hive.recount();
+    clock.tick += 1;
+    hive.interior_step(&clock, 1.0, &mut rng);
+
+    let idx = Frame::idx(x, y);
+    let spot = *hive
+        .work_spots
+        .iter()
+        .find(|w| w.frame == sel && w.idx == idx)
+        .expect("the filled cell is held back");
+    assert_eq!(spot.display, Cell::Comb, "it holds the old, empty look");
+    assert_eq!(hive.shown_cell(sel, x, y, clock.tick), Cell::Comb);
+    assert_eq!(
+        hive.shown_cell(sel, x, y, spot.reveal_at - 1),
+        Cell::Comb,
+        "still held the tick before the reveal"
+    );
+    // Nothing is stepped: the spot is still in the list, exactly as it would be
+    // on the bench.
+    assert!(hive.work_spots.iter().any(|w| w.idx == idx));
+    assert_eq!(
+        hive.shown_cell(sel, x, y, spot.reveal_at),
+        Cell::Nectar(CELL_UNITS),
+        "the real cell shows through from its reveal tick on"
+    );
+}
+
+/// Opening a hive starts its interior from a clean baseline. The GUI used to
+/// skip this, so a colony you came back to after a season judged every egg
+/// laid while you were away against a season-old snapshot.
+#[test]
+fn reopening_a_hive_clears_its_stale_interior() {
+    let (mut hive, mut rng) = laying_colony(33);
+    let sel = hive.selected_frame;
+    let mut clock = Clock::new();
+    for _ in 0..40 {
+        clock.tick += 1;
+        hive.interior_step(&clock, 1.0, &mut rng);
+    }
+    assert!(!hive.hall_bees.is_empty(), "the hall should have filled up");
+    assert_eq!(hive.snap.len(), hive.frames[sel].cells.len());
+    assert!(hive.queen_anim.ready);
+
+    hive.reset_interior_anim();
+    assert!(hive.hall_bees.is_empty(), "the old crowd is gone");
+    assert!(hive.work_spots.is_empty(), "no held cells are carried over");
+    assert!(hive.snap.is_empty(), "the stale snapshot is dropped");
+    assert_eq!(hive.snap_frame, usize::MAX);
+    assert!(!hive.queen_anim.ready, "the queen is re-placed on entry");
+
+    // The next look re-baselines rather than staging the whole frame at once.
+    clock.tick += 1;
+    hive.interior_step(&clock, 1.0, &mut rng);
+    assert!(
+        hive.work_spots.is_empty(),
+        "a fresh entry stages no change burst"
+    );
+}
+
 #[test]
 fn a_cell_awaiting_the_queen_shows_empty_not_its_old_brood() {
     let (mut hive, mut rng) = laying_colony(5);
@@ -2019,7 +2142,10 @@ fn a_cell_awaiting_the_queen_shows_empty_not_its_old_brood() {
     let mut clock = Clock::new();
     clock.tick += 1;
     hive.interior_step(&clock, 1.0, &mut rng);
-    assert!(matches!(hive.shown_cell(sel, x, y), Cell::Capped { .. }));
+    assert!(matches!(
+        hive.shown_cell(sel, x, y, clock.tick),
+        Cell::Capped { .. }
+    ));
 
     // The bee emerges and the queen lays there before the view looks again.
     hive.frames[sel].set(x, y, Cell::Egg { age: 0 });
@@ -2033,7 +2159,7 @@ fn a_cell_awaiting_the_queen_shows_empty_not_its_old_brood() {
         "the egg should wait for the queen to reach it"
     );
     assert_eq!(
-        hive.shown_cell(sel, x, y),
+        hive.shown_cell(sel, x, y, clock.tick),
         Cell::Comb,
         "the emerged cell should show empty"
     );
@@ -2066,7 +2192,7 @@ fn queen_lays_each_egg_in_turn_from_where_she_stands() {
     for (&idx, (reveal_at, anim)) in &seen {
         let cell = ((idx % FRAME_COLS) as f32, (idx / FRAME_COLS) as f32);
         // She lays from where she stands into that cell or one touching it.
-        if let Some((f, (qx, qy))) = anim.at(*reveal_at as f32)
+        if let Some((f, (qx, qy))) = anim.at(*reveal_at as f64)
             && f == sel
             && (qx - cell.0).abs() <= 1.0
             && (qy - cell.1).abs() <= 1.0
@@ -2833,7 +2959,7 @@ fn drones_loaf_on_drawn_comb_and_amble_without_jumping() {
     for i in 0..DRONES {
         let mut prev = hive.drone_pos(sel, i, 0.0).unwrap();
         for step in 1..=STEPS {
-            let p = hive.drone_pos(sel, i, step as f32 * 0.5).unwrap();
+            let p = hive.drone_pos(sel, i, step as f64 * 0.5).unwrap();
             let d = (p.0 - prev.0).hypot((p.1 - prev.1) * 2.0);
             worst = worst.max(d * 2.0);
             if d < 0.02 {
@@ -2884,7 +3010,7 @@ fn the_queens_court_is_drawn_from_the_bees_around_her() {
     for i in 0..300 {
         let clock = Clock { tick: base + i };
         hive.interior_step(&clock, 1.0, &mut rng);
-        let Some((qf, q)) = hive.queen_anim.at(clock.tick as f32) else {
+        let Some((qf, q)) = hive.queen_anim.at(clock.tick as f64) else {
             continue;
         };
         looked += 1;
@@ -2901,7 +3027,7 @@ fn the_queens_court_is_drawn_from_the_bees_around_her() {
             // Where she actually is, not the spot she is making for: the queen
             // walks on while her court shuffles after her, so a court that
             // keeps station has to be judged on the gap it is holding.
-            let here = b.pos(clock.tick as f32);
+            let here = b.pos(clock.tick as f64);
             let gap = (here.0 - q.0).hypot(here.1 - q.1);
             worst = worst.max(gap);
             if gap < 2.2 {

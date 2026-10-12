@@ -15,13 +15,21 @@ use super::palette::lerp;
 use super::wax;
 
 /// Worker/queen/drone marker colours, matching the terminal theme's hues.
-/// A plain worker. Straw rather than lemon: sampled off a photograph of a
-/// working frame, the pale bands of a honeybee average about (198, 177, 157) —
-/// a warm, barely-saturated fawn. The old near-primary yellow was what made
-/// these read as cartoon bees stuck on a photograph of comb, and since most of
-/// the crowd are plain workers it set the tone of the whole view.
+/// A plain worker: warm amber.
+///
+/// Sampled off a photograph of a working frame, the pale bands of a honeybee
+/// average about (198, 177, 157) — a warm, barely-saturated fawn. That is the
+/// colour of a bee filling the eye; it is *not* the colour that reads as one at
+/// comb scale, where she is a few pixels across, sitting on wax that is itself
+/// a warm mid-brown. Laid on that, the sampled fawn has almost no contrast with
+/// the comb and the crowd disappears into it, so the drawn worker keeps the
+/// photograph's hue and lifts its value and saturation until she stands off the
+/// wax. What is deliberately not done is the near-primary yellow this replaced,
+/// which is what made these read as cartoon bees stuck on a photograph of comb,
+/// and since most of the crowd are plain workers it set the tone of the whole
+/// view.
 const BEE: Color32 = Color32::from_rgb(238, 180, 72);
-/// The job colours stay well clear of the worker's straw, so the few bees
+/// The job colours stay well clear of the worker's amber, so the few bees
 /// carrying a message or a load still pick out of the crowd at a glance.
 const WAGGLE: Color32 = Color32::from_rgb(250, 88, 26);
 const NECTAR: Color32 = Color32::from_rgb(240, 138, 40);
@@ -78,6 +86,7 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
     let resp = ui.allocate_rect(rect, Sense::hover());
     let painter = ui.painter_at(rect);
     let sel = hive.selected_frame;
+    let tick = app.clock.tick;
 
     // The dark inside of the hive body, behind everything.
     painter.rect_filled(rect, 4.0, HIVE_DARK);
@@ -187,7 +196,7 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
             // A cell being built, filled or laid keeps its old look until the
             // bee (or, for a new egg, the queen) working it has walked over and
             // settled — mirroring the terminal view — so nothing pops into place.
-            let cell = hive.shown_cell(sel, x, y);
+            let cell = hive.shown_cell(sel, x, y, tick);
             let center = offset_center(origin, size, x, y);
             // The flower this cell's pollen was actually packed from, so the
             // stores read as a record of what the colony has been working.
@@ -221,8 +230,9 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
     // terminal view uses: loafing drones first, then crawling hall bees, then
     // the queen on top. All positions are in frame-space (column, row); a bee
     // resting on a cell sits at that cell's integer coordinates.
-    let tick = app.clock.tick;
-    let time = tick as f32 + sub_tick;
+    // Ticks since the game began, plus the renderer's fraction of the current
+    // one, kept in `f64`. See [`beat_phase`] for why it cannot be `f32`.
+    let time = tick as f64 + sub_tick as f64;
 
     // Drones: the fat, dark males loaf on drawn comb through the warm months,
     // most numerous in high summer and gone by winter. Each sits on a cell for
@@ -259,10 +269,10 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
                 c,
                 size * 0.92,
                 heading,
-                time + i as f32,
+                beat_phase(time + i as f64),
                 1.0,
                 Look {
-                    gait: time * speed / STRIDE * std::f32::consts::TAU + i as f32,
+                    gait: gait_phase(time * speed as f64 / STRIDE as f64 * TAU64 + i as f64),
                     ..Look::worker(DRONE).walking(walking(speed))
                 },
             );
@@ -321,16 +331,19 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
         // separately because while she is stood over a cell working she is not
         // moving at all, and a bee that is not moving still has to be facing
         // somewhere sensible.
-        let visit = |t: f32| -> ((f32, f32), f32, u64) {
+        let visit = |t: f64| -> ((f32, f32), f32, u64) {
             if !tending {
                 return ((0.0, 0.0), 0.0, 0);
             }
-            let held = t - b.arrive as f32 - delay;
+            let held = t - b.arrive as f64 - delay as f64;
             if held <= 0.0 {
                 return ((0.0, 0.0), 0.0, 0);
             }
-            let n = (held / period).floor();
-            let (step, dip) = visit_phase(held / period - n);
+            // Which visit she is on, and how far through it — worked out in
+            // `f64` so that the round she is a thousand ticks into still
+            // advances by the sub-tick the renderer handed in.
+            let n = (held / period as f64).floor();
+            let (step, dip) = visit_phase((held / period as f64 - n) as f32);
             if !matches!(b.chore, Chore::Nurse) {
                 return ((0.0, 0.0), dip, n as u64);
             }
@@ -355,7 +368,7 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
         // way the sim is walking her: her round of cells moves her too, and
         // facing her along the sim's leg had her stepping sideways and
         // backwards across the comb.
-        const LOOK: f32 = 0.3;
+        const LOOK: f64 = 0.3;
         let (ax, ay) = b.pos(time + LOOK);
         let ((ox2, oy2), _, _) = visit(time + LOOK);
         let (vx, vy) = (ax + ox2 - bx, ay + oy2 - by);
@@ -417,7 +430,7 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
                     b.heading
                 })
             }),
-            time + (b.depart % 64) as f32,
+            beat_phase(time + (b.depart % 64) as f64),
             vis,
             Look {
                 pollen,
@@ -425,9 +438,11 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
                 tongue,
                 // One step per stride of ground actually covered, measured
                 // along the leg she is walking, so her feet stay planted.
-                gait: ((bx0 - b.from.0).hypot(by0 - b.from.1) + ox.hypot(oy)) / STRIDE
-                    * std::f32::consts::TAU
-                    + (b.depart % 16) as f32,
+                gait: gait_phase(
+                    (((bx0 - b.from.0).hypot(by0 - b.from.1) + ox.hypot(oy)) / STRIDE) as f64
+                        * TAU64
+                        + (b.depart % 16) as f64,
+                ),
                 // Read from where she actually is a moment later, so the easing
                 // into and out of each leg — and the pause at the end of it —
                 // show in her step rather than having to be guessed at from the
@@ -480,7 +495,7 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
                 c,
                 size * 1.04,
                 heading,
-                time,
+                beat_phase(time),
                 vis,
                 Look {
                     // Half again as long as a worker was not enough to find her on a
@@ -488,7 +503,7 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
                     // A real queen is nearly twice her daughters' length, and it is
                     // the only proportion that tells them apart at a glance.
                     long: 1.9,
-                    gait: time * speed / STRIDE * std::f32::consts::TAU,
+                    gait: gait_phase(time * speed as f64 / STRIDE as f64 * TAU64),
                     ..Look::worker(QUEEN).walking(walking(speed))
                 },
             );
@@ -512,31 +527,22 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
     );
 
     // Hovering a cell shows its contents in a panel that follows the pointer.
-    if let Some(p) = resp.hover_pos() {
-        let w = SQRT3 * size;
-        let row = (((p.y - origin.y - size) / (1.5 * size)).round() as i32)
-            .clamp(0, rows as i32 - 1) as usize;
-        let col = (((p.x - origin.x - (row % 2) as f32 * (w * 0.5) - w * 0.5) / w).round() as i32)
-            .clamp(0, cols as i32 - 1) as usize;
-        if offset_center(origin, size, col, row).distance(p) <= size * 1.1 {
-            overlay::info_box(
-                &painter,
-                p,
-                rect,
-                &cell_info(col, row, hive.shown_cell(hive.selected_frame, col, row)),
-            );
-        }
+    if let Some(p) = resp.hover_pos()
+        && let Some((col, row)) = pick_cell(origin, size, cols, rows, p)
+    {
+        overlay::info_box(
+            &painter,
+            p,
+            rect,
+            &cell_info(
+                col,
+                row,
+                hive.shown_cell(hive.selected_frame, col, row, tick),
+            ),
+        );
     }
 }
 
-/// Draw a bee, drone or queen on the comb: the same insect the forage scene and
-/// the yard draw, wearing this view's job colour on its bands.
-///
-/// The comb used to show its crowd as plain coloured discs. The colour is doing
-/// real work — it says what each bee is carrying or doing — so it is kept, but
-/// it is now worn by an animal rather than by a dot. `r` is the radius of room
-/// the creature has, and `vis` fades it out as it walks off the frame's edge.
-#[allow(clippy::too_many_arguments)]
 /// How hard a bee at `cells` cells per tick should be working her legs. A brisk
 /// crawl across the comb is about a third of a cell a tick; anything at or past
 /// that walks flat out, and a bee holding still does not step at all.
@@ -561,6 +567,79 @@ fn bee_seed(b: &crate::sim::hive::HallBee) -> u64 {
 /// Real nurses visit a larva well over a thousand times a day, so these are
 /// short calls rather than shifts.
 const VISIT_TICKS: f32 = 24.0;
+
+/// One full turn, in `f64` — the width every animation phase here is folded
+/// back into before it is narrowed to `f32` for the drawing.
+const TAU64: f64 = std::f64::consts::TAU;
+
+/// One wing-beat, in ticks. [`bee::draw`] beats the wings at `sin(beat · 26)`,
+/// so a beat comes round every `τ/26` of a tick.
+const BEAT_TICKS: f64 = TAU64 / 26.0;
+
+/// An absolute animation time — ticks since the game began plus the renderer's
+/// sub-tick — folded into a single wing-beat.
+///
+/// The fold has to happen in `f64`. The clock counts 2,000 ticks a game-day,
+/// so a three-year-old colony is past tick 288,000, where an `f32` holds only
+/// about 1/32 of a tick and a ten-year-old one 1/16. A wing-beat is 1/4 of a
+/// tick long, so handed the raw count the wings stop beating and start
+/// strobing: the phase only changes when the clock crosses one of the few
+/// values an `f32` still has left. Wrapped first, the value handed on is
+/// always a small number and keeps its full precision.
+fn beat_phase(time: f64) -> f32 {
+    time.rem_euclid(BEAT_TICKS) as f32
+}
+
+/// A step-cycle angle folded into one turn, for the same reason as
+/// [`beat_phase`]: the gait is a sine of this, so only where it sits in the
+/// current cycle means anything.
+fn gait_phase(radians: f64) -> f32 {
+    radians.rem_euclid(TAU64) as f32
+}
+
+/// The comb cell whose drawn hexagon holds screen point `p`, or `None` when the
+/// point is off the comb.
+///
+/// The cells are a true hexagonal lattice, so the hexagon a point falls in is
+/// the one whose *centre* is nearest it — and the centre is taken from
+/// [`offset_center`], the very function that drew the cell, so the pick and the
+/// drawing cannot disagree. Rounding the row first and then solving for the
+/// column, as this used to, ignores that the odd rows are staggered half a
+/// column across: near a shared edge the rounded row is often the neighbouring
+/// one, and the column worked out within it then lands a cell away.
+///
+/// Only the three rows and two columns around the point can win, so this stays
+/// a handful of distance comparisons rather than a search.
+fn pick_cell(origin: Pos2, size: f32, cols: usize, rows: usize, p: Pos2) -> Option<(usize, usize)> {
+    if cols == 0 || rows == 0 {
+        return None;
+    }
+    let w = SQRT3 * size;
+    let row_f = (p.y - origin.y - size) / (1.5 * size);
+    let mut best: Option<((usize, usize), f32)> = None;
+    for dr in -1..=1 {
+        let row = row_f.floor() as i32 + dr;
+        if row < 0 || row >= rows as i32 {
+            continue;
+        }
+        let row = row as usize;
+        let col_f = (p.x - origin.x - (row % 2) as f32 * (w * 0.5) - w * 0.5) / w;
+        for dc in 0..=1 {
+            let col = col_f.floor() as i32 + dc;
+            if col < 0 || col >= cols as i32 {
+                continue;
+            }
+            let col = col as usize;
+            let d = offset_center(origin, size, col, row).distance_sq(p);
+            if best.is_none_or(|(_, b)| d < b) {
+                best = Some(((col, row), d));
+            }
+        }
+    }
+    // A point beyond the comb's edge resolves to the nearest cell too, so it is
+    // only a hover once it is actually within a cell of it.
+    best.filter(|&(_, d)| d <= size * size).map(|(c, _)| c)
+}
 
 /// How far a bee advances her step cycle per cell-width of ground covered.
 /// Pinning the gait to distance rather than to the clock is what stops her
@@ -661,6 +740,14 @@ impl Look {
     }
 }
 
+/// Draw a bee, drone or queen on the comb: the same insect the forage scene and
+/// the yard draw, wearing this view's job colour on its bands.
+///
+/// The comb used to show its crowd as plain coloured discs. The colour is doing
+/// real work — it says what each bee is carrying or doing — so it is kept, but
+/// it is now worn by an animal rather than by a dot. `r` is the radius of room
+/// the creature has, and `vis` fades it out as it walks off the frame's edge.
+#[allow(clippy::too_many_arguments)]
 fn creature(
     painter: &egui::Painter,
     c: Pos2,
@@ -984,4 +1071,127 @@ fn brood_line(label: &str, age: u32, stage_ticks: u32, next: &str) -> String {
     let days = age as f32 / TICKS_PER_DAY as f32;
     let pct = (age as f32 / stage_ticks as f32 * 100.0).clamp(0.0, 100.0);
     format!("{label} · {days:.1} days ({pct:.0}% to {next})")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cheap deterministic stream, so the sampling below doesn't need an RNG
+    /// dependency and every run tests the same points.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next_f32(&mut self) -> f32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((self.0 >> 33) as f32) / ((1u64 << 31) as f32)
+        }
+    }
+
+    /// Whether a point lies inside the pointy-top hexagon of circumradius
+    /// `size` about the origin — the shape `wax::socket` actually paints.
+    fn in_hex(dx: f32, dy: f32, size: f32) -> bool {
+        let (dx, dy) = (dx.abs(), dy.abs());
+        dx <= SQRT3 * size * 0.5 && dy <= size - dx / SQRT3
+    }
+
+    /// Hovering a cell picks the cell drawn under the pointer.
+    ///
+    /// Every point inside a cell's drawn hexagon must resolve to that cell.
+    /// This is the whole of the bug: the old picker rounded the row and then
+    /// solved for the column within it, which near a shared edge named the
+    /// neighbouring row and so landed a cell across.
+    #[test]
+    fn a_point_inside_a_cell_picks_that_cell() {
+        let origin = Pos2::new(31.0, 17.0);
+        let size = 9.0;
+        let (cols, rows) = (14usize, 22usize);
+        let mut rng = Lcg(0x5EED);
+        let (mut tried, mut hit) = (0u32, 0u32);
+        while tried < 10_000 {
+            let col = (rng.next_f32() * cols as f32) as usize % cols;
+            let row = (rng.next_f32() * rows as f32) as usize % rows;
+            // Rejection-sample a point inside the hexagon itself.
+            let dx = (rng.next_f32() * 2.0 - 1.0) * size;
+            let dy = (rng.next_f32() * 2.0 - 1.0) * size;
+            if !in_hex(dx, dy, size * 0.999) {
+                continue;
+            }
+            tried += 1;
+            let c = offset_center(origin, size, col, row);
+            if pick_cell(origin, size, cols, rows, Pos2::new(c.x + dx, c.y + dy))
+                == Some((col, row))
+            {
+                hit += 1;
+            }
+        }
+        assert_eq!(
+            hit,
+            tried,
+            "{} of {tried} points picked a cell they were not drawn in",
+            tried - hit
+        );
+    }
+
+    /// The pick is a hover only over the comb, not anywhere in the panel.
+    #[test]
+    fn a_point_off_the_comb_picks_nothing() {
+        let origin = Pos2::new(0.0, 0.0);
+        let size = 9.0;
+        assert_eq!(
+            pick_cell(origin, size, 10, 10, Pos2::new(-60.0, 40.0)),
+            None
+        );
+        assert_eq!(
+            pick_cell(origin, size, 10, 10, Pos2::new(40.0, -60.0)),
+            None
+        );
+        assert_eq!(pick_cell(origin, size, 0, 0, Pos2::new(1.0, 1.0)), None);
+    }
+
+    /// The animation clock still moves in a decade-old colony.
+    ///
+    /// A wing-beat lasts about a quarter of a tick, and by year ten the tick
+    /// count is near a million, where an `f32` resolves about 1/16 of a tick:
+    /// held that way the phase sticks for frames at a time and the wings
+    /// strobe. Folding in `f64` first keeps every sub-tick distinct.
+    #[test]
+    fn the_wing_beat_keeps_moving_in_an_old_colony() {
+        let tick: u64 = 10 * 48 * 4 * 2_000;
+        let mut seen: Vec<f32> = Vec::new();
+        let mut stuck_in_f32 = 0;
+        let mut last_f32 = f32::NAN;
+        for k in 0..24 {
+            let sub = k as f32 * 0.01;
+            seen.push(beat_phase(tick as f64 + sub as f64));
+            let old = (tick as f32 + sub).rem_euclid(BEAT_TICKS as f32);
+            if old == last_f32 {
+                stuck_in_f32 += 1;
+            }
+            last_f32 = old;
+        }
+        assert!(
+            stuck_in_f32 > 0,
+            "the f32 clock is expected to stick at this age"
+        );
+        for (i, a) in seen.iter().enumerate() {
+            for b in &seen[i + 1..] {
+                assert!(
+                    (a - b).abs() > 1e-6,
+                    "two sub-ticks a frame apart share a wing-beat phase"
+                );
+            }
+        }
+    }
+
+    /// The gait angle folds into one turn without losing the sub-tick either.
+    #[test]
+    fn the_gait_folds_into_a_single_turn() {
+        let a = gait_phase(1_000_000.0 * TAU64 + 1.0);
+        assert!((0.0..TAU64 as f32).contains(&a));
+        assert!(
+            (a - 1.0).abs() < 1e-4,
+            "phase {a} should be 1 radian into the turn"
+        );
+    }
 }

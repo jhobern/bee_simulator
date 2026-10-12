@@ -49,7 +49,7 @@ impl Hive {
         let mut crowd = Crowd::new(&bees);
         // Where the queen is standing this tick, so the bees attending her can
         // keep station on her as she walks.
-        let court = self.queen_anim.at(tick as f32);
+        let court = self.queen_anim.at(tick as f64);
         let mut survivors: Vec<HallBee> = Vec::with_capacity(bees.len());
         for mut b in bees {
             if !b.arrived(tick) {
@@ -646,7 +646,13 @@ impl Hive {
                 && staged < WORK_MAX_PER_TICK
                 && !self.work_spots.iter().any(|w| w.idx == i)
             {
-                let to = ((i % FRAME_COLS) as f32 + 0.5, (i / FRAME_COLS) as f32 + 0.5);
+                // A bee standing on a cell stands at that cell's *integer*
+                // frame coordinates — the same place the queen is walked to
+                // when she lays, and the same place the renderers draw a cell's
+                // centre. Staging her half a cell along each axis put her over
+                // the cell's corner, which on the honeycomb's staggered even
+                // rows is a cell and a half from the one she is filling.
+                let to = ((i % FRAME_COLS) as f32, (i / FRAME_COLS) as f32);
                 // Food arriving in an empty cell came in through the front
                 // door, so the bee who fills it walks up from the entrance with
                 // her load visibly on her rather than appearing out of the
@@ -689,13 +695,20 @@ impl Hive {
         }
     }
 
-    /// What the interior view shows for cell `(x, y)` of frame `fi`: the held
-    /// look of a pending [`WorkSpot`] there, else the cell itself.
-    pub fn shown_cell(&self, fi: usize, x: usize, y: usize) -> Cell {
+    /// What the interior view shows for cell `(x, y)` of frame `fi` at `tick`:
+    /// the held look of a pending [`WorkSpot`] there, else the cell itself.
+    ///
+    /// The hold expires at the spot's `reveal_at`, which is checked here rather
+    /// than relying on [`Hive::interior_step`] having pruned the list. That
+    /// pruning only runs while the comb is the open view, so a view that draws
+    /// comb without being "inside" the hive — the frame bench, which runs as
+    /// an apiary view — would otherwise go on showing a cell's old contents
+    /// for as long as it was left open.
+    pub fn shown_cell(&self, fi: usize, x: usize, y: usize, tick: u64) -> Cell {
         let idx = y * FRAME_COLS + x;
         self.work_spots
             .iter()
-            .find(|w| w.frame == fi && w.idx == idx)
+            .find(|w| w.frame == fi && w.idx == idx && tick < w.reveal_at)
             .map_or_else(|| self.frames[fi].get(x, y), |w| w.display)
     }
 
@@ -744,8 +757,8 @@ impl Hive {
         for y in 0..rows {
             for x in 0..FRAME_COLS {
                 if self.frames[fi].get(x, y).is_brood() {
-                    sx += x as f32 + 0.5;
-                    sy += y as f32 + 0.5;
+                    sx += x as f32;
+                    sy += y as f32;
                     n += 1.0;
                 }
             }
@@ -778,15 +791,6 @@ impl Hive {
             .unwrap_or(fi)
     }
 
-    /// Send a resting bee off on a new leg and give her something to do at the
-    /// end of it.
-    ///
-    /// A house bee is not a particle: she holds a heading and turns off it
-    /// rather than picking a fresh random point each time (which is what used
-    /// to make the crowd shimmer back and forth), she walks at her own pace,
-    /// and — the important part — once she arrives she *stays there* for a
-    /// spell doing whatever the cell under her calls for. Most of the crowd is
-    /// standing still at any moment, which is what a real comb looks like.
     /// Gather followers round the waggle dancers on this frame.
     ///
     /// A dance is a message, and a message wants a reader. Dancers performing
@@ -885,7 +889,7 @@ impl Hive {
     /// the queen and leaves it by wandering off, so no bee ever has to fade in
     /// or out of the view to keep the ring around her full.
     fn hold_court(&mut self, tick: u64, rng: &mut impl Rng) {
-        let Some((qf, q)) = self.queen_anim.at(tick as f32) else {
+        let Some((qf, q)) = self.queen_anim.at(tick as f64) else {
             return;
         };
         let rows = self.frames[qf].rows;
@@ -908,7 +912,7 @@ impl Hive {
             if (b.to.0 - q.0).hypot(b.to.1 - q.1) > COURT_LEASH {
                 // She sets off from where she actually is, not from the spot
                 // she was walking to, or she would snap forward onto it.
-                b.to = b.pos(tick as f32);
+                b.to = b.pos(tick as f64);
                 take_station(b, q, rows, tick, rng);
             }
         }
@@ -944,6 +948,15 @@ impl Hive {
         }
     }
 
+    /// Send a resting bee off on a new leg and give her something to do at the
+    /// end of it.
+    ///
+    /// A house bee is not a particle: she holds a heading and turns off it
+    /// rather than picking a fresh random point each time (which is what used
+    /// to make the crowd shimmer back and forth), she walks at her own pace,
+    /// and — the important part — once she arrives she *stays there* for a
+    /// spell doing whatever the cell under her calls for. Most of the crowd is
+    /// standing still at any moment, which is what a real comb looks like.
     fn wander_resident(
         &self,
         b: &mut HallBee,
@@ -1057,7 +1070,7 @@ impl Hive {
     /// Nudge a resident's destination out of the queen's personal space, so the
     /// crowd parts around her and her retinue instead of overrunning them.
     fn clear_of_queen(&self, frame: usize, to: (f32, f32), tick: u64) -> (f32, f32) {
-        let Some((qf, (qx, qy))) = self.queen_anim.at(tick as f32) else {
+        let Some((qf, (qx, qy))) = self.queen_anim.at(tick as f64) else {
             return to;
         };
         if qf != frame {
@@ -1243,7 +1256,7 @@ impl Hive {
                     continue;
                 }
                 let rows = frames[b.frame].rows as f32;
-                b.to = b.pos(tick as f32);
+                b.to = b.pos(tick as f64);
                 b.walk_to((b.to.0, rows + ENTRANCE_DEPTH), tick, 0);
                 b.job = HallJob::Leaving;
                 excess -= 1;
@@ -1412,9 +1425,6 @@ fn unit(h: u64) -> f32 {
     (h >> 40) as f32 / (1u64 << 24) as f32
 }
 
-/// A drone's walking pace in cell-widths per tick: a lumbering amble, slower
-/// than a worker's scurry or the queen's stroll but plainly walking. Each step
-/// is walked at this pace at the end of its rhythm; the rest it loafs.
 /// The stretch of the frame the dance floor occupies, as a fraction of its
 /// width and height. Real dancing happens on the lower-central comb, near the
 /// entrance where returning foragers land and the unemployed hang about.
@@ -1458,6 +1468,9 @@ const COURT_PACE: f32 = 2.6;
 const COURT_MIN: usize = 4;
 const COURT_MAX: usize = 11;
 
+/// A drone's walking pace in cell-widths per tick: a lumbering amble, slower
+/// than a worker's scurry or the queen's stroll but plainly walking. Each step
+/// is walked at this pace at the end of its rhythm; the rest it loafs.
 const DRONE_SPEED: f32 = 0.26;
 /// Loaf-and-amble rhythm of a drone, in ticks (each drone picks its own length
 /// within this range so they never move in step). This used to be several times
@@ -1476,6 +1489,11 @@ const DRONE_ROAM_STEPS: u64 = 6;
 /// How far (in cells) a loafing drone shifts about as he settles and resettles
 /// on his cell. Nothing alive holds perfectly still.
 const DRONE_FIDGET: f32 = 0.22;
+
+/// One full turn, in `f64`. Animation phases are wrapped into a single turn at
+/// this width before being narrowed to `f32`, because the clock they are
+/// derived from counts ticks from the start of the game.
+const TAU64: f64 = std::f64::consts::TAU;
 
 impl Hive {
     /// Pick a patch worth dancing, weighted by how hard it is being advertised,
@@ -1522,29 +1540,39 @@ impl Hive {
     /// statelessly from a per-drone seed: each one loafs on a drawn cell for a
     /// spell, then lumbers a few cells to the next, drifting slowly between
     /// haunts. Shared by the GUI and terminal views so both agree.
-    pub fn drone_pos(&self, fi: usize, i: usize, time: f32) -> Option<(f32, f32)> {
+    pub fn drone_pos(&self, fi: usize, i: usize, time: f64) -> Option<(f32, f32)> {
         let seed = mix(((fi as u64) << 32) ^ (i as u64) ^ 0xD20E_0000);
-        let period = DRONE_PERIOD.0 + unit(mix(seed ^ 1)) * (DRONE_PERIOD.1 - DRONE_PERIOD.0);
-        let t = time.max(0.0) / period + unit(mix(seed ^ 2)) * DRONE_ROAM_STEPS as f32;
+        let period =
+            (DRONE_PERIOD.0 + unit(mix(seed ^ 1)) * (DRONE_PERIOD.1 - DRONE_PERIOD.0)) as f64;
+        let t = time.max(0.0) / period + unit(mix(seed ^ 2)) as f64 * DRONE_ROAM_STEPS as f64;
         let k = t.floor() as u64;
         let a = self.drone_spot(fi, seed, k)?;
         let b = self.drone_spot(fi, seed, k + 1)?;
-        let d = (b.0 - a.0).hypot((b.1 - a.1) * 2.0);
+        let d = (b.0 - a.0).hypot((b.1 - a.1) * 2.0) as f64;
         // Smoothstep peaks at 1.5x its average, so pace the walk on that — but
         // never let it shrink to a twitch at the end of a long wait.
-        let walk =
-            (1.5 * d / DRONE_SPEED).clamp(period * DRONE_WALK_FRAC.0, period * DRONE_WALK_FRAC.1);
-        let w = ((t.fract() * period - (period - walk)) / walk).clamp(0.0, 1.0);
+        let walk = (1.5 * d / DRONE_SPEED as f64).clamp(
+            period * DRONE_WALK_FRAC.0 as f64,
+            period * DRONE_WALK_FRAC.1 as f64,
+        );
+        let w = (((t.fract() * period - (period - walk)) / walk).clamp(0.0, 1.0)) as f32;
         let e = w * w * (3.0 - 2.0 * w);
         // Even parked he shifts his weight about, so he reads as an animal
         // sitting there rather than as a dot stuck to the wax. Two slow
         // incommensurable waves, so the fidget never visibly repeats.
-        let ph = unit(mix(seed ^ 3)) * std::f32::consts::TAU;
+        //
+        // Both are folded back into a single turn *before* they are narrowed to
+        // `f32`: these are phases of a wave, so only where they sit in the
+        // current cycle matters, and an unwrapped tick count at the scale a
+        // long-running game reaches has lost the sub-tick detail the fidget is
+        // made of by the time it fits in an `f32`.
+        let ph = unit(mix(seed ^ 3)) as f64 * std::f64::consts::TAU;
+        let wave = |rate: f64, phase: f64| (time * rate + phase).rem_euclid(TAU64) as f32;
         let idle = 1.0 - e * (1.0 - e) * 4.0;
         let f = DRONE_FIDGET * idle;
         Some((
-            a.0 + (b.0 - a.0) * e + (time * 0.031 + ph).sin() * f,
-            a.1 + (b.1 - a.1) * e + (time * 0.017 + ph * 1.7).cos() * f * 0.5,
+            a.0 + (b.0 - a.0) * e + wave(0.031, ph).sin() * f,
+            a.1 + (b.1 - a.1) * e + wave(0.017, ph * 1.7).cos() * f * 0.5,
         ))
     }
 
@@ -1603,7 +1631,6 @@ fn join_court(b: &mut HallBee) {
     }
 }
 
-/// Release a bee from the queen's court back into the crowd, at her own pace.
 /// Where a bee joining the comb at `at` starts her walk on: just off whichever
 /// edge of the frame is nearest her, by [`RESIDENT_EDGE_ON`] cells.
 ///
@@ -1628,6 +1655,7 @@ fn edge_entry(rows: usize, at: (f32, f32)) -> (f32, f32) {
     }
 }
 
+/// Release a bee from the queen's court back into the crowd, at her own pace.
 fn leave_court(b: &mut HallBee) {
     if b.chore == Chore::Attend {
         b.chore = Chore::Mill;
