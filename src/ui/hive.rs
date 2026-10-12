@@ -936,7 +936,7 @@ pub(super) fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_
         for x in 0..FRAME_COLS {
             // A cell being built/filled keeps its old look until the worker on
             // it has finished loitering (see WorkSpot).
-            let shown = app.current_hive().shown_cell(sel, x, y);
+            let shown = app.current_hive().shown_cell(sel, x, y, app.clock.tick);
             let (ch, fg, bg) = cell_style(shown);
             // Stored pollen ("bee bread") is drawn in the colour of the flower
             // it was packed from, so a pollen frame reads as the most colourful
@@ -974,7 +974,7 @@ pub(super) fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_
     );
     let n_drones = (DRONE_MAX as f32 * df).round() as usize;
     for i in 0..n_drones {
-        if let Some((dx, dy)) = app.current_hive().drone_pos(sel, i, tick as f32) {
+        if let Some((dx, dy)) = app.current_hive().drone_pos(sel, i, tick as f64) {
             let (cx, cy) = (dx.round() as usize, dy.round() as usize);
             place_overlay(buf, (gx0, gy0), cx, cy, cell_w, '\u{25cf}', DRONE); // ●
         }
@@ -986,7 +986,7 @@ pub(super) fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_
         if b.frame != sel {
             continue;
         }
-        let (mut bx, mut by) = b.pos(tick as f32);
+        let (mut bx, mut by) = b.pos(tick as f64);
         // A waggle dancer runs her figure-eight over the dance floor instead of
         // holding still, so recruitment is visible in the hive. The angle and
         // length of the run are read off the patch she is advertising.
@@ -1022,7 +1022,7 @@ pub(super) fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_
     let hive = app.current_hive();
     let queen = if hive.queen_anim.ready {
         hive.queen_anim
-            .at(tick as f32)
+            .at(tick as f64)
             .filter(|&(qf, (qx, qy))| {
                 qf == sel
                     && (-0.5..FRAME_COLS as f32 - 0.5).contains(&qx)
@@ -1220,7 +1220,7 @@ fn draw_landing(buf: &mut Buffer, area: Rect, app: &App) {
         if b.frame != sel || matches!(b.job, HallJob::Resident | HallJob::Working { .. }) {
             continue;
         }
-        let (bx, by) = b.pos(tick as f32);
+        let (bx, by) = b.pos(tick as f64);
         if by < frame_rows {
             continue;
         }

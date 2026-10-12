@@ -351,8 +351,6 @@ fn draw_hive_stack(
     ));
 }
 
-/// One of the yard's ambient bees, drawn with the same art as the forage scene
-/// and the comb. `size` is the radius of room it has to fill.
 /// Which way an ambient bee is pointing at loop phase `u`: `1` facing right,
 /// `-1` facing left. A flying animal faces where it is going, so this is read
 /// off the path itself by looking a little further along it rather than being
@@ -376,6 +374,8 @@ fn bee_facing(u: f32, r_ang: f32, r_ang2: f32, r_wob: f32, rmax: f32, clear: f32
     if ahead >= 0.0 { 1.0 } else { -1.0 }
 }
 
+/// One of the yard's ambient bees, drawn with the same art as the forage scene
+/// and the comb. `size` is the radius of room it has to fill.
 fn draw_bee(painter: &Painter, p: Pos2, size: f32, time: f32, seed: u64, light: f32, face: f32) {
     // The yard's light has no direction to it, so the bee is modelled only by
     // its own parts rather than by which way it is turned.
