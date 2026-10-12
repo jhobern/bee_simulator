@@ -8,7 +8,7 @@ use egui::{Color32, Painter, Pos2, Stroke, vec2};
 
 use crate::sim::time::{Month, RainKind, Sky};
 
-use super::{Air, Gait, Stage, blob, fill_ellipse, fill_ellipse_rot, h};
+use super::{Air, Gait, Stage, blob, facing, fill_ellipse, fill_ellipse_rot, h};
 
 /// The conditions on the tile this frame.
 pub(super) struct Mood {
@@ -315,19 +315,38 @@ pub(super) fn draw(painter: &Painter, stage: &Stage, mood: &Mood, seed: u32) {
         if matches!(sp.look, Look::Hoverfly) {
             spot.pos.y -= 14.0 * spot.scale;
         }
+        // How far along a flight, and how far ahead in its round, to look to
+        // see which way a visitor is travelling.
+        const LOOK: f32 = 0.02;
+        const LOOK_SECS: f32 = 0.08;
         // Fly in, work the flowers, fly off: each leg a slice of the cycle.
-        let (pos, scale, airborne) = if f < 0.2 {
+        // `ahead` is where it will be a moment later, which is what it is
+        // facing: every one of these used to be drawn facing left whatever it
+        // was doing, so half of them flew backwards.
+        let (pos, scale, airborne, ahead) = if f < 0.2 {
             let t = (f - 0.05) / 0.15;
-            let (p, s) = stage.approach(stage.sky_pt(visit), spot, t, visit);
-            (p, s, 1.0 - t.powi(4))
+            let sky = stage.sky_pt(visit);
+            let (p, s) = stage.approach(sky, spot, t, visit);
+            let (q, _) = stage.approach(sky, spot, (t + LOOK).min(1.0), visit);
+            (p, s, 1.0 - t.powi(4), q.x - p.x)
         } else if f < 0.75 {
-            (spot.pos, spot.scale, spot.flying)
+            // Working the patch: it faces along the hop it is making, and a
+            // settled one — whose only motion is its own buzz — picks a side
+            // and keeps it.
+            let next = stage.wander_at(visit, &sp.gait, stage.time + LOOK_SECS);
+            (spot.pos, spot.scale, spot.flying, next.pos.x - spot.pos.x)
         } else {
             let t = (f - 0.75) / 0.15;
             let away = visit ^ 0x5151_5151;
-            let (p, s) = stage.approach(stage.sky_pt(away), spot, 1.0 - t, away);
-            (p, s, 1.0 - (1.0 - t).powi(4))
+            let sky = stage.sky_pt(away);
+            let (p, s) = stage.approach(sky, spot, 1.0 - t, away);
+            // Played backwards, so a little earlier along the path is ahead.
+            let (q, _) = stage.approach(sky, spot, (1.0 - t - LOOK).max(0.0), away);
+            (p, s, 1.0 - (1.0 - t).powi(4), q.x - p.x)
         };
+        // The drawings below are built facing left, so `dir` is -1 when the
+        // visitor is going the way it was drawn and 1 when it must be mirrored.
+        let dir = -facing(ahead, visit);
         let ph = h(visit, 5) * 100.0;
         // Small, far-off visitors sit back in the haze with everything else.
         let dim = (1.0 - scale.min(1.0)) * 0.35;
@@ -339,6 +358,7 @@ pub(super) fn draw(painter: &Painter, stage: &Stage, mood: &Mood, seed: u32) {
                     painter,
                     pos,
                     size,
+                    dir,
                     colors,
                     *fuzzy,
                     stage.time + ph,
@@ -346,7 +366,7 @@ pub(super) fn draw(painter: &Painter, stage: &Stage, mood: &Mood, seed: u32) {
                     dim,
                 );
             }
-            Look::Hoverfly => draw_hoverfly(painter, pos, size, stage.time + ph, air, dim),
+            Look::Hoverfly => draw_hoverfly(painter, pos, size, dir, stage.time + ph, air, dim),
             Look::Butterfly { fore, hind, mark } => {
                 // Butterflies bob up and down on the wing.
                 let bob = (stage.time * 6.0 + ph).sin() * 5.0 * scale * airborne;
@@ -370,11 +390,15 @@ pub(super) fn draw(painter: &Painter, stage: &Stage, mood: &Mood, seed: u32) {
     }
 }
 
+/// One native (or naturalised) bee seen side-on. `dir` mirrors her: the body
+/// below is built nose-left, so `-1` draws her as laid out and `1` turns her
+/// round to face the way she is actually flying.
 #[allow(clippy::too_many_arguments)]
 fn draw_native_bee(
     painter: &Painter,
     p: Pos2,
     s: f32,
+    dir: f32,
     c: &BeeColors,
     fuzzy: bool,
     t: f32,
@@ -382,14 +406,17 @@ fn draw_native_bee(
     dim: f32,
 ) {
     let tone = |col: Color32, n: f32| air.far(air.lit(col, n), dim);
+    // Everything fore-and-aft goes through here, so turning her round is one
+    // sign change rather than a mirrored copy of the drawing.
+    let at = |x: f32, y: f32| p + vec2(x * dir.signum(), y) * s;
     let wing = {
         let w = tone(Color32::from_rgb(232, 240, 252), 0.9);
         Color32::from_rgba_unmultiplied(w.r(), w.g(), w.b(), 110)
     };
     let flick = ((t * 24.0).sin() * 1.4).abs() + 1.2;
-    let head = p + vec2(-2.6, -0.2) * s;
-    let thorax = p + vec2(-1.2, -0.3) * s;
-    let abdomen = p + vec2(1.2, 0.3) * s;
+    let head = at(-2.6, -0.2);
+    let thorax = at(-1.2, -0.3);
+    let abdomen = at(1.2, 0.3);
     if fuzzy {
         // The pile round a bumblebee catches the light as a halo, so it is laid
         // down lit rather than as a dimmed copy of the body.
@@ -399,10 +426,10 @@ fn draw_native_bee(
     }
     fill_ellipse_rot(
         painter,
-        thorax + vec2(0.4 * s, -2.1 * s),
+        thorax + vec2(0.4 * s * dir.signum(), -2.1 * s),
         flick * 1.6 * s,
         flick * 0.5 * s,
-        -0.5,
+        -0.5 * dir.signum(),
         wing,
     );
     // The abdomen is a tapering body lit from above, not a flat disc.
@@ -421,54 +448,55 @@ fn draw_native_bee(
         );
     }
     if let Some(tail) = c.tail {
-        painter.circle_filled(abdomen + vec2(1.8, 0.1) * s, 1.1 * s, tone(tail, 0.6));
+        painter.circle_filled(
+            abdomen + vec2(1.8 * dir.signum(), 0.1) * s,
+            1.1 * s,
+            tone(tail, 0.6),
+        );
     }
     painter.circle_filled(thorax, 1.6 * s, tone(c.thorax, 0.3));
     painter.circle_filled(thorax + vec2(0.0, -0.5 * s), 1.2 * s, tone(c.thorax, 0.9));
     painter.circle_filled(head, 1.1 * s, tone(c.face.unwrap_or(c.thorax), 0.5));
     painter.circle_filled(
-        head + vec2(-0.3, -0.3) * s,
+        head + vec2(-0.3 * dir.signum(), -0.3) * s,
         0.45 * s,
         tone(Color32::from_rgb(18, 16, 20), 0.2),
     );
 }
 
-fn draw_hoverfly(painter: &Painter, p: Pos2, s: f32, t: f32, air: &Air, dim: f32) {
+/// A hoverfly seen side-on, mirrored by `dir` like the native bees: it is
+/// built nose-left, so `1` turns it round to face the way it is going.
+fn draw_hoverfly(painter: &Painter, p: Pos2, s: f32, dir: f32, t: f32, air: &Air, dim: f32) {
     let tone = |col: Color32, n: f32| air.far(air.lit(col, n), dim);
+    let at = |x: f32, y: f32| p + vec2(x * dir.signum(), y) * s;
     let wing = {
         let w = tone(Color32::from_rgb(228, 238, 252), 0.95);
         Color32::from_rgba_unmultiplied(w.r(), w.g(), w.b(), 95)
     };
     let blur = 2.6 + (t * 40.0).sin().abs() * 0.8;
     // Wings held out flat to either side, a blur as it hovers.
-    fill_ellipse(painter, p + vec2(-0.6, -1.6) * s, blur * s, 1.0 * s, wing);
-    fill_ellipse(painter, p + vec2(1.2, -1.6) * s, blur * s, 1.0 * s, wing);
+    fill_ellipse(painter, at(-0.6, -1.6), blur * s, 1.0 * s, wing);
+    fill_ellipse(painter, at(1.2, -1.6), blur * s, 1.0 * s, wing);
     let yellow = tone(Color32::from_rgb(238, 196, 52), 0.3);
     let yellow_lit = tone(Color32::from_rgb(238, 196, 52), 0.95);
     let black = tone(Color32::from_rgb(28, 24, 18), 0.3);
-    fill_ellipse(painter, p + vec2(1.4, 0.2) * s, 2.6 * s, 1.3 * s, yellow);
-    fill_ellipse(
-        painter,
-        p + vec2(1.4, -0.2) * s,
-        2.3 * s,
-        0.7 * s,
-        yellow_lit,
-    );
+    fill_ellipse(painter, at(1.4, 0.2), 2.6 * s, 1.3 * s, yellow);
+    fill_ellipse(painter, at(1.4, -0.2), 2.3 * s, 0.7 * s, yellow_lit);
     for dx in [0.5, 1.7, 2.9] {
-        let x = p + vec2(dx, 0.2) * s;
+        let x = at(dx, 0.2);
         painter.line_segment(
             [x + vec2(0.0, -1.2 * s), x + vec2(0.0, 1.2 * s)],
             Stroke::new(0.6 * s, black),
         );
     }
-    painter.circle_filled(p + vec2(-1.2, 0.0) * s, 1.4 * s, black);
+    painter.circle_filled(at(-1.2, 0.0), 1.4 * s, black);
     painter.circle_filled(
-        p + vec2(-1.2, -0.5 * s),
+        at(-1.2, 0.0) + vec2(0.0, -0.5 * s),
         1.0 * s,
         tone(Color32::from_rgb(28, 24, 18), 0.9),
     );
     painter.circle_filled(
-        p + vec2(-2.6, 0.0) * s,
+        at(-2.6, 0.0),
         1.0 * s,
         tone(Color32::from_rgb(140, 50, 36), 0.6),
     );
@@ -541,4 +569,105 @@ fn draw_butterfly(
         thin,
     );
     painter.line_segment([p + vec2(0.0, -3.5 * s), p + vec2(1.6 * s, -6.0 * s)], thin);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Rect, pos2};
+
+    /// Paint one frame headlessly and hand back the shapes it produced.
+    fn frame(draw: impl FnMut(&Painter)) -> Vec<egui::Shape> {
+        let mut draw = draw;
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 300.0))),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| draw(ui.painter()));
+        out.shapes.into_iter().map(|c| c.shape).collect()
+    }
+
+    /// The horizontal spread of everything drawn, measured from `x`.
+    fn reach(shapes: &[egui::Shape], x: f32) -> (f32, f32) {
+        let mut back = 0.0f32;
+        let mut ahead = 0.0f32;
+        for s in shapes {
+            let r = s.visual_bounding_rect();
+            if !r.is_finite() {
+                continue;
+            }
+            back = back.max(x - r.left());
+            ahead = ahead.max(r.right() - x);
+        }
+        (back, ahead)
+    }
+
+    fn colors() -> BeeColors {
+        BeeColors {
+            thorax: rgb(40, 34, 30),
+            abdomen: rgb(56, 42, 34),
+            band: Some(rgb(190, 172, 140)),
+            tail: None,
+            face: None,
+        }
+    }
+
+    /// A bee flying to the right is not a bee flying to the left: she carries
+    /// her head in front of her either way. The drawing used to face every
+    /// native pollinator left whatever it was doing, so half of them crossed
+    /// the scene tail first.
+    #[test]
+    fn a_native_bee_turns_round_to_fly_the_other_way() {
+        let p = pos2(200.0, 150.0);
+        let air = Air::new(1.0, 0.5, 0.9);
+        let left = frame(|pt| draw_native_bee(pt, p, 3.0, -1.0, &colors(), true, 0.0, &air, 0.0));
+        let right = frame(|pt| draw_native_bee(pt, p, 3.0, 1.0, &colors(), true, 0.0, &air, 0.0));
+        assert_eq!(
+            left.len(),
+            right.len(),
+            "turning her round is a mirror, \
+             not a different animal"
+        );
+        let (lb, la) = reach(&left, p.x);
+        let (rb, ra) = reach(&right, p.x);
+        assert!(
+            (lb - ra).abs() < 1e-3 && (la - rb).abs() < 1e-3,
+            "facing right should mirror facing left, but left reaches {lb}/{la} \
+             and right {rb}/{ra}"
+        );
+        // And she is not symmetric to begin with, or the test proves nothing.
+        assert!(
+            (lb - la).abs() > 1.0,
+            "a bee should be longer one way than the other"
+        );
+    }
+
+    /// Hoverflies hold station facing into their line of travel in just the
+    /// same way.
+    #[test]
+    fn a_hoverfly_turns_round_too() {
+        let p = pos2(200.0, 150.0);
+        let air = Air::new(1.0, 0.5, 0.9);
+        let left = frame(|pt| draw_hoverfly(pt, p, 3.0, -1.0, 0.0, &air, 0.0));
+        let right = frame(|pt| draw_hoverfly(pt, p, 3.0, 1.0, 0.0, &air, 0.0));
+        let (lb, la) = reach(&left, p.x);
+        let (rb, ra) = reach(&right, p.x);
+        assert!(
+            (lb - ra).abs() < 1e-3 && (la - rb).abs() < 1e-3,
+            "facing right should mirror facing left, but left reaches {lb}/{la} \
+             and right {rb}/{ra}"
+        );
+        assert!((lb - la).abs() > 1.0);
+    }
+
+    /// Which way she faces has to come from which way she is *going*.
+    #[test]
+    fn facing_follows_the_direction_of_travel() {
+        assert_eq!(facing(3.0, 1), 1.0);
+        assert_eq!(facing(-3.0, 1), -1.0);
+        // Hovering on the spot, she may face either way, but the same animal
+        // must not flip about from frame to frame.
+        assert_eq!(facing(0.0, 77), facing(0.0, 77));
+    }
 }
