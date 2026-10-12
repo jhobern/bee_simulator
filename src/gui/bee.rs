@@ -57,6 +57,97 @@ impl Coat {
     }
 }
 
+/// Which of the three kinds of bee in a colony this is.
+///
+/// A hive holds one animal in three builds, and the differences are large
+/// enough to see across a frame: Winston 1987 (*The Biology of the Honey Bee*,
+/// ch. 2) gives a worker at roughly 12–15 mm, a drone at 15–17 mm and a queen
+/// at 18–20 mm. The drone is the *stout* one — barely longer than his sisters
+/// but much broader, with a blunt rounded abdomen and eyes so large they meet
+/// over the top of his head — while the queen is the *long* one, her thorax a
+/// worker's but her abdomen drawn out well past her wing tips. Colour tells
+/// none of this apart in life, so the drawing uses shape.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Caste {
+    #[default]
+    Worker,
+    Drone,
+    Queen,
+}
+
+/// One caste's proportions, as plain multipliers of a worker's.
+///
+/// Kept as data hanging off [`Caste`] rather than as branches inside the
+/// drawing: every step below reads the number it needs, so a caste is a row of
+/// figures to check against an anatomy plate rather than a trail of special
+/// cases to follow — and a later level-of-detail pass can pick a build without
+/// touching the drawing at all.
+#[derive(Clone, Copy, Debug)]
+pub struct Build {
+    /// Abdomen length, against a worker's.
+    pub long: f32,
+    /// Abdomen width, against a worker's.
+    pub wide: f32,
+    /// Thorax and head, against a worker's. The queen's are barely bigger than
+    /// her daughters' — all of her extra size is abdomen — while a drone is a
+    /// genuinely bulkier animal from the front end back.
+    pub bulk: f32,
+    /// How bluntly the abdomen ends: the exponent of the outline's profile. 2
+    /// is a plain ellipse, which tapers to a point the way a worker's sting
+    /// end does; higher is squarer, which is the drone's rounded, stingless
+    /// tip.
+    pub blunt: f32,
+    /// Eye size, against a worker's.
+    pub eye: f32,
+    /// How far apart the eyes sit on top of the head, against a worker's. A
+    /// drone's touch in the midline (Winston 1987 ch. 2), so his is small.
+    pub eye_gap: f32,
+}
+
+impl Caste {
+    /// This caste's proportions. See [`Build`] for what each means.
+    pub const fn build(self) -> Build {
+        match self {
+            Caste::Worker => Build {
+                long: 1.0,
+                wide: 1.0,
+                bulk: 1.0,
+                blunt: 2.0,
+                eye: 1.0,
+                eye_gap: 1.0,
+            },
+            // ~16 mm against a worker's ~13.5, but much the stouter animal:
+            // broad, parallel-sided, and ending in a blunt rounded tip because
+            // he has no sting to taper to.
+            Caste::Drone => Build {
+                long: 1.15,
+                wide: 1.3,
+                bulk: 1.15,
+                blunt: 3.2,
+                // The one feature nobody mistakes: his eyes are vast and meet
+                // across the top of his head.
+                eye: 1.7,
+                eye_gap: 0.45,
+            },
+            // ~19 mm against ~13.5, so about half again a worker overall.
+            // Hers is all abdomen: the thorax is a worker's, and so are the
+            // wings, which is why they cover her only two thirds of the way
+            // down (see the folded wings below). Because the head and thorax
+            // do not grow with her, the abdomen has to carry the whole of the
+            // difference, and 1.73 of a worker's abdomen is what makes her
+            // 1.5 of a worker nose to tip.
+            Caste::Queen => Build {
+                long: 1.73,
+                wide: 1.02,
+                bulk: 1.05,
+                blunt: 2.0,
+                eye: 1.0,
+                eye_gap: 1.0,
+            },
+        }
+    }
+}
+
 /// Where the viewer is standing relative to the bee, which decides what turning
 /// it even means.
 ///
@@ -100,6 +191,13 @@ pub struct Bee<'a> {
     pub beat: f32,
     /// How loaded the pollen baskets are, 0..1. Nothing is drawn below a trace.
     pub pollen: f32,
+    /// What colour that load is. A forager is flower-constant for a trip, and
+    /// her baskets come home the colour of whatever she worked — wattle's hot
+    /// lemon, clover's frank brown, poppy's near-black slate. A beekeeper can
+    /// stand at the entrance and name the flow from the loads going past, so
+    /// the one thing the baskets must not be is a fixed orange.
+    /// [`POLLEN_UNKNOWN`] is the fallback where the source isn't recorded.
+    pub pollen_color: Color32,
     /// How hard the wings are working, 0..1. At zero they are folded flat back
     /// over the abdomen, which is how a bee walking on comb actually carries
     /// them; at one they blur through a full beat. Every bee in the hive used
@@ -127,11 +225,17 @@ pub struct Bee<'a> {
     pub tongue: f32,
     /// The bee's own colours.
     pub coat: Coat,
-    /// How long the abdomen is, as a multiple of a worker's. This is the one
-    /// proportion that actually tells a queen from her daughters, so it is what
-    /// the comb uses to show her rather than a colour she does not have.
-    pub long: f32,
+    /// Which caste she is, which is what sets her proportions. This is the one
+    /// thing that actually tells a queen from her daughters, or a drone from
+    /// his sisters, so it is what the comb uses to show them rather than a
+    /// colour they do not have.
+    pub caste: Caste,
 }
+
+/// The pollen colour to draw when nothing is known about where a load came
+/// from: the everyday gold of mixed forage, which is what most of a frame of
+/// bee bread actually is (see [`crate::pollen`]).
+pub const POLLEN_UNKNOWN: Color32 = Color32::from_rgb(232, 168, 48);
 
 /// Half the width of the drawn bee, in units of `s`. A bee drawn at scale `s`
 /// occupies roughly a circle of this radius, which is how callers working in
@@ -151,6 +255,16 @@ fn band_at(k: i32, bands: i32) -> f32 {
     1.0 - (1.0 - q).powf(SQUEEZE)
 }
 
+/// The abdomen's outline, as a fraction of its half-width, at a fraction `t`
+/// of the way from its centre to either end.
+///
+/// `blunt` is the caste's profile exponent: at 2 this is an ellipse, tapering
+/// to the point a worker's sting end makes, and higher values square the ends
+/// off into the drone's blunt, stingless tip.
+fn profile(t: f32, blunt: f32) -> f32 {
+    (1.0 - t.abs().powf(blunt)).max(0.0).sqrt()
+}
+
 /// Half a worker's abdomen length, in body units.
 const ABDOMEN_HALF: f32 = 3.15;
 /// Where the abdomen's front sits — tucked just under the back of the thorax.
@@ -160,6 +274,25 @@ const ABDOMEN_FRONT: f32 = -1.25;
 /// Neither grows with the bee's length: see the wing drawing below.
 const WING_ROOT: f32 = 1.7;
 const WING_HALF: f32 = 3.7;
+/// Half the points in the abdomen's outline. Twenty points in all, which is
+/// what the ellipse it replaced used, so tracing the profile instead of
+/// stamping an oval costs the drawing nothing.
+const ABDOMEN_STEPS: usize = 10;
+/// How far the front of the head reaches ahead of the thorax, in body units:
+/// the head's centre plus its own half-length. Only the tests need it spelled
+/// out; the drawing places the head directly.
+#[cfg(test)]
+const HEAD_FRONT: f32 = -3.1 - 1.0;
+
+/// How long a bee of this caste is drawn, nose to abdomen tip, in body units.
+/// The figure the castes are judged on — a queen is about half again a
+/// worker's length, a drone a little over a tenth longer and a good deal
+/// broader (Winston 1987 ch. 2).
+#[cfg(test)]
+pub fn body_length(caste: Caste) -> f32 {
+    let long = caste.build().long;
+    ABDOMEN_FRONT + 2.0 * ABDOMEN_HALF * long - HEAD_FRONT
+}
 
 /// How far behind the thorax the sting ends, for a bee `long` times a worker's
 /// length.
@@ -193,13 +326,22 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
         pose,
         beat,
         pollen,
+        pollen_color,
         wing,
         walk,
         gait,
         tongue,
         coat,
-        long,
+        caste,
     } = bee;
+    let Build {
+        long,
+        wide,
+        bulk,
+        blunt,
+        eye,
+        eye_gap,
+    } = caste.build();
     let s = s.max(0.35);
     // The animal below is built facing left, so one asked to face right is
     // built mirrored; a bee seen from above is never mirrored, only turned.
@@ -229,7 +371,6 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
     let lean = tilt + turn;
     let head = at(-3.1, -0.3);
     let thorax = at(-1.2, -0.2);
-    let abdomen = at(ax, 0.5);
 
     // Fore, mid and hind legs. Each pair points its own way, which is what
     // stops them reading as a spider's: a bee's forelegs reach *forward* (she
@@ -351,20 +492,31 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
     // `on` maps a point given as (along the abdomen axis, across it), both in
     // body units measured from the abdomen's centre.
     let half_long = ABDOMEN_HALF * long;
-    let half_wide = 1.88;
+    let half_wide = 1.88 * wide;
     let (ts, tc) = 0.18f32.sin_cos();
     let on = |u: f32, v: f32| at(ax + u * tc - v * ts, 0.5 + u * ts + v * tc);
     // Half the abdomen's width at a fraction `t` of the way along it.
-    let across = |t: f32| half_wide * (1.0 - t * t).max(0.0).sqrt();
+    let across = |t: f32| half_wide * profile(t, blunt);
 
-    ellipse(
-        painter,
-        abdomen,
-        half_long * s,
-        half_wide * s,
-        lean,
-        col(coat.band, 1.0),
-    );
+    // The abdomen itself, traced from that same outline rather than drawn as an
+    // ellipse, so the banding and the dark tip sit on the body they are meant
+    // to divide however blunt it is.
+    {
+        let mut path = Vec::with_capacity(2 * ABDOMEN_STEPS);
+        for k in 0..=ABDOMEN_STEPS {
+            let t = -1.0 + 2.0 * k as f32 / ABDOMEN_STEPS as f32;
+            path.push(on(t * half_long, -across(t)));
+        }
+        for k in (1..ABDOMEN_STEPS).rev() {
+            let t = -1.0 + 2.0 * k as f32 / ABDOMEN_STEPS as f32;
+            path.push(on(t * half_long, across(t)));
+        }
+        painter.add(Shape::convex_polygon(
+            path,
+            col(coat.band, 1.0),
+            Stroke::NONE,
+        ));
+    }
     // The bands sit clear of the thorax, which would otherwise bury the first.
     // A small bee gets two rather than three: below a few pixels across, a
     // third dark stripe stops reading as a stripe and just drains the colour
@@ -440,11 +592,13 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
             .collect();
         painter.add(Shape::line(arc, Stroke::new(width, paint)));
     }
-    // The sting end is dark. It is built as a wedge cut from the abdomen's own
-    // outline rather than as an ellipse laid on top of it, because an ellipse
-    // small enough not to overhang the taper is also too small to reach the
-    // edges — it floats in the middle of the tip as a separate black bean, and
-    // from above that bean was the first thing the eye found on every bee.
+    // The dark end of the abdomen. It is built as a wedge cut from the
+    // abdomen's own outline rather than as an ellipse laid on top of it,
+    // because an ellipse small enough not to overhang the taper is also too
+    // small to reach the edges — it floats in the middle of the tip as a
+    // separate black bean, and from above that bean was the first thing the eye
+    // found on every bee. Because it follows that outline it ends in the
+    // worker's point or the drone's blunt stingless curve without being told.
     {
         let tip = col(coat.dark, 0.7);
         let steps = 8;
@@ -536,13 +690,19 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
     // at any size above a few pixels caught the eye as a ring with a stud in
     // the middle: the bee looked bolted to the comb. A single soft core with
     // the halo doing the shading reads as fur.
+    // A drone is the bulkier animal from the front end back, not merely a
+    // worker with a fat abdomen, so the thorax carries his `bulk` too.
     let fuzz = col(coat.fuzz, 1.0);
     painter.circle_filled(
         thorax,
-        2.15 * s,
+        2.15 * bulk * s,
         Color32::from_rgba_unmultiplied(fuzz.r(), fuzz.g(), fuzz.b(), 120),
     );
-    painter.circle_filled(thorax, 1.78 * s, col(mix(coat.fuzz, coat.dark, 0.18), 1.0));
+    painter.circle_filled(
+        thorax,
+        1.78 * bulk * s,
+        col(mix(coat.fuzz, coat.dark, 0.18), 1.0),
+    );
     // At any size worth looking at, a ring of short pile around the rim. A
     // worker's thorax is the furriest part of her and the one place the
     // silhouette should *not* have a clean edge; a hard-edged disc reads as a
@@ -567,8 +727,8 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
             let d = vec2(pc, ps);
             painter.line_segment(
                 [
-                    thorax + d * 1.68 * s,
-                    thorax + d * (1.68 + 0.5 * ragged) * s,
+                    thorax + d * 1.68 * bulk * s,
+                    thorax + d * (1.68 * bulk + 0.5 * ragged) * s,
                 ],
                 pile,
             );
@@ -584,15 +744,15 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
     ellipse(
         painter,
         head,
-        1.0 * s,
-        1.18 * s,
+        1.0 * bulk * s,
+        1.18 * bulk * s,
         lean,
         col(mix(coat.dark, coat.fuzz, 0.3), 0.85),
     );
     if s > 0.8 {
         // Dark brown rather than black: a compound eye is the largest
         // feature on her face, and at full black it is a hole in the drawing.
-        let eye = col(Color32::from_rgb(38, 28, 22), 0.4);
+        let eye_col = col(Color32::from_rgb(38, 28, 22), 0.4);
         for &side in sides {
             // Side on, one eye fills most of the visible head; from above the
             // pair sit either side of it.
@@ -603,9 +763,25 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
             // side view needs, the two of them merged into one black oval
             // broader than the head itself, and every bee on the comb led with
             // a blob bigger than her own thorax.
-            let y = if top { -0.3 + 0.62 * side } else { -0.45 };
+            // A drone's are the largest feature on him by a wide margin, and
+            // they *meet* over the top of his head (Winston 1987 ch. 2): his
+            // sit bigger and far closer to the midline, so from above the pair
+            // read as one dark helmet rather than two rims with a band of face
+            // between them.
+            let y = if top {
+                -0.3 + 0.62 * eye_gap * side
+            } else {
+                -0.45
+            };
             let (w, h) = if top { (0.46, 0.78) } else { (0.85, 1.0) };
-            ellipse(painter, at(-3.2, y), w * s, h * s, lean, eye);
+            ellipse(
+                painter,
+                at(-3.2, y),
+                w * eye * bulk * s,
+                h * eye * bulk * s,
+                lean,
+                eye_col,
+            );
         }
     }
     if s > 2.5 && !top {
@@ -644,7 +820,8 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
     // anywhere else on the animal.
     if *pollen > 0.05 {
         let r = (0.45 + 0.75 * pollen) * s;
-        let basket = Color32::from_rgb(232, 168, 48);
+        // The load's own colour, which is the flower's: see `pollen_color`.
+        let basket = *pollen_color;
         // Side on the two baskets overlap, one behind the other; from above
         // they sit out on either side.
         if top {
@@ -679,6 +856,7 @@ fn ellipse(painter: &Painter, c: Pos2, rx: f32, ry: f32, angle: f32, fill: Color
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::Rect;
 
     /// A real abdomen's plates telescope: broad at the waist, progressively
     /// shorter towards the tip. Spaced evenly they read as a drawn barcode, and
@@ -720,7 +898,7 @@ mod tests {
             abdomen_tip(1.0) < wing_tip(),
             "a worker's folded wings should cover her abdomen"
         );
-        let queen = abdomen_tip(1.9);
+        let queen = abdomen_tip(Caste::Queen.build().long);
         assert!(
             queen > wing_tip() + 2.0,
             "a queen's abdomen should trail well past her wing tips, \
@@ -740,6 +918,227 @@ mod tests {
                 (front - ABDOMEN_FRONT).abs() < 1e-5,
                 "at long {long} the waist moved to {front}"
             );
+        }
+    }
+
+    /// Winston 1987 ch. 2: a queen is about 18-20 mm against a worker's 12-15,
+    /// so roughly half again her daughters' length. The drawing adds all of it
+    /// behind the waist, so the drawn nose-to-tip figure carries the ratio.
+    #[test]
+    fn a_queen_is_about_half_again_a_workers_length() {
+        let ratio = body_length(Caste::Queen) / body_length(Caste::Worker);
+        assert!(
+            (ratio - 1.5).abs() <= 0.1,
+            "a queen drawn {ratio} times a worker's length"
+        );
+    }
+
+    /// A drone is the stout one, not the small one: a touch longer than a
+    /// worker and markedly broader (Winston 1987 ch. 2). The old drawing made
+    /// him *shorter* than his sisters, which is simply wrong.
+    #[test]
+    fn a_drone_is_longer_and_broader_than_a_worker() {
+        let worker = Caste::Worker.build();
+        let drone = Caste::Drone.build();
+        assert!(
+            body_length(Caste::Drone) > body_length(Caste::Worker),
+            "a drone should out-measure a worker"
+        );
+        assert!(
+            drone.wide > worker.wide * 1.2,
+            "and be the broader animal, at {} against {}",
+            drone.wide,
+            worker.wide
+        );
+        // His abdomen ends bluntly because there is no sting to taper to.
+        assert!(
+            drone.blunt > worker.blunt,
+            "a drone's tip should be blunter than a worker's"
+        );
+        // And his eyes meet over the top of his head.
+        assert!(drone.eye > worker.eye && drone.eye_gap < worker.eye_gap * 0.6);
+    }
+
+    /// The queen is long, not large: her thorax, head and wings are an ordinary
+    /// worker's, which is exactly why her abdomen shows behind them.
+    #[test]
+    fn a_queens_bulk_is_a_workers() {
+        let queen = Caste::Queen.build();
+        assert!(
+            (queen.bulk - 1.0).abs() < 0.1 && (queen.wide - 1.0).abs() < 0.1,
+            "a queen's front end should be a worker's, not a scaled-up one"
+        );
+    }
+
+    /// The abdomen outline is traced from the same profile the build describes,
+    /// so a blunter exponent really does leave more body on at the tip.
+    #[test]
+    fn a_blunter_profile_carries_its_width_further_back() {
+        let worker = profile(0.8, Caste::Worker.build().blunt);
+        let drone = profile(0.8, Caste::Drone.build().blunt);
+        assert!(
+            drone > worker,
+            "a drone should still be broad four fifths of the way down, \
+             but is {drone} against a worker's {worker}"
+        );
+        // Both still close at the very tip, or the body would be cut off square.
+        for blunt in [Caste::Worker, Caste::Drone, Caste::Queen] {
+            assert!(profile(1.0, blunt.build().blunt).abs() < 1e-6);
+        }
+    }
+
+    /// Paint one frame headlessly and hand back the shapes it produced.
+    fn frame(draw: impl FnMut(&Painter)) -> Vec<Shape> {
+        let mut draw = draw;
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 300.0))),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| draw(ui.painter()));
+        out.shapes.into_iter().map(|c| c.shape).collect()
+    }
+
+    fn sample(caste: Caste, wing: f32, pollen_color: Color32) -> Bee<'static> {
+        Bee {
+            lit: &|c, _| c,
+            light: 1.0,
+            key_side: 0.0,
+            pose: Pose::Side { dir: 1.0 },
+            beat: 0.0,
+            pollen: 1.0,
+            pollen_color,
+            wing,
+            walk: 0.0,
+            gait: 0.0,
+            tongue: 0.0,
+            coat: Coat::WORKER,
+            caste,
+        }
+    }
+
+    fn drawn(caste: Caste, wing: f32, pollen_color: Color32) -> Vec<Shape> {
+        frame(|pt| {
+            draw(
+                pt,
+                pos2(200.0, 150.0),
+                6.0,
+                &sample(caste, wing, pollen_color),
+            )
+        })
+    }
+
+    fn spread(shapes: &[Shape]) -> Rect {
+        let mut r = Rect::NOTHING;
+        for s in shapes {
+            let b = s.visual_bounding_rect();
+            if b.is_finite() {
+                r = r.union(b);
+            }
+        }
+        r
+    }
+
+    /// A bee on a flower or on comb holds her wings folded back over her
+    /// abdomen; only a bee in the air beats them. Drawing the beat costs
+    /// shapes, so a settled bee is also the cheaper one.
+    #[test]
+    fn a_settled_bee_folds_her_wings() {
+        let folded = drawn(Caste::Worker, 0.0, POLLEN_UNKNOWN);
+        let beating = drawn(Caste::Worker, 1.0, POLLEN_UNKNOWN);
+        assert!(
+            folded.len() < beating.len(),
+            "folded wings drew {} shapes against a beat's {}",
+            folded.len(),
+            beating.len()
+        );
+    }
+
+    /// The baskets are painted in whatever colour the drawing is handed, so a
+    /// view that knows the flower can show the flow.
+    #[test]
+    fn the_baskets_take_the_colour_they_are_given() {
+        let odd = Color32::from_rgb(3, 251, 7);
+        let shown = drawn(Caste::Worker, 0.0, odd);
+        let plain = drawn(Caste::Worker, 0.0, POLLEN_UNKNOWN);
+        let has = |shapes: &[Shape], want: Color32| {
+            shapes.iter().any(|s| match s {
+                Shape::Circle(c) => near(c.fill, want),
+                Shape::Path(path) => near(path.fill, want),
+                _ => false,
+            })
+        };
+        assert!(
+            has(&shown, odd),
+            "the load should be drawn in its own colour"
+        );
+        assert!(!has(&plain, odd), "and not in it when it wasn't asked for");
+    }
+
+    /// Two colours the same bar the shading the drawing puts on them.
+    fn near(a: Color32, b: Color32) -> bool {
+        let d = |x: u8, y: u8| (x as i32 - y as i32).abs();
+        d(a.r(), b.r()) + d(a.g(), b.g()) + d(a.b(), b.b()) < 30 && a.a() > 0
+    }
+
+    /// The castes have to read apart at a glance on a frame: the drone is the
+    /// broad one and the queen the long one.
+    #[test]
+    fn the_castes_are_drawn_to_their_own_proportions() {
+        let worker = spread(&drawn(Caste::Worker, 0.0, POLLEN_UNKNOWN));
+        let drone = spread(&drawn(Caste::Drone, 0.0, POLLEN_UNKNOWN));
+        let queen = spread(&drawn(Caste::Queen, 0.0, POLLEN_UNKNOWN));
+        assert!(
+            drone.height() > worker.height(),
+            "a drone should be the broader animal: {} against {}",
+            drone.height(),
+            worker.height()
+        );
+        assert!(
+            drone.width() > worker.width(),
+            "and the longer one too: {} against {}",
+            drone.width(),
+            worker.width()
+        );
+        assert!(
+            queen.width() > drone.width(),
+            "and the queen longer than either: {} against {}",
+            queen.width(),
+            drone.width()
+        );
+        // Her length is not bulk: she is no broader than her daughters.
+        assert!(
+            queen.height() < drone.height(),
+            "a queen should not be as broad as a drone"
+        );
+    }
+
+    /// A later pass batches every bee into one mesh, so the per-bee shape count
+    /// is a budget. Reshaping the castes must not spend more of it.
+    #[test]
+    fn a_caste_costs_no_more_shapes_to_draw_than_a_worker() {
+        let worker = drawn(Caste::Worker, 1.0, POLLEN_UNKNOWN).len();
+        for caste in [Caste::Drone, Caste::Queen] {
+            let n = drawn(caste, 1.0, POLLEN_UNKNOWN).len();
+            assert!(
+                n as f32 <= worker as f32 * 1.1,
+                "a {caste:?} cost {n} shapes against a worker's {worker}"
+            );
+        }
+    }
+
+    /// Prints the per-bee shape count, which is the budget a later batching
+    /// pass has to work to. Run with `--ignored --nocapture` to read it off.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn shape_counts() {
+        for caste in [Caste::Worker, Caste::Drone, Caste::Queen] {
+            for wing in [0.0, 1.0] {
+                println!(
+                    "{caste:?} wing {wing}: {}",
+                    drawn(caste, wing, POLLEN_UNKNOWN).len()
+                );
+            }
         }
     }
 

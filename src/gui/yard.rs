@@ -390,7 +390,10 @@ fn draw_bee(painter: &Painter, p: Pos2, size: f32, time: f32, seed: u64, light: 
             key_side: 0.0,
             pose: bee::Pose::Side { dir: face },
             beat: time + (seed & 0xff) as f32,
+            // The yard's ambient bees are the hive's own coming and going; no
+            // one of them is tied to a simulated forager, so none wears a load.
             pollen: 0.0,
+            pollen_color: bee::POLLEN_UNKNOWN,
             // In the air, so the wings are doing their work.
             wing: 1.0,
             // Airborne, so the legs hang still rather than stepping.
@@ -400,7 +403,7 @@ fn draw_bee(painter: &Painter, p: Pos2, size: f32, time: f32, seed: u64, light: 
             // Nothing to feed on in mid-air, so her tongue is folded away.
             tongue: 0.0,
             coat: bee::Coat::WORKER,
-            long: 1.0,
+            caste: bee::Caste::Worker,
         },
     );
 }

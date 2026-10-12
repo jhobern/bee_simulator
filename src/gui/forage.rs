@@ -22,10 +22,11 @@ use egui::epaint::Mesh;
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, Vec2, pos2, vec2};
 
 use crate::App;
-use crate::sim::flora::GrowthForm;
+use crate::sim::flora::{GrowthForm, Species};
 use crate::sim::world::{FlowerPatch, Terrain};
 
 use super::bee;
+use super::flower::Bloom;
 use super::overlay;
 use super::palette::{lerp, terrain_color};
 
@@ -328,35 +329,129 @@ fn draw_blade(painter: &Painter, base: Pos2, h: f32, lean: f32, w: f32, col: Col
     prev
 }
 
-/// A blossom: a little ring of petals about a darker eye, turned to its own
-/// angle and shaded so the petals catching the light are brighter than those
-/// turned away. Below a couple of pixels there is no room for petals and it
-/// falls back to a single dot, which is all a distant flower is anyway.
-fn draw_blossom(painter: &Painter, air: &Air, p: Pos2, r: f32, base: Color32, seed: u32) {
+/// A blossom of `bloom`'s shape: the species' own flower, lit so the parts
+/// catching the sun are brighter than those turned away. Below a couple of
+/// pixels there is no room for petals and it falls back to a single dot, which
+/// is all a distant flower is anyway.
+///
+/// The shape comes from [`Bloom`], the same table the map symbols use, so a
+/// wattle tile is puffballs in both and a gum is a brush of stamens in both.
+/// Everything here was a five-petalled star before, which made a eucalypt flow
+/// — the island's main honey crop — look like a field of buttercups.
+fn draw_blossom(
+    painter: &Painter,
+    air: &Air,
+    p: Pos2,
+    r: f32,
+    base: Color32,
+    bloom: Bloom,
+    seed: u32,
+) {
     let col = vary(base, rnd(seed, 70) * 2.0 - 1.0);
     if r < 2.2 {
         painter.circle_filled(p, r.max(1.0), air.lit(col, 0.6));
         return;
     }
-    let petals = 5;
     let spin = rnd(seed, 71) * TAU;
     let slant = air.slant();
-    for i in 0..petals {
-        let a = spin + i as f32 / petals as f32 * TAU;
+    // How lit a part pointing at angle `a` is: into the sun bright, away shaded.
+    let face = |a: f32| {
         let (sa, ca) = a.sin_cos();
-        // Petals facing the sun are lit; those on the far side fall into shade.
-        let face = 0.5 + 0.5 * (ca * slant - sa * 0.6);
-        let d = r * 0.56;
-        fill_ellipse_rot(
-            painter,
-            p + vec2(ca * d, sa * d * 0.85),
-            r * 0.58,
-            r * 0.4,
-            a,
-            air.lit(col, face),
-        );
+        0.5 + 0.5 * (ca * slant - sa * 0.6)
+    };
+    let eye = |painter: &Painter, c: Pos2, rr: f32| {
+        painter.circle_filled(c, rr, air.lit(gain(desat(col, 0.35), 0.72), 0.3));
+    };
+    match bloom {
+        // A flat open flower, seen face on: a ring of petals about a darker eye.
+        Bloom::Star(petals) => {
+            for i in 0..petals {
+                let a = spin + i as f32 / petals as f32 * TAU;
+                let (sa, ca) = a.sin_cos();
+                let d = r * 0.56;
+                fill_ellipse_rot(
+                    painter,
+                    p + vec2(ca * d, sa * d * 0.85),
+                    r * 0.58,
+                    r * 0.4,
+                    a,
+                    air.lit(col, face(a)),
+                );
+            }
+            eye(painter, p, r * 0.3);
+        }
+        // A poppy or tulip: a deep bowl of broad petals held up on its stem,
+        // which side on is a cup with its mouth toward the viewer.
+        Bloom::Cup => {
+            fill_ellipse_rot(
+                painter,
+                p + vec2(0.0, r * 0.26),
+                r * 0.62,
+                r * 0.72,
+                0.0,
+                air.lit(col, 0.45),
+            );
+            for lean in [-0.72_f32, 0.0, 0.72] {
+                let a = -std::f32::consts::FRAC_PI_2 + lean;
+                fill_ellipse_rot(
+                    painter,
+                    p + vec2(a.cos() * r * 0.42, a.sin() * r * 0.42),
+                    r * 0.46,
+                    r * 0.66,
+                    a,
+                    air.lit(col, face(a)),
+                );
+            }
+            eye(painter, p + vec2(0.0, r * 0.05), r * 0.2);
+        }
+        // Lavender: little buds stacked up the stem, densest at the top. The
+        // column is the flower — there is no face to it.
+        Bloom::Spike => {
+            for i in 0..5 {
+                let up = r * (1.05 - i as f32 * 0.42);
+                let side = if i % 2 == 0 { -1.0 } else { 1.0 } * r * 0.12;
+                let bud = r * (0.36 - i as f32 * 0.035);
+                fill_ellipse_rot(
+                    painter,
+                    p + vec2(side, -up + r * 0.3),
+                    bud,
+                    bud * 1.25,
+                    0.0,
+                    air.lit(col, 0.45 + 0.1 * i as f32),
+                );
+            }
+        }
+        // Wattle: a cluster of fluffy balls of stamens, no petals at all.
+        Bloom::Puff => {
+            for (k, (dx, dy, f)) in [(-0.5, 0.2, 0.46), (0.5, 0.28, 0.42), (0.0, -0.42, 0.5)]
+                .into_iter()
+                .enumerate()
+            {
+                painter.circle_filled(
+                    p + vec2(dx * r, dy * r),
+                    r * f,
+                    air.lit(col, 0.45 + 0.2 * k as f32),
+                );
+            }
+        }
+        // Eucalypt: the flower is a ring of fine stamens standing out of a
+        // woody cup, which is why a gum in blossom reads as a brush.
+        Bloom::Filament => {
+            for i in 0..8 {
+                let a = spin + i as f32 / 8.0 * TAU;
+                let (sa, ca) = a.sin_cos();
+                fill_ellipse_rot(
+                    painter,
+                    p + vec2(ca * r * 0.52, sa * r * 0.52),
+                    r * 0.52,
+                    r * 0.12,
+                    a,
+                    air.lit(col, face(a)),
+                );
+            }
+            eye(painter, p, r * 0.26);
+        }
     }
-    painter.circle_filled(p, r * 0.3, air.lit(gain(desat(col, 0.35), 0.72), 0.3));
 }
 
 /// Draw the forage scene for the currently selected resource tile. `sub_tick`
@@ -933,6 +1028,12 @@ fn bloom_color(patch: &FlowerPatch) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+/// The shape this patch's blossoms are drawn with: the species' own, from the
+/// one table both the map and this scene read ([`Bloom`]).
+fn bloom_shape(patch: &FlowerPatch) -> Bloom {
+    super::flower::bloom_of(patch.species)
+}
+
 /// A little forest: a receding back row of small, hazy trees, a scattered mid
 /// row and one big main tree set off-centre, so a wooded tile reads as a stand
 /// of trees rather than a lone specimen on a stage. Each tree wears the
@@ -1177,13 +1278,14 @@ fn draw_one_tree(
 
     if let Some(patch) = patch.filter(|_| blooming) {
         let bloss = back(bloom_color(patch));
+        let shape = bloom_shape(patch);
         let count = (10.0 + patch.density * 44.0) as u32;
         let r = (canopy_r * 0.075).max(1.2);
         for i in 0..count {
             let ang = rnd(seed, i + 200) * TAU;
             let d = rnd(seed, i + 300).sqrt() * canopy_r;
             let p = canopy + vec2(ang.cos() * d, ang.sin() * d * 0.7);
-            draw_blossom(painter, air, p, r, bloss, seed.wrapping_add(i * 17));
+            draw_blossom(painter, air, p, r, bloss, shape, seed.wrapping_add(i * 17));
             if let Some(scale) = perch_scale.filter(|_| i % 3 == 0) {
                 anchors.push(Perch { pos: p, scale });
             }
@@ -1309,6 +1411,7 @@ fn draw_bush(
     let mut anchors = Vec::new();
     if let Some(patch) = patch.filter(|_| blooming) {
         let bloss = bloom_color(patch);
+        let shape = bloom_shape(patch);
         let berry = Color32::from_rgb(48, 24, 58);
         let count = (16.0 + patch.density * 40.0) as u32;
         for i in 0..count {
@@ -1333,6 +1436,7 @@ fn draw_bush(
                     p,
                     (bh * 0.055).max(1.8) * (0.8 + 0.4 * near),
                     bloss,
+                    shape,
                     seed.wrapping_add(i * 23),
                 );
                 anchors.push(Perch {
@@ -1359,7 +1463,9 @@ fn draw_rows(
     seed: u32,
     air: &Air,
 ) -> Vec<Perch> {
-    let bloss = patch.filter(|_| blooming).map(bloom_color);
+    let bloss = patch
+        .filter(|_| blooming)
+        .map(|p| (bloom_color(p), bloom_shape(p)));
     let foliage = Color32::from_rgb(68, 112, 62);
     let nrows = 9;
     let slant = air.slant();
@@ -1406,7 +1512,7 @@ fn draw_rows(
                 1.2 * scale,
                 air.far(air.lit(foliage, 0.9), depth),
             );
-            if let Some(bloss) = bloss {
+            if let Some((bloss, shape)) = bloss {
                 let r_px = (3.2 * scale).max(1.2);
                 draw_blossom(
                     painter,
@@ -1414,6 +1520,7 @@ fn draw_rows(
                     top,
                     r_px,
                     air.far(bloss, depth),
+                    shape,
                     seed.wrapping_add(j),
                 );
                 if (r * 7 + c) % 3 == 0 {
@@ -1443,7 +1550,9 @@ fn draw_meadow(
     seed: u32,
     air: &Air,
 ) -> Vec<Perch> {
-    let bloss = patch.filter(|_| blooming).map(bloom_color);
+    let bloss = patch
+        .filter(|_| blooming)
+        .map(|p| (bloom_color(p), bloom_shape(p)));
     let grass = Color32::from_rgb(78, 126, 66);
     let count = (110.0 + patch.map(|p| p.density).unwrap_or(0.5) * 150.0) as u32;
     let slant = air.slant();
@@ -1479,13 +1588,14 @@ fn draw_meadow(
                 tip = t;
             }
         }
-        if let Some(bloss) = bloss {
+        if let Some((bloss, shape)) = bloss {
             draw_blossom(
                 painter,
                 air,
                 tip,
                 (3.0 * scale).max(1.1),
                 air.far(bloss, depth),
+                shape,
                 seed.wrapping_add(i * 11),
             );
             if i % 3 == 0 {
@@ -1702,6 +1812,10 @@ fn draw_water(painter: &Painter, rect: Rect, horizon: f32, seed: u32, air: &Air)
                     pos2(x - pw * 0.35, y - ph * 0.2),
                     (3.0 * s).max(1.6),
                     Color32::from_rgb(242, 238, 248),
+                    // A water lily is no part of the flora table — it is
+                    // scenery on a water tile — but it is a many-petalled
+                    // open flower, so it borrows the star with more rays.
+                    Bloom::Star(8),
                     seed + i + 11,
                 );
             }
@@ -1772,6 +1886,13 @@ impl Stage {
     /// off this, so a visitor lands on, works and leaves from one and the same
     /// spot — no snapping to a fixed home flower.
     fn wander(&self, seed: u64, gait: &Gait) -> Spot {
+        self.wander_at(seed, gait, self.time)
+    }
+
+    /// [`Self::wander`] at an arbitrary moment, so a caller can look a little
+    /// way ahead and see which way a visitor is travelling. A flying animal
+    /// faces where it is going, and nothing else here knows that.
+    fn wander_at(&self, seed: u64, gait: &Gait, time: f32) -> Spot {
         let route = &self.routes[(seed % self.perches.len() as u64) as usize];
         let legs = route.len();
         let mut dur = [(0.0f32, 0.0f32); 3];
@@ -1788,7 +1909,7 @@ impl Stage {
             *d = (dwell, hop);
             cycle += dwell + hop;
         }
-        let mut t = (self.time + h(seed, 7) * cycle).rem_euclid(cycle);
+        let mut t = (time + h(seed, 7) * cycle).rem_euclid(cycle);
         let (mut perch, mut flying) = (self.perches[route[0]], 0.0);
         for (k, &(dwell, hop)) in dur.iter().enumerate().take(legs) {
             let cur = self.perches[route[k]];
@@ -1812,7 +1933,6 @@ impl Stage {
         // A settled bee only shuffles about its flower; in the air it buzzes.
         let amp = (gait.sit_buzz + (gait.fly_buzz - gait.sit_buzz) * flying) * perch.scale;
         let ph = h(seed, 9) * 100.0;
-        let time = self.time;
         let buzz = vec2(
             (time * 3.1 + ph).sin() * amp,
             (time * 2.4 + ph * 1.7).cos() * amp * 0.66,
@@ -1928,6 +2048,10 @@ struct Visit {
     /// Pollen-basket fill, remembered so a homebound load doesn't vanish once
     /// the simulation stops reporting the bee on this tile.
     pollen: f32,
+    /// The flower that load was packed from, remembered for the same reason.
+    /// `None` only when the simulation never said, in which case the baskets
+    /// fall back to a nondescript gold.
+    pollen_from: Option<Species>,
 }
 
 /// The honeybee visits on the scene's tile, kept between frames (in egui's temp
@@ -1952,7 +2076,7 @@ impl Flights {
         now: f64,
         resting: &[u64],
         inbound: &[(f32, u64)],
-        pollen: &HashMap<u64, f32>,
+        pollen: &HashMap<u64, (f32, Option<Species>)>,
     ) {
         // A fresh look at the tile (switched tile, or reopened the scene) seats
         // the bees already working it rather than flying them all in.
@@ -1970,14 +2094,17 @@ impl Flights {
         let mut add = |this: &mut Self, seed: u64, arrive_at: Option<f64>| {
             here.insert(seed);
             if let Some(v) = this.visits.get_mut(&seed) {
-                if let Some(&p) = pollen.get(&seed) {
+                if let Some(&(p, from)) = pollen.get(&seed) {
                     v.pollen = p;
+                    // A load keeps the flower it was packed from; only a fresh
+                    // report of one replaces it.
+                    v.pollen_from = from.or(v.pollen_from);
                 }
                 return;
             }
             let shown = this.shown < MAX_SHOWN;
             this.shown += shown as usize;
-            let pollen = pollen.get(&seed).copied().unwrap_or(0.0);
+            let (pollen, pollen_from) = pollen.get(&seed).copied().unwrap_or((0.0, None));
             // A bee seated as the scene opened is settled already; one flying
             // in is settled once the slowest of its crowd has landed.
             let settled_at = arrive_at.map_or(now, |a| a + total as f64);
@@ -1989,6 +2116,7 @@ impl Flights {
                     settled_at,
                     shown,
                     pollen,
+                    pollen_from,
                 },
             );
         };
@@ -2023,22 +2151,23 @@ impl Flights {
     }
 }
 
+/// Which way a visitor is pointing, given how far it has moved across the
+/// scene since a moment ago. Only one going nowhere in particular gets to pick
+/// for itself, so a patch of settled insects still faces every which way
+/// without anything on the wing flying backwards.
+fn facing(dx: f32, seed: u64) -> f32 {
+    if dx.abs() < 0.05 {
+        if h(seed, 31) < 0.5 { -1.0 } else { 1.0 }
+    } else if dx > 0.0 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
 fn draw_bees(painter: &Painter, stage: &Stage, flights: &Flights) {
     /// How far along the flight to look to see which way a bee is going.
     const LOOK: f32 = 0.02;
-    /// Which way a bee is pointing, given how fast she is crossing the scene.
-    /// Only a bee going nowhere in particular gets to pick for herself, so a
-    /// patch of settled bees still faces every which way without anything on
-    /// the wing flying backwards.
-    fn facing(dx: f32, seed: u64) -> f32 {
-        if dx.abs() < 0.05 {
-            if h(seed, 31) < 0.5 { -1.0 } else { 1.0 }
-        } else if dx > 0.0 {
-            1.0
-        } else {
-            -1.0
-        }
-    }
     let now = stage.time as f64;
     for (&bseed, v) in flights.visits.iter().filter(|(_, v)| v.shown) {
         for seed in crowd(bseed) {
@@ -2049,7 +2178,10 @@ fn draw_bees(painter: &Painter, stage: &Stage, flights: &Flights) {
             let arrived = v.arrive_at.map_or(1.0, progress);
             let spot = stage.wander(seed, &HONEYBEE_GAIT);
             let pollen = v.pollen * (0.75 + 0.25 * h(seed, 21));
-            let (p, scale, face) = match v.leave_at {
+            // A bee settled on a blossom folds her wings over her abdomen; she
+            // only beats them in the air. Between flowers she is airborne for
+            // the length of the hop, which `flying` already measures.
+            let (p, scale, face, wing) = match v.leave_at {
                 Some(l) => {
                     let gone = progress(l);
                     if gone >= 1.0 {
@@ -2065,19 +2197,32 @@ fn draw_bees(painter: &Painter, stage: &Stage, flights: &Flights) {
                     // She flies back down the same path, so a little *earlier*
                     // along it is where she is headed.
                     let (q, _) = stage.approach(sky, spot, (t - LOOK).max(0.0), away);
-                    (p, s, facing(q.x - p.x, seed))
+                    (p, s, facing(q.x - p.x, seed), 1.0)
                 }
                 None if arrived <= 0.0 => continue,
                 None if arrived < 1.0 => {
                     let sky = stage.sky_pt(seed);
                     let (p, s) = stage.approach(sky, spot, arrived, seed);
                     let (q, _) = stage.approach(sky, spot, (arrived + LOOK).min(1.0), seed);
-                    (p, s, facing(q.x - p.x, seed))
+                    (p, s, facing(q.x - p.x, seed), 1.0)
                 }
-                // Settled on the blossom, where she may face either way.
-                None => (spot.pos, spot.scale, facing(0.0, seed)),
+                // Settled on the blossom, where she may face either way — and
+                // where her wings are folded, not beating.
+                None => (spot.pos, spot.scale, facing(0.0, seed), spot.flying),
             };
-            draw_bee(painter, stage, p, scale, seed, pollen, face);
+            draw_bee(
+                painter,
+                stage,
+                p,
+                scale,
+                seed,
+                Load {
+                    pollen,
+                    from: v.pollen_from,
+                },
+                face,
+                wing,
+            );
         }
     }
 }
@@ -2113,14 +2258,16 @@ fn crowd(bseed: u64) -> impl Iterator<Item = u64> {
 /// pollen forager — a pair of baskets on the hind legs swelling with `pollen`
 /// (0..1). Drawn as a body with a front and a back rather than as concentric
 /// circles, which is what read as a bee-shaped button before.
+#[allow(clippy::too_many_arguments)]
 fn draw_bee(
     painter: &Painter,
     stage: &Stage,
     p: Pos2,
     scale: f32,
     seed: u64,
-    pollen: f32,
+    load: Load,
     face: f32,
+    wing: f32,
 ) {
     let air = &stage.air;
     // Distance washes a bee back into the air like everything else, and out
@@ -2141,9 +2288,11 @@ fn draw_bee(
             // a choice at all, but wherever it is actually going.
             pose: bee::Pose::Side { dir: face },
             beat: stage.time + (seed & 0xff) as f32,
-            pollen,
-            // In the air, so the wings are doing their work.
-            wing: 1.0,
+            pollen: load.pollen,
+            pollen_color: super::pollen_tint(load.from),
+            // Beating in the air, folded back over her abdomen once she is down
+            // on a flower.
+            wing,
             // On the wing, so the legs hang still rather than stepping.
             walk: 0.0,
             // Her legs are not on the ground, so there is no gait to keep.
@@ -2151,9 +2300,17 @@ fn draw_bee(
             // Nothing to feed on in mid-air, so her tongue is folded away.
             tongue: 0.0,
             coat: bee::Coat::WORKER,
-            long: 1.0,
+            caste: bee::Caste::Worker,
         },
     );
+}
+
+/// What a forager is carrying in her baskets: how much, and off which flower.
+/// A forager works one species a trip, so the load has one colour.
+#[derive(Clone, Copy)]
+struct Load {
+    pollen: f32,
+    from: Option<Species>,
 }
 
 /// A visitor's little foraging round: its home perch plus the two nearest
@@ -2204,6 +2361,157 @@ mod tests {
 
     fn update(f: &mut Flights, now: f64, resting: &[u64], inbound: &[(f32, u64)]) {
         f.update(TILE, now, resting, inbound, &HashMap::new());
+    }
+
+    /// Paint one frame headlessly and hand back the shapes it produced.
+    fn frame(draw: impl FnMut(&Painter)) -> Vec<egui::Shape> {
+        let mut draw = draw;
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 300.0))),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| draw(ui.painter()));
+        out.shapes.into_iter().map(|c| c.shape).collect()
+    }
+
+    /// The scene and the map symbol draw the same plant, so they take the
+    /// shape from the one table. A lavender spike drawn as a five-petalled
+    /// daisy is a different plant from the one on the tile the player clicked.
+    #[test]
+    fn every_species_keeps_its_own_flower_shape_in_the_scene() {
+        use crate::gui::flower::bloom_of;
+        let air = Air::new(1.0, 0.5, 0.9);
+        let mut seen: Vec<(Bloom, usize)> = Vec::new();
+        let all = [
+            Species::Leatherwood,
+            Species::WhiteClover,
+            Species::BlueGum,
+            Species::Blackberry,
+            Species::Wattle,
+            Species::Wildflower,
+            Species::AppleBlossom,
+            Species::CherryBlossom,
+            Species::Lavender,
+            Species::Poppy,
+            Species::Tulip,
+        ];
+        for sp in all {
+            let bloom = bloom_of(sp);
+            let n = frame(|pt| {
+                draw_blossom(pt, &air, pos2(200.0, 150.0), 9.0, Color32::WHITE, bloom, 7)
+            })
+            .len();
+            seen.push((bloom, n));
+        }
+        // Each distinct shape really does draw differently; otherwise the table
+        // would be decoration.
+        for a in &seen {
+            for b in &seen {
+                if a.0 == b.0 {
+                    assert_eq!(a.1, b.1, "the same bloom drew differently");
+                }
+            }
+        }
+        let shapes: Vec<Bloom> = {
+            let mut v: Vec<Bloom> = seen.iter().map(|s| s.0).collect();
+            v.dedup();
+            v.sort_by_key(|b| format!("{b:?}"));
+            v.dedup();
+            v
+        };
+        assert!(
+            shapes.len() >= 5,
+            "the scene should paint more than one kind of flower, saw {shapes:?}"
+        );
+        // A spike of buds is not a star of petals, and the drawing has to agree.
+        let counts: Vec<usize> = shapes
+            .iter()
+            .map(|&bloom| {
+                frame(|pt| {
+                    draw_blossom(pt, &air, pos2(200.0, 150.0), 9.0, Color32::WHITE, bloom, 7)
+                })
+                .len()
+            })
+            .collect();
+        assert!(
+            counts
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                > 1,
+            "every shape drew the same number of parts: {counts:?}"
+        );
+    }
+
+    /// Too small to see, every flower is a dot — the shapes are only worth the
+    /// work once there is room for them.
+    #[test]
+    fn a_tiny_blossom_is_still_just_a_dot() {
+        let air = Air::new(1.0, 0.5, 0.9);
+        for bloom in [Bloom::Star(5), Bloom::Spike, Bloom::Puff, Bloom::Filament] {
+            let n = frame(|pt| {
+                draw_blossom(pt, &air, pos2(200.0, 150.0), 1.5, Color32::WHITE, bloom, 7)
+            })
+            .len();
+            assert_eq!(n, 1, "{bloom:?} drew {n} shapes at a pixel and a half");
+        }
+    }
+
+    /// A forager works one species a trip, and her baskets come home that
+    /// colour. The scene has to carry the flower she was on through to the
+    /// drawing, or every load is the same orange.
+    #[test]
+    fn a_load_keeps_the_colour_of_the_flower_it_came_off() {
+        let mut f = Flights::default();
+        let mut loads = HashMap::new();
+        loads.insert(5u64, (0.8f32, Some(Species::WhiteClover)));
+        f.update(TILE, 0.0, &[5], &[], &loads);
+        assert_eq!(f.visits[&5].pollen_from, Some(Species::WhiteClover));
+        let (r, g, b) = crate::pollen::species_hue(Species::WhiteClover);
+        assert_eq!(
+            super::super::pollen_tint(f.visits[&5].pollen_from),
+            Color32::from_rgb(r, g, b),
+            "clover pollen is brown, not orange"
+        );
+        // The flow is remembered while she sits, so she does not change colour
+        // on the blossom when the simulation stops reporting her load.
+        f.update(TILE, 0.1, &[5], &[], &HashMap::new());
+        assert_eq!(f.visits[&5].pollen_from, Some(Species::WhiteClover));
+    }
+
+    /// A bee that has landed stops beating her wings: she folds them back over
+    /// her abdomen, which is how a bee on a flower actually sits.
+    #[test]
+    fn a_bee_settled_on_a_blossom_stops_beating_her_wings() {
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(400.0, 300.0));
+        let anchors = [
+            Perch {
+                pos: pos2(120.0, 180.0),
+                scale: 1.0,
+            },
+            Perch {
+                pos: pos2(260.0, 150.0),
+                scale: 1.0,
+            },
+        ];
+        let air = Air::new(1.0, 0.5, 0.9);
+        let seed = 12u64;
+        let mut sat = false;
+        let mut flew = false;
+        for k in 0..400 {
+            let stage = Stage::new(rect, 200.0, &anchors, k as f32 * 0.05, air);
+            let spot = stage.wander(seed, &HONEYBEE_GAIT);
+            // `spot.flying` is exactly what `draw_bees` hands the drawing as
+            // the wing-beat for a settled bee.
+            if spot.flying == 0.0 {
+                sat = true;
+            } else if spot.flying > 0.5 {
+                flew = true;
+            }
+        }
+        assert!(sat, "she never settled");
+        assert!(flew, "she never flew between blossoms");
     }
 
     #[test]
