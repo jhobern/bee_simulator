@@ -593,21 +593,25 @@ impl GuiApp {
         let mut op_patty = false;
 
         ctx.input(|i| {
-            if i.key_pressed(Key::ArrowLeft) {
-                dx -= 1;
-            }
-            if i.key_pressed(Key::ArrowRight) {
-                dx += 1;
-            }
-            if i.key_pressed(Key::ArrowUp) {
-                dy -= 1;
-            }
-            if i.key_pressed(Key::ArrowDown) {
-                dy += 1;
-            }
-            // Letters, Space and Enter are the keys egui hands to a focused
-            // widget, so the game only claims them when nothing holds focus.
+            // Every key a focused egui widget can legitimately take is the
+            // widget's alone: the arrows (a focused `Slider` or `DragValue`
+            // drags on them), the letters, Space and Enter (which "click" the
+            // focused widget), and the digits and +/- a slider's value turns
+            // into a text field for. Only the function keys, which no widget
+            // consumes, and Escape (handled below) stay live.
             if !widget_focus {
+                if i.key_pressed(Key::ArrowLeft) {
+                    dx -= 1;
+                }
+                if i.key_pressed(Key::ArrowRight) {
+                    dx += 1;
+                }
+                if i.key_pressed(Key::ArrowUp) {
+                    dy -= 1;
+                }
+                if i.key_pressed(Key::ArrowDown) {
+                    dy += 1;
+                }
                 // Hex-shaped movement cluster (s in the centre), rotated to fit
                 // the flat-top overworld: w=N, e=NE, d=SE, x=S, z=SW, a=NW.
                 if i.key_pressed(Key::W) {
@@ -661,30 +665,30 @@ impl GuiApp {
                 if i.key_pressed(Key::P) {
                     op_patty = true;
                 }
+                if i.key_pressed(Key::Num1) {
+                    speed_pick = Some(Speed::X1);
+                }
+                if i.key_pressed(Key::Num2) {
+                    speed_pick = Some(Speed::X2);
+                }
+                if i.key_pressed(Key::Num3) {
+                    speed_pick = Some(Speed::X4);
+                }
+                if i.key_pressed(Key::Num4) {
+                    speed_pick = Some(Speed::X8);
+                }
+                if i.key_pressed(Key::Num5) {
+                    speed_pick = Some(Speed::X16);
+                }
+                if i.key_pressed(Key::Equals) || i.key_pressed(Key::Plus) {
+                    self.world_size = (self.world_size * 1.15).clamp(self.min_zoom, MAX_ZOOM);
+                }
+                if i.key_pressed(Key::Minus) {
+                    self.world_size = (self.world_size / 1.15).clamp(self.min_zoom, MAX_ZOOM);
+                }
             }
             if i.key_pressed(Key::Escape) {
                 close_forage = true;
-            }
-            if i.key_pressed(Key::Num1) {
-                speed_pick = Some(Speed::X1);
-            }
-            if i.key_pressed(Key::Num2) {
-                speed_pick = Some(Speed::X2);
-            }
-            if i.key_pressed(Key::Num3) {
-                speed_pick = Some(Speed::X4);
-            }
-            if i.key_pressed(Key::Num4) {
-                speed_pick = Some(Speed::X8);
-            }
-            if i.key_pressed(Key::Num5) {
-                speed_pick = Some(Speed::X16);
-            }
-            if i.key_pressed(Key::Equals) || i.key_pressed(Key::Plus) {
-                self.world_size = (self.world_size * 1.15).clamp(self.min_zoom, MAX_ZOOM);
-            }
-            if i.key_pressed(Key::Minus) {
-                self.world_size = (self.world_size / 1.15).clamp(self.min_zoom, MAX_ZOOM);
             }
             // Save/load, matching the TUI's F5/F9.
             if !cfg!(target_arch = "wasm32") && i.key_pressed(Key::F5) {
@@ -2924,6 +2928,14 @@ mod tests {
             let r = ui.button("a button");
             if focus {
                 ui.memory_mut(|m| m.request_focus(r.id));
+            } else {
+                // Focus survives from frame to frame, so a frame that means
+                // "nothing is focused" has to say so.
+                ui.memory_mut(|m| {
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                });
             }
             gui.handle_input(ui.ctx());
         });
@@ -2952,6 +2964,21 @@ mod tests {
         assert_eq!(gui.view, GuiView::Comb);
         frame(&mut gui, &ctx, key_press(Key::V), false);
         assert_eq!(gui.view, GuiView::Overworld);
+    }
+
+    /// Arrows are a focused widget's too: egui's `Slider` and `DragValue` drag
+    /// on them, and this game has colony-settings sliders — so an arrow press
+    /// must not also walk the map cursor underneath them.
+    #[test]
+    fn arrows_with_a_focused_widget_do_not_move_the_cursor() {
+        let ctx = egui::Context::default();
+        let mut gui = test_gui();
+        let before = gui.app.cursor;
+        frame(&mut gui, &ctx, key_press(Key::ArrowRight), true);
+        assert_eq!(gui.app.cursor, before, "an arrow leaked past the slider");
+        // With nothing focused the map takes it again.
+        frame(&mut gui, &ctx, key_press(Key::ArrowRight), false);
+        assert_eq!(gui.app.cursor, (before.0 + 1, before.1));
     }
 
     /// With a widget focused, Space is the widget's (egui clicks it); the game
