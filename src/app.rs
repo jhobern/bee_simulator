@@ -965,6 +965,23 @@ impl App {
         }
     }
 
+    /// How long until the toast or banner on screen fades, whichever goes
+    /// first. `None` when neither is showing. A front-end that only redraws
+    /// when something can change still needs a frame at that moment, otherwise
+    /// a stale message would sit there until the next mouse move.
+    pub fn notice_expiry(&self) -> Option<Duration> {
+        let now = Instant::now();
+        [
+            self.toast.as_ref().map(|(_, exp)| *exp),
+            self.banner.as_ref().map(|(_, _, exp)| *exp),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|exp| *exp > now)
+        .min()
+        .map(|exp| exp - now)
+    }
+
     /// Capture the current game state into a serialisable snapshot.
     pub fn save_snapshot(&self) -> SaveGame {
         SaveGame {
