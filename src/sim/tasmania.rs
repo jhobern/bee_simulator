@@ -1,7 +1,7 @@
 //! The baked Tasmania land + water masks.
 //!
-//! `tasmania_mask.bin` (land/ocean) and `tasmania_water.bin` (inland rivers +
-//! lakes) are generated offline by `tools/bake_tasmania.py` from Natural Earth's
+//! `tasmania_mask.bin.zlib` (land/ocean) and `tasmania_water.bin.zlib` (inland
+//! rivers + lakes) are generated offline by `tools/bake_tasmania.py` from Natural Earth's
 //! public-domain vectors — `ne_10m_land` for the coastline, plus
 //! `ne_10m_rivers_lake_centerlines`, `ne_10m_rivers_australia` and
 //! `ne_10m_lakes` for the waterways (see the design doc §11.5). The Central
@@ -10,9 +10,13 @@
 //! (© OpenStreetMap contributors, ODbL — `tools/data/tas_highland_lakes.geojson`,
 //! refreshed by `tools/fetch_highland_lakes.sh`). They frame the
 //! whole state — the main island plus Bruny in the south and King & Flinders
-//! out in Bass Strait — as bit-packed grids. The bytes are `include_bytes!`'d
-//! straight into the binary; the grids are turned into real terrain at world-gen
-//! time (see [`super::world::World::tasmania`]), so nothing here bloats a save.
+//! out in Bass Strait — as bit-packed grids, zlib-compressed on disk
+//! (`*.bin.zlib`). The compressed bytes are `include_bytes!`'d into the binary
+//! and only inflated when this map is actually generated (see
+//! [`super::world::World::tasmania`]), then dropped once they've been resampled
+//! onto the hex grid. A game on another map never pays to unpack them, the
+//! download carries ~180 KB instead of ~3 MB of masks, and nothing here bloats
+//! a save.
 
 use serde::{Deserialize, Serialize};
 
@@ -41,8 +45,8 @@ pub const TAS_SCALE: i32 = 2;
 const BASE_ROWS: i32 = 1360;
 
 /// Native columns/rows of the baked mask grids. These MUST match the header
-/// written into `tasmania_mask.bin` / `tasmania_water.bin`; the loaders assert
-/// it at load.
+/// written into `tasmania_mask.bin.zlib` / `tasmania_water.bin.zlib` (inside
+/// the compression); the loaders assert it at load.
 ///
 /// Independent of [`TAS_SCALE`]: the masks are simply the sharpest picture of
 /// the coast and waterways we have, resampled onto whatever grid the game
@@ -93,8 +97,22 @@ const MAP_H_KM: f32 = (TAS_N - TAS_S) * KM_PER_DEG_LAT;
 const WORLD_H: f32 = TAS_ROWS as f32;
 const WORLD_W: f32 = WORLD_H * (MAP_W_KM / MAP_H_KM);
 
-static MASK_BYTES: &[u8] = include_bytes!("tasmania_mask.bin");
-static WATER_BYTES: &[u8] = include_bytes!("tasmania_water.bin");
+static MASK_ZLIB: &[u8] = include_bytes!("tasmania_mask.bin.zlib");
+static WATER_ZLIB: &[u8] = include_bytes!("tasmania_water.bin.zlib");
+
+/// Inflate a zlib-compressed mask asset back to its raw header + bits.
+///
+/// The masks are mostly long runs of sea or land, so they compress 10–65×;
+/// inflating one costs a few milliseconds, which is nothing beside the
+/// resampling that follows.
+fn inflate(compressed: &[u8]) -> Vec<u8> {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    flate2::read::ZlibDecoder::new(compressed)
+        .read_to_end(&mut raw)
+        .expect("baked Tasmania mask is not valid zlib");
+    raw
+}
 
 /// How a hex takes its value from the baked mask underneath it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -183,7 +201,7 @@ fn footprint(c: Vec2, px: f32, py: f32, cols: i32, rows: i32) -> (i32, i32, i32,
 /// The baked land mask: a row-major `bool` grid of `TAS_COLS * TAS_ROWS` tiles
 /// (`true` = land, `false` = open sea).
 pub fn land_mask() -> Vec<bool> {
-    unpack_mask(MASK_BYTES, b"TASM", Sample::Center)
+    unpack_mask(&inflate(MASK_ZLIB), b"TASM", Sample::Center)
 }
 
 /// The baked inland-water mask (rivers + lakes): a row-major `bool` grid of
@@ -191,7 +209,7 @@ pub fn land_mask() -> Vec<bool> {
 /// [`land_mask`] but world-gen paints them as [`super::world::Terrain::Water`]
 /// so the Tamar, Derwent and the western lakes read on the map.
 pub fn water_mask() -> Vec<bool> {
-    unpack_mask(WATER_BYTES, b"TASW", Sample::Any)
+    unpack_mask(&inflate(WATER_ZLIB), b"TASW", Sample::Any)
 }
 
 /// Map a geographic coordinate to its hex on the Tasmania grid, clamped to the
@@ -399,6 +417,22 @@ mod tests {
             land < (TAS_COLS * TAS_ROWS) as usize / 2,
             "too much land: {land}"
         );
+    }
+
+    #[test]
+    fn baked_masks_inflate_to_their_declared_grids() {
+        for (compressed, magic) in [(MASK_ZLIB, b"TASM"), (WATER_ZLIB, b"TASW")] {
+            let raw = inflate(compressed);
+            assert_eq!(&raw[0..4], magic, "wrong magic");
+            let cols = u16::from_le_bytes([raw[4], raw[5]]) as i32;
+            let rows = u16::from_le_bytes([raw[6], raw[7]]) as i32;
+            assert_eq!((cols, rows), (MASK_COLS, MASK_ROWS), "grid size drifted");
+            let bits = (cols * rows) as usize;
+            assert_eq!(raw.len(), 8 + bits.div_ceil(8), "truncated or padded mask");
+            // Shipping them compressed is the point: both stay well under the
+            // raw 1.5 MB each.
+            assert!(compressed.len() < raw.len() / 5, "mask barely compressed");
+        }
     }
 
     #[test]
