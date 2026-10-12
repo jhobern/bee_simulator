@@ -724,12 +724,13 @@ impl GuiApp {
         if switch_view {
             // Tab drills toward the comb and back out to the map (the split and
             // bench views are entered from their own buttons, not the Tab cycle).
-            self.view = match self.view {
-                GuiView::Overworld | GuiView::Forage | GuiView::Yard => GuiView::Comb,
-                GuiView::Comb | GuiView::Operation => GuiView::Overworld,
-                GuiView::Bench => GuiView::Bench,
-                GuiView::Split => GuiView::Split,
-            };
+            match self.view {
+                GuiView::Overworld | GuiView::Forage | GuiView::Yard => {
+                    self.enter_hive(self.app.sel_apiary, self.app.sel_hive, GuiView::Comb)
+                }
+                GuiView::Comb | GuiView::Operation => self.view = GuiView::Overworld,
+                GuiView::Bench | GuiView::Split => {}
+            }
         }
         // `s` / Enter drill inward, Esc steps back out. On the overworld they act
         // on the cursor tile: open the apiary's yard if one sits there, else its
@@ -753,9 +754,7 @@ impl GuiApp {
                 }
             }
             GuiView::Yard if toggle_forage => {
-                if !self.app.apiaries[self.app.sel_apiary].hives.is_empty() {
-                    self.view = GuiView::Comb;
-                }
+                self.enter_hive(self.app.sel_apiary, self.app.sel_hive, GuiView::Comb);
             }
             GuiView::Yard if close_forage => self.view = GuiView::Overworld,
             GuiView::Comb if close_forage => self.view = GuiView::Yard,
@@ -797,7 +796,7 @@ impl GuiApp {
                     let hives = self.app.apiaries[self.app.sel_apiary].hives.len();
                     if hives > 0 {
                         let sel = self.app.sel_hive as i32 + dx;
-                        self.app.sel_hive = sel.clamp(0, hives as i32 - 1) as usize;
+                        self.select_hive(sel.clamp(0, hives as i32 - 1) as usize);
                     }
                 }
                 GuiView::Overworld => {
@@ -815,14 +814,63 @@ impl GuiApp {
         }
     }
 
+    /// The one way into a hive's interior: select it, start its in-hive
+    /// animation from a clean baseline, and open `view` on it. A yard with no
+    /// hives in it is left alone, since there is nothing to go inside.
+    ///
+    /// The reset is the point. The animation is a snapshot diff — `stage_work`
+    /// compares the viewed frame against the last look and walks a bee onto
+    /// every cell that has changed — and the snapshot is only taken while the
+    /// hive is open. Walk away for a season and come back and the snapshot is
+    /// a season old, so every egg laid while you were away is judged against
+    /// it: the brood nest shows as empty comb until the queen has toured the
+    /// whole frame laying them again, which runs up against her backlog cap
+    /// and can take hundreds of ticks. The resident crowd is stale in the same
+    /// way, and all of it sets off on the one tick.
+    ///
+    /// The terminal front-end has always done this on Enter (see
+    /// `App::on_key`); the graphical one never did, so every one of its ways
+    /// in — the Tab cycle, `s`/Enter in the yard, a click on a yard hive, the
+    /// operation dashboard, the split view — comes through here instead.
+    fn enter_hive(&mut self, apiary: usize, hive: usize, view: GuiView) {
+        let Some(hives) = self.app.apiaries.get(apiary).map(|a| a.hives.len()) else {
+            return;
+        };
+        if hives == 0 {
+            return;
+        }
+        self.app.sel_apiary = apiary;
+        self.app.sel_hive = hive.min(hives - 1);
+        self.app.current_hive_mut().reset_interior_anim();
+        self.view = view;
+    }
+
+    /// Bring another hive of the current yard into view without changing which
+    /// view that is: the arrow keys in the yard and on the bench, and a click
+    /// on a frame belonging to a different colony.
+    ///
+    /// Switching colony is going inside a different hive, so it starts that
+    /// one's animation afresh for the same reasons [`Self::enter_hive`] does —
+    /// but only when the hive actually changes, so that clicking about within
+    /// one hive's own stack doesn't restart its crowd every time.
+    fn select_hive(&mut self, hive: usize) {
+        let hives = self.app.current_apiary().hives.len();
+        if hives == 0 {
+            return;
+        }
+        let hive = hive.min(hives - 1);
+        if hive != self.app.sel_hive {
+            self.app.sel_hive = hive;
+            self.app.current_hive_mut().reset_interior_anim();
+        }
+    }
+
     /// Open the comb of the dashboard's `i`th colony.
     fn open_colony(&mut self, i: usize) {
         if let Some(&(ai, hi)) = self.app.colonies().get(i) {
             self.app.op_sel = i;
-            self.app.sel_apiary = ai;
-            self.app.sel_hive = hi;
             self.app.cursor = self.app.apiaries[ai].pos;
-            self.view = GuiView::Comb;
+            self.enter_hive(ai, hi, GuiView::Comb);
         }
     }
 
@@ -1438,7 +1486,9 @@ impl GuiApp {
         if open_split {
             self.split_slots = [None; FRAMES_PER_BOX];
             self.split_buy_queen = false;
-            self.view = GuiView::Split;
+            // The split view draws the parent's comb and runs as an interior
+            // view, so it is a way into the hive like any other.
+            self.enter_hive(self.app.sel_apiary, self.app.sel_hive, GuiView::Split);
         }
         if let Some(act) = action {
             match act {
@@ -2176,7 +2226,10 @@ impl GuiApp {
             Some(stack::StackEvent::Select(f)) => {
                 let hives = self.app.current_apiary().hives.len();
                 if f.hive < hives {
-                    self.app.sel_hive = f.hive;
+                    // Reaching into another colony's stack — which the bench
+                    // and the split view both allow — is opening a different
+                    // hive, so its interior starts fresh.
+                    self.select_hive(f.hive);
                     if f.frame < self.app.current_hive().frames.len() {
                         self.app.current_hive_mut().selected_frame = f.frame;
                     }
@@ -2189,9 +2242,7 @@ impl GuiApp {
             },
             Some(stack::StackEvent::MoveBox { src, dst }) => match self.app.move_box(src, dst) {
                 Ok(msg) if !msg.is_empty() => {
-                    self.app.sel_hive = dst
-                        .hive
-                        .min(self.app.current_apiary().hives.len().saturating_sub(1));
+                    self.select_hive(dst.hive);
                     self.app.set_toast(msg);
                 }
                 Ok(_) => {}
@@ -2582,11 +2633,7 @@ impl eframe::App for GuiApp {
             }
             GuiView::Yard => {
                 if let Some(hi) = yard::draw_yard(ui, &self.app, self.sub_tick()) {
-                    let hives = self.app.apiaries[self.app.sel_apiary].hives.len();
-                    if hives > 0 {
-                        self.app.sel_hive = hi.min(hives - 1);
-                        self.view = GuiView::Comb;
-                    }
+                    self.enter_hive(self.app.sel_apiary, hi, GuiView::Comb);
                 }
             }
             GuiView::Comb => {
@@ -2800,6 +2847,158 @@ mod tests {
         assert_eq!(ShopQty::Max.count(Some(10), 5), 0);
         // Selling rows have no unit cost and are done once.
         assert_eq!(ShopQty::Max.count(None, 1000), 1);
+    }
+
+    /// A small procedural game with two hives in its yard, wrapped in the
+    /// graphical shell. Built by hand rather than through [`GuiApp::new`] so
+    /// the tests don't pay for generating Tasmania.
+    fn gui_with_two_hives() -> GuiApp {
+        let mut app = App::with_seed_map(7, crate::sim::MapKind::Procedural { w: 60, h: 40 });
+        app.running = true;
+        let pos = app.apiaries[0].pos;
+        let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(7);
+        let hive = crate::sim::Hive::new(pos, app.clock.tick, &mut rng);
+        app.apiaries[0].hives.push(hive);
+        app.sel_apiary = 0;
+        app.sel_hive = 0;
+        app.cursor = pos;
+        GuiApp {
+            app,
+            view: GuiView::Overworld,
+            world_size: 12.0,
+            min_zoom: MIN_ZOOM,
+            cam: cam_on(0, 0),
+            overview: overview::MapOverview::new(),
+            summary: summary::MapSummary::new(),
+            menu: menu::GameMenu::default(),
+            shop_qty: ShopQty::One,
+            shop_open: false,
+            settings_open: false,
+            log_open: false,
+            quit_prompt: false,
+            quitting: false,
+            split_slots: [None; FRAMES_PER_BOX],
+            split_buy_queen: false,
+            last: Instant::now(),
+            acc: Duration::ZERO,
+            sub: 0.0,
+            reported_worldgen: 0,
+            first_frame_done: false,
+        }
+    }
+
+    /// Leave a hive's interior animation looking like a colony that was last
+    /// watched a long time ago: a crowd on the comb and a stale snapshot.
+    fn make_stale(gui: &mut GuiApp, ai: usize, hi: usize) {
+        let hive = &mut gui.app.apiaries[ai].hives[hi];
+        hive.queen_anim.ready = true;
+        hive.hall_bees.push(crate::sim::hive::HallBee::new(
+            0,
+            (1.0, 1.0),
+            (2.0, 2.0),
+            0,
+            crate::sim::hive::HallJob::Resident,
+        ));
+    }
+
+    fn is_stale(gui: &GuiApp, ai: usize, hi: usize) -> bool {
+        let hive = &gui.app.apiaries[ai].hives[hi];
+        !hive.hall_bees.is_empty() || hive.queen_anim.ready
+    }
+
+    /// Press a key at the shell, headlessly.
+    fn press(gui: &mut GuiApp, key: Key) {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        let _ = ctx.run_ui(raw, |ui| gui.handle_input(ui.ctx()));
+    }
+
+    /// Every way into a hive's interior starts its animation afresh.
+    ///
+    /// The interior view is a snapshot diff taken while the hive is open, so a
+    /// colony re-opened after a season away is judged against a season-old
+    /// snapshot: the brood laid while you were gone shows as empty comb until
+    /// the queen has walked the frame laying it all over again. The terminal
+    /// front-end has always reset on entry; this is the graphical one's
+    /// equivalent, and it has to hold for *every* door into the view.
+    #[test]
+    fn every_way_into_a_hive_starts_its_interior_afresh() {
+        // Tab, drilling in from the overworld.
+        let mut gui = gui_with_two_hives();
+        make_stale(&mut gui, 0, 0);
+        press(&mut gui, Key::Tab);
+        assert!(matches!(gui.view, GuiView::Comb));
+        assert!(!is_stale(&gui, 0, 0), "Tab into the comb must reset it");
+
+        // `s` in the yard.
+        let mut gui = gui_with_two_hives();
+        gui.view = GuiView::Yard;
+        make_stale(&mut gui, 0, 0);
+        press(&mut gui, Key::S);
+        assert!(matches!(gui.view, GuiView::Comb));
+        assert!(!is_stale(&gui, 0, 0), "`s` in the yard must reset it");
+
+        // A click on a hive in the yard, and the operation dashboard's Open.
+        let mut gui = gui_with_two_hives();
+        make_stale(&mut gui, 0, 0);
+        gui.enter_hive(0, 0, GuiView::Comb);
+        assert!(!is_stale(&gui, 0, 0));
+
+        let mut gui = gui_with_two_hives();
+        make_stale(&mut gui, 0, 0);
+        gui.open_colony(0);
+        assert!(matches!(gui.view, GuiView::Comb));
+        assert!(!is_stale(&gui, 0, 0), "the dashboard must reset it");
+
+        // Setting up a split, which draws the parent's comb.
+        let mut gui = gui_with_two_hives();
+        make_stale(&mut gui, 0, 0);
+        gui.apply_panel(false, false, true, None);
+        assert!(matches!(gui.view, GuiView::Split));
+        assert!(!is_stale(&gui, 0, 0), "the split view must reset it");
+    }
+
+    /// Reaching into another colony's stack on the bench is opening a different
+    /// hive, so that one's interior starts afresh — while clicking about within
+    /// the hive already in view leaves its crowd alone.
+    #[test]
+    fn switching_colony_reopens_the_hive_but_staying_put_does_not() {
+        let mut gui = gui_with_two_hives();
+        gui.view = GuiView::Bench;
+        make_stale(&mut gui, 0, 0);
+        make_stale(&mut gui, 0, 1);
+
+        gui.apply_stack_event(Some(stack::StackEvent::Select(crate::app::FrameRef {
+            hive: 0,
+            frame: 2,
+        })));
+        assert_eq!(gui.app.sel_hive, 0);
+        assert!(
+            is_stale(&gui, 0, 0),
+            "clicking a frame of the hive already in view must not restart it"
+        );
+
+        gui.apply_stack_event(Some(stack::StackEvent::Select(crate::app::FrameRef {
+            hive: 1,
+            frame: 1,
+        })));
+        assert_eq!(gui.app.sel_hive, 1);
+        assert!(!is_stale(&gui, 0, 1), "the newly-opened hive is reset");
+
+        // And the arrow keys, which walk the bench preview along the yard.
+        let mut gui = gui_with_two_hives();
+        gui.view = GuiView::Bench;
+        make_stale(&mut gui, 0, 1);
+        press(&mut gui, Key::ArrowRight);
+        assert_eq!(gui.app.sel_hive, 1);
+        assert!(!is_stale(&gui, 0, 1), "stepping onto a hive resets it");
     }
 
     /// Every shop row lands under a heading, and the rows arrive already
