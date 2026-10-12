@@ -108,14 +108,41 @@ pub(super) fn bees_inbound(app: &App, tile: (i32, i32), sub_tick: f32) -> Vec<(f
 }
 
 /// Pollen-basket fullness (0..1) of the pollen foragers on or around `tile`,
-/// keyed by bee seed and pooled across all hives and apiaries.
+/// with the flower each load was packed from, keyed by bee seed and pooled
+/// across all hives and apiaries.
 /// See [`crate::sim::hive::Hive::pollen_loads`].
-pub(super) fn pollen_loads(app: &App, tile: (i32, i32)) -> std::collections::HashMap<u64, f32> {
+pub(super) fn pollen_loads(
+    app: &App,
+    tile: (i32, i32),
+) -> std::collections::HashMap<u64, (f32, Option<crate::sim::flora::Species>)> {
     app.apiaries
         .iter()
         .flat_map(|ap| ap.hives.iter())
         .flat_map(|h| h.pollen_loads(tile))
+        .map(|(seed, fill, from)| {
+            // The flower she actually worked, which the world knows and the
+            // bee only points at.
+            let species = from
+                .and_then(|(x, y)| app.world.get(x, y))
+                .and_then(|t| t.flowers.as_ref())
+                .map(|f| f.species);
+            (seed, (fill, species))
+        })
         .collect()
+}
+
+/// What colour a load of `species` pollen is on a bee's legs, falling back to
+/// the everyday gold when nothing is known about where it came from. The table
+/// is [`crate::pollen`]'s, so the baskets going past the door and the bread in
+/// the comb agree on what a flower's pollen looks like.
+pub(super) fn pollen_tint(species: Option<crate::sim::flora::Species>) -> egui::Color32 {
+    match species {
+        Some(s) => {
+            let (r, g, b) = crate::pollen::species_hue(s);
+            egui::Color32::from_rgb(r, g, b)
+        }
+        None => bee::POLLEN_UNKNOWN,
+    }
 }
 
 /// Which hex view the GUI is currently showing.

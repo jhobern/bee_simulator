@@ -732,6 +732,11 @@ pub struct LogEntry {
 /// How many events the rolling log keeps before the oldest fall off the end.
 const MSG_LOG_MAX: usize = 60;
 
+/// One forager's pollen load as the views see it: her seed, how full her
+/// baskets are (0 .. 1 of a full load) and the tile she packed them on, where
+/// that is known. See [`Hive::pollen_loads`].
+pub type PollenLoad = (u64, f32, Option<(i32, i32)>);
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Hive {
     pub pos: (i32, i32),
@@ -758,6 +763,18 @@ pub struct Hive {
     /// The hive lid's material (see `floor`).
     #[serde(default)]
     pub lid: Material,
+    /// The flower the last load of pollen packed into the comb came off.
+    ///
+    /// A colony works one or two flows at a time rather than everything in the
+    /// landscape at once, so this is a fair answer to "what colour are the
+    /// loads coming in the door today" — which is what the hive views draw on
+    /// the baskets of the bees carrying pollen up from the entrance, there
+    /// being no other record of what any one of them is carrying.
+    ///
+    /// Not saved: it is a scrap of presentation, and a loaded colony simply
+    /// starts with no opinion until the next load goes in.
+    #[serde(skip)]
+    pub last_pollen: Option<pollen::Source>,
     pub bees: Vec<Bee>,
     pub settings: SeasonalSettings,
     /// What the colony *remembers* about the forage sites it knows.
@@ -1261,6 +1278,7 @@ impl Hive {
             box_material: vec![Material::Pine; NUM_FRAMES / FRAMES_PER_BOX],
             floor: Material::Pine,
             lid: Material::Pine,
+            last_pollen: None,
             bees: Vec::new(),
             settings: SeasonalSettings::default(),
             known_flowers: Vec::new(),
@@ -2053,7 +2071,15 @@ impl Hive {
     /// (0..1 of a full load) for every pollen-carrying bee working, landing on
     /// or leaving `tile`, keyed by the same seed as `bees_resting`. Lets the view
     /// draw loads swelling as a forager works and heading home packed.
-    pub fn pollen_loads(&self, tile: (i32, i32)) -> Vec<(u64, f32)> {
+    ///
+    /// Each load also carries the tile it was packed on, so the view can colour
+    /// the baskets after the flower that was worked — a forager is flower
+    /// constant within a trip, and her load comes home wattle-lemon or
+    /// clover-brown accordingly. It is the same answer the colony files a load
+    /// under when it reaches the comb (see `Purpose::ToHive`): the patch she
+    /// last had her head in, which is not always the tile being watched once
+    /// she has hopped on to a neighbour.
+    pub fn pollen_loads(&self, tile: (i32, i32)) -> Vec<PollenLoad> {
         let here = Vec2::from(tile);
         self.bees
             .iter()
@@ -2066,9 +2092,14 @@ impl Hive {
                 _ => false,
             })
             .map(|b| {
+                let worked = b.news.as_ref().map(|n| n.tile).or(match b.state {
+                    BeeState::Gathering { tile: t, .. } => Some(t),
+                    _ => None,
+                });
                 (
                     b.born ^ (b.dies << 1),
                     (b.carry / CARRY_CAPACITY).clamp(0.0, 1.0),
+                    worked,
                 )
             })
             .collect()
@@ -2531,6 +2562,9 @@ impl Hive {
                 // reads as whatever most of it is.
                 if c.is_comb() && from.is_some() {
                     self.frames[fi].set_pollen(Frame::idx(x, y), from);
+                }
+                if from.is_some() {
+                    self.last_pollen = from;
                 }
                 self.frames[fi].set(x, y, Cell::Pollen(amt));
                 self.counts.pollen += 1;

@@ -254,15 +254,22 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
                 .unwrap_or(0.0);
             // Wings folded: he is sitting on the comb, not flying. His gait is
             // paced off the ground he is covering, so his feet stay planted.
+            //
+            // He is drawn in the same room as his sisters and made the bigger
+            // animal by his caste rather than by the room he is given: a drone
+            // is 15–17 mm against a worker's 12–15 (Winston 1987 ch. 2), stout,
+            // blunt-ended and big-eyed. He used to be drawn *smaller* than a
+            // worker, which is the one thing he never is.
             creature(
                 &painter,
                 c,
-                size * 0.92,
+                size * 0.95,
                 heading,
                 time + i as f32,
                 1.0,
                 Look {
                     gait: time * speed / STRIDE * std::f32::consts::TAU + i as f32,
+                    caste: bee::Caste::Drone,
                     ..Look::worker(DRONE).walking(walking(speed))
                 },
             );
@@ -421,6 +428,14 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
             vis,
             Look {
                 pollen,
+                // A courier's baskets are the colour of whatever the colony is
+                // packing today, which is the last flower it filed a load
+                // under. No bee walking the comb carries a record of her own
+                // trip, so this is the best the view can honestly say.
+                pollen_color: super::pollen_tint(match hive.last_pollen {
+                    Some(crate::pollen::Source::Flower(sp)) => Some(sp),
+                    _ => None,
+                }),
                 wing,
                 tongue,
                 // One step per stride of ground actually covered, measured
@@ -478,16 +493,20 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
             creature(
                 &painter,
                 c,
-                size * 1.04,
+                // The same room as her daughters: her thorax is a worker's and
+                // so are her wings, and every bit of her extra size is abdomen,
+                // which the caste adds behind her waist.
+                size * 0.95,
                 heading,
                 time,
                 vis,
                 Look {
-                    // Half again as long as a worker was not enough to find her on a
-                    // crowded frame — at comb size it reads as a slightly big bee.
-                    // A real queen is nearly twice her daughters' length, and it is
-                    // the only proportion that tells them apart at a glance.
-                    long: 1.9,
+                    // Half again a worker's length — 18–20 mm against 12–15
+                    // (Winston 1987 ch. 2) — which is what she really is, and
+                    // what her worker-sized wings then fail to cover. She was
+                    // drawn at 1.9 on the theory that a real queen is "nearly
+                    // twice" her daughters' length; she is not.
+                    caste: bee::Caste::Queen,
                     gait: time * speed / STRIDE * std::f32::consts::TAU,
                     ..Look::worker(QUEEN).walking(walking(speed))
                 },
@@ -640,8 +659,10 @@ struct Look {
     gait: f32,
     /// How far her proboscis is run out, 0 folded to 1 fully extended.
     tongue: f32,
-    /// Body length against a worker's.
-    long: f32,
+    /// Which caste she is, which is what sets her proportions.
+    caste: bee::Caste,
+    /// What colour her pollen load is, if she is carrying one.
+    pollen_color: Color32,
 }
 
 impl Look {
@@ -653,7 +674,8 @@ impl Look {
             walk: 0.0,
             gait: 0.0,
             tongue: 0.0,
-            long: 1.0,
+            caste: bee::Caste::Worker,
+            pollen_color: bee::POLLEN_UNKNOWN,
         }
     }
     fn walking(self, walk: f32) -> Self {
@@ -677,7 +699,8 @@ fn creature(
         walk,
         gait,
         tongue,
-        long,
+        caste,
+        pollen_color,
     } = look;
     // A bee standing on comb casts a shadow on it. Without one the crowd floats
     // over the wax instead of standing on it, which is exactly the complaint
@@ -705,12 +728,13 @@ fn creature(
             pose: bee::Pose::Top { heading },
             beat,
             pollen,
+            pollen_color,
             walk,
             gait,
             tongue,
             wing,
             coat: bee::Coat::banded(body),
-            long,
+            caste,
         },
     );
 }
