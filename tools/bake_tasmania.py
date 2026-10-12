@@ -4,14 +4,16 @@
 This is the reproducible offline tool that produces the two static assets the
 game embeds with `include_bytes!`:
 
-  * ``src/sim/tasmania_mask.bin``  -- land / ocean       (magic ``TASM``)
-  * ``src/sim/tasmania_water.bin`` -- inland rivers+lakes (magic ``TASW``)
+  * ``src/sim/tasmania_mask.bin.zlib``  -- land / ocean       (magic ``TASM``)
+  * ``src/sim/tasmania_water.bin.zlib`` -- inland rivers+lakes (magic ``TASW``)
 
 Both are bit-packed, row-major (bit ``y*cols + x``, MSB first) with a shared
-8-byte header: 4 magic bytes + ``u16`` cols + ``u16`` rows (little-endian). The
-game upsamples them ``TAS_SCALE``x at load, so re-baking at a higher ``--cols``/
-``--rows`` is the one-command way to add coastline/river detail for a bigger
-playable grid (see design doc 11.5).
+8-byte header: 4 magic bytes + ``u16`` cols + ``u16`` rows (little-endian), and
+the whole file (header included) is then zlib-compressed. The masks are mostly
+long runs of sea or land, so they shrink 10-65x; the game inflates them only
+when it generates this map. The game upsamples them ``TAS_SCALE``x at load, so
+re-baking at a higher ``--cols``/``--rows`` is the one-command way to add
+coastline/river detail for a bigger playable grid (see design doc 11.5).
 
 Data:
   * ne_10m_land                       -- land polygons (public domain)
@@ -30,8 +32,8 @@ Example (matches the checked-in assets):
       --lakes       data/ne_10m_lakes/ne_10m_lakes \
       --rivers      data/ne_10m_rivers_lake_centerlines/ne_10m_rivers_lake_centerlines \
       --rivers      data/ne_10m_rivers_australia/ne_10m_rivers_australia \
-      --out-land    src/sim/tasmania_mask.bin \
-      --out-water   src/sim/tasmania_water.bin \
+      --out-land    src/sim/tasmania_mask.bin.zlib \
+      --out-water   src/sim/tasmania_water.bin.zlib \
       --osm-water   tools/data/tas_water.geojson \
       --cols 4592 --rows 2720 \
       --bbox 143.7 -43.75 148.5 -39.5
@@ -41,6 +43,7 @@ import argparse
 import json
 import os
 import struct
+import zlib
 
 import numpy as np
 import shapefile  # pyshp
@@ -191,6 +194,18 @@ def pack_bits(grid, cols, rows, magic):
     return out
 
 
+def write_mask(path, raw):
+    """zlib-compress a packed mask (header included) and write it to `path`.
+
+    Returns the compressed size. The game inflates it with flate2's
+    `ZlibDecoder` only when it generates this map.
+    """
+    compressed = zlib.compress(bytes(raw), 9)
+    with open(path, "wb") as f:
+        f.write(compressed)
+    return len(compressed)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--land", required=True, help="ne_10m_land shapefile (no extension)")
@@ -222,9 +237,11 @@ def main():
     land = load_geoms([args.land], W, S, E, N)
     land_grid = rasterize_polygons(land, cols, rows, W, S, E, N)
     land_bin = pack_bits(land_grid, cols, rows, b"TASM")
-    with open(args.out_land, "wb") as f:
-        f.write(land_bin)
-    print(f"  land : {sum(land_grid):>7} land cells -> {args.out_land} ({len(land_bin)} B)")
+    land_z = write_mask(args.out_land, land_bin)
+    print(
+        f"  land : {sum(land_grid):>7} land cells -> {args.out_land} "
+        f"({len(land_bin)} B raw, {land_z} B zlib)"
+    )
 
     lakes = load_geoms([args.lakes], W, S, E, N) if args.lakes else None
     if args.highland_lakes:
@@ -240,9 +257,11 @@ def main():
     water_grid = rasterize_polygons(lakes, cols, rows, W, S, E, N)
     water_grid = rasterize_lines(rivers, cols, rows, W, S, E, N, grid=water_grid)
     water_bin = pack_bits(water_grid, cols, rows, b"TASW")
-    with open(args.out_water, "wb") as f:
-        f.write(water_bin)
-    print(f"  water: {sum(water_grid):>7} water cells -> {args.out_water} ({len(water_bin)} B)")
+    water_z = write_mask(args.out_water, water_bin)
+    print(
+        f"  water: {sum(water_grid):>7} water cells -> {args.out_water} "
+        f"({len(water_bin)} B raw, {water_z} B zlib)"
+    )
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@
 
 # The OpenStreetMap water layer fetched by tools/fetch_tas_water.py: a few
 # megabytes of intermediate GeoJSON that only exists to bake the masks. The
-# baked src/sim/tasmania_water.bin is the committed artefact.
+# baked src/sim/tasmania_water.bin.zlib is the committed artefact.
 /tools/data/tas_water.geojson
 
 # trunk's web build output (see index.html).
