@@ -34,7 +34,7 @@ use crate::app::{ShopRow, Speed, ViewMode};
 use crate::sim::MsgLevel;
 use crate::sim::hex as sim_hex;
 use crate::sim::interior::FRAMES_PER_BOX;
-use crate::sim::time::TICKS_PER_DAY;
+use crate::sim::time::{RainKind, Sky, TICKS_PER_DAY};
 
 /// Overworld zoom limits: the hex centre-to-corner radius in pixels. The floor
 /// is deliberately tiny so the player can pull right back and frame the whole
@@ -46,6 +46,14 @@ const MAX_ZOOM: f32 = 60.0;
 /// The stand-in hive index for the split view's nucleus box, which isn't one of
 /// the apiary's hives until the split goes ahead.
 const SPLIT_NUC: usize = usize::MAX;
+
+/// Does `sky` draw something that moves by itself? Rain streaks fall and
+/// snowflakes drift on egui's free-running clock, so those skies need frames
+/// even with the sim paused. Fog is a still wash, but it is listed here so the
+/// repaint rule stays "any weather the overworld animates".
+fn weather_animates(sky: Sky) -> bool {
+    matches!(sky, Sky::Snow | Sky::Fog) || sky.rain_kind() != RainKind::None
+}
 
 /// The smallest overworld zoom (hex centre-to-corner radius, in pixels) that
 /// still frames the whole `w`×`h` world within `avail`, leaving a slim ocean
@@ -119,7 +127,7 @@ pub(super) fn pollen_loads(app: &App, tile: (i32, i32)) -> std::collections::Has
 }
 
 /// Which hex view the GUI is currently showing.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum GuiView {
     Overworld,
     /// The selected apiary's yard: its hives standing in a row as little box
@@ -355,11 +363,17 @@ struct GuiApp {
 impl GuiApp {
     fn new() -> Self {
         let started = Instant::now();
-        let mut app = App::new();
+        let app = App::new();
         dev_log(&format!(
             "Startup: new game built in {:.0} ms",
             started.elapsed().as_secs_f64() * 1000.0
         ));
+        Self::with_app(app)
+    }
+
+    /// Wrap an existing game in a fresh shell. Tests build a small procedural
+    /// world this way instead of paying for the whole Tasmania map.
+    fn with_app(mut app: App) -> Self {
         app.running = true;
         app.speed = Speed::X1;
         // Start the camera centred on the first apiary (fall back to the hive).
@@ -472,6 +486,44 @@ impl GuiApp {
         }
     }
 
+    /// Ask for the next frame, but only when something can actually change.
+    ///
+    /// The old unconditional `request_repaint()` redrew at the display's full
+    /// refresh rate forever, so a paused comb full of bees burned CPU for a
+    /// picture that never moved. egui still wakes itself on input, so this only
+    /// has to cover animation that runs on its own:
+    ///
+    /// * while the sim runs, every frame — motion is interpolated between ticks;
+    /// * paused, the views whose animation is driven by wall-clock time rather
+    ///   than the sim clock: the overworld's weather and the forage scene's sway
+    ///   and native pollinators. ~30 fps is plenty for both;
+    /// * otherwise just in time for a toast or banner to fade.
+    fn schedule_repaint(&self, ctx: &egui::Context) {
+        /// Frame interval for decorative wall-clock animation while paused.
+        const ANIM_FRAME: Duration = Duration::from_millis(33);
+
+        if self.app.speed != Speed::Paused {
+            ctx.request_repaint();
+            return;
+        }
+        let wall_clock_anim = match self.view {
+            GuiView::Forage => true,
+            GuiView::Overworld => weather_animates(self.app.weather().sky),
+            // The yard draws weather too, but off the sim clock, so it freezes
+            // with everything else while paused.
+            GuiView::Yard
+            | GuiView::Comb
+            | GuiView::Bench
+            | GuiView::Split
+            | GuiView::Operation => false,
+        };
+        if wall_clock_anim {
+            ctx.request_repaint_after(ANIM_FRAME);
+        } else if let Some(left) = self.app.notice_expiry() {
+            ctx.request_repaint_after(left);
+        }
+    }
+
     /// Restore the last save, then re-seat the GUI's own view state on it: the
     /// loaded game has its own selected apiary and map cursor, and `App` knows
     /// nothing about the GUI's camera or which hex view is open, so without this
@@ -525,6 +577,13 @@ impl GuiApp {
                 i.consume_key(Modifiers::COMMAND, Key::O),
             )
         });
+        // A key press belongs either to a focused widget or to the game, never
+        // to both. egui keeps Tab for focus navigation and then "clicks" the
+        // focused widget on Space or Enter — which are game keys too — so while
+        // anything holds focus the game ignores the letter, Space and Enter
+        // bindings and lets the widget have them. Ctrl+S / Ctrl+O are already
+        // consumed above: quick save/load is harmless with a widget focused.
+        let widget_focus = ctx.memory(|m| m.focused().is_some());
         let mut toggle_log = false;
         let mut toggle_bench = false;
         let mut open_menu = false;
@@ -534,108 +593,129 @@ impl GuiApp {
         let mut op_patty = false;
 
         ctx.input(|i| {
-            if i.key_pressed(Key::ArrowLeft) {
-                dx -= 1;
-            }
-            if i.key_pressed(Key::ArrowRight) {
-                dx += 1;
-            }
-            if i.key_pressed(Key::ArrowUp) {
-                dy -= 1;
-            }
-            if i.key_pressed(Key::ArrowDown) {
-                dy += 1;
-            }
-            // Hex-shaped movement cluster (s in the centre), rotated to fit the
-            // flat-top overworld: w=N, e=NE, d=SE, x=S, z=SW, a=NW.
-            if i.key_pressed(Key::W) {
-                hex_move = Some(HexDir::N);
-            }
-            if i.key_pressed(Key::E) {
-                hex_move = Some(HexDir::Ne);
-            }
-            if i.key_pressed(Key::D) {
-                hex_move = Some(HexDir::Se);
-            }
-            if i.key_pressed(Key::X) {
-                hex_move = Some(HexDir::S);
-            }
-            if i.key_pressed(Key::Z) {
-                hex_move = Some(HexDir::Sw);
-            }
-            if i.key_pressed(Key::A) {
-                hex_move = Some(HexDir::Nw);
-            }
-            if i.key_pressed(Key::S) || i.key_pressed(Key::Enter) {
-                toggle_forage = true;
+            // Every key a focused egui widget can legitimately take is the
+            // widget's alone: the arrows (a focused `Slider` or `DragValue`
+            // drags on them), the letters, Space and Enter (which "click" the
+            // focused widget), and the digits and +/- a slider's value turns
+            // into a text field for. Only the function keys, which no widget
+            // consumes, and Escape (handled below) stay live.
+            if !widget_focus {
+                if i.key_pressed(Key::ArrowLeft) {
+                    dx -= 1;
+                }
+                if i.key_pressed(Key::ArrowRight) {
+                    dx += 1;
+                }
+                if i.key_pressed(Key::ArrowUp) {
+                    dy -= 1;
+                }
+                if i.key_pressed(Key::ArrowDown) {
+                    dy += 1;
+                }
+                // Hex-shaped movement cluster (s in the centre), rotated to fit
+                // the flat-top overworld: w=N, e=NE, d=SE, x=S, z=SW, a=NW.
+                if i.key_pressed(Key::W) {
+                    hex_move = Some(HexDir::N);
+                }
+                if i.key_pressed(Key::E) {
+                    hex_move = Some(HexDir::Ne);
+                }
+                if i.key_pressed(Key::D) {
+                    hex_move = Some(HexDir::Se);
+                }
+                if i.key_pressed(Key::X) {
+                    hex_move = Some(HexDir::S);
+                }
+                if i.key_pressed(Key::Z) {
+                    hex_move = Some(HexDir::Sw);
+                }
+                if i.key_pressed(Key::A) {
+                    hex_move = Some(HexDir::Nw);
+                }
+                if i.key_pressed(Key::S) || i.key_pressed(Key::Enter) {
+                    toggle_forage = true;
+                }
+                if i.key_pressed(Key::Space) {
+                    toggle_pause = true;
+                }
+                // `v` drills toward the comb and back out to the map. Tab is
+                // left to egui, which uses it to walk keyboard focus.
+                if i.key_pressed(Key::V) {
+                    switch_view = true;
+                }
+                if i.key_pressed(Key::L) {
+                    toggle_log = true;
+                }
+                // `b` opens the frame bench, where the yard's hives stand side
+                // by side and frames can be dragged between them.
+                if i.key_pressed(Key::B) {
+                    toggle_bench = true;
+                }
+                // The operation dashboard, and its verbs: go and inspect the
+                // colony under the cursor, or feed it syrup or a pollen patty.
+                if i.key_pressed(Key::O) {
+                    toggle_operation = true;
+                }
+                if i.key_pressed(Key::I) {
+                    op_inspect = true;
+                }
+                if i.key_pressed(Key::F) {
+                    op_feed = true;
+                }
+                if i.key_pressed(Key::P) {
+                    op_patty = true;
+                }
+                if i.key_pressed(Key::Num1) {
+                    speed_pick = Some(Speed::X1);
+                }
+                if i.key_pressed(Key::Num2) {
+                    speed_pick = Some(Speed::X2);
+                }
+                if i.key_pressed(Key::Num3) {
+                    speed_pick = Some(Speed::X4);
+                }
+                if i.key_pressed(Key::Num4) {
+                    speed_pick = Some(Speed::X8);
+                }
+                if i.key_pressed(Key::Num5) {
+                    speed_pick = Some(Speed::X16);
+                }
+                if i.key_pressed(Key::Equals) || i.key_pressed(Key::Plus) {
+                    self.world_size = (self.world_size * 1.15).clamp(self.min_zoom, MAX_ZOOM);
+                }
+                if i.key_pressed(Key::Minus) {
+                    self.world_size = (self.world_size / 1.15).clamp(self.min_zoom, MAX_ZOOM);
+                }
             }
             if i.key_pressed(Key::Escape) {
                 close_forage = true;
             }
-            if i.key_pressed(Key::Space) {
-                toggle_pause = true;
-            }
-            if i.key_pressed(Key::Tab) {
-                switch_view = true;
-            }
-            if i.key_pressed(Key::Num1) {
-                speed_pick = Some(Speed::X1);
-            }
-            if i.key_pressed(Key::Num2) {
-                speed_pick = Some(Speed::X2);
-            }
-            if i.key_pressed(Key::Num3) {
-                speed_pick = Some(Speed::X4);
-            }
-            if i.key_pressed(Key::Num4) {
-                speed_pick = Some(Speed::X8);
-            }
-            if i.key_pressed(Key::Num5) {
-                speed_pick = Some(Speed::X16);
-            }
-            if i.key_pressed(Key::Equals) || i.key_pressed(Key::Plus) {
-                self.world_size = (self.world_size * 1.15).clamp(self.min_zoom, MAX_ZOOM);
-            }
-            if i.key_pressed(Key::Minus) {
-                self.world_size = (self.world_size / 1.15).clamp(self.min_zoom, MAX_ZOOM);
-            }
-            // Save/load and the colony log, matching the TUI's F5/F9/L.
+            // Save/load, matching the TUI's F5/F9.
             if !cfg!(target_arch = "wasm32") && i.key_pressed(Key::F5) {
                 save = true;
             }
             if !cfg!(target_arch = "wasm32") && i.key_pressed(Key::F9) {
                 load = true;
             }
-            if i.key_pressed(Key::L) {
-                toggle_log = true;
-            }
             if i.key_pressed(Key::F10) {
                 open_menu = true;
-            }
-            // `b` opens the frame bench, where the yard's hives stand side by
-            // side and frames can be dragged between them.
-            if i.key_pressed(Key::B) {
-                toggle_bench = true;
-            }
-            // The operation dashboard, and its verbs: go and inspect the
-            // colony under the cursor, or feed it syrup or a pollen patty.
-            if i.key_pressed(Key::O) {
-                toggle_operation = true;
-            }
-            if i.key_pressed(Key::I) {
-                op_inspect = true;
-            }
-            if i.key_pressed(Key::F) {
-                op_feed = true;
-            }
-            if i.key_pressed(Key::P) {
-                op_patty = true;
             }
         });
 
         // The quit prompt owns the keyboard until it is answered.
         if self.quit_prompt {
             return;
+        }
+
+        // Escape with a widget focused does one thing only: give the focus back,
+        // so the next Escape reaches the game.
+        if widget_focus && close_forage {
+            close_forage = false;
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
         }
 
         if save {
@@ -722,8 +802,8 @@ impl GuiApp {
             }
         }
         if switch_view {
-            // Tab drills toward the comb and back out to the map (the split and
-            // bench views are entered from their own buttons, not the Tab cycle).
+            // `v` drills toward the comb and back out to the map (the split and
+            // bench views are entered from their own buttons, not the V cycle).
             self.view = match self.view {
                 GuiView::Overworld | GuiView::Forage | GuiView::Yard => GuiView::Comb,
                 GuiView::Comb | GuiView::Operation => GuiView::Overworld,
@@ -865,7 +945,7 @@ impl GuiApp {
             GuiView::Operation => "Operation",
         };
         hdr(ui, &format!("View: {view}"));
-        ui.label("Tab — switch view");
+        ui.label("V — switch view");
         ui.label("Space — pause/resume");
         ui.label("1–5 — speed 1×/2×/4×/8×/16×");
         ui.label("O — operation dashboard (all colonies)");
@@ -2507,8 +2587,7 @@ impl eframe::App for GuiApp {
         );
         self.handle_input(ctx);
         self.drive();
-        // Keep animating even when the pointer is idle.
-        ctx.request_repaint();
+        self.schedule_repaint(ctx);
     }
 
     /// Draw the current frame.
@@ -2818,5 +2897,182 @@ mod tests {
             }
         }
         assert!(seen.len() >= 3, "the list is broken into sections");
+    }
+
+    /// A small procedural world: the Tasmania map costs seconds to build and
+    /// none of these tests care what the land looks like.
+    fn test_gui() -> GuiApp {
+        GuiApp::with_app(App::with_seed_map(
+            1,
+            crate::sim::world::MapKind::Procedural { w: 60, h: 40 },
+        ))
+    }
+
+    fn key_press(key: Key) -> egui::RawInput {
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        input
+    }
+
+    /// Run one headless frame, optionally drawing a button and parking the
+    /// keyboard focus on it first, so `handle_input` sees exactly what it would
+    /// see with a side-panel button focused.
+    fn frame(gui: &mut GuiApp, ctx: &egui::Context, input: egui::RawInput, focus: bool) {
+        let _ = ctx.run_ui(input, |ui| {
+            let r = ui.button("a button");
+            if focus {
+                ui.memory_mut(|m| m.request_focus(r.id));
+            } else {
+                // Focus survives from frame to frame, so a frame that means
+                // "nothing is focused" has to say so.
+                ui.memory_mut(|m| {
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                });
+            }
+            gui.handle_input(ui.ctx());
+        });
+    }
+
+    /// Tab belongs to egui, which uses it to walk keyboard focus. It used to
+    /// switch view as well, which left focus sitting on a side-panel button
+    /// where the next Space or Enter "clicked" it — opening the shop, or worse,
+    /// loading a save over the running game.
+    #[test]
+    fn tab_does_not_switch_the_view() {
+        let ctx = egui::Context::default();
+        let mut gui = test_gui();
+        for _ in 0..6 {
+            frame(&mut gui, &ctx, key_press(Key::Tab), false);
+            assert_eq!(gui.view, GuiView::Overworld, "Tab moved the view");
+        }
+    }
+
+    /// `V` took Tab's place in the drill-in/out cycle.
+    #[test]
+    fn v_cycles_between_the_map_and_the_comb() {
+        let ctx = egui::Context::default();
+        let mut gui = test_gui();
+        frame(&mut gui, &ctx, key_press(Key::V), false);
+        assert_eq!(gui.view, GuiView::Comb);
+        frame(&mut gui, &ctx, key_press(Key::V), false);
+        assert_eq!(gui.view, GuiView::Overworld);
+    }
+
+    /// Arrows are a focused widget's too: egui's `Slider` and `DragValue` drag
+    /// on them, and this game has colony-settings sliders — so an arrow press
+    /// must not also walk the map cursor underneath them.
+    #[test]
+    fn arrows_with_a_focused_widget_do_not_move_the_cursor() {
+        let ctx = egui::Context::default();
+        let mut gui = test_gui();
+        let before = gui.app.cursor;
+        frame(&mut gui, &ctx, key_press(Key::ArrowRight), true);
+        assert_eq!(gui.app.cursor, before, "an arrow leaked past the slider");
+        // With nothing focused the map takes it again.
+        frame(&mut gui, &ctx, key_press(Key::ArrowRight), false);
+        assert_eq!(gui.app.cursor, (before.0 + 1, before.1));
+    }
+
+    /// With a widget focused, Space is the widget's (egui clicks it); the game
+    /// must not also take it as pause.
+    #[test]
+    fn space_with_a_focused_widget_does_not_pause() {
+        let ctx = egui::Context::default();
+        let mut gui = test_gui();
+        let before = gui.app.speed;
+        frame(&mut gui, &ctx, key_press(Key::Space), true);
+        assert_eq!(
+            gui.app.speed, before,
+            "Space leaked past the focused widget"
+        );
+    }
+
+    /// With nothing focused it is a game key again.
+    #[test]
+    fn space_without_focus_pauses() {
+        let ctx = egui::Context::default();
+        let mut gui = test_gui();
+        frame(&mut gui, &ctx, key_press(Key::Space), false);
+        assert_eq!(gui.app.speed, Speed::Paused);
+        frame(&mut gui, &ctx, key_press(Key::Space), false);
+        assert_ne!(gui.app.speed, Speed::Paused);
+    }
+
+    /// Escape with a widget focused only gives the focus back. It must not also
+    /// open the game menu, or a stray Tab would hide the map behind the menu.
+    #[test]
+    fn escape_with_focus_only_clears_the_focus() {
+        let ctx = egui::Context::default();
+        let mut gui = test_gui();
+        frame(&mut gui, &ctx, key_press(Key::Escape), true);
+        assert!(
+            !gui.menu.open,
+            "Escape opened the menu past a focused widget"
+        );
+        assert!(
+            ctx.memory(|m| m.focused().is_none()),
+            "Escape left the focus where it was"
+        );
+        // And with the focus gone it reaches the game again.
+        frame(&mut gui, &ctx, key_press(Key::Escape), false);
+        assert!(gui.menu.open, "Escape no longer opens the menu");
+    }
+
+    /// How long the app asked to wait before the next frame.
+    fn repaint_delay(gui: &GuiApp, ctx: &egui::Context) -> Duration {
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            gui.schedule_repaint(ui.ctx());
+        });
+        out.viewport_output
+            .values()
+            .map(|v| v.repaint_delay)
+            .min()
+            .unwrap_or(Duration::MAX)
+    }
+
+    /// A paused comb is a still picture, so the app must stop asking for frames
+    /// at the display's refresh rate; a running sim still interpolates motion
+    /// every frame.
+    #[test]
+    fn a_paused_still_view_stops_asking_for_frames() {
+        let ctx = egui::Context::default();
+        let mut gui = test_gui();
+        gui.view = GuiView::Comb;
+        gui.app.speed = Speed::Paused;
+        // egui itself asks for an immediate repaint over its first frames
+        // (fonts, layout); settle before measuring.
+        for _ in 0..4 {
+            repaint_delay(&gui, &ctx);
+        }
+        assert!(
+            repaint_delay(&gui, &ctx) > Duration::ZERO,
+            "paused comb still repaints continuously"
+        );
+        gui.app.speed = Speed::X1;
+        assert_eq!(
+            repaint_delay(&gui, &ctx),
+            Duration::ZERO,
+            "a running sim must repaint every frame"
+        );
+    }
+
+    /// A toast that fades while the sim is paused still gets the frame that
+    /// takes it off the screen.
+    #[test]
+    fn a_toast_still_schedules_the_frame_that_clears_it() {
+        let mut gui = test_gui();
+        gui.app.speed = Speed::Paused;
+        assert_eq!(gui.app.notice_expiry(), None);
+        gui.app.set_toast("hello");
+        let left = gui.app.notice_expiry().expect("a toast is showing");
+        assert!(left > Duration::ZERO && left <= Duration::from_secs(4));
     }
 }
