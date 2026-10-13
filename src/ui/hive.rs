@@ -13,8 +13,8 @@ use crate::sim::{DAYS_PER_SEASON, Hive, Season};
 use crate::sim::{HallJob, Resource};
 
 use super::theme::{
-    BARE, BEE, BROOD, COMB, DRONE, HONEY, NECTAR, POLLEN, QUEEN, SYRUP, WAGGLE, bee_bread_color,
-    cell_style, pollen_color, pollen_legend_hues,
+    BARE, BEE, DRONE, NECTAR, QUEEN, WAGGLE, bee_bread_color, cell_style, pollen, pollen_color,
+    pollen_legend_hues,
 };
 
 pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
@@ -796,12 +796,6 @@ fn draw_frame_strip(
     o: &StackOpts,
 ) {
     let f = &hive.frames[fi];
-    let honey = f.count(|c| c.is_honey());
-    let nectar = f.count(|c| c.is_nectar());
-    let pollen = f.count(|c| c.is_pollen_store());
-    let syrup = f.count(|c| c.is_syrup());
-    let brood = f.count(|c| c.is_brood());
-    let comb = f.count(|c| c.is_comb());
 
     // Leave the rightmost column as a wooden frame separator when possible.
     let bar_w = if strip_w > 1 { strip_w - 1 } else { 1 };
@@ -809,33 +803,34 @@ fn draw_frame_strip(
     let seg = |count: usize| -> i32 {
         ((count as f32 / f.capacity() as f32) * box_h as f32).round() as i32
     };
-    let segments = [
-        (seg(honey), HONEY),
-        (seg(nectar), NECTAR),
-        (seg(pollen), POLLEN),
-        (seg(syrup), SYRUP),
-        (seg(brood), BROOD),
-        (seg(comb), COMB),
-    ];
+    // Counted and ordered by the shared palette, so the terminal's strips and
+    // the graphical view's are the same picture of the same frame: sealed
+    // honey at the top, then the open stores, then the brood nest, then bare
+    // drawn comb at the bottom. This used to stack upward from honey, which
+    // drew every frame upside down, and it used to ignore both capped honey
+    // and bee bread.
+    let segments = crate::comb_palette::strip_bands(f)
+        .map(|(n, k)| (seg(n), Color::Rgb(k.swatch().0, k.swatch().1, k.swatch().2)));
 
     let bottom = band_top + box_h as i32; // exclusive
-    let mut row = bottom;
+    let mut row = band_top;
     for (h, color) in segments {
         for _ in 0..h {
-            if row <= band_top {
+            if row >= bottom {
                 break;
             }
-            row -= 1;
             for dx in 0..bar_w {
                 vset(buf, area, sx + dx, row, ' ', Color::Reset, color);
             }
+            row += 1;
         }
     }
-    while row > band_top {
-        row -= 1;
+    // Whatever is left at the bottom of the strip is undrawn foundation.
+    while row < bottom {
         for dx in 0..bar_w {
             vset(buf, area, sx + dx, row, ' ', Color::Reset, BARE);
         }
+        row += 1;
     }
 
     // Wooden separator column on the right edge of the strip, in the box's own
@@ -1006,7 +1001,7 @@ pub(super) fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_
         // couriers who actually fill a cell are coloured like foragers too.
         let fg = match (b.job, b.load) {
             (HallJob::Dancing { .. }, _) => WAGGLE,
-            (_, Some(Resource::Pollen)) => POLLEN,
+            (_, Some(Resource::Pollen)) => pollen(),
             (_, Some(_)) => NECTAR,
             _ => BEE,
         };
@@ -1229,7 +1224,7 @@ fn draw_landing(buf: &mut Buffer, area: Rect, app: &App) {
         let frac = (bx / FRAME_COLS as f32).clamp(0.0, 1.0);
         let sx = area.x + (frac * area.width.saturating_sub(1) as f32) as u16;
         let fg = match b.load {
-            Some(Resource::Pollen) => POLLEN,
+            Some(Resource::Pollen) => pollen(),
             Some(_) => NECTAR,
             None => BEE,
         };
@@ -1291,5 +1286,95 @@ fn draw_landing(buf: &mut Buffer, area: Rect, app: &App) {
             caption,
             Style::default().fg(Color::Rgb(120, 120, 130)),
         );
+    }
+}
+
+#[cfg(test)]
+mod strip_tests {
+    use super::*;
+    use crate::comb_palette::CellClass;
+    use crate::sim::MapKind;
+    use crate::sim::interior::CELL_UNITS;
+
+    fn rgb(k: CellClass) -> Color {
+        let (r, g, b) = k.swatch();
+        Color::Rgb(r, g, b)
+    }
+
+    /// A frame hangs in a box the same way up in the terminal as it does in
+    /// the graphical view and in the real world: sealed honey arched over the
+    /// top, bare foundation at the bottom. This strip used to stack upward
+    /// from honey, which drew every frame upside down, so a beekeeper reading
+    /// the stack saw a brood nest sitting on top of its own stores.
+    #[test]
+    fn the_strip_stacks_top_down() {
+        let mut app = App::with_seed_map(9, MapKind::Procedural { w: 60, h: 40 });
+        let hive = app.current_hive_mut();
+        let f = &mut hive.frames[0];
+        let n = f.cells.len();
+        for (i, c) in f.cells.iter_mut().enumerate() {
+            // Top third sealed honey, middle third drawn comb, rest bare.
+            *c = if i < n / 3 {
+                Cell::CappedHoney(CELL_UNITS)
+            } else if i < 2 * n / 3 {
+                Cell::Comb
+            } else {
+                Cell::Bare
+            };
+        }
+
+        let area = Rect::new(0, 0, 4, 12);
+        let mut buf = Buffer::empty(area);
+        let o = StackOpts::mini();
+        let hive = app.current_hive();
+        draw_frame_strip(&mut buf, area, 0, 0, 2, 12, 0, 0, hive, &o);
+
+        let col: Vec<Color> = (0..12).map(|y| buf[(0, y)].bg).collect();
+        assert_eq!(
+            col[0],
+            rgb(CellClass::CappedHoney),
+            "sealed honey belongs at the top of the frame, got {col:?}"
+        );
+        assert_eq!(
+            col[11], BARE,
+            "undrawn foundation belongs at the bottom, got {col:?}"
+        );
+        assert!(
+            col.contains(&rgb(CellClass::Comb)),
+            "drawn comb should show between them: {col:?}"
+        );
+        let honey_rows = col
+            .iter()
+            .filter(|c| **c == rgb(CellClass::CappedHoney))
+            .count();
+        let comb_rows = col.iter().filter(|c| **c == rgb(CellClass::Comb)).count();
+        assert!(
+            (honey_rows as i32 - comb_rows as i32).abs() <= 1,
+            "equal thirds of comb should take equal bands: {honey_rows} vs {comb_rows}"
+        );
+    }
+
+    /// Capped honey and bee bread used to be left out of the strip entirely,
+    /// so a frame full of sealed stores drew as an empty one.
+    #[test]
+    fn every_stored_cell_reaches_the_strip() {
+        let mut app = App::with_seed_map(9, MapKind::Procedural { w: 60, h: 40 });
+        let hive = app.current_hive_mut();
+        let f = &mut hive.frames[0];
+        for c in f.cells.iter_mut() {
+            *c = Cell::CappedHoney(CELL_UNITS);
+        }
+        let area = Rect::new(0, 0, 4, 12);
+        let mut buf = Buffer::empty(area);
+        let o = StackOpts::mini();
+        let hive = app.current_hive();
+        draw_frame_strip(&mut buf, area, 0, 0, 2, 12, 0, 0, hive, &o);
+        for y in 0..12 {
+            assert_eq!(
+                buf[(0, y)].bg,
+                rgb(CellClass::CappedHoney),
+                "a frame of sealed honey must read as full at row {y}"
+            );
+        }
     }
 }

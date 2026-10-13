@@ -113,7 +113,88 @@ pub fn species_hue(s: Species) -> (u8, u8, u8) {
 /// into the comb looking exactly like what it is. Left deliberately drab so a
 /// band of bought feed is tellable at a glance from anything the bees brought
 /// home themselves.
-const PATTY: (u8, u8, u8) = (150, 124, 82);
+///
+/// Pulled toward olive from the gold it used to be, because the old value sat
+/// within a couple of ΔE of mid-stained comb and a band of patty disappeared
+/// into the wax around it.
+const PATTY: (u8, u8, u8) = (138, 132, 84);
+
+/// The lightness band a *stored* cell's pollen is held inside: no darker than
+/// `BAND_LO` and no lighter than `BAND_HI`, measured as Rec. 601 luma.
+///
+/// The species table is the real colours of real pollen and must stay that
+/// way — it is what a basket on a bee's leg is painted with, and naming the
+/// flower off the load going past the entrance only works if lavender is
+/// near-white and poppy is nearly black. A *cell*, though, is a different
+/// problem: it is a small patch of colour surrounded by wax, cappings and
+/// brood, and at the extremes of that table it stops being tellable from
+/// them. Lavender and leatherwood land on the honey cappings; poppy lands on
+/// old brood comb and on foundation.
+///
+/// Squeezing only the stored colour into a band keeps every species
+/// recognisable against the others — clover is still brown, wattle still
+/// lemon, poppy still much the darkest thing in the band — while keeping all
+/// of them clear of the materials they sit next to.
+///
+/// Luma rather than CIE L\*: it is an approximation, and a cheap one, but it
+/// keeps this module free of a colour space it would otherwise need for one
+/// clamp. The palette's real spacing is checked in ΔE2000 by the tests in
+/// [`crate::comb_palette`].
+const BAND_LO: f32 = 100.0;
+const BAND_HI: f32 = 178.0;
+
+/// Hold a colour inside [`BAND_LO`]..=[`BAND_HI`] by blending it toward black
+/// or white, which moves its lightness without turning its hue.
+pub fn band(c: (u8, u8, u8)) -> (u8, u8, u8) {
+    let y = crate::comb_palette::luma(c);
+    let t = if y < BAND_LO {
+        (BAND_LO - y) / (255.0 - y)
+    } else if y > BAND_HI {
+        -(y - BAND_HI) / y
+    } else {
+        return c;
+    };
+    let f = |x: u8| {
+        let x = x as f32;
+        (if t > 0.0 {
+            x + (255.0 - x) * t
+        } else {
+            x * (1.0 + t)
+        })
+        .clamp(0.0, 255.0) as u8
+    };
+    (f(c.0), f(c.1), f(c.2))
+}
+
+/// A representative stored-pollen colour, for legend swatches and the frame
+/// strips down the side of the stack — the mean of the species table, put
+/// through the same [`band`] a stored cell goes through, so the key is painted
+/// in a colour the comb can actually show.
+pub fn legend_swatch() -> (u8, u8, u8) {
+    let mut sum = (0u32, 0u32, 0u32);
+    for s in ALL_SPECIES {
+        let (r, g, b) = species_hue(s);
+        sum = (sum.0 + r as u32, sum.1 + g as u32, sum.2 + b as u32);
+    }
+    let n = ALL_SPECIES.len() as u32;
+    band(((sum.0 / n) as u8, (sum.1 / n) as u8, (sum.2 / n) as u8))
+}
+
+/// Every flower the bees work, for the handful of places that need to reason
+/// about the table as a whole rather than about one load.
+pub const ALL_SPECIES: [Species; 11] = [
+    Species::Leatherwood,
+    Species::WhiteClover,
+    Species::BlueGum,
+    Species::Blackberry,
+    Species::Wattle,
+    Species::Wildflower,
+    Species::AppleBlossom,
+    Species::CherryBlossom,
+    Species::Lavender,
+    Species::Poppy,
+    Species::Tulip,
+];
 
 impl Source {
     /// How this is stored in a frame, as one byte per cell.
@@ -222,7 +303,7 @@ pub fn hue(from: Option<Source>, fi: usize, x: usize, y: usize) -> (u8, u8, u8) 
     // which way its centre happened to be nudged.
     let h = mix(fi.wrapping_add(0x9E37_79B9), i, j) >> 7;
     let Some(from) = from else {
-        return HUES[WEIGHTS[h as usize % WEIGHTS.len()]];
+        return band(HUES[WEIGHTS[h as usize % WEIGHTS.len()]]);
     };
     // Loads of the same flower are close but not identical — moisture, how
     // hard it was rammed, how long it has sat — so each patch is shaded a
@@ -231,7 +312,7 @@ pub fn hue(from: Option<Source>, fi: usize, x: usize, y: usize) -> (u8, u8, u8) 
     let shade = 0.90 + (h % 1024) as f32 / 1024.0 * 0.20;
     let (r, g, b) = from.hue();
     let f = |c: u8| (c as f32 * shade).clamp(0.0, 255.0) as u8;
-    (f(r), f(g), f(b))
+    band((f(r), f(g), f(b)))
 }
 
 /// Which patch the cell at `(x, y)` belongs to: the lattice coordinates of the
@@ -283,13 +364,40 @@ fn mix(fi: usize, i: i32, j: i32) -> u32 {
 /// cured cell is darker, browner and wetter-looking than the bright raw load
 /// rammed in next to it. Shared by both front-ends so a frame reads the same in
 /// either.
+///
+/// It darkens harder than it used to (0.54 of the raw colour rather than
+/// 0.74), because at the old strength a cured cell and the raw load beside it
+/// were about three ΔE apart — within the range where two colours read as the
+/// same one — and the whole point of drawing them differently is that the
+/// player can see which of the colony's pollen has been processed. The floor
+/// underneath stops the darkest pollens curing into something indisting-
+/// uishable from old brood comb: bee bread is dull, but it is never black.
 pub fn cured((r, g, b): (u8, u8, u8)) -> (u8, u8, u8) {
     let mix = |c: u8, toward: f32| {
-        let c = c as f32 * 0.74 + toward * 0.10;
+        let c = c as f32 * 0.54 + toward * 0.10;
         c.clamp(0.0, 255.0) as u8
     };
-    (mix(r, 120.0), mix(g, 70.0), mix(b, 30.0))
+    let out = (mix(r, 118.0), mix(g, 70.0), mix(b, 30.0));
+    // Lift, never darken: the ferment can only take a load further from white.
+    let y = crate::comb_palette::luma(out);
+    if y >= CURED_FLOOR {
+        return out;
+    }
+    let t = (CURED_FLOOR - y) / (255.0 - y);
+    let f = |x: u8| (x as f32 + (255.0 - x as f32) * t).clamp(0.0, 255.0) as u8;
+    (f(out.0), f(out.1), f(out.2))
 }
+
+/// How dark bee bread is allowed to get, as Rec. 601 luma. Below this the
+/// darker pollens cure into the colour of old brood comb and a cell of them
+/// stops reading as stores at all.
+///
+/// It sits below the stored band's own floor ([`BAND_LO`]) on purpose: curing
+/// *must* be able to darken a load visibly — that is the whole signal — so the
+/// floor is only there to stop the slate-dark pollens running off the bottom
+/// into the colour of the comb. The value is the lowest that still clears old
+/// brood comb by the margin [`crate::comb_palette`] asserts.
+const CURED_FLOOR: f32 = 60.0;
 
 #[cfg(test)]
 mod tests {
