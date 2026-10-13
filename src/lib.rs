@@ -14,6 +14,8 @@ pub mod sim;
 pub mod storage;
 #[cfg(feature = "tui")]
 pub mod ui;
+/// Real-world unit formatting for everything the player reads.
+pub mod units;
 
 #[cfg(feature = "gui")]
 pub mod gui;

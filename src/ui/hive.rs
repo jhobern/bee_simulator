@@ -195,7 +195,11 @@ pub(super) fn draw_split(frame: &mut Frame, area: Rect, app: &App) {
         buf,
         fx + 13,
         foot.y,
-        &format!("{moving}/{bees} (half)"),
+        &format!(
+            "{} of {} (half)",
+            crate::units::bees(moving as f32),
+            crate::units::bees(bees as f32)
+        ),
         val,
     );
     print(buf, fx, foot.y + 1, "Frames to nuc ", dim);

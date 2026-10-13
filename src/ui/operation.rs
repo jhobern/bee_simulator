@@ -19,8 +19,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 
 use crate::app::App;
-use crate::sim::TICKS_PER_DAY;
 use crate::sim::observation::Concern;
+use crate::sim::{TICKS_PER_DAY, scale};
+use crate::units;
 
 /// Colour for a reading, fading as confidence drops. A firm reading is white; a
 /// worthless one is barely there.
@@ -71,7 +72,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     lines.push(Line::from(Span::styled(
         format!(
             " {:<18} {:>12} {:>15} {:>12} {:>9}  {}",
-            "YARD / HIVE", "BEES", "STORES", "BROOD", "SEEN", "NOTES"
+            "YARD / HIVE", "BEES (fr)", "STORES", "BROOD (fr)", "SEEN", "NOTES"
         ),
         head,
     )));
@@ -133,10 +134,25 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
 
         let mut spans = vec![
             Span::styled(format!("{cursor}{name:<18}"), name_style),
-            Span::styled(format!(" {:>12}", pop.label()), pop_style),
-            Span::styled(format!(" {:>15}", food.label()), food_style),
+            Span::styled(
+                format!(
+                    " {:>12}",
+                    pop.label_with_unit(units::frames_of_bees_short, "fr")
+                ),
+                pop_style,
+            ),
+            Span::styled(
+                format!(" {:>15}", food.label_with_unit(units::honey_kg_short, "kg")),
+                food_style,
+            ),
             Span::styled(format!(" {days:>6}"), days_style),
-            Span::styled(format!(" {:>12}", brood.label()), style),
+            Span::styled(
+                format!(
+                    " {:>12}",
+                    brood.label_with_unit(units::frames_of_brood_short, "fr")
+                ),
+                style,
+            ),
             Span::styled(format!(" {seen:>9}  "), dim),
         ];
 
@@ -190,7 +206,10 @@ pub fn cost_line(app: &App) -> Line<'static> {
                 if cash >= 0.0 { good } else { bad },
             ));
             spans.push(Span::styled(
-                format!("  honey {honey:+.0}/day  (over {days}d)"),
+                format!(
+                    "  honey {:+.1} kg/day  (over {days}d)",
+                    scale::honey_kg(honey)
+                ),
                 dim,
             ));
         }
