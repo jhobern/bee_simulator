@@ -2329,12 +2329,9 @@ impl GuiApp {
                 {
                     plain_change = true;
                 }
-                if ui
-                    .add(egui::Slider::new(&mut s.egg_rate, 0.0..=1.0).text("Egg rate"))
-                    .changed()
-                {
-                    plain_change = true;
-                }
+                // No egg-rate slider: since S2 the queen's laying rate follows
+                // day length, pollen, nurses and stores. A beekeeper cannot
+                // order a queen to lay less, so neither can the player.
                 if ui
                     .add(
                         egui::Slider::new(&mut s.target_empty, 0.0..=1.0).text("Empty comb target"),
@@ -2389,7 +2386,6 @@ impl GuiApp {
         if plain_change {
             let dst = self.app.current_hive_mut().settings.get_mut(edit_season);
             dst.pollen_ratio = s.pollen_ratio;
-            dst.egg_rate = s.egg_rate;
             dst.target_empty = s.target_empty;
             dst.scout_range = s.scout_range;
         }
