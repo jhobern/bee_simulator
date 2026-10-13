@@ -2128,7 +2128,10 @@ fn extracting_needs_an_extractor_and_keeps_the_comb() {
     app.current_hive_mut().recount();
     let units = (80.0 * CELL_UNITS) as u32;
 
-    // No extractor: X is refused and the honey stays put.
+    // No extractor: X is refused and the honey stays put. A new game is given
+    // one, so take it away again — the refusal path still has to work for an
+    // apiary that has not bought one.
+    app.current_apiary_mut().stores.extractor = false;
     app.on_key(key(KeyCode::Char('X')));
     assert_eq!(
         app.current_hive().frame_honey(fi),
@@ -4539,4 +4542,29 @@ fn gui_geometry_report() {
              build_ms={build:.2} tess_ms={tess:.2}"
         );
     }
+}
+
+/// Buying one was never a decision: without it the only way to take a crop
+/// is to sell the comb with the honey still in it, so every new game began
+/// with the same trip to the shop for the same $200 item. A *second*
+/// apiary still buys its own, which is why this is set on the starting
+/// apiary rather than in `Stores::default`.
+#[test]
+fn a_new_game_already_owns_an_extractor() {
+    use crate::app::ShopRow;
+
+    let app = App::with_seed(5);
+    assert!(
+        app.current_apiary().stores.extractor,
+        "the player should start with an extractor"
+    );
+    assert!(
+        !app.shop_rows()
+            .iter()
+            .any(|r| matches!(r, ShopRow::BuyExtractor)),
+        "the shop should not offer an extractor the player already has"
+    );
+    // A fresh apiary is still without one, so the purchase keeps a purpose.
+    let fresh = crate::sim::Apiary::with_hive(app.current_apiary().hives[0].clone());
+    assert!(!fresh.stores.extractor);
 }

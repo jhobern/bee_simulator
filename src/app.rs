@@ -881,11 +881,18 @@ impl App {
         let mut hive = Hive::new(world.hive_pos, clock.tick, &mut rng);
         hive.water_source = world.nearest_water(world.hive_pos);
         let cursor = world.hive_pos;
+        // The player starts with the extractor. It is the one purchase that
+        // was never a decision: without it the only way to take a crop is to
+        // sell the comb with the honey still in it, so every game began with
+        // the same trip to the shop. Buying one is still how a *second*
+        // apiary gets its own.
+        let mut home = Apiary::with_hive(hive);
+        home.stores.extractor = true;
         App {
             world,
             seed,
             map,
-            apiaries: vec![Apiary::with_hive(hive)],
+            apiaries: vec![home],
             sel_apiary: 0,
             sel_hive: 0,
             wallet: STARTING_WALLET,
