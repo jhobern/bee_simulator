@@ -3592,7 +3592,7 @@ fn scrambled_hive(seed: u64) -> Hive {
             let p = [2.0, POLLEN_CELL_UNITS - 1.0, POLLEN_CELL_UNITS - 0.5][rng.random_range(0..3)];
             let cell = match rng.random_range(0..13) {
                 0 => Cell::Bare,
-                1 | 2 | 3 => Cell::Comb,
+                1..=3 => Cell::Comb,
                 4 => Cell::Egg {
                     age: rng.random_range(0..40),
                 },
@@ -3878,9 +3878,7 @@ fn an_empty_comb_refuses_every_draw_and_a_solid_one_refuses_every_store() {
 
     let mut solid = Hive::new((10, 10), 0, &mut rng);
     for f in &mut solid.frames {
-        for c in &mut f.cells {
-            *c = Cell::CappedHoney(CELL_UNITS);
-        }
+        f.cells.fill(Cell::CappedHoney(CELL_UNITS));
     }
     solid.recount();
     assert_eq!(solid.store(Resource::Nectar, 9, None), 0, "no room left");
@@ -3974,15 +3972,18 @@ fn the_cell_ranking_is_centre_outward_with_row_major_ties() {
     for rows in [FRAME_ROWS, FRAME_ROWS_SHALLOW] {
         let n = FRAME_COLS * rows;
         let order = cell_order(n);
-        assert_eq!(order.len(), n, "every cell is ranked exactly once");
+        assert_eq!(order.cells.len(), n, "every cell is ranked exactly once");
         let mut seen = vec![false; n];
         let mut prev: Option<(f32, usize)> = None;
         for pos in 0..n {
-            let ci = order.cell_at(pos);
+            let ci = order.cells[pos] as usize;
             assert!(!seen[ci], "cell {ci} ranked twice");
             seen[ci] = true;
-            assert_eq!(order.rank_of(ci), pos, "rank and cell disagree at {pos}");
-            let d = order.dist2_at(pos);
+            assert_eq!(
+                order.rank[ci] as usize, pos,
+                "rank and cell disagree at {pos}"
+            );
+            let d = order.dist2[pos];
             if let Some((pd, pci)) = prev {
                 assert!(
                     (d, ci) > (pd, pci),
@@ -4009,7 +4010,7 @@ fn ranking_by_squared_distance_agrees_with_nest_dist_on_every_frame() {
         let order = cell_order(n);
         let mut prev = f32::NEG_INFINITY;
         for pos in 0..n {
-            let d = hive.nest_dist_ci(fi, order.cell_at(pos));
+            let d = hive.nest_dist_ci(fi, order.cells[pos] as usize);
             assert!(
                 d >= prev,
                 "frame {fi}: nest_dist falls at rank {pos} ({d} after {prev})"
