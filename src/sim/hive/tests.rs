@@ -1,4 +1,5 @@
 use super::*;
+use crate::sim::hive::interior_anim::COURT_FAR;
 use crate::sim::interior::{FRAME_COLS, is_honey_frame};
 use crate::sim::time::{Clock, RainKind};
 use rand::SeedableRng;
@@ -871,6 +872,58 @@ fn opening_a_populous_hive_fills_the_comb_in_one_tick() {
         "{walking} of {} bees walked in from the edges when the view opened",
         residents.len()
     );
+}
+
+/// The queen's court is already around her when the view opens.
+///
+/// The court forms by calling up whichever residents are within `COURT_CALL`
+/// (4 cells) and walking them to a station at `COURT_NEAR..COURT_FAR` (0.75 to
+/// 1.7 cells) at `COURT_PACE` — 2.6x their own speed. That is right for a queen
+/// on the move, and wrong on the tick the hive is opened: a ring of bees up to
+/// four cells out was visibly rushing inward to close around her while the
+/// player watched. A queen who has been laying for weeks already has her court.
+#[test]
+fn the_queens_court_is_formed_when_the_view_opens() {
+    let mut rng = StdRng::seed_from_u64(11);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    let clock = Clock {
+        tick: TICKS_PER_DAY / 2,
+    };
+
+    hive.reset_interior_anim();
+    hive.interior_step(&clock, 1.0, &mut rng);
+
+    let (qf, q) = hive
+        .queen_anim
+        .at(clock.tick as f64)
+        .expect("the queen should be placed on the opening tick");
+    let court: Vec<_> = hive
+        .hall_bees
+        .iter()
+        .filter(|b| b.chore == Chore::Attend && matches!(b.job, HallJob::Resident))
+        .collect();
+    assert!(!court.is_empty(), "the queen should have a court");
+
+    let walking = court.iter().filter(|b| b.arrive > clock.tick).count();
+    assert_eq!(
+        walking,
+        0,
+        "{walking} of {} attendants were still walking in to the queen",
+        court.len()
+    );
+
+    // And they are standing where a court stands, not out at the call radius
+    // they were summoned from.
+    for b in &court {
+        assert_eq!(b.frame, qf, "an attendant should be on the queen's frame");
+        let at = b.pos(clock.tick as f64);
+        let d = (at.0 - q.0).hypot(at.1 - q.1);
+        assert!(
+            d <= COURT_FAR + 0.001,
+            "an attendant stands {d:.2} cells from the queen, past the station ring"
+        );
+    }
 }
 
 /// A bee walks the way she is pointing. The sim works in plain comb cells and
