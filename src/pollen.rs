@@ -97,15 +97,40 @@ pub fn species_hue(s: Species) -> (u8, u8, u8) {
         Species::Wattle => (240, 208, 62),
         // No single plant behind it, so the everyday gold.
         Species::Wildflower => (198, 158, 74),
-        // Orchard pollen runs olive.
-        Species::AppleBlossom => (166, 162, 90),
+        // Apple pollen is a pale yellow-white, not the olive this used to
+        // claim. Unverified: I could not reach a pollen-colour guide to check
+        // the exact shade, so treat this as "pale yellow" rather than a
+        // measured value.
+        Species::AppleBlossom => (238, 230, 170),
         Species::CherryBlossom => (208, 178, 120),
         // Pale grey, almost white.
         Species::Lavender => (208, 204, 198),
-        // Slate, nearly black: a poppy patch in the band is startling, and
-        // real.
-        Species::Poppy => (74, 74, 84),
+        // Grey: a poppy patch in the band is startling, and real. The colour
+        // guides describe opium-poppy loads as grey rather than the near-black
+        // this used to be. (The project's review cites "Reiter 1947" for this;
+        // I could not trace any such work. The standard reference is Hodges,
+        // *A Colour Guide to the Pollen Loads of the Honey Bee*, 1952.)
+        Species::Poppy => (128, 128, 132),
         Species::Tulip => (184, 164, 90),
+        // Pale cream, nearly white.
+        Species::TeaTree => (222, 216, 200),
+        // The eucalypts all run greenish-cream to gold; the white and black
+        // gums are near-twins of blue gum, stringybark a shade duller.
+        Species::WhiteGum => (226, 204, 128),
+        Species::BlackGum => (218, 196, 120),
+        Species::Stringybark => (212, 190, 118),
+        Species::Bursaria => (224, 214, 178),
+        // Banksia: a deep orange-gold brush.
+        Species::Banksia => (214, 160, 70),
+        // Gorse loads are an orange-brown, which is why a winter frame worked
+        // off a gorse hedge bands so dark. Unverified shade.
+        Species::Gorse => (196, 106, 76),
+        // Composite daisies: strong yellow.
+        Species::Flatweed => (226, 176, 60),
+        // Canola: the bright lemon-gold of a spring crop frame.
+        Species::Canola => (236, 206, 86),
+        // Ivy pollen is a dull yellow-green.
+        Species::Ivy => (190, 186, 120),
     }
 }
 
@@ -135,6 +160,16 @@ impl Source {
             Source::Flower(Species::Lavender) => 10,
             Source::Flower(Species::Poppy) => 11,
             Source::Flower(Species::Tulip) => 12,
+            Source::Flower(Species::TeaTree) => 13,
+            Source::Flower(Species::WhiteGum) => 14,
+            Source::Flower(Species::BlackGum) => 15,
+            Source::Flower(Species::Stringybark) => 16,
+            Source::Flower(Species::Bursaria) => 17,
+            Source::Flower(Species::Banksia) => 18,
+            Source::Flower(Species::Gorse) => 19,
+            Source::Flower(Species::Flatweed) => 20,
+            Source::Flower(Species::Canola) => 21,
+            Source::Flower(Species::Ivy) => 22,
         }
     }
 
@@ -155,6 +190,16 @@ impl Source {
             10 => Source::Flower(Species::Lavender),
             11 => Source::Flower(Species::Poppy),
             12 => Source::Flower(Species::Tulip),
+            13 => Source::Flower(Species::TeaTree),
+            14 => Source::Flower(Species::WhiteGum),
+            15 => Source::Flower(Species::BlackGum),
+            16 => Source::Flower(Species::Stringybark),
+            17 => Source::Flower(Species::Bursaria),
+            18 => Source::Flower(Species::Banksia),
+            19 => Source::Flower(Species::Gorse),
+            20 => Source::Flower(Species::Flatweed),
+            21 => Source::Flower(Species::Canola),
+            22 => Source::Flower(Species::Ivy),
             _ => return None,
         })
     }
@@ -294,6 +339,73 @@ pub fn cured((r, g, b): (u8, u8, u8)) -> (u8, u8, u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_species_has_its_own_pollen_colour_and_its_own_code() {
+        // A frame is a record of what the colony worked, so two plants must
+        // never read as the same band, and a code must never be reused — comb
+        // stored in an old save would be repainted as a different plant.
+        let mut seen: Vec<((u8, u8, u8), Species)> = Vec::new();
+        let mut codes: Vec<(u8, Species)> = Vec::new();
+        for &sp in Species::ALL.iter() {
+            let hue = species_hue(sp);
+            if let Some(&(_, other)) = seen.iter().find(|(h, _)| *h == hue) {
+                panic!("{sp:?} and {other:?} share a pollen colour");
+            }
+            seen.push((hue, sp));
+            let code = Source::Flower(sp).code();
+            assert_ne!(code, 0, "0 means unknown comb");
+            if let Some(&(_, other)) = codes.iter().find(|(c, _)| *c == code) {
+                panic!("{sp:?} and {other:?} share code {code}");
+            }
+            codes.push((code, sp));
+            assert_eq!(Source::from_code(code), Some(Source::Flower(sp)));
+        }
+        assert_eq!(Source::from_code(Source::Patty.code()), Some(Source::Patty));
+    }
+
+    #[test]
+    fn the_pollen_codes_the_old_saves_used_still_mean_what_they_did() {
+        // Codes 1..=12 were written into players' comb before the ten species
+        // this package adds existed. The new ones had to be appended, never
+        // interleaved.
+        assert_eq!(Source::from_code(1), Some(Source::Patty));
+        assert_eq!(
+            Source::from_code(2),
+            Some(Source::Flower(Species::Leatherwood))
+        );
+        assert_eq!(Source::from_code(6), Some(Source::Flower(Species::Wattle)));
+        assert_eq!(Source::from_code(12), Some(Source::Flower(Species::Tulip)));
+    }
+
+    #[test]
+    fn the_pollen_colours_that_surprise_people_are_the_real_ones() {
+        // These are the ones a beekeeper would notice if they were wrong.
+        // Clover pollen is brown, not white.
+        let (r, g, b) = species_hue(Species::WhiteClover);
+        assert!(r > g && g > b, "clover pollen is brown");
+        // Opium poppy is grey. It used to be near-black here, cited in the
+        // review to a "Reiter 1947" that could not be traced; the standard
+        // reference (Hodges 1952) describes these loads as grey.
+        let (r, g, b) = species_hue(Species::Poppy);
+        assert!(
+            r > 100 && (r as i32 - g as i32).abs() < 20 && (r as i32 - b as i32).abs() < 20,
+            "poppy pollen is grey, not black ({r}, {g}, {b})"
+        );
+        // Apple is a pale yellow-white, not the olive it used to be.
+        let (r, g, b) = species_hue(Species::AppleBlossom);
+        assert!(r > 220 && g > 210 && b < r, "apple pollen is pale yellow");
+        // The eucalypts all band as greenish cream to gold.
+        for sp in [
+            Species::BlueGum,
+            Species::WhiteGum,
+            Species::BlackGum,
+            Species::Stringybark,
+        ] {
+            let (r, g, b) = species_hue(sp);
+            assert!(r > 200 && g > 180 && b < 140, "{sp:?} should band as gold");
+        }
+    }
 
     /// The tests below all pass `None`, which is the positional fallback used
     /// for comb whose history is not recorded. That fallback still has to look
