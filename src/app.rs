@@ -305,6 +305,7 @@ pub enum Speed {
     X4,
     X8,
     X16,
+    X32,
 }
 
 impl Speed {
@@ -318,6 +319,10 @@ impl Speed {
             Speed::X4 => Some(Duration::from_micros(50_000)),
             Speed::X8 => Some(Duration::from_micros(25_000)),
             Speed::X16 => Some(Duration::from_micros(12_500)),
+            // 32× exists to make performance work visible: a game-day in
+            // about 12 seconds. A 60 ms frame owes ten ticks at this rate,
+            // which is why the frame pump's catch-up budget is ten.
+            Speed::X32 => Some(Duration::from_micros(6_250)),
         }
     }
 
@@ -329,6 +334,7 @@ impl Speed {
             Speed::X4 => "4x",
             Speed::X8 => "8x",
             Speed::X16 => "16x",
+            Speed::X32 => "32x",
         }
     }
 }
@@ -3339,6 +3345,10 @@ impl App {
             }
             KeyCode::Char('5') => {
                 self.speed = Speed::X16;
+                return;
+            }
+            KeyCode::Char('6') => {
+                self.speed = Speed::X32;
                 return;
             }
             KeyCode::F(5) => {

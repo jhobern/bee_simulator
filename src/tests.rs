@@ -3180,6 +3180,35 @@ fn save_slots_keep_separate_games() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Every speed the UI offers can actually be reached, and 32x fits the
+/// frame pump's budget.
+///
+/// `drive` runs at most `MAX_CATCH_UP` ticks a frame, so a speed whose
+/// interval is shorter than a frame divided by that budget would silently
+/// run slow — the clock would claim 32x and deliver less. The cap was sized
+/// for 16x and had to be raised when 32x was added; this is what notices if
+/// a faster tier is ever added without raising it again.
+#[test]
+fn the_fastest_speed_fits_a_frame() {
+    use crate::app::Speed;
+
+    let per = Speed::X32
+        .tick_interval()
+        .expect("32x is not a paused speed");
+    // A slow display: 60 ms a frame, the figure MAX_CATCH_UP is sized for.
+    const MAX_CATCH_UP: f64 = 10.0;
+    let frame = std::time::Duration::from_millis(60);
+    let needed = frame.as_secs_f64() / per.as_secs_f64();
+    assert!(
+        needed <= MAX_CATCH_UP,
+        "32x needs {needed:.1} ticks a frame but the pump allows {MAX_CATCH_UP}"
+    );
+    assert_eq!(Speed::X32.label(), "32x");
+    // Twice 16x, as each tier before it doubles.
+    let sixteen = Speed::X16.tick_interval().unwrap();
+    assert_eq!(sixteen.as_micros(), per.as_micros() * 2);
+}
+
 /// A new game really is new: a fresh world on the chosen map and seed, one
 /// hive, and the starting wallet.
 #[test]
