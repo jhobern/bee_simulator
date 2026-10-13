@@ -11,14 +11,14 @@ fn simulation_runs_reveals_and_renders() {
     // random seed makes this assertion flaky. This seed reliably warms up
     // and sends foragers out. (Cold-start foraging is a balancing item.)
     let mut app = App::with_seed(100);
-    let explored_before = app.world.tiles.iter().filter(|t| t.explored).count();
+    let explored_before = app.world.explored_count();
 
     // Run a few in-game days.
     for _ in 0..4000 {
         app.tick();
     }
 
-    let explored_after = app.world.tiles.iter().filter(|t| t.explored).count();
+    let explored_after = app.world.explored_count();
     assert!(
         explored_after > explored_before,
         "scouting bees should reveal new tiles ({explored_before} -> {explored_after})"
@@ -139,13 +139,13 @@ fn buying_an_apiary_places_a_second_yard_and_charges_the_wallet() {
             if dx * dx + dy * dy < clear {
                 continue;
             }
-            if let Some(t) = app.world.get_mut(x, y).filter(|t| {
+            if app.world.get(x, y).is_some_and(|t| {
                 matches!(
                     t.terrain,
                     Terrain::Grass | Terrain::Meadow | Terrain::Forest
                 )
             }) {
-                t.explored = true;
+                app.world.set_explored(x, y, true);
                 target = Some((x, y));
                 break 'find;
             }
@@ -202,13 +202,13 @@ fn a_placed_apiary_forages_around_its_own_base() {
             if dx * dx + dy * dy < clear {
                 continue;
             }
-            if let Some(t) = app.world.get_mut(x, y).filter(|t| {
+            if app.world.get(x, y).is_some_and(|t| {
                 matches!(
                     t.terrain,
                     Terrain::Grass | Terrain::Meadow | Terrain::Forest
                 )
             }) {
-                t.explored = true;
+                app.world.set_explored(x, y, true);
                 target = Some((x, y));
                 break 'find;
             }
@@ -451,11 +451,11 @@ fn overworld_keeps_foraging_while_in_hive_view() {
     // tiles. (Checking exploration is robust to time-of-day, unlike a
     // single foraging-count snapshot, now that activity follows daylight.)
     app.view = crate::app::ViewMode::Hive;
-    let explored_before = app.world.tiles.iter().filter(|t| t.explored).count();
+    let explored_before = app.world.explored_count();
     for _ in 0..4000 {
         app.tick();
     }
-    let explored_after = app.world.tiles.iter().filter(|t| t.explored).count();
+    let explored_after = app.world.explored_count();
     let pop = app.current_hive().population();
     assert!(pop > 0, "colony died out");
     assert!(
@@ -1181,9 +1181,7 @@ fn foragers_fan_out_across_patches_weighted_by_distance() {
     let mut world = World::generate(80, 60, 1, &mut rng);
     // Strip every naturally-generated patch so only our fixture remains.
     world.clear_all_flowers();
-    for t in world.tiles.iter_mut() {
-        t.explored = true;
-    }
+    world.set_all_explored(true);
     let (hx, hy) = world.hive_pos;
     let patch = || FlowerPatch {
         species: crate::sim::flora::Species::WhiteClover,
@@ -1336,18 +1334,17 @@ fn resource_view_shows_bees_on_flowers() {
     // These assertions count bee glyphs; keep the sky clear so a random
     // rain shower's streaks can't overdraw the bees on the blossoms.
     app.apiaries[app.sel_apiary].weather.sky = crate::sim::Sky::Clear;
-    let w = app.world.w;
 
     // Render a resource view for both a forest tile and a non-forest
     // flowering tile, each with several bees parked on it, and confirm the
     // scene draws bee glyphs without panicking.
     let mut terminal = Terminal::new(TestBackend::new(110, 34)).unwrap();
     let check = |app: &mut App, forest: bool, terminal: &mut Terminal<TestBackend>| {
-        let tile = app.world.tiles.iter().enumerate().find_map(|(i, t)| {
+        let tile = app.world.tiles().find_map(|(x, y, t)| {
             let is_forest = t.terrain == crate::sim::Terrain::Forest;
-            let (x, y) = ((i as i32) % w, (i as i32) / w);
-            if t.explored && app.world.flowers(x, y).is_some() && is_forest == forest {
-                Some(((i as i32) % w, (i as i32) / w))
+            if app.world.explored(x, y) && app.world.flowers(x, y).is_some() && is_forest == forest
+            {
+                Some((x, y))
             } else {
                 None
             }
@@ -1400,18 +1397,11 @@ fn seasonal_foliage_renders_leaves_and_bare_branches() {
     // its streaks with the very same \u{2572}, so force a clear sky to
     // isolate the foliage from the weather overlay.
     app.apiaries[app.sel_apiary].weather.sky = crate::sim::Sky::Clear;
-    let w = app.world.w;
     let pos = app
         .world
-        .tiles
-        .iter()
-        .enumerate()
-        .find_map(|(i, t)| {
-            if t.explored && t.terrain == crate::sim::Terrain::Forest {
-                Some(((i as i32) % w, (i as i32) / w))
-            } else {
-                None
-            }
+        .tiles()
+        .find_map(|(x, y, t)| {
+            (app.world.explored(x, y) && t.terrain == crate::sim::Terrain::Forest).then_some((x, y))
         })
         .expect("a forest tile should be explored after 1500 ticks");
     app.world.clear_flowers(pos.0, pos.1);
@@ -1535,7 +1525,7 @@ fn save_and_load_round_trips_game_state() {
     let tick = app.clock.tick;
     let pop = app.current_hive().population();
     let boxes = app.current_hive().boxes();
-    let explored = app.world.tiles.iter().filter(|t| t.explored).count();
+    let explored = app.world.explored_count();
     let honey = app.current_hive().counts.honey;
     let wallet = app.wallet;
     // The world is regenerated from the seed on load, so its terrain must come
@@ -1543,10 +1533,9 @@ fn save_and_load_round_trips_game_state() {
     let hive_pos = app.world.hive_pos;
     let terrain: Vec<crate::sim::Terrain> = app
         .world
-        .tiles
-        .iter()
+        .tiles()
         .step_by(997)
-        .map(|t| t.terrain)
+        .map(|(_, _, t)| t.terrain)
         .collect();
 
     // Save to a temp path, mutate the live app, then load it back.
@@ -1602,7 +1591,7 @@ fn save_and_load_round_trips_game_state() {
     assert_eq!(app.cursor, (17, 23));
     assert_eq!(app.view, crate::app::ViewMode::Hive);
     assert_eq!(app.selected_setting, 2);
-    let explored_after = app.world.tiles.iter().filter(|t| t.explored).count();
+    let explored_after = app.world.explored_count();
     assert_eq!(explored_after, explored, "world exploration not restored");
     assert_eq!(
         app.world.hive_pos, hive_pos,
@@ -1610,10 +1599,9 @@ fn save_and_load_round_trips_game_state() {
     );
     let terrain_after: Vec<crate::sim::Terrain> = app
         .world
-        .tiles
-        .iter()
+        .tiles()
         .step_by(997)
-        .map(|t| t.terrain)
+        .map(|(_, _, t)| t.terrain)
         .collect();
     assert_eq!(
         terrain_after, terrain,
@@ -1693,13 +1681,12 @@ fn render_dump() {
 
     // Resource side-view of a flowering tile (prefer a forest/tree tile).
     app.settings_mode = false;
-    let w = app.world.w;
     let find = |forest: bool| -> Option<(i32, i32)> {
-        app.world.tiles.iter().enumerate().find_map(|(i, t)| {
+        app.world.tiles().find_map(|(x, y, t)| {
             let is_forest = t.terrain == crate::sim::Terrain::Forest;
-            let (x, y) = ((i as i32) % w, (i as i32) / w);
-            if t.explored && app.world.flowers(x, y).is_some() && is_forest == forest {
-                Some(((i as i32) % w, (i as i32) / w))
+            if app.world.explored(x, y) && app.world.flowers(x, y).is_some() && is_forest == forest
+            {
+                Some((x, y))
             } else {
                 None
             }
@@ -1884,9 +1871,9 @@ fn save_size_report() {
     for _ in 0..6000 {
         app.tick();
     }
-    let explored = app.world.tiles.iter().filter(|t| t.explored).count();
+    let explored = app.world.explored_count();
     let flowering = app.world.flora_slots().iter().flatten().count();
-    let tiles = app.world.tiles.len();
+    let tiles = app.world.tile_count();
     println!("flowering sites {flowering} of {tiles}");
     let bytes = app.encode_save().unwrap();
     let json = serde_json::to_string(&app.save_snapshot()).unwrap().len();
@@ -1916,9 +1903,9 @@ fn water_reachability_report() {
     const ORTH: f32 = 1.0;
     const DIAG: f32 = std::f32::consts::SQRT_2;
     let mut dist = vec![f32::INFINITY; wu * hu];
-    for (i, t) in world.tiles.iter().enumerate() {
+    for (x, y, t) in world.tiles() {
         if t.terrain == Terrain::Water {
-            dist[i] = 0.0;
+            dist[y as usize * wu + x as usize] = 0.0;
         }
     }
     let relax =
@@ -1957,10 +1944,11 @@ fn water_reachability_report() {
     let mut worst_at = (0, 0);
     let mut buckets = [0usize; 6]; // <=50, <=75, <=100, <=125, <=150, >150
     let mut land = 0usize;
-    for (i, t) in world.tiles.iter().enumerate() {
+    for (x, y, t) in world.tiles() {
         if t.terrain == Terrain::Water {
             continue;
         }
+        let i = y as usize * wu + x as usize;
         land += 1;
         let d = dist[i];
         if d > worst {
@@ -2020,9 +2008,12 @@ fn water_reachability_report() {
     // A tile beside water and a tile a long way from it, picked off the
     // distance transform so the sample is the same every run.
     for (label, want) in [("on the shore", 1.0f32), ("inland", 60.0f32)] {
-        if let Some(i) = (0..dist.len())
-            .find(|&i| world.tiles[i].terrain != Terrain::Water && (dist[i] - want).abs() < 1.0)
-        {
+        if let Some(i) = (0..dist.len()).find(|&i| {
+            world
+                .get((i % wu) as i32, (i / wu) as i32)
+                .is_some_and(|t| t.terrain != Terrain::Water)
+                && (dist[i] - want).abs() < 1.0
+        }) {
             sites.push((label, ((i % wu) as i32, (i / wu) as i32)));
         }
     }
@@ -2051,28 +2042,39 @@ fn worldgen_timing() {
     // Tiles plus the sparse flower storage: a patch costs its slot in `flora`
     // and (tile index, position) in `flora_at`, so the map's cost is no longer
     // the tile grid alone.
-    let bench = |label: &str, mut f: Box<dyn FnMut() -> (i32, i32, usize)>| {
+    let bench = |label: &str, mut f: Box<dyn FnMut() -> World>| {
         // Warm up, then take the best of a few runs.
         let _ = f();
         let mut best = f64::MAX;
-        let mut dims = (0, 0, 0);
+        // Only ever one world alive at a time: holding the previous one while
+        // the next is built would double the peak this diagnostic reports.
+        let mut kept: Option<World> = None;
         for _ in 0..5 {
+            drop(kept.take());
             let t = Instant::now();
-            dims = f();
+            let built = f();
             best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+            kept = Some(built);
         }
-        let tiles = dims.0 as i64 * dims.1 as i64;
+        let world = kept.expect("the bench ran at least once");
+        let tiles = world.w as i64 * world.h as i64;
+        let (used, total) = world.chunk_use();
+        // Only allocated chunks cost anything; open sea is synthesised.
+        let stored = used as i64 * world.tiles_per_chunk() as i64;
         let patch = std::mem::size_of::<Option<crate::sim::world::FlowerPatch>>() as i64
             + 2 * std::mem::size_of::<u32>() as i64
             + 9; // the hash map's entry and control byte, before its load factor
-        let mib = (tiles * std::mem::size_of::<crate::sim::world::Tile>() as i64
-            + dims.2 as i64 * patch)
+        let mib = (stored * std::mem::size_of::<crate::sim::world::Tile>() as i64
+            + world.flora_sites.len() as i64 * patch
+            + world.fog_bits().len() as i64)
             / (1 << 20);
         println!(
-            "{label:28} {}x{} = {:.2}M tiles -> {best:7.1} ms, {mib} MiB",
-            dims.0,
-            dims.1,
-            tiles as f64 / 1e6
+            "{label:28} {}x{} = {:.2}M tiles -> {best:7.1} ms, {mib} MiB, \
+             chunks {used}/{total} ({:.1}% of tiles stored)",
+            world.w,
+            world.h,
+            tiles as f64 / 1e6,
+            100.0 * stored as f64 / tiles as f64
         );
     };
 
@@ -2080,8 +2082,7 @@ fn worldgen_timing() {
         "tasmania (current)",
         Box::new(|| {
             let mut rng = StdRng::seed_from_u64(42);
-            let w = World::tasmania(42, &mut rng);
-            (w.w, w.h, w.flora_sites.len())
+            World::tasmania(42, &mut rng)
         }),
     );
     for &(w, h) in &[(574, 340), (1148, 680)] {
@@ -2089,8 +2090,7 @@ fn worldgen_timing() {
             "procedural",
             Box::new(move || {
                 let mut rng = StdRng::seed_from_u64(42);
-                let world = World::generate(w, h, 42, &mut rng);
-                (world.w, world.h, world.flora_sites.len())
+                World::generate(w, h, 42, &mut rng)
             }),
         );
     }
@@ -2419,17 +2419,14 @@ fn apiary_can_be_placed_on_unscouted_land() {
 
     // Find open land the colony has never scouted, well clear of the start.
     let home = app.apiaries[0].pos;
-    let far = (0..app.world.tiles.len()).find_map(|i| {
-        let t = &app.world.tiles[i];
-        let x = i as i32 % app.world.w;
-        let y = i as i32 / app.world.w;
+    let far = app.world.tiles().find_map(|(x, y, t)| {
         let (dx, dy) = (x - home.0, y - home.1);
         let far_enough = dx * dx + dy * dy >= 20 * 20;
         let open = matches!(
             t.terrain,
             crate::sim::Terrain::Grass | crate::sim::Terrain::Meadow | crate::sim::Terrain::Forest
         );
-        (!t.explored && open && far_enough).then_some((x, y))
+        (!app.world.explored(x, y) && open && far_enough).then_some((x, y))
     });
     let spot = far.expect("the island has unscouted open land far from home");
     app.cursor = spot;
@@ -2817,7 +2814,7 @@ fn fog_of_war_lifts_exactly_the_hexes_the_bees_flew_over() {
     }
     let explored: std::collections::HashSet<(i32, i32)> = (0..app.world.h)
         .flat_map(|y| (0..app.world.w).map(move |x| (x, y)))
-        .filter(|&(x, y)| app.world.get(x, y).is_some_and(|t| t.explored))
+        .filter(|&(x, y)| app.world.explored(x, y))
         .collect();
     assert!(explored.len() > 100, "hardly any ground was scouted");
 
@@ -4281,7 +4278,7 @@ fn a_save_of_a_different_shape_still_hands_back_the_apiary() {
     assert_eq!(loaded.speed, crate::app::Speed::Paused);
     assert_eq!(loaded.view, crate::app::ViewMode::Overworld);
     assert!(
-        !loaded.world.tiles.iter().any(|t| t.explored),
+        loaded.world.explored_count() == 0,
         "a save with no fog-of-war overlay should load unexplored, not fail"
     );
 }
@@ -4519,7 +4516,7 @@ fn gui_geometry_report() {
     };
     let tiles: Vec<(i32, i32)> = (0..app.world.h)
         .flat_map(|y| (0..app.world.w).map(move |x| (x, y)))
-        .filter(|&(x, y)| app.world.get(x, y).is_some_and(|t| t.explored))
+        .filter(|&(x, y)| app.world.explored(x, y))
         .collect();
     // Two scenes, because they cost very differently and the difference is
     // not the bees. A tile in flower carries a meadow of blossoms under its

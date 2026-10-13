@@ -486,7 +486,7 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
         draw_ground(&painter, rect, horizon, &air, ground_base, seed);
     }
 
-    let explored = tile.as_ref().map(|t| t.explored).unwrap_or(false);
+    let explored = app.world.explored(tx, ty);
     let patch = app.world.flowers(tx, ty).copied();
     // A flowering site keeps its patch year-round; it only reads as *in bloom*
     // (blossoms + working bees) while its plant is in season this month. Out of

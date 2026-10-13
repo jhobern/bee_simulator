@@ -747,26 +747,21 @@ fn default_wallet() -> u64 {
     STARTING_WALLET
 }
 
-/// Bit-pack the world's fog-of-war (`explored`) flags, row-major, one bit per
-/// tile (LSB-first within each byte). This is the only per-tile state a save
-/// carries; gzip then shrinks the long unexplored runs to almost nothing.
+/// The world's fog-of-war as a save stores it: row-major, one bit per tile,
+/// LSB-first within each byte. This is the only per-tile state a save carries;
+/// gzip then shrinks the long unexplored runs to almost nothing.
+///
+/// The world holds the fog in exactly this packing already (see
+/// [`crate::sim::world::Fog`]), so this is a copy rather than a walk over
+/// seven million tiles — but the save format is unchanged, which is the point.
 fn pack_explored(world: &World) -> Vec<u8> {
-    let mut bits = vec![0u8; world.tiles.len().div_ceil(8)];
-    for (i, t) in world.tiles.iter().enumerate() {
-        if t.explored {
-            bits[i >> 3] |= 1 << (i & 7);
-        }
-    }
-    bits
+    world.fog_bits().to_vec()
 }
 
 /// Re-apply a packed fog overlay onto a freshly regenerated world. Tiles beyond
 /// the overlay (e.g. a grid that somehow grew) default to unexplored.
 fn apply_explored(world: &mut World, bits: &[u8]) {
-    for (i, t) in world.tiles.iter_mut().enumerate() {
-        let byte = bits.get(i >> 3).copied().unwrap_or(0);
-        t.explored = (byte >> (i & 7)) & 1 == 1;
-    }
+    world.set_fog_bits(bits);
 }
 
 /// The byte that stands for a patch exactly at its seasonal target in
@@ -1934,17 +1929,17 @@ impl App {
                         .sel_hive
                         .min(self.apiaries[ai].hives.len().saturating_sub(1));
                     self.view = ViewMode::Apiary;
-                } else if self
-                    .world
-                    .get(self.cursor.0, self.cursor.1)
-                    .is_some_and(|t| {
-                        t.explored
-                            && (blossom
+                } else if self.world.explored(self.cursor.0, self.cursor.1)
+                    && self
+                        .world
+                        .get(self.cursor.0, self.cursor.1)
+                        .is_some_and(|t| {
+                            blossom
                                 || matches!(
                                     t.terrain,
                                     Terrain::Forest | Terrain::Meadow | Terrain::Grass
-                                ))
-                    })
+                                )
+                        })
                 {
                     self.resource_tile = Some(self.cursor);
                     self.view = ViewMode::Resource;
