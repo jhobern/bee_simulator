@@ -252,22 +252,18 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
     );
     let drones = (DRONE_MAX as f32 * df).round() as usize;
     for i in 0..drones {
-        if let Some((dx, dy)) = hive.drone_pos(sel, i, time) {
+        // Where he is and where he is about to be, in one ask: the step ahead
+        // gives both his heading and his gait, and working it out separately
+        // for each searched the frame for his loafing spot all over again.
+        if let Some(m) = hive.drone_motion(sel, i, time, 0.3) {
+            let (dx, dy) = m.at;
             let c = comb_creature_point(origin, size, dx, dy);
             // Which way he is ambling, taken from where he is about to be.
-            let heading = hive
-                .drone_pos(sel, i, time + 0.3)
-                .map(|(nx, ny)| {
-                    let n = comb_creature_point(origin, size, nx, ny);
-                    (n.y - c.y).atan2(n.x - c.x)
-                })
-                .unwrap_or(0.0);
+            let n = comb_creature_point(origin, size, m.next.0, m.next.1);
+            let heading = (n.y - c.y).atan2(n.x - c.x);
             // A drone spends most of his day sitting still, so his legs only
             // step over the stretches where he actually lumbers somewhere.
-            let speed = hive
-                .drone_pos(sel, i, time + 0.3)
-                .map(|(nx, ny)| ((nx - dx).hypot(ny - dy)) / 0.3)
-                .unwrap_or(0.0);
+            let speed = m.speed();
             // Wings folded: he is sitting on the comb, not flying. His gait is
             // paced off the ground he is covering, so his feet stay planted.
             //

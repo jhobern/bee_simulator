@@ -2235,6 +2235,99 @@ fn a_held_cell_reveals_itself_once_its_reveal_tick_passes() {
     );
 }
 
+/// Skipping rows that cannot hold a nearer cell must not change which cell the
+/// search picks — the queen hops onto it and the drones loaf on it.
+#[test]
+fn the_nearest_drawn_search_picks_what_a_whole_frame_scan_would() {
+    let mut rng = StdRng::seed_from_u64(91);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    let sel = hive.selected_frame;
+    let rows = hive.frames[sel].rows;
+    // A ragged sheet of comb: a drawn frame, a half-drawn one and a bare one
+    // are all frames a view can be sitting on.
+    for (n, i) in (0..hive.frames[sel].cells.len()).enumerate() {
+        if n % 7 == 0 || (n % 97) < 9 {
+            hive.frames[sel].cells[i] = Cell::Bare;
+        }
+    }
+    // The old search: every cell, in row-major order, first of two equally
+    // near cells winning.
+    let by_scan = |hive: &Hive, near: (f32, f32)| {
+        let mut best: Option<((usize, usize), f32)> = None;
+        for y in 0..rows {
+            for x in 0..FRAME_COLS {
+                if !hive.frames[sel].get(x, y).is_bare() {
+                    let dx = x as f32 - near.0;
+                    let dy = (y as f32 - near.1) * 2.0;
+                    let d = dx * dx + dy * dy;
+                    if best.is_none_or(|(_, bd)| d < bd) {
+                        best = Some(((x, y), d));
+                    }
+                }
+            }
+        }
+        best.map(|(c, _)| c)
+    };
+    for n in 0..400 {
+        let near = (
+            rng.random_range(-4.0..FRAME_COLS as f32 + 4.0),
+            rng.random_range(-4.0..rows as f32 + 4.0),
+        );
+        assert_eq!(
+            hive.nearest_drawn(sel, near),
+            by_scan(&hive, near),
+            "probe {n} at {near:?}"
+        );
+    }
+    // And a frame with nothing drawn on it has nothing to find.
+    for c in hive.frames[sel].cells.iter_mut() {
+        *c = Cell::Bare;
+    }
+    assert_eq!(hive.nearest_drawn(sel, (3.0, 3.0)), None);
+}
+
+/// The one ask the comb view makes for a drone must answer exactly what the
+/// three it used to make did: he is a cosmetic, but he is the same cosmetic.
+#[test]
+fn one_ask_for_a_drones_motion_answers_what_three_asks_did() {
+    let mut rng = StdRng::seed_from_u64(92);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    // Half the comb torn out, so the spots he snaps to are a real search.
+    let sel = hive.selected_frame;
+    for (n, i) in (0..hive.frames[sel].cells.len()).enumerate() {
+        if n % 3 == 0 {
+            hive.frames[sel].cells[i] = Cell::Bare;
+        }
+    }
+    let ahead = 0.3;
+    let mut moving = 0;
+    for i in 0..12 {
+        for step in 0..600 {
+            let time = step as f64 * 0.37;
+            let m = hive.drone_motion(sel, i, time, ahead).unwrap();
+            let at = hive.drone_pos(sel, i, time).unwrap();
+            let next = hive.drone_pos(sel, i, time + ahead).unwrap();
+            assert_eq!(m.at, at, "drone {i} at {time}");
+            assert_eq!(m.next, next, "drone {i} ahead of {time}");
+            let was = (next.0 - at.0).hypot(next.1 - at.1) / ahead as f32;
+            assert_eq!(m.speed(), was, "drone {i} speed at {time}");
+            if m.speed() > 0.05 {
+                moving += 1;
+            }
+        }
+    }
+    assert!(moving > 100, "the sweep should catch drones on the move");
+
+    // A frame with no drawn comb has nowhere for him to sit, by either ask.
+    for c in hive.frames[sel].cells.iter_mut() {
+        *c = Cell::Bare;
+    }
+    assert!(hive.drone_motion(sel, 0, 10.0, ahead).is_none());
+    assert!(hive.drone_pos(sel, 0, 10.0).is_none());
+}
+
 /// The whole-frame read the renderers use must show exactly what asking cell by
 /// cell would, holds and all — it is the same picture, built once instead of
 /// per cell.
