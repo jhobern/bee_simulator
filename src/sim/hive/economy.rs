@@ -11,7 +11,7 @@ use rand::Rng;
 /// subtraction rather than one `debt - n`: in `f32` those two differ by an ulp
 /// for most values, and the remainder is carried into the next step. Batching
 /// the *work* must not quietly change the *arithmetic*.
-fn debt_units(debt: f32) -> u32 {
+pub(super) fn debt_units(debt: f32) -> u32 {
     let mut left = debt;
     let mut n = 0;
     while left >= 1.0 {
@@ -22,7 +22,7 @@ fn debt_units(debt: f32) -> u32 {
 }
 
 /// Settle `n` units of a debt one at a time — see [`debt_units`].
-fn pay_debt(debt: &mut f32, n: u32) {
+pub(super) fn pay_debt(debt: &mut f32, n: u32) {
     for _ in 0..n {
         *debt -= 1.0;
     }
@@ -55,6 +55,11 @@ impl Hive {
 
         // Colony behaviour follows the settings the player chose for the season.
         let cfg = *self.settings.get(clock.season());
+
+        // Which half of the year it is, by the sun rather than the calendar:
+        // the cue that decides whether a bee emerging now is a summer bee or a
+        // winter one, and whether the overwintered bees are back at work.
+        let season_closing = season_closing(clock);
 
         // Advance brood; emerge adults. The brood planes are kept in step as
         // cells change, so this touches only occupied brood cells — on a mostly
@@ -111,15 +116,30 @@ impl Hive {
             "brood advance left the comb tallies out of step"
         );
 
-        // New adult bees.
+        // New adult bees. One sim cell of brood is `AGENTS_PER_BROOD_CELL`
+        // agents (1.25), because the comb scale and the bee scale are different
+        // abstractions; the fraction is carried between steps rather than
+        // rounded away. Whether these are summer bees or winter bees is decided
+        // by what they are emerging into: a nest with brood to nurse makes
+        // short-lived workers, an empty one makes the long-lived diutinus
+        // caste.
         self.day.brood_emerged += emerged;
+        let winter_bee = season_closing && self.open_brood_per_bee() < BROOD_WORKING_PER_BEE;
         let center: Vec2 = self.pos.into();
-        for _ in 0..emerged {
-            if self.bees.len() >= MAX_POP {
+        self.emerge_acc += emerged as f32 * AGENTS_PER_BROOD_CELL;
+        let hatching = debt_units(self.emerge_acc);
+        pay_debt(&mut self.emerge_acc, hatching);
+        for _ in 0..hatching {
+            if self.bees.len() >= POP_SAFETY_CAP {
+                self.emerge_acc = 0.0;
+                self.note(
+                    MsgLevel::Notice,
+                    "The colony has outgrown what the simulation will hold",
+                );
                 break;
             }
             self.day.bees_emerged += 1;
-            let lifespan = birth_lifespan(clock.season(), rng);
+            let lifespan = birth_lifespan(winter_bee, rng);
             self.bees.push(Bee {
                 pos: center,
                 state: BeeState::InHive { until: tick },
@@ -128,11 +148,36 @@ impl Hive {
                 born: tick,
                 dies: tick + lifespan,
                 news: None,
+                winter: winter_bee,
             });
         }
 
         let dt_days = ECON_INTERVAL as f32 / TICKS_PER_DAY as f32;
         let pop = self.bees.len() as f32;
+
+        // Once there is brood to nurse again on a lengthening day, the
+        // overwintered bees stop being spared: feeding larvae spends the
+        // vitellogenin that was keeping them alive, and a bee that has gone
+        // back to work is using herself up at a summer bee's rate (Fluri 1982;
+        // Amdam & Omholt 2002). What is left of her span is cut to
+        // [`WINTER_BEE_SPRING_WEAR`] of itself — once, which is what clearing
+        // the flag is for. Cutting what *remains*, rather than clamping every
+        // bee to the same date, keeps the cohort's spread: the old colony ebbs
+        // away over spring instead of dying on one morning.
+        if !season_closing && self.open_brood_per_bee() > BROOD_WORKING_PER_BEE {
+            for b in &mut self.bees {
+                if b.winter {
+                    b.winter = false;
+                    let left = b.dies.saturating_sub(tick) as f32;
+                    b.dies = tick + (left * WINTER_BEE_SPRING_WEAR) as u64;
+                }
+            }
+        }
+
+        // The pollen the colony has stored lately, decaying toward nothing over
+        // `POLLEN_FRESH_DAYS`. This is the "is there a flow on?" half of the
+        // laying drive; the comb's standing bee bread is the other half.
+        self.pollen_fresh *= (-dt_days * REAL_DAYS_PER_GAME_DAY / POLLEN_FRESH_DAYS).exp();
 
         // A freshly split colony is queenless: no laying until a new queen
         // starts (or the player buys one), when we clear the flag and note it.
@@ -142,12 +187,20 @@ impl Hive {
         }
 
         // Queen lays eggs (only while the colony is queenright).
+        //
+        // Her rate is `MAX_EGGS_DAY × D × P × N × F`: the seasonal drive from
+        // day length and its trend, the pollen coming in and stored, the nurses
+        // available to raise what she lays, and the honey in the comb. Nothing
+        // the player sets appears in it — `egg_rate` is kept only so old saves
+        // load (G12 removes the setting).
         let (pollen_ok, food_ok) = self.brood_appetite();
-        let laying_season = cfg.egg_rate > 0.0;
-        self.pollen_short = laying_season && pollen_ok < POLLEN_SHORT_FILL;
+        let drive = laying_drive(clock);
+        let laying_season = drive > LAY_SEASON_DRIVE;
+        self.pollen_short = laying_season && self.pollen_fill() < POLLEN_SHORT_FILL;
         if self.queenless_until.is_none() {
-            let appetite = pollen_ok.min(food_ok);
-            self.lay_debt += MAX_EGGS_DAY * cfg.egg_rate.clamp(0.0, 1.0) * appetite * dt_days;
+            let nurses = self.nurse_drive(self.bees_at_home());
+            let rate = MAX_EGGS_DAY * drive * pollen_ok * nurses * food_ok;
+            self.lay_debt += rate * dt_days;
             let want = debt_units(self.lay_debt);
             if want > 0 {
                 let laid = self.lay_eggs(want);

@@ -375,7 +375,13 @@ impl Hive {
             // Measurement only: what the colony actually got into comb, which
             // is not what the foragers carried home once the comb is full.
             match kind {
-                Resource::Pollen => self.day.pollen_in += got as f32,
+                Resource::Pollen => {
+                    self.day.pollen_in += got as f32;
+                    // Also the laying drive's "is there a flow on?" signal: a
+                    // decaying record of pollen actually packed into the comb
+                    // (see `Hive::pollen_fresh`).
+                    self.pollen_fresh += got as f32;
+                }
                 _ => self.day.nectar_in += got as f32,
             }
             placed += got;

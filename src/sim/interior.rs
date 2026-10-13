@@ -1,3 +1,4 @@
+use crate::sim::scale::real_days_const;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -150,10 +151,48 @@ pub fn frame_box(fi: usize) -> usize {
     fi / FRAMES_PER_BOX
 }
 
-// Brood development durations, in ticks (1000 ticks = 1 day).
-pub const EGG_TICKS: u32 = 1800;
-pub const LARVA_TICKS: u32 = 3200;
-pub const CAPPED_TICKS: u32 = 5000;
+// --- brood development -----------------------------------------------------
+//
+// Every stage is stated in **real days** and converted to ticks through
+// `scale::real_days_const`, so the brood and the calendar keep the same time.
+// Before S2 these were hand-picked round numbers (1800 / 3200 / 5000) under a
+// comment claiming "1000 ticks = 1 day" — it was 2000, and the three together
+// made a worker 5 game-days, i.e. 38 real days from egg to emergence.
+//
+// Source for all three castes: Winston, M. L. (1987), *The Biology of the
+// Honey Bee*, ch. 4, which gives the standard developmental timetable
+// (worker 3 + 6 + 12 = 21 days; drone 3 + 6.5 + 14.5 = 24; queen
+// 3 + 5.5 + 7.5 = 16). Cited from the work package; I have not held the book
+// myself, but the figures are the ones every apiculture text repeats.
+
+/// Days a worker egg stands before it hatches.
+pub const WORKER_EGG_DAYS: f32 = 3.0;
+/// Days a worker spends as an open, feeding larva.
+pub const WORKER_LARVA_DAYS: f32 = 6.0;
+/// Days a worker spends sealed under a capping as a prepupa and pupa.
+pub const WORKER_CAPPED_DAYS: f32 = 12.0;
+/// Egg to emergence for a worker — 21 days.
+pub const WORKER_BROOD_DAYS: f32 = WORKER_EGG_DAYS + WORKER_LARVA_DAYS + WORKER_CAPPED_DAYS;
+
+pub const EGG_TICKS: u32 = real_days_const(WORKER_EGG_DAYS) as u32;
+pub const LARVA_TICKS: u32 = real_days_const(WORKER_LARVA_DAYS) as u32;
+pub const CAPPED_TICKS: u32 = real_days_const(WORKER_CAPPED_DAYS) as u32;
+
+/// Drone development — 24 days, three longer than a worker.
+///
+/// Defined now so S4 (drones) inherits the same time scale rather than picking
+/// fresh numbers; **nothing uses these yet**.
+pub const DRONE_EGG_TICKS: u32 = real_days_const(3.0) as u32;
+pub const DRONE_LARVA_TICKS: u32 = real_days_const(6.5) as u32;
+pub const DRONE_CAPPED_TICKS: u32 = real_days_const(14.5) as u32;
+
+/// Queen development — 16 days, the shortest of the three, which is why a
+/// colony can replace a lost queen faster than it can replace a worker.
+///
+/// Defined now for S3 (queen events); **nothing uses these yet**.
+pub const QUEEN_EGG_TICKS: u32 = real_days_const(3.0) as u32;
+pub const QUEEN_LARVA_TICKS: u32 = real_days_const(5.5) as u32;
+pub const QUEEN_CAPPED_TICKS: u32 = real_days_const(7.5) as u32;
 
 /// The contents of a single comb cell. `Copy` so frames are cheap to mutate.
 /// How many units of stores a single comb cell holds when full. Cells fill

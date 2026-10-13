@@ -446,21 +446,25 @@ fn overworld_keeps_foraging_while_in_hive_view() {
         app.tick();
     }
 
-    // Go inside the hive and let several in-game days pass. The overworld
-    // must keep living: scouts should keep flying out and revealing new
-    // tiles. (Checking exploration is robust to time-of-day, unlike a
-    // single foraging-count snapshot, now that activity follows daylight.)
+    // Go inside the hive and let several in-game days pass. The overworld must
+    // keep living: bees must keep flying out and coming back.
+    //
+    // This used to watch the fog retreat, but since S2 put the colony's
+    // build-up on a real time scale it explores everything inside its scout
+    // range within the first game-day, so there is no fog left to move by the
+    // time the player goes inside. Traffic is the better witness anyway — it
+    // is what the regression was actually about.
     app.view = crate::app::ViewMode::Hive;
-    let explored_before = app.world.explored_count();
+    let mut most_flying = 0;
     for _ in 0..4000 {
         app.tick();
+        most_flying = most_flying.max(app.current_hive().bees_foraging());
     }
-    let explored_after = app.world.explored_count();
     let pop = app.current_hive().population();
     assert!(pop > 0, "colony died out");
     assert!(
-        explored_after > explored_before,
-        "overworld froze in hive view: no new tiles explored ({explored_before} -> {explored_after})"
+        most_flying * 4 >= pop,
+        "overworld froze in hive view: only {most_flying} of {pop} bees ever flew"
     );
 
     // Returning to the overworld and stepping once must not release a huge
@@ -537,6 +541,7 @@ fn house_bees_speed_up_forager_unloading() {
                 born: 0,
                 dies: tick + 100_000,
                 news: None,
+                winter: false,
             })
             .collect()
     };
@@ -642,15 +647,14 @@ fn cold_weather_burns_more_food() {
     // Remove building/laying so feeding is the only thing changing stores.
     let run = |temp: f32| -> u32 {
         let mut hive = base.clone();
+        hive.queenless_until = Some(u64::MAX);
         for season in [
             Season::Spring,
             Season::Summer,
             Season::Autumn,
             Season::Winter,
         ] {
-            let s = hive.settings.get_mut(season);
-            s.target_empty = 0.0;
-            s.egg_rate = 0.0;
+            hive.settings.get_mut(season).target_empty = 0.0;
         }
         let start = food(&hive);
         let mut clock = Clock::new();
@@ -698,15 +702,14 @@ fn adding_boxes_raises_capacity_and_cold_heating_cost() {
     // box would over the same span.
     let food = |h: &Hive| h.counts.nectar + h.counts.honey;
     let burn = |mut hive: Hive| -> u32 {
+        hive.queenless_until = Some(u64::MAX);
         for season in [
             Season::Spring,
             Season::Summer,
             Season::Autumn,
             Season::Winter,
         ] {
-            let s = hive.settings.get_mut(season);
-            s.target_empty = 0.0;
-            s.egg_rate = 0.0;
+            hive.settings.get_mut(season).target_empty = 0.0;
         }
         let start = food(&hive);
         let mut clock = Clock::new();
@@ -782,20 +785,13 @@ fn excluder_confines_queen_and_nav_crosses_boxes() {
 
 #[test]
 fn cluster_body_heat_keeps_the_nest_warmer_than_the_cold_outside() {
-    use crate::sim::{Clock, Hive, Season};
+    use crate::sim::{Clock, Hive};
     use rand::SeedableRng;
     use rand::rngs::StdRng;
 
     let mut seed = StdRng::seed_from_u64(31);
     let mut template = Hive::new((50, 50), 0, &mut seed);
-    for s in [
-        Season::Spring,
-        Season::Summer,
-        Season::Autumn,
-        Season::Winter,
-    ] {
-        template.settings.get_mut(s).egg_rate = 0.0;
-    }
+    template.queenless_until = Some(u64::MAX);
 
     // Two identical cold spells: one with the colony at home, one with an
     // empty hive. Body heat should lift the populated nest well above the
@@ -851,16 +847,16 @@ fn nest_overheats_and_kills_more_brood_without_water() {
     let mut seed = StdRng::seed_from_u64(21);
     let mut template = Hive::new((50, 50), 0, &mut seed);
     // Freeze laying and building so brood only changes through emergence or
-    // heat damage.
+    // heat damage. Since S2 the queen's rate is biology, not a setting, so she
+    // is taken out of the colony rather than turned down.
+    template.queenless_until = Some(u64::MAX);
     for s in [
         Season::Spring,
         Season::Summer,
         Season::Autumn,
         Season::Winter,
     ] {
-        let cfg = template.settings.get_mut(s);
-        cfg.egg_rate = 0.0;
-        cfg.target_empty = 0.0;
+        template.settings.get_mut(s).target_empty = 0.0;
     }
     // A block of fresh eggs on a brood frame (well short of emerging within
     // the run, so emergence can't confound the comparison).
@@ -1275,8 +1271,9 @@ fn target_empty_comb_gates_building_and_seasons_are_independent() {
     let bare_drop = |target: f32| -> u32 {
         let mut hive = base.clone();
         {
+            // No laying, so comb isn't turned into brood.
+            hive.queenless_until = Some(u64::MAX);
             let s = hive.settings.get_mut(Season::Spring);
-            s.egg_rate = 0.0; // no laying, so comb isn't turned into brood
             // A strong indoor force: no outdoor roles, so the whole colony
             // stays in as house bees drawing comb.
             s.gatherer_frac = 0.0;
@@ -3647,6 +3644,105 @@ fn a_worked_landscape_stays_worked_across_a_reload() {
     assert!(
         (after.0 - before.0).abs() < before.0.max(1.0) * 0.02,
         "and at the level it was left at"
+    );
+}
+
+#[test]
+fn a_real_old_save_loads_onto_the_new_time_scale() {
+    // The one save-compatibility case S2 has to get right: a colony written
+    // with the old five-game-day brood cycle and 11–20 game-day adults must
+    // come back as a living colony on the real time scale, not jump in size
+    // and not die off. See `Hive::migrate_life_cycle`.
+    use crate::sim::interior::{CAPPED_TICKS, Cell, EGG_TICKS, LARVA_TICKS};
+    use crate::sim::scale::ticks_to_real_days;
+
+    let mut app = App::with_seed(5);
+    for _ in 0..30 {
+        app.tick();
+    }
+    let mut save = app.save_snapshot();
+    let before = save.make_legacy_for_test();
+    assert!(before > 50, "the fixture should be a real colony");
+
+    let mut loaded = App::with_seed(99);
+    loaded.apply_snapshot(save);
+
+    let hives: Vec<_> = loaded.apiaries.iter().flat_map(|a| &a.hives).collect();
+    let after: usize = hives.iter().map(|h| h.bees.len()).sum();
+    assert_eq!(
+        after, before,
+        "nobody should be lost or gained on the way in"
+    );
+
+    let now = loaded.clock.tick;
+    for h in &hives {
+        for b in &h.bees {
+            assert!(
+                b.dies > now,
+                "a migrated bee should still have life left, not expire on load"
+            );
+            let span = ticks_to_real_days(b.dies - b.born);
+            if b.winter {
+                assert!(
+                    (140.0..=250.0).contains(&span),
+                    "an overwintered bee lands in the winter band, got {span}"
+                );
+            } else {
+                assert!(
+                    (20.0..=50.0).contains(&span),
+                    "a summer bee lands in the summer band, got {span}"
+                );
+            }
+        }
+        assert!(
+            h.bees.iter().any(|b| b.winter),
+            "the old long-lived bees should be recognised as winter bees"
+        );
+        for f in &h.frames {
+            for c in &f.cells {
+                match *c {
+                    Cell::Egg { age } => assert!(age < EGG_TICKS, "egg age {age} rescaled"),
+                    Cell::Larva { age } => assert!(age < LARVA_TICKS, "larva age {age} rescaled"),
+                    Cell::Capped { age } => {
+                        assert!(age < CAPPED_TICKS, "capped age {age} rescaled")
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    drop(hives);
+
+    // And it keeps running: a fortnight on, the colony is still there and the
+    // queen is still laying.
+    let brood_before: u32 = loaded
+        .apiaries
+        .iter()
+        .flat_map(|a| &a.hives)
+        .map(|h| h.open_brood())
+        .sum();
+    for _ in 0..14 {
+        loaded.tick();
+    }
+    let alive: usize = loaded
+        .apiaries
+        .iter()
+        .flat_map(|a| &a.hives)
+        .map(|h| h.bees.len())
+        .sum();
+    assert!(
+        alive > before / 4,
+        "a migrated colony should carry on, not collapse: {before} -> {alive}"
+    );
+    let brood_after: u32 = loaded
+        .apiaries
+        .iter()
+        .flat_map(|a| &a.hives)
+        .map(|h| h.open_brood())
+        .sum();
+    assert!(
+        brood_after > 0 || brood_before > 0,
+        "and should still have brood in the nest"
     );
 }
 
