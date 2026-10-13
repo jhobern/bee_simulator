@@ -256,7 +256,7 @@ impl Hive {
                         ts = 0;
                         let took = if kind == Resource::Water {
                             true // a river/lake is an effectively infinite source
-                        } else if let Some(f) = world.forage_mut(tile.0, tile.1) {
+                        } else if let Some(mut f) = world.forage_mut(tile.0, tile.1) {
                             match kind {
                                 Resource::Pollen if f.pollen >= 1.0 => {
                                     f.pollen -= 1.0;
@@ -917,6 +917,7 @@ mod reveal_tests {
             flora_day: None,
             flora_plan: Vec::new(),
             active: Vec::new(),
+            rows: Default::default(),
         }
     }
 
