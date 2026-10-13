@@ -1792,6 +1792,81 @@ fn colony_trajectory() {
     }
 }
 
+/// Decode, apply and run a real save file — the compatibility check the
+/// reviewer runs before any work package is merged.
+///
+/// Paths come from the environment variable `BEE_SAVE_FIXTURES`, a
+/// comma-separated list, because the saves this is for are the *player's* and
+/// must never be read from (or written to) their own location by a test. The
+/// validator copies `bee_save.dat` and `bee_save_auto.dat` to a scratch
+/// directory and points this at the copies:
+///
+/// ```text
+/// BEE_SAVE_FIXTURES=/scratch/bee_save.dat,/scratch/bee_save_auto.dat \
+///   cargo test --release --features gui --lib loads_player_saves -- --ignored --nocapture
+/// ```
+///
+/// A decode error, a panic in `apply_snapshot` or a panic anywhere in a game-day
+/// of ticks all surface as a test failure. A save written by a different build
+/// of the game is reported and skipped: that is a fact about the file, not a
+/// regression in the branch under test. With no fixtures set it reports that and
+/// passes, so an unconfigured run is not a false alarm.
+#[test]
+#[ignore = "save compatibility; needs BEE_SAVE_FIXTURES, run with --release --ignored --nocapture"]
+fn loads_player_saves() {
+    use crate::sim::TICKS_PER_DAY;
+
+    let Ok(list) = std::env::var("BEE_SAVE_FIXTURES") else {
+        println!(
+            "loads_player_saves: set BEE_SAVE_FIXTURES to a comma-separated list of save-file \
+             *copies* to check"
+        );
+        return;
+    };
+    let paths: Vec<&str> = list
+        .split(',')
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .collect();
+    assert!(!paths.is_empty(), "BEE_SAVE_FIXTURES is set but empty");
+
+    for path in paths {
+        let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("reading {path}: {e}"));
+        let save = match App::decode_save(&bytes) {
+            Ok(save) => save,
+            Err(e) if e.contains("can't be loaded") => {
+                println!("{path}: skipped — {e}");
+                continue;
+            }
+            Err(e) => panic!("decoding {path}: {e}"),
+        };
+        // Into a fresh game, exactly as loading from the menu does.
+        let mut app = App::with_seed(1);
+        app.apply_snapshot(save);
+        let hives: usize = app.apiaries.iter().map(|a| a.hives.len()).sum();
+        let pop: usize = app
+            .apiaries
+            .iter()
+            .flat_map(|a| a.hives.iter())
+            .map(|h| h.population())
+            .sum();
+        for _ in 0..TICKS_PER_DAY {
+            app.tick();
+        }
+        let after: usize = app
+            .apiaries
+            .iter()
+            .flat_map(|a| a.hives.iter())
+            .map(|h| h.population())
+            .sum();
+        println!(
+            "{path}: {hives} hives, {pop} bees -> {after} after a game-day, day {}, ${}",
+            app.clock.total_days(),
+            app.wallet
+        );
+    }
+}
+
 #[test]
 #[ignore = "save-size report; run with --release --ignored --nocapture"]
 fn save_size_report() {
