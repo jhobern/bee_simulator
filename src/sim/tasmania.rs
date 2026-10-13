@@ -302,7 +302,7 @@ pub const LAUNCESTON: YearNormals = year(
     ],
 );
 
-/// Devonport Airport, station 091219, 1991–2020 normals. 41.17° S, 8 m. The
+/// Devonport Airport, station 091126, 1991–2020 normals. 41.17° S, 8 m. The
 /// north-west coast, where a new game's apiary stands at Spreyton: maritime,
 /// with mild summers and the mildest winter minima on the main island.
 pub const DEVONPORT: YearNormals = year(
@@ -479,7 +479,7 @@ impl Region {
                 sun: 1.0,
             },
             Region::NorthWest => Climate {
-                station: "Devonport Airport 091219",
+                station: "Devonport Airport 091126",
                 lat: -41.17,
                 normals: &DEVONPORT,
                 wind: 1.1,
@@ -835,7 +835,7 @@ mod tests {
         assert_eq!(region_of(sx, sy), Region::NorthWest);
         assert_eq!(
             region_of(sx, sy).climate().station,
-            "Devonport Airport 091219"
+            "Devonport Airport 091126"
         );
     }
 }
