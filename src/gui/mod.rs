@@ -3495,7 +3495,9 @@ pub(crate) fn geometry(app: App, view: &str, size: egui::Vec2, frames: usize) ->
 pub(crate) fn bee_tier_costs() -> Vec<(String, f32, usize)> {
     let ctx = egui::Context::default();
     let mut out = Vec::new();
-    for r in [3.0f32, 7.0, 15.0, 40.0] {
+    // 14.6 is the comb's own bee on a 1600-wide window, which is the figure
+    // the budget is argued over.
+    for r in [3.0f32, 7.0, 14.6, 15.0, 40.0] {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
