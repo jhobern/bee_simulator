@@ -7,12 +7,20 @@
 //! so the map reads as *what* is in blossom, not merely that something is.
 //!
 //! What is drawn is the *stand* of forage, not a single specimen: a flowering
-//! tree is a crown with blossom in it, a bramble a low tangled mound, a crop a
-//! line of plants along a furrow, a meadow a scatter across open ground. The
-//! tile already knows which of these it is, how much of it is in flower and how
-//! much forage is left standing on it — so the symbol says all three, and a
-//! glance at the map tells the player what they will find when they open the
-//! forage scene rather than merely that something is flowering.
+//! tree carries its blossom gathered into a crown, a bramble sprawls it low and
+//! wide, a crop strings it along a furrow, a meadow scatters it across open
+//! ground. The tile already knows which of these it is, how much of it is in
+//! flower and how much forage is left standing on it — so the symbol says all
+//! three, and a glance at the map tells the player what they will find when
+//! they open the forage scene rather than merely that something is flowering.
+//!
+//! The *land* is the stand, so the land is what carries the species' colour:
+//! the overworld washes a flowering tile's own fill toward the blossom colour
+//! (see `world.rs`) and these glyphs are drawn on top of it. They used to sit on
+//! a filled canopy silhouette of their own instead, which on a hexagonal map
+//! read as a second, smaller tile drawn inside the first — the shape was an
+//! unturned hexagon, and an unturned hexagon on this map is a tile whatever it
+//! was meant to be.
 //!
 //! They are drawn as *map symbols*, not illustrations: well inside their tile
 //! with clear ground around them, and softened toward the terrain underneath so
@@ -127,11 +135,14 @@ pub fn add(mesh: &mut Mesh, c: Pos2, r: f32, stand: Stand, rot: f32, ground: Col
     // and the player can tell "nothing here" from "nothing here *yet*".
     let soften = SOFTEN + (1.0 - SOFTEN) * 0.5 * (1.0 - standing);
     match sp.form() {
-        // A flowering tree: one crown, with the blossom carried in it. The
-        // canopy is what separates an orchard or a stand of gum from a field at
-        // a glance — without it every species was the same scatter of petals.
+        // A flowering tree: blossom gathered into a crown rather than scattered
+        // across the ground. There is no canopy silhouette under it — the tile
+        // itself is the stand, and the overworld colours the land for the
+        // species growing on it (see `world.rs`). What tells a gum from a
+        // meadow here is how the blossom is *arranged*: clustered tight about
+        // the centre for a tree, sprawling for a bramble, strung along a furrow
+        // for a crop, scattered loose for open ground.
         GrowthForm::Tree => {
-            canopy(mesh, c, r * 0.95, r * 0.88, sp, ground);
             let n = plants(vigour, 1);
             if n == 1 {
                 blossom(mesh, c, r * 0.58, sp, rot, ground, soften);
@@ -143,15 +154,9 @@ pub fn add(mesh: &mut Mesh, c: Pos2, r: f32, stand: Stand, rot: f32, ground: Col
                 }
             }
         }
-        // A bramble: a low, wide, tangled mound sprawling past its own blossom.
+        // A bramble: blossom sprawling wide and low, the way the mound it grows
+        // on does.
         GrowthForm::Bush => {
-            for (dx, dy, sx, sy) in [
-                (-0.34, 0.14, 0.62, 0.44),
-                (0.34, 0.10, 0.60, 0.42),
-                (0.0, -0.16, 0.56, 0.46),
-            ] {
-                canopy(mesh, c + vec2(dx * r, dy * r), r * sx, r * sy, sp, ground);
-            }
             let n = plants(vigour, 2);
             for i in 0..n {
                 let a = rot + i as f32 * std::f32::consts::TAU / n as f32;
@@ -195,27 +200,6 @@ pub fn add(mesh: &mut Mesh, c: Pos2, r: f32, stand: Stand, rot: f32, ground: Col
 /// The direction cultivated rows run, in radians. Shared by every tile so
 /// neighbouring crop tiles line up into a single field.
 const ROW_ANGLE: f32 = 0.42;
-
-/// How far a tree or bush's own standing foliage is pulled toward the ground.
-/// Further than the blossom — the canopy is a silhouette for the flower to sit
-/// in, not the subject — but not so far that it disappears: pasture and orchard
-/// foliage are both green, so a crown only reads as a crown if it is clearly
-/// darker and denser than the field it stands in.
-const CANOPY_SOFTEN: f32 = 0.38;
-
-/// A plant's standing foliage: the crown of a tree or the mound of a bush, in
-/// the species' own canopy colour where it has one.
-fn canopy(mesh: &mut Mesh, c: Pos2, rx: f32, ry: f32, sp: Species, ground: Color32) {
-    let (r, g, b) = sp.canopy_tint().unwrap_or((70, 100, 60));
-    blob(
-        mesh,
-        c,
-        rx,
-        ry,
-        0.0,
-        mix(Color32::from_rgb(r, g, b), ground, CANOPY_SOFTEN),
-    );
-}
 
 /// Append one blossom of `sp`, centred on `c` with radius `r`. `soften` is how
 /// far its colour is pulled toward `ground`.
@@ -301,18 +285,27 @@ fn deepen(c: Color32) -> Color32 {
     Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
 }
 
-/// A rounded petal/ball: a hexagon of half-extents `rx`/`ry` (before rotation)
-/// turned by `rot`. Six vertices reads as round at map scale and costs four
-/// triangles, where a real circle would cost dozens.
+/// How many sides a petal is built from. A petal is small, turned to its own
+/// angle, and overlapped by its neighbours, so six reads as round and costs
+/// four triangles where a real circle would cost dozens.
+///
+/// Nothing here may use six sides *unturned* at any size worth noticing. On a
+/// hexagonal map an unturned hexagon is not read as a circle — it is read as a
+/// smaller copy of the tile it stands in. That is exactly what the canopy that
+/// used to sit under these flowers looked like, and why it is gone.
+const PETAL_SIDES: usize = 6;
+
+/// A rounded petal/ball: a polygon of half-extents `rx`/`ry` (before rotation)
+/// turned by `rot`.
 fn blob(mesh: &mut Mesh, c: Pos2, rx: f32, ry: f32, rot: f32, col: Color32) {
     let (s, k) = (rot.sin(), rot.cos());
     let base = mesh.vertices.len() as u32;
-    for i in 0..6 {
-        let a = i as f32 * std::f32::consts::TAU / 6.0;
+    for i in 0..PETAL_SIDES {
+        let a = i as f32 * std::f32::consts::TAU / PETAL_SIDES as f32;
         let (x, y) = (a.cos() * rx, a.sin() * ry);
         push(mesh, c + vec2(x * k - y * s, x * s + y * k), col);
     }
-    for i in 1..5 {
+    for i in 1..PETAL_SIDES as u32 - 1 {
         mesh.add_triangle(base, base + i, base + i + 1);
     }
 }
@@ -330,4 +323,104 @@ fn push(mesh: &mut Mesh, p: Pos2, color: Color32) {
 pub fn tile_rot(x: i32, y: i32) -> f32 {
     let h = (x as u32).wrapping_mul(0x9E37_79B9) ^ (y as u32).wrapping_mul(0x85EB_CA6B);
     (h >> 8) as f32 / (1 << 24) as f32 * std::f32::consts::TAU
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pollen::ALL_SPECIES;
+
+    /// Build the map symbol for one species and return every shape in it as
+    /// (centre, circumradius), in units of the symbol's own radius `r`.
+    ///
+    /// Everything here is drawn by [`blob`], which pushes exactly
+    /// [`PETAL_SIDES`] vertices per shape and nothing else, so the mesh walks
+    /// cleanly in groups of six.
+    fn shapes_of(sp: Species, vigour: f32) -> Vec<(Pos2, f32)> {
+        const R: f32 = 100.0;
+        let mut mesh = Mesh::default();
+        let stand = Stand {
+            species: sp,
+            vigour,
+            standing: 1.0,
+        };
+        add(
+            &mut mesh,
+            Pos2::new(500.0, 500.0),
+            R,
+            stand,
+            0.3,
+            Color32::from_rgb(60, 90, 50),
+        );
+        assert_eq!(
+            mesh.vertices.len() % PETAL_SIDES,
+            0,
+            "{sp:?}: the symbol is not built from whole blobs"
+        );
+        mesh.vertices
+            .chunks(PETAL_SIDES)
+            .map(|ring| {
+                let c = ring
+                    .iter()
+                    .fold(egui::Vec2::ZERO, |a, v| a + v.pos.to_vec2())
+                    / PETAL_SIDES as f32;
+                let c = c.to_pos2();
+                let far = ring
+                    .iter()
+                    .map(|v| (v.pos - c).length())
+                    .fold(0.0f32, f32::max);
+                (c, far / R)
+            })
+            .collect()
+    }
+
+    /// Nothing in a map symbol may be big enough to read as a tile.
+    ///
+    /// The symbol's shapes are six-sided, and a six-sided shape drawn large and
+    /// unturned on a map made of hexagons is not seen as a circle — it is seen
+    /// as a smaller hexagon drawn inside the tile, which is exactly what players
+    /// reported. Petals get away with six sides by being small, turned and
+    /// overlapped; the canopy silhouette that used to sit under them did not,
+    /// and is gone. The land itself now carries the species colour instead (see
+    /// `world.rs`).
+    #[test]
+    fn no_part_of_a_symbol_is_big_enough_to_read_as_a_tile() {
+        // The largest shape a real blossom draws is about 0.34r (a lone tree
+        // blossom's petal). The canopies this replaced ran from 0.62r for a
+        // bramble's mound to 0.95r for a tree's crown, so the limit has to sit
+        // between the two — and nearer the petals, or the bramble slips through.
+        const LIMIT: f32 = 0.45;
+        for sp in ALL_SPECIES {
+            for vigour in [0.0, 0.5, 1.0] {
+                for (c, r) in shapes_of(sp, vigour) {
+                    assert!(
+                        r <= LIMIT,
+                        "{sp:?} at vigour {vigour} draws a shape of {r:.2}r at {c:?}, \
+                         big enough to read as a hexagon inside the tile"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A stand still has to say what kind of plant it is, and with the canopy
+    /// gone that job falls entirely to how the blossom is arranged. Trees
+    /// gather it about the centre; a meadow scatters it wide.
+    #[test]
+    fn a_tree_keeps_its_blossom_closer_in_than_a_meadow_does() {
+        let spread = |sp: Species| {
+            let shapes = shapes_of(sp, 1.0);
+            let c = Pos2::new(500.0, 500.0);
+            shapes
+                .iter()
+                .map(|(p, _)| (*p - c).length() / 100.0)
+                .fold(0.0f32, f32::max)
+        };
+        let tree = spread(Species::Leatherwood);
+        let meadow = spread(Species::WhiteClover);
+        assert!(
+            tree < meadow,
+            "a tree's crown ({tree:.2}r) should sit inside a meadow's scatter ({meadow:.2}r)"
+        );
+    }
 }

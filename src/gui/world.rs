@@ -107,6 +107,14 @@ const BLOOM_DOT_SIZE: f32 = 4.0;
 /// thing more quietly — carries the middle zooms.
 const FLOWER_SIZE: f32 = 20.0;
 
+/// How far a tile in full flower is washed toward its species' blossom colour.
+///
+/// The land is the stand: a tile of flowering wattle is gold country, not green
+/// country with a gold sticker on it. This is applied at every zoom, so the map
+/// does not change what its colours mean as the tiles merge — only whether
+/// there is room to draw a blossom on top as well.
+const BLOOM_WASH: f32 = 0.45;
+
 /// What the user did to the overworld this frame, handed back to the caller so
 /// it can pan/zoom/move the cursor.
 pub struct Overworld {
@@ -539,10 +547,13 @@ pub fn draw_overworld(
                 };
                 let mut fill = patch.fill;
                 let petals = patch.bloom;
-                // A single mark can only speak for a single tile. Once tiles are
-                // merged — or drawn too small to carry a mark — the species
-                // colour washes through the fill instead, so a flowering
-                // district still reads as one from across the island.
+                // The land is the stand, so the land carries the species'
+                // colour — at every zoom, not only once the tiles are too small
+                // to mark. A flowering tile is washed toward its blossom colour
+                // and the blossom glyph is then drawn on top of it. This used to
+                // be an either/or, with close zooms instead stamping a filled
+                // canopy silhouette under the flower; on a hexagonal map that
+                // read as a second, smaller tile drawn inside the first.
                 //
                 // How hard it washes has to follow how much of the block is
                 // actually in blossom, or the map changes colour as you zoom: a
@@ -557,8 +568,8 @@ pub fn draw_overworld(
                 // blossom white: washing to white bleached a whole island of
                 // mixed country to one shade of cream at the far zoom, which
                 // hid the very terrain the relief is there to show.
-                if let Some((stand, col)) = petals.filter(|_| !detail.mark) {
-                    let wash = stand.vigour.clamp(0.0, 1.0).powf(0.75) * 0.32;
+                if let Some((stand, col)) = petals {
+                    let wash = stand.vigour.clamp(0.0, 1.0).powf(0.75) * BLOOM_WASH;
                     fill = lerp(fill, col, wash);
                 }
                 // The coarse lattice is a hex grid in its own right — columns
