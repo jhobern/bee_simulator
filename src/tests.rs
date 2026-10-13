@@ -3343,6 +3343,79 @@ fn a_second_yard_costs_a_drive_before_a_lid_comes_off() {
     assert_eq!(app.travel_ticks(1), 0);
 }
 
+/// The two routes through an inspection have to end in the same place.
+///
+/// The terminal calls [`App::inspect`], which runs the whole fast-forward in
+/// one blocking block; the graphical front-end calls
+/// [`App::begin_inspection`], runs the ticks a few milliseconds at a time so
+/// the window keeps drawing, and then [`App::finish_inspection`]. Same seed,
+/// same yard, same drive: the clock, the bill, the truck, the snapshot the
+/// player ends up with and the line they are told must all match, or the GUI
+/// is playing a different game from the TUI.
+#[test]
+fn both_routes_through_an_inspection_land_in_the_same_place() {
+    let build = || {
+        let mut app = App::with_seed_map(9, crate::sim::MapKind::Procedural { w: 60, h: 40 });
+        // A second yard 25 tiles off, so the cost is a drive plus the
+        // inspection rather than the inspection alone.
+        let (x, y) = app.apiaries[0].pos;
+        let mut far = app.apiaries[0].clone();
+        far.pos = ((x + 25).min(app.world.w - 1), y);
+        app.apiaries.push(far);
+        app.truck_at = Some(0);
+        app
+    };
+
+    let mut blocking = build();
+    let travel = blocking.travel_ticks(1);
+    assert!(travel > 0, "the second yard has to cost a drive");
+    blocking.inspect(1, 0);
+
+    let mut split = build();
+    let ticks = split.begin_inspection(1, 0);
+    assert_eq!(ticks, travel + App::INSPECT_TICKS);
+    for _ in 0..ticks {
+        split.tick();
+    }
+    split.finish_inspection(1, 0);
+
+    assert_eq!(split.clock.tick, blocking.clock.tick, "a different tick");
+    assert_eq!(split.work_ticks, blocking.work_ticks, "a different bill");
+    assert_eq!(split.truck_at, blocking.truck_at);
+    assert_eq!(
+        format!("{:?}", split.apiaries[1].hives[0].obs.last),
+        format!("{:?}", blocking.apiaries[1].hives[0].obs.last),
+        "a different snapshot came out of the same inspection"
+    );
+    assert_eq!(split.toast(), blocking.toast(), "a different line to read");
+}
+
+/// An inspection is never had for free: the snapshot is only taken for a job
+/// that was actually begun and paid for.
+#[test]
+fn finishing_an_inspection_nobody_began_does_nothing() {
+    let mut app = App::with_seed_map(9, crate::sim::MapKind::Procedural { w: 60, h: 40 });
+    app.finish_inspection(0, 0);
+    assert!(
+        !app.apiaries[0].hives[0].obs.seen(),
+        "the lid came off without the time being paid for"
+    );
+    // And a job begun on one colony cannot be cashed in on another.
+    let hive = crate::sim::Hive::new(
+        app.apiaries[0].pos,
+        app.clock.tick,
+        &mut <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(9),
+    );
+    app.apiaries[0].hives.push(hive);
+    let ticks = app.begin_inspection(0, 0);
+    for _ in 0..ticks {
+        app.tick();
+    }
+    app.finish_inspection(0, 1);
+    assert!(!app.apiaries[0].hives[1].obs.seen());
+    assert!(!app.apiaries[0].hives[0].obs.seen());
+}
+
 #[test]
 fn a_hive_scale_reports_stores_without_a_visit() {
     let mut app = App::with_seed(100);

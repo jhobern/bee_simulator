@@ -427,6 +427,22 @@ pub struct DayTotals {
 /// lagging so far behind that a collapsing operation looks healthy.
 pub const LEDGER_DAYS: usize = 7;
 
+/// Most ticks one block of working time may run the world forward, so a
+/// pathological travel distance can't lock a front-end up: three game-days.
+const MAX_ADVANCE_TICKS: u64 = TICKS_PER_DAY * 3;
+
+/// An inspection that has been paid for but not yet arrived at: which colony,
+/// and what it cost, so the arrival can say how long the trip took.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingInspect {
+    ai: usize,
+    hi: usize,
+    /// The whole job in ticks: the drive plus the inspection.
+    cost: u64,
+    /// The drive part of it; zero when the truck was already in that yard.
+    travel: u64,
+}
+
 pub struct App {
     pub world: World,
     /// The world seed and which map this game is, kept so a save can store just
@@ -489,6 +505,15 @@ pub struct App {
     /// Working time spent on inspections and travel so far, in ticks. The
     /// running cost of knowing things.
     pub work_ticks: u64,
+    /// The trip the beekeeper has set off on but not yet finished, if any.
+    ///
+    /// [`App::begin_inspection`] charges the time and records the job here;
+    /// [`App::finish_inspection`] is what actually opens the hive, once the
+    /// world has been run forward by the cost. A front-end that wants to stay
+    /// responsive while that happens (the GUI) spreads those ticks over
+    /// several frames; the terminal runs them in one go. Runtime-only: a trip
+    /// is over by the time anything is saved.
+    pending_inspect: Option<PendingInspect>,
     /// Fees raised that the wallet could not cover. Carried rather than
     /// forgiven, so an operation that is running at a loss has to dig itself
     /// out rather than quietly ignoring the bill.
@@ -874,6 +899,7 @@ impl App {
             truck_at: None,
             op_sel: 0,
             work_ticks: 0,
+            pending_inspect: None,
             arrears: 0,
             last_billed_season: clock.season(),
             ledger: Vec::new(),
@@ -1428,23 +1454,58 @@ impl App {
     /// simulation runs while the player works — a day spent driving to the west
     /// coast is a day the Midlands hives are left to their own devices — so the
     /// cost is paid by advancing the world, not by deducting a counter.
+    ///
+    /// This is the whole job in one call, which means it blocks for however
+    /// long the fast-forward takes. The terminal, which redraws between
+    /// commands anyway, uses it as it stands; the graphical front-end splits it
+    /// into [`Self::begin_inspection`] and [`Self::finish_inspection`] so it
+    /// can run those ticks a few milliseconds at a time and keep drawing.
     pub fn inspect(&mut self, ai: usize, hi: usize) {
+        let ticks = self.begin_inspection(ai, hi);
+        // The world moves on while the beekeeper works.
+        self.advance(ticks);
+        self.finish_inspection(ai, hi);
+    }
+
+    /// Set off to inspect a colony: charge the working time, move the truck and
+    /// note the job down. Returns how many ticks the caller must run before
+    /// [`Self::finish_inspection`] — already capped the way [`Self::advance`]
+    /// caps it, so the two routes through an inspection land on the same tick.
+    /// Zero means there was no such colony and nothing was started.
+    pub fn begin_inspection(&mut self, ai: usize, hi: usize) -> u64 {
         if self.apiaries.get(ai).is_none_or(|a| a.hives.len() <= hi) {
-            return;
+            return 0;
         }
         let travel = self.travel_ticks(ai);
         let cost = travel + Self::INSPECT_TICKS;
         self.truck_at = Some(ai);
         self.work_ticks += cost;
+        self.pending_inspect = Some(PendingInspect {
+            ai,
+            hi,
+            cost,
+            travel,
+        });
+        cost.min(MAX_ADVANCE_TICKS)
+    }
 
-        // The world moves on while the beekeeper works.
-        self.advance(cost);
+    /// Arrive, go through the hive and write down what was in it. A no-op
+    /// unless [`Self::begin_inspection`] started this very job, so an
+    /// inspection can never be had without paying the time for it first.
+    pub fn finish_inspection(&mut self, ai: usize, hi: usize) {
+        let Some(job) = self
+            .pending_inspect
+            .take()
+            .filter(|j| j.ai == ai && j.hi == hi)
+        else {
+            return;
+        };
         let tick = self.clock.tick;
         self.apiaries[ai].hives[hi].inspect(tick);
 
         let name = self.apiary_name(ai);
-        let hours = cost as f32 / TICKS_PER_DAY as f32 * 24.0;
-        if travel > 0 {
+        let hours = job.cost as f32 / TICKS_PER_DAY as f32 * 24.0;
+        if job.travel > 0 {
             self.set_toast(format!(
                 "Drove to {name} and went through hive {} \u{2014} {hours:.1}h",
                 hi + 1
@@ -1460,7 +1521,7 @@ impl App {
     /// Run the simulation forward by `ticks`, as a block of working time. Capped
     /// so a pathological travel distance can't lock the UI up.
     fn advance(&mut self, ticks: u64) {
-        let n = ticks.min(TICKS_PER_DAY * 3);
+        let n = ticks.min(MAX_ADVANCE_TICKS);
         for _ in 0..n {
             self.tick();
         }

@@ -343,6 +343,36 @@ fn cam_on(x: i32, y: i32) -> Vec2 {
     vec2(c.x, c.y)
 }
 
+/// A job the beekeeper has set off on that costs game time: the ticks still to
+/// run, what the whole job cost, what to tell the player while it runs, and
+/// what to do on arrival.
+///
+/// The point of it is that those ticks are run a few milliseconds at a time by
+/// [`GuiApp::drive`] instead of in one blocking block, so the window keeps
+/// drawing (and, in the browser, keeps responding at all) while a day of game
+/// time goes by.
+///
+/// Pausing does not hold a job: the hours were charged to `work_ticks` the
+/// moment the beekeeper set off, so the world has to be run forward to pay for
+/// them whatever the clock control says. Speed and pause still answer, they
+/// just apply to the game that is waiting on the other side of the trip.
+struct Busy {
+    /// Ticks still to run before [`Busy::then`] happens.
+    remaining: u64,
+    /// Ticks the job started with, for the progress bar.
+    total: u64,
+    /// What the player is told is going on, e.g. "Driving to Midlands and
+    /// opening hive 2".
+    label: String,
+    then: BusyThen,
+}
+
+/// What a [`Busy`] does when its clock runs out.
+enum BusyThen {
+    /// Arrive and go through the hive: [`App::finish_inspection`].
+    Inspect { ai: usize, hi: usize },
+}
+
 /// The eframe application: the simulation plus GUI-only view state.
 struct GuiApp {
     app: App,
@@ -378,6 +408,20 @@ struct GuiApp {
     /// own key permanently beside the frame grid; the graphical view has no
     /// spare column for one, so it is a window the player raises with `k`.
     legend_open: bool,
+    /// Whether the help window is open: the view's keys and the game-wide ones.
+    /// It replaced a permanent 220 px column of key hints, most of which the
+    /// player stops reading after the first hour, so the space goes to the
+    /// picture instead and F1 (or the top bar's `?`) brings the keys back.
+    /// GUI-only and deliberately not saved.
+    help_open: bool,
+    /// Whether the right-hand status panel is expanded. Collapsed it is a thin
+    /// bar with a `«` on it, which at the 900 px minimum window width is the
+    /// difference between a cramped view and a usable one. GUI-only.
+    status_open: bool,
+    /// The job the beekeeper is away doing, if any: see [`Busy`]. While it is
+    /// set the game is running that job's ticks off a per-frame budget and
+    /// everything but pause, speed and quitting is held.
+    busy: Option<Busy>,
     /// The save/load/new-game menu (Esc on the overworld, or F10).
     menu: menu::GameMenu,
     /// Whether the save-before-quitting prompt is up. Set when the window
@@ -440,6 +484,9 @@ impl GuiApp {
             settings_open: false,
             log_open: false,
             legend_open: false,
+            help_open: false,
+            status_open: true,
+            busy: None,
             quit_prompt: false,
             quitting: false,
             split_slots: [None; FRAMES_PER_BOX],
@@ -506,6 +553,16 @@ impl GuiApp {
             GuiView::Operation => ViewMode::Operation,
         };
 
+        // A job that costs game time takes the frame over until it is done.
+        // The backlog is dropped with it: the hours the trip took are the
+        // trip's, not time the clock still owes the player at their chosen
+        // speed.
+        if self.busy.is_some() {
+            self.run_busy();
+            self.acc = Duration::ZERO;
+            return;
+        }
+
         let Some(per) = self.app.speed.tick_interval() else {
             // Paused: `self.sub` keeps whatever it last held, so everything the
             // renderer interpolates stops where it stands instead of being
@@ -531,6 +588,101 @@ impl GuiApp {
         }
     }
 
+    /// Run off a slice of the job in [`Self::busy`], then hand over when it is
+    /// finished.
+    ///
+    /// The whole point of splitting an inspection up is that a frame stays a
+    /// frame: the loop stops as soon as it has spent its budget, so the window
+    /// redraws, the progress bar moves, and the browser build — which has only
+    /// the one thread — keeps answering the mouse. A day of game time is 2000
+    /// ticks, so a long trip takes a second or two of real time rather than
+    /// locking the screen up for it.
+    fn run_busy(&mut self) {
+        /// Most real time one frame may spend running a job's ticks. Short
+        /// enough to leave a 60 Hz frame (16.7 ms) room to draw in.
+        const BUDGET: Duration = Duration::from_millis(8);
+
+        let started = Instant::now();
+        let Some(busy) = self.busy.as_mut() else {
+            return;
+        };
+        while busy.remaining > 0 {
+            self.app.tick();
+            busy.remaining -= 1;
+            // Checked after the tick, so one tick always happens however slow
+            // it is: a budget that could run nothing would never finish.
+            if started.elapsed() >= BUDGET {
+                break;
+            }
+        }
+        if busy.remaining > 0 {
+            return;
+        }
+        let Some(job) = self.busy.take() else {
+            return;
+        };
+        match job.then {
+            BusyThen::Inspect { ai, hi } => self.app.finish_inspection(ai, hi),
+        }
+    }
+
+    /// Set off to inspect a colony, as a [`Busy`] job rather than a blocking
+    /// fast-forward. The time is charged up front by
+    /// [`App::begin_inspection`]; the hive is not opened until the world has
+    /// been run forward by it.
+    fn start_inspection(&mut self, ai: usize, hi: usize) {
+        if self.busy.is_some() {
+            return;
+        }
+        // Read the drive before starting: beginning the job parks the truck in
+        // the destination yard, after which the trip looks free.
+        let travel = self.app.travel_ticks(ai);
+        let ticks = self.app.begin_inspection(ai, hi);
+        if ticks == 0 {
+            return;
+        }
+        let name = self.app.apiary_name(ai);
+        let label = if travel > 0 {
+            format!("Driving to {name} and opening hive {}", hi + 1)
+        } else {
+            format!("Opening {name} hive {}", hi + 1)
+        };
+        self.busy = Some(Busy {
+            remaining: ticks,
+            total: ticks,
+            label,
+            then: BusyThen::Inspect { ai, hi },
+        });
+    }
+
+    /// Inspect whichever colony the dashboard cursor is on. The graphical
+    /// counterpart of [`App::inspect_selected`], which blocks.
+    fn inspect_selected(&mut self) {
+        if let Some(&(ai, hi)) = self.app.colonies().get(self.app.op_sel) {
+            self.start_inspection(ai, hi);
+        }
+    }
+
+    /// The progress window for a [`Busy`] job: what the beekeeper is away
+    /// doing and how much of the working day is left of it.
+    fn busy_window(&mut self, ctx: &egui::Context) {
+        let Some(busy) = self.busy.as_ref() else {
+            return;
+        };
+        let hours = busy.remaining as f32 / TICKS_PER_DAY as f32 * 24.0;
+        let done = (busy.total - busy.remaining) as f32 / busy.total.max(1) as f32;
+        let text = format!("{}\u{2026} {hours:.1} h left", busy.label);
+        egui::Window::new("At work")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(text);
+                ui.add(egui::ProgressBar::new(done).desired_width(260.0));
+                ui.label(RichText::new("The hives you are not at carry on without you").weak());
+            });
+    }
+
     /// Ask for the next frame, but only when something can actually change.
     ///
     /// The old unconditional `request_repaint()` redrew at the display's full
@@ -547,6 +699,12 @@ impl GuiApp {
         /// Frame interval for decorative wall-clock animation while paused.
         const ANIM_FRAME: Duration = Duration::from_millis(33);
 
+        // A job in progress needs every frame it can get: the ticks are run on
+        // them, so stopping asking for frames would stop the trip dead.
+        if self.busy.is_some() {
+            ctx.request_repaint();
+            return;
+        }
         if self.app.speed != Speed::Paused {
             ctx.request_repaint();
             return;
@@ -637,6 +795,7 @@ impl GuiApp {
         let mut op_inspect = false;
         let mut op_feed = false;
         let mut op_patty = false;
+        let mut toggle_help = false;
 
         ctx.input(|i| {
             // Every key a focused egui widget can legitimately take is the
@@ -751,10 +910,29 @@ impl GuiApp {
             if i.key_pressed(Key::F10) {
                 open_menu = true;
             }
+            // F1 is the help, and like the other function keys it is live even
+            // while a widget holds the focus: no egui widget consumes it, so
+            // there is nothing to take it from.
+            if i.key_pressed(Key::F1) {
+                toggle_help = true;
+            }
         });
 
         // The quit prompt owns the keyboard until it is answered.
         if self.quit_prompt {
+            return;
+        }
+
+        // A job that costs game time holds everything but the time controls and
+        // the way out: the player can let it run faster or stop the clock, but
+        // cannot drive somewhere else while already on the road.
+        if self.busy.is_some() {
+            if toggle_pause {
+                self.app.toggle_pause();
+            }
+            if let Some(s) = speed_pick {
+                self.app.speed = s;
+            }
             return;
         }
 
@@ -784,6 +962,11 @@ impl GuiApp {
         // that already owns the keyboard.
         if toggle_legend && !self.shop_open && !self.settings_open {
             self.legend_open = !self.legend_open;
+        }
+        // And the same for the help: F1 behind the shop would be a window
+        // nobody can read.
+        if toggle_help && !self.shop_open && !self.settings_open {
+            self.help_open = !self.help_open;
         }
 
         // Modal windows swallow map/view navigation so keys and clicks belong to
@@ -848,7 +1031,7 @@ impl GuiApp {
         }
         if self.view == GuiView::Operation {
             if op_inspect {
-                self.app.inspect_selected();
+                self.inspect_selected();
             }
             if op_feed {
                 self.app.feed_selected();
@@ -1010,8 +1193,112 @@ impl GuiApp {
         }
     }
 
-    fn hud(&mut self, ui: &mut egui::Ui) {
-        let a = &self.app;
+    /// The top bar: where the game is in its year and its day, what the
+    /// weather is doing over the selected yard, what the books look like, and
+    /// the time controls.
+    ///
+    /// Speed used to be keyboard-only (Space and 1–5), which is no use at all
+    /// on a touch screen and awkward in the browser, so every control here is
+    /// clickable. ⏸ goes through [`App::toggle_pause`] rather than setting
+    /// `Paused` directly, so unpausing returns to the speed the player chose.
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        // Everything read off the game is formatted first: the row's closure
+        // takes `self` mutably to act on the clicks.
+        let clock = &self.app.clock;
+        let (hh, mm) = clock.hhmm();
+        let when = format!(
+            "{} · day {} · {hh:02}:{mm:02}",
+            clock.month().name(),
+            clock.day_of_month() + 1,
+        );
+        let season = format!(
+            "{} · daylight {:.0}%",
+            clock.season().name(),
+            clock.light() * 100.0
+        );
+        let sky = self.app.apiaries.get(self.app.sel_apiary).map(|ap| {
+            let temp = ap.weather.temperature(&self.app.clock);
+            format!(
+                "{} · {} · {}",
+                ap.region().name(),
+                ap.weather.sky.name(),
+                units::fmt_temp_c(temp)
+            )
+        });
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(when)
+                    .strong()
+                    .color(Color32::from_rgb(240, 210, 120)),
+            );
+            ui.label(RichText::new(season).weak());
+            if let Some(sky) = sky {
+                ui.separator();
+                ui.label(sky)
+                    .on_hover_text("Weather over the selected yard");
+            }
+            ui.separator();
+            operation::wallet_line(ui, &self.app);
+            ui.separator();
+
+            // The time controls. ⏸ is a toggle, the multipliers are a
+            // one-of-five pick, and each shows which one the game is on.
+            if ui
+                .selectable_label(self.app.speed == Speed::Paused, "\u{23f8}")
+                .on_hover_text("Pause / resume (Space)")
+                .clicked()
+            {
+                self.app.toggle_pause();
+            }
+            for (i, speed) in [Speed::X1, Speed::X2, Speed::X4, Speed::X8, Speed::X16]
+                .into_iter()
+                .enumerate()
+            {
+                let label = format!("{}\u{d7}", speed.label().trim_end_matches('x'));
+                if ui
+                    .selectable_label(self.app.speed == speed, label)
+                    .on_hover_text(format!("Speed {} (key {})", speed.label(), i + 1))
+                    .clicked()
+                {
+                    self.app.speed = speed;
+                }
+            }
+            ui.separator();
+            if ui
+                .button("?")
+                .on_hover_text("Keys and what this view does (F1)")
+                .clicked()
+            {
+                self.help_open = !self.help_open;
+            }
+        });
+    }
+
+    /// The help window: the game-wide keys and the ones that only mean
+    /// something in the view that is open, raised with F1 or the top bar's `?`.
+    ///
+    /// This was a permanent 220 px column down the left of the window. Most of
+    /// it is read once and never again, and at the 900 px minimum width it was
+    /// a quarter of the screen, so it became a window the player asks for.
+    fn help_window(&mut self, ctx: &egui::Context) {
+        if !self.help_open {
+            return;
+        }
+        let mut open = self.help_open;
+        egui::Window::new("\u{1f41d} Bee Simulator \u{2014} help")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(380.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| self.help_body(ui));
+        self.help_open = open;
+    }
+
+    /// The body of the help window, split out so a test can draw it without a
+    /// window around it.
+    fn help_body(&mut self, ui: &mut egui::Ui) {
         let hdr = |ui: &mut egui::Ui, s: &str| {
             ui.label(
                 RichText::new(s)
@@ -1019,25 +1306,6 @@ impl GuiApp {
                     .color(Color32::from_rgb(240, 210, 120)),
             );
         };
-
-        hdr(ui, "🐝 Bee Simulator");
-        ui.separator();
-
-        let clock = &a.clock;
-        ui.label(format!(
-            "{} · {} · day {} of month",
-            clock.month().name(),
-            clock.season().name(),
-            clock.day_of_month() + 1
-        ));
-        ui.label(format!("Year day {}", clock.day_of_year() + 1));
-        let (hh, mm) = clock.hhmm();
-        ui.label(format!(
-            "Time {hh:02}:{mm:02} · daylight {:.0}%",
-            clock.light() * 100.0
-        ));
-        ui.label(format!("Speed: {}", a.speed.label()));
-        ui.separator();
 
         let view = match self.view {
             GuiView::Overworld => "Overworld",
@@ -1048,15 +1316,19 @@ impl GuiApp {
             GuiView::Forage => "Forage scene",
             GuiView::Operation => "Operation",
         };
-        hdr(ui, &format!("View: {view}"));
+        hdr(ui, "Anywhere");
+        ui.label("F1 — this help");
         ui.label("V — switch view");
         ui.label("Space — pause/resume");
         ui.label("1–5 — speed 1×/2×/4×/8×/16×");
         ui.label("O — operation dashboard (all colonies)");
+        ui.label("K — the comb key");
         ui.label(format!(
             "L — colony log · {QUICK_SAVE_KEYS} — quick save/load"
         ));
         ui.label("Esc (on the map) / F10 — saves & new game");
+        ui.separator();
+        hdr(ui, &format!("View: {view}"));
         match self.view {
             GuiView::Overworld => {
                 ui.label("Arrows / a·w·e·d·x·z — move cursor");
@@ -2818,117 +3090,168 @@ impl eframe::App for GuiApp {
 
     /// Draw the current frame.
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::Panel::left("hud")
-            .resizable(false)
-            .exact_size(220.0)
-            .show(ui, |ui| self.hud(ui));
+        let _ = self.draw(ui);
+    }
+}
 
-        egui::Panel::right("status")
-            .resizable(false)
-            .exact_size(248.0)
-            .show(ui, |ui| self.status_panel(ui));
+impl GuiApp {
+    /// Lay out and draw the whole window: the top bar, the status panel, the
+    /// view in the middle and the floating windows over it. Split out of
+    /// [`eframe::App::ui`] so a headless test can run a real frame without an
+    /// [`eframe::Frame`] to hand. Returns the rectangle the view in the middle
+    /// was given, which is what the panels around it are there to leave room
+    /// for.
+    fn draw(&mut self, ui: &mut egui::Ui) -> egui::Rect {
+        egui::Panel::top("timebar").show(ui, |ui| self.top_bar(ui));
 
-        egui::CentralPanel::default().show(ui, |ui| match self.view {
-            GuiView::Overworld => {
-                // The zoom-out floor frames the whole island in the current
-                // viewport (with a slim ocean border); clamp before drawing so
-                // you can never pull back into an empty sea.
-                self.min_zoom =
-                    fit_zoom(ui.available_size(), self.app.world.w, self.app.world.h).min(MAX_ZOOM);
-                self.world_size = self.world_size.clamp(self.min_zoom, MAX_ZOOM);
-                let sub = self.sub_tick();
-                let out = world::draw_overworld(
-                    ui,
-                    &self.app,
-                    &mut self.overview,
-                    &mut self.summary,
-                    self.cam,
-                    self.world_size,
-                    sub,
-                );
-                let view = hex::HexView::new(out.center, self.cam, self.world_size);
+        // The status panel is the player's instrument board, but it is also
+        // 248 px of a 900 px window, so it drags to taste between 200 and
+        // 420 px and folds away to a thin bar with a `»` on it. The two states
+        // are separate panels so the collapsed one can be a fixed sliver.
+        if self.status_open {
+            egui::Panel::right("status")
+                .resizable(true)
+                .default_size(248.0)
+                .min_size(200.0)
+                .max_size(420.0)
+                .show(ui, |ui| {
+                    if self.busy.is_some() {
+                        ui.disable();
+                    }
+                    if ui
+                        .button("\u{bb}")
+                        .on_hover_text("Fold the status panel away")
+                        .clicked()
+                    {
+                        self.status_open = false;
+                    }
+                    self.status_panel(ui);
+                });
+        } else {
+            egui::Panel::right("status_tab")
+                .resizable(false)
+                .exact_size(26.0)
+                .show(ui, |ui| {
+                    if ui
+                        .button("\u{ab}")
+                        .on_hover_text("Bring the status panel back")
+                        .clicked()
+                    {
+                        self.status_open = true;
+                    }
+                });
+        }
 
-                // Drag to pan: shift the camera so the grabbed point follows.
-                if out.drag_delta != Vec2::ZERO {
-                    self.cam = view.panned(out.drag_delta);
-                }
+        let central = egui::CentralPanel::default().show(ui, |ui| {
+            // While the beekeeper is away on a job, the view is a picture of
+            // what is happening rather than something to act on: the buttons
+            // in it (and in the status panel) are held until they are back.
+            if self.busy.is_some() {
+                ui.disable();
+            }
+            match self.view {
+                GuiView::Overworld => {
+                    // The zoom-out floor frames the whole island in the current
+                    // viewport (with a slim ocean border); clamp before drawing so
+                    // you can never pull back into an empty sea.
+                    self.min_zoom =
+                        fit_zoom(ui.available_size(), self.app.world.w, self.app.world.h)
+                            .min(MAX_ZOOM);
+                    self.world_size = self.world_size.clamp(self.min_zoom, MAX_ZOOM);
+                    let sub = self.sub_tick();
+                    let out = world::draw_overworld(
+                        ui,
+                        &self.app,
+                        &mut self.overview,
+                        &mut self.summary,
+                        self.cam,
+                        self.world_size,
+                        sub,
+                    );
+                    let view = hex::HexView::new(out.center, self.cam, self.world_size);
 
-                // Scroll to zoom, keeping the tile under the pointer fixed.
-                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-                if scroll != 0.0
-                    && let Some(pivot) = out.hover_pos
-                {
-                    let new =
-                        (self.world_size * (scroll * 0.004).exp()).clamp(self.min_zoom, MAX_ZOOM);
-                    (self.cam, self.world_size) = view.zoomed(pivot, new);
-                }
+                    // Drag to pan: shift the camera so the grabbed point follows.
+                    if out.drag_delta != Vec2::ZERO {
+                        self.cam = view.panned(out.drag_delta);
+                    }
 
-                // A marker click jumps to that apiary and opens its yard (the
-                // same as moving the cursor onto it and pressing `s`); a plain
-                // tile click moves the cursor there, and clicking the tile
-                // that's already selected opens its forage scene.
-                if let Some(ai) = out.clicked_apiary {
-                    self.app.sel_apiary = ai.min(self.app.apiaries.len().saturating_sub(1));
-                    let ap = &self.app.apiaries[self.app.sel_apiary];
-                    self.app.cursor = ap.pos;
-                    let hives = ap.hives.len();
-                    self.app.sel_hive = self.app.sel_hive.min(hives.saturating_sub(1));
-                    self.view = GuiView::Yard;
-                } else if let Some(pick) = out.clicked_tile {
-                    let nx = pick.0.clamp(0, self.app.world.w - 1);
-                    let ny = pick.1.clamp(0, self.app.world.h - 1);
-                    if (nx, ny) == self.app.cursor {
-                        self.app.resource_tile = Some(self.app.cursor);
-                        self.view = GuiView::Forage;
-                    } else {
-                        self.app.cursor = (nx, ny);
+                    // Scroll to zoom, keeping the tile under the pointer fixed.
+                    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                    if scroll != 0.0
+                        && let Some(pivot) = out.hover_pos
+                    {
+                        let new = (self.world_size * (scroll * 0.004).exp())
+                            .clamp(self.min_zoom, MAX_ZOOM);
+                        (self.cam, self.world_size) = view.zoomed(pivot, new);
+                    }
+
+                    // A marker click jumps to that apiary and opens its yard (the
+                    // same as moving the cursor onto it and pressing `s`); a plain
+                    // tile click moves the cursor there, and clicking the tile
+                    // that's already selected opens its forage scene.
+                    if let Some(ai) = out.clicked_apiary {
+                        self.app.sel_apiary = ai.min(self.app.apiaries.len().saturating_sub(1));
+                        let ap = &self.app.apiaries[self.app.sel_apiary];
+                        self.app.cursor = ap.pos;
+                        let hives = ap.hives.len();
+                        self.app.sel_hive = self.app.sel_hive.min(hives.saturating_sub(1));
+                        self.view = GuiView::Yard;
+                    } else if let Some(pick) = out.clicked_tile {
+                        let nx = pick.0.clamp(0, self.app.world.w - 1);
+                        let ny = pick.1.clamp(0, self.app.world.h - 1);
+                        if (nx, ny) == self.app.cursor {
+                            self.app.resource_tile = Some(self.app.cursor);
+                            self.view = GuiView::Forage;
+                        } else {
+                            self.app.cursor = (nx, ny);
+                        }
                     }
                 }
+                GuiView::Yard => {
+                    if let Some(hi) = yard::draw_yard(ui, &self.app, self.sub_tick()) {
+                        self.enter_hive(self.app.sel_apiary, hi, GuiView::Comb);
+                    }
+                }
+                GuiView::Comb => {
+                    // A side-on hive stack down the left shows which frame is in
+                    // view; clicking a frame there selects it. The rest is the comb.
+                    let full = ui.available_rect_before_wrap();
+                    let stack_w = (full.width() * 0.22).clamp(120.0, 200.0);
+                    let stack_rect = egui::Rect::from_min_max(
+                        full.min,
+                        egui::pos2(full.left() + stack_w, full.bottom()),
+                    );
+                    let comb_rect = egui::Rect::from_min_max(
+                        egui::pos2(full.left() + stack_w, full.top()),
+                        full.max,
+                    );
+                    let sub = self.sub_tick();
+                    let opts = stack::StackOpts::hive(self.app.sel_hive);
+                    let ev = stack::draw_stack(ui, stack_rect, self.app.current_hive(), &opts);
+                    comb::draw_comb(ui, &self.app, sub, comb_rect);
+                    self.apply_stack_event(ev);
+                }
+                GuiView::Bench => self.draw_bench(ui),
+                GuiView::Split => self.draw_split_view(ui),
+                GuiView::Forage => forage::draw_forage(ui, &self.app, self.sub_tick()),
+                GuiView::Operation => match operation::draw(ui, &self.app) {
+                    Some(operation::OpAction::Select(i)) => self.app.op_sel = i,
+                    Some(operation::OpAction::Inspect(i)) => {
+                        self.app.op_sel = i;
+                        self.inspect_selected();
+                    }
+                    Some(operation::OpAction::Feed(i)) => {
+                        self.app.op_sel = i;
+                        self.app.feed_selected();
+                    }
+                    Some(operation::OpAction::Patty(i)) => {
+                        self.app.op_sel = i;
+                        self.app.patty_selected();
+                    }
+                    Some(operation::OpAction::Open(i)) => self.open_colony(i),
+                    None => {}
+                },
             }
-            GuiView::Yard => {
-                if let Some(hi) = yard::draw_yard(ui, &self.app, self.sub_tick()) {
-                    self.enter_hive(self.app.sel_apiary, hi, GuiView::Comb);
-                }
-            }
-            GuiView::Comb => {
-                // A side-on hive stack down the left shows which frame is in
-                // view; clicking a frame there selects it. The rest is the comb.
-                let full = ui.available_rect_before_wrap();
-                let stack_w = (full.width() * 0.22).clamp(120.0, 200.0);
-                let stack_rect = egui::Rect::from_min_max(
-                    full.min,
-                    egui::pos2(full.left() + stack_w, full.bottom()),
-                );
-                let comb_rect = egui::Rect::from_min_max(
-                    egui::pos2(full.left() + stack_w, full.top()),
-                    full.max,
-                );
-                let sub = self.sub_tick();
-                let opts = stack::StackOpts::hive(self.app.sel_hive);
-                let ev = stack::draw_stack(ui, stack_rect, self.app.current_hive(), &opts);
-                comb::draw_comb(ui, &self.app, sub, comb_rect);
-                self.apply_stack_event(ev);
-            }
-            GuiView::Bench => self.draw_bench(ui),
-            GuiView::Split => self.draw_split_view(ui),
-            GuiView::Forage => forage::draw_forage(ui, &self.app, self.sub_tick()),
-            GuiView::Operation => match operation::draw(ui, &self.app) {
-                Some(operation::OpAction::Select(i)) => self.app.op_sel = i,
-                Some(operation::OpAction::Inspect(i)) => {
-                    self.app.op_sel = i;
-                    self.app.inspect_selected();
-                }
-                Some(operation::OpAction::Feed(i)) => {
-                    self.app.op_sel = i;
-                    self.app.feed_selected();
-                }
-                Some(operation::OpAction::Patty(i)) => {
-                    self.app.op_sel = i;
-                    self.app.patty_selected();
-                }
-                Some(operation::OpAction::Open(i)) => self.open_colony(i),
-                None => {}
-            },
         });
 
         // A frame in mid-air rides above every panel, so it stays visible as it
@@ -2941,6 +3264,8 @@ impl eframe::App for GuiApp {
         self.settings_window(&ctx);
         self.log_window(&ctx);
         self.legend_window(&ctx);
+        self.help_window(&ctx);
+        self.busy_window(&ctx);
         match self.menu.show(&ctx, &mut self.app) {
             menu::MenuAction::Quit => self.quit_prompt = true,
             menu::MenuAction::GameChanged => self.on_game_changed(),
@@ -2953,6 +3278,7 @@ impl eframe::App for GuiApp {
         self.app.surface_hive_banner();
         self.banner_overlay(ui);
         self.toast_overlay(ui);
+        central.response.rect
     }
 }
 
@@ -3117,30 +3443,7 @@ mod tests {
         app.sel_apiary = 0;
         app.sel_hive = 0;
         app.cursor = pos;
-        GuiApp {
-            app,
-            view: GuiView::Overworld,
-            world_size: 12.0,
-            min_zoom: MIN_ZOOM,
-            cam: cam_on(0, 0),
-            overview: overview::MapOverview::new(),
-            summary: summary::MapSummary::new(),
-            menu: menu::GameMenu::default(),
-            shop_qty: ShopQty::One,
-            shop_open: false,
-            settings_open: false,
-            log_open: false,
-            legend_open: false,
-            quit_prompt: false,
-            quitting: false,
-            split_slots: [None; FRAMES_PER_BOX],
-            split_buy_queen: false,
-            last: Instant::now(),
-            acc: Duration::ZERO,
-            sub: 0.0,
-            reported_worldgen: 0,
-            first_frame_done: false,
-        }
+        GuiApp::with_app(app)
     }
 
     /// Leave a hive's interior animation looking like a colony that was last
@@ -3583,5 +3886,276 @@ mod tests {
         gui.app.set_toast("hello");
         let left = gui.app.notice_expiry().expect("a toast is showing");
         assert!(left > Duration::ZERO && left <= Duration::from_secs(4));
+    }
+
+    // -----------------------------------------------------------------------
+    // G5: time controls, the help overlay and inspections that don't freeze
+    // the window.
+    // -----------------------------------------------------------------------
+
+    /// A screen the size of a comfortable window, for layout tests.
+    fn screen(w: f32, h: f32) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(w, h))),
+            ..Default::default()
+        }
+    }
+
+    /// Where a laid-out string ended up on screen, as a point inside it.
+    fn text_at(shapes: &[egui::epaint::ClippedShape], want: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, want: &str, out: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(t) if t.galley.job.text == want => {
+                    *out = Some(t.pos + t.galley.rect.size() * 0.5);
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, want, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = None;
+        for cs in shapes {
+            walk(&cs.shape, want, &mut out);
+        }
+        out
+    }
+
+    /// Click the top bar's button labelled `label` with the mouse alone: lay
+    /// the bar out, find where that label landed, and press and release there.
+    fn click_top_bar(gui: &mut GuiApp, label: &str) {
+        let ctx = egui::Context::default();
+        let out = ctx.run_ui(screen(1200.0, 800.0), |ui| gui.top_bar(ui));
+        let pos = text_at(&out.shapes, label)
+            .unwrap_or_else(|| panic!("the top bar has no {label:?} on it"));
+        let mut input = screen(1200.0, 800.0);
+        input.events = vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        let _ = ctx.run_ui(input, |ui| gui.top_bar(ui));
+    }
+
+    /// The time controls work with the mouse alone: a speed button sets that
+    /// speed, and ⏸ stops and restarts the clock at the speed the player had
+    /// chosen rather than at 1×.
+    #[test]
+    fn the_speed_buttons_work_with_the_mouse() {
+        let mut gui = test_gui();
+        assert_eq!(gui.app.speed, Speed::X1);
+
+        click_top_bar(&mut gui, "4\u{d7}");
+        assert_eq!(gui.app.speed, Speed::X4, "clicking 4\u{d7} did nothing");
+
+        click_top_bar(&mut gui, "\u{23f8}");
+        assert_eq!(
+            gui.app.speed,
+            Speed::Paused,
+            "\u{23f8} did not stop the clock"
+        );
+        click_top_bar(&mut gui, "\u{23f8}");
+        assert_eq!(
+            gui.app.speed,
+            Speed::X4,
+            "\u{23f8} twice must give back the speed that was running"
+        );
+    }
+
+    /// F1 raises and drops the help, and the help carries the keys for the view
+    /// that is open — the per-view hints the old left-hand panel showed.
+    #[test]
+    fn f1_raises_the_help_with_this_view_s_keys() {
+        let ctx = egui::Context::default();
+        let mut gui = test_gui();
+        assert!(!gui.help_open, "the help starts out of the way");
+        frame(&mut gui, &ctx, key_press(Key::F1), false);
+        assert!(gui.help_open, "F1 did not raise the help");
+        frame(&mut gui, &ctx, key_press(Key::F1), false);
+        assert!(!gui.help_open, "F1 again did not drop it");
+
+        // A focused widget cannot swallow it: no egui widget takes F1.
+        frame(&mut gui, &ctx, key_press(Key::F1), true);
+        assert!(gui.help_open, "a focused widget ate F1");
+
+        // The dashboard's own keys are in it when the dashboard is open.
+        gui.view = GuiView::Operation;
+        let text = drawn_text(&mut gui, |g, ui| g.help_body(ui)).join("\n");
+        assert!(
+            text.contains("F1"),
+            "the help does not say how it is raised"
+        );
+        assert!(
+            text.contains("drive out and inspect"),
+            "the dashboard's keys are missing from the help: {text}"
+        );
+    }
+
+    /// The `?` button is the mouse's way to the same help.
+    #[test]
+    fn the_help_button_raises_the_help() {
+        let mut gui = test_gui();
+        click_top_bar(&mut gui, "?");
+        assert!(gui.help_open, "the top bar's ? did not raise the help");
+    }
+
+    /// The point of folding the status panel away: at the 900 px minimum
+    /// window width the view in the middle used to get about 430 px of it,
+    /// with 220 px of key hints down one side and 248 px of panel down the
+    /// other. The hints are a window now and the panel folds, so the picture
+    /// gets the rest.
+    #[test]
+    fn the_central_view_is_wide_enough_in_a_small_window() {
+        let ctx = egui::Context::default();
+        let mut gui = test_gui();
+        gui.status_open = false;
+        // Two passes: panel sizes settle on the first.
+        let mut width = 0.0;
+        for _ in 0..2 {
+            let _ = ctx.run_ui(screen(900.0, 600.0), |ui| width = gui.draw(ui).width());
+        }
+        assert!(
+            width >= 600.0,
+            "the central view is only {width} px wide at a 900 px window"
+        );
+        // Opened again it is back to an instrument panel, but never more than
+        // the space it is allowed.
+        gui.status_open = true;
+        let mut open_width = 0.0;
+        for _ in 0..2 {
+            let _ = ctx.run_ui(screen(900.0, 600.0), |ui| open_width = gui.draw(ui).width());
+        }
+        assert!(
+            open_width < width && open_width >= 900.0 - 420.0 - 2.0,
+            "the open status panel takes {} px, outside its 200..420 range",
+            width - open_width
+        );
+    }
+
+    /// An inspection is run off a per-frame budget rather than in one blocking
+    /// block: the job is chunked across frames, no frame takes anything like
+    /// as long as the whole fast-forward, and the hive is opened at the end of
+    /// it — on exactly the tick the blocking route would have opened it.
+    #[test]
+    fn an_inspection_runs_off_a_frame_budget() {
+        let mut gui = gui_with_two_hives();
+        // A second yard a long way off, so the job is a drive plus the
+        // inspection: enough ticks that it cannot fit in one frame's budget.
+        let (x, y) = gui.app.apiaries[0].pos;
+        let mut far = gui.app.apiaries[0].clone();
+        far.pos = ((x + 25).min(gui.app.world.w - 1), y);
+        gui.app.apiaries.push(far);
+        gui.app.truck_at = Some(0);
+        gui.view = GuiView::Operation;
+        // The dashboard lists the far yard's colonies after the home yard's.
+        gui.app.op_sel = gui
+            .app
+            .colonies()
+            .iter()
+            .position(|&(ai, _)| ai == 1)
+            .unwrap();
+        let cost = gui.app.inspect_cost(1);
+        let before = gui.app.clock.tick;
+
+        gui.inspect_selected();
+        let busy = gui.busy.as_ref().expect("the trip did not start");
+        assert_eq!(busy.remaining, cost);
+        assert!(
+            busy.label.contains("Driving"),
+            "the player is not told where they are going: {}",
+            busy.label
+        );
+        // Nothing has been learned yet: the lid comes off on arrival.
+        assert!(!gui.app.apiaries[1].hives[0].obs.seen());
+
+        let mut frames = 0;
+        let mut worst = Duration::ZERO;
+        let mut spent = Duration::ZERO;
+        while gui.busy.is_some() {
+            let t = Instant::now();
+            gui.drive();
+            let took = t.elapsed();
+            worst = worst.max(took);
+            spent += took;
+            frames += 1;
+            assert!(frames < 100_000, "the trip never arrived");
+        }
+
+        assert_eq!(
+            gui.app.clock.tick - before,
+            cost,
+            "the trip ran the wrong number of ticks"
+        );
+        assert!(
+            gui.app.apiaries[1].hives[0].obs.seen(),
+            "the hive was never opened at the end of the drive"
+        );
+        assert!(gui.app.toast().is_some(), "arriving said nothing");
+        if spent > Duration::from_millis(8) {
+            assert!(
+                frames > 1,
+                "a job longer than one frame's budget still ran in one frame"
+            );
+        }
+        // "About 50 ms" is the acceptance bar, and only a release build is
+        // held to it: a debug tick is an order of magnitude slower.
+        if !cfg!(debug_assertions) {
+            assert!(
+                worst < Duration::from_millis(50),
+                "one frame of the fast-forward took {worst:?}"
+            );
+        }
+    }
+
+    /// While the beekeeper is away, the keyboard does nothing but hold or hurry
+    /// the clock: the game must not wander off to another view mid-trip.
+    #[test]
+    fn a_trip_in_progress_holds_the_keyboard() {
+        let ctx = egui::Context::default();
+        let mut gui = gui_with_two_hives();
+        gui.view = GuiView::Operation;
+        gui.inspect_selected();
+        assert!(gui.busy.is_some());
+
+        frame(&mut gui, &ctx, key_press(Key::V), false);
+        assert_eq!(gui.view, GuiView::Operation, "V switched view mid-trip");
+        frame(&mut gui, &ctx, key_press(Key::F1), false);
+        assert!(!gui.help_open, "F1 opened the help mid-trip");
+        frame(&mut gui, &ctx, key_press(Key::I), false);
+        assert_eq!(
+            gui.busy.as_ref().map(|b| b.total),
+            Some(App::INSPECT_TICKS),
+            "a second inspection was started on top of the first"
+        );
+
+        // Pause and speed stay live, so the player can still hurry it along.
+        frame(&mut gui, &ctx, key_press(Key::Space), false);
+        assert_eq!(gui.app.speed, Speed::Paused);
+        frame(&mut gui, &ctx, key_press(Key::Num5), false);
+        assert_eq!(gui.app.speed, Speed::X16);
+    }
+
+    /// Even paused, a trip has to keep being given frames: its ticks are run on
+    /// them, so a frame that is never asked for is a trip that never ends.
+    #[test]
+    fn a_trip_keeps_asking_for_frames_while_paused() {
+        let ctx = egui::Context::default();
+        let mut gui = gui_with_two_hives();
+        gui.app.speed = Speed::Paused;
+        gui.view = GuiView::Operation;
+        gui.inspect_selected();
+        assert_eq!(repaint_delay(&gui, &ctx), Duration::ZERO);
     }
 }
