@@ -229,6 +229,15 @@ pub fn region_flora(region: Region) -> &'static [(Species, f32)] {
             (Wildflower, 0.2),
             (Wattle, 0.15),
         ],
+        // The north-west coast: dairy pasture and orchard country, with
+        // blackberry in every hedgerow and wattle on the hill country behind.
+        Region::NorthWest => &[
+            (WhiteClover, 0.35),
+            (AppleBlossom, 0.2),
+            (Blackberry, 0.2),
+            (Wattle, 0.15),
+            (Wildflower, 0.1),
+        ],
     }
 }
 
@@ -671,6 +680,7 @@ mod tests {
             Region::EastCoast,
             Region::South,
             Region::BassStrait,
+            Region::NorthWest,
         ] {
             assert!(!region_flora(r).is_empty());
         }

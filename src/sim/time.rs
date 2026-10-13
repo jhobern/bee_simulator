@@ -110,6 +110,27 @@ impl Month {
         &self.name()[..3]
     }
 
+    /// Length of this month on the *real* calendar, in days (a common year —
+    /// the sim has no leap years). Used to turn the compressed 48-day game year
+    /// back into a real date for the astronomical day-length formula and to
+    /// read monthly rain-day counts as a per-day frequency.
+    pub fn days(self) -> f32 {
+        match self {
+            Month::February => 28.0,
+            Month::April | Month::June | Month::September | Month::November => 30.0,
+            _ => 31.0,
+        }
+    }
+
+    /// Real-calendar day-of-year this month starts on (0.0 = 1 January).
+    pub fn start_day_of_year(self) -> f32 {
+        let mut d = 0.0;
+        for i in 0..self as u64 {
+            d += Month::from_index(i).days();
+        }
+        d
+    }
+
     /// The season this month falls in (southern hemisphere).
     pub fn season(self) -> Season {
         match self {
@@ -119,48 +140,82 @@ impl Month {
             Month::September | Month::October | Month::November => Season::Spring,
         }
     }
+}
 
-    /// Baseline mid-point temperature for the month (°C), reached at the middle
-    /// of the month and interpolated smoothly between months across the year.
-    /// A Tasmanian-lowland annual curve: warm Dec–Feb, cold Jun–Aug.
-    pub fn base_temp(self) -> f32 {
-        match self {
-            Month::January => 27.0,
-            Month::February => 26.0,
-            Month::March => 22.0,
-            Month::April => 16.0,
-            Month::May => 11.0,
-            Month::June => 5.0,
-            Month::July => 2.0,
-            Month::August => 4.0,
-            Month::September => 9.0,
-            Month::October => 14.0,
-            Month::November => 19.0,
-            Month::December => 24.0,
-        }
+/// One month of a weather station's climate normals.
+///
+/// Mean daily maximum and minimum are what the Bureau of Meteorology publishes
+/// for a station, and between them they fix both the month's mean temperature
+/// `(max + min) / 2` and the amplitude of its daily swing `(max - min) / 2` —
+/// so the model needs no separate hand-tuned diurnal-range number.
+#[derive(Clone, Copy, Debug)]
+pub struct MonthNormals {
+    /// Mean daily maximum temperature, °C.
+    pub max: f32,
+    /// Mean daily minimum temperature, °C.
+    pub min: f32,
+    /// Mean number of days in the month with measurable rain (≥ 0.2 mm).
+    pub rain_days: f32,
+}
+
+impl MonthNormals {
+    /// The month's mean temperature — the midpoint of the daily swing.
+    pub fn mean(&self) -> f32 {
+        (self.max + self.min) * 0.5
     }
 
-    /// Photoperiod: the fraction of the day that is daylight this month. Short
-    /// winter days give foragers much less time (and range) than long summer
-    /// days; peaks around the December/January solstice. Generous through the
-    /// warm months so foragers can fit several round trips into a day.
-    pub fn day_length(self) -> f32 {
-        match self {
-            Month::January => 0.80,
-            Month::February => 0.74,
-            Month::March => 0.62,
-            Month::April => 0.52,
-            Month::May => 0.42,
-            Month::June => 0.35,
-            Month::July => 0.34,
-            Month::August => 0.40,
-            Month::September => 0.50,
-            Month::October => 0.62,
-            Month::November => 0.72,
-            Month::December => 0.80,
-        }
+    /// Half the mean daily range: the amplitude of the diurnal curve.
+    pub fn half_range(&self) -> f32 {
+        (self.max - self.min) * 0.5
     }
 }
+
+/// A station's twelve months of normals, indexed January (0) … December (11).
+pub type YearNormals = [MonthNormals; 12];
+
+/// Earth's axial tilt in degrees — the obliquity of the ecliptic.
+const OBLIQUITY_DEG: f32 = 23.44;
+
+/// The solar zenith angle that counts as sunrise and sunset: 90°50′, i.e. the
+/// sun's upper limb on the horizon (16′ of semi-diameter) plus 34′ of mean
+/// atmospheric refraction. This is the convention published sunrise/sunset
+/// tables use, and it adds about seven minutes to the day at Tasmania's
+/// latitude — enough to matter against the ±10 min bar the tests hold it to.
+const SUNRISE_ZENITH_DEG: f32 = 90.833;
+
+/// Length of the day in hours at latitude `lat_deg` (negative = southern
+/// hemisphere) on real-calendar day `doy` (0.0 = 1 January).
+///
+/// Declination follows Cooper's (1969) approximation
+/// `δ = −23.44° · cos(360° · (N + 10) / 365)` and the hour angle the standard
+/// sunrise equation `cos H = (cos z − sin φ sin δ) / (cos φ cos δ)`. That is
+/// good to a few minutes, well inside the resolution the simulation can act on
+/// (one tick is ≈ 43 s of game-day). Beyond the polar circles the cosine
+/// saturates to a 24 h day or a 24 h night; Tasmania never comes near that, but
+/// the clamp keeps the function total.
+pub fn day_length_hours(lat_deg: f32, doy: f32) -> f32 {
+    let decl = -(OBLIQUITY_DEG.to_radians()) * (2.0 * PI * (doy + 10.0) / 365.0).cos();
+    let lat = lat_deg.to_radians();
+    let cos_h =
+        (SUNRISE_ZENITH_DEG.to_radians().cos() - lat.sin() * decl.sin()) / (lat.cos() * decl.cos());
+    let h = cos_h.clamp(-1.0, 1.0).acos(); // hour angle, radians
+    24.0 * h / PI
+}
+
+/// The latitude the island-wide day length is computed at: the middle of
+/// Tasmania, between Flinders Island (≈ −40.1°) and Hobart (≈ −42.9°).
+///
+/// Day length belongs to the clock, which every view and every forager shares,
+/// so it is taken at one reference latitude rather than per apiary. Across the
+/// island's whole span the longest day varies by only ≈ 25 min (15.0 h at
+/// Flinders against 15.4 h at Hobart) — less than a day's weather already moves
+/// the time a colony can fly.
+pub const REF_LAT: f32 = -42.0;
+
+/// The time of day the air is warmest, as a fraction of the day: mid
+/// afternoon, a few hours after solar noon, because the ground goes on gaining
+/// heat while the sun is still high. The daily minimum sits at sunrise.
+const TEMP_PEAK_FRAC: f32 = 15.0 / 24.0;
 
 /// The simulation clock. A single monotonically increasing tick counter drives
 /// day/night, seasons and everything derived from time.
@@ -233,12 +288,68 @@ impl Clock {
         a + (b - a) * frac
     }
 
-    /// The baseline outside temperature, interpolated smoothly through the
+    /// Where the compressed 48-day game year stands on the *real* calendar, as
+    /// a day-of-year (0.0 = 1 January). Four game-days stand for one calendar
+    /// month, so the fraction through a game month is the fraction through the
+    /// real month it represents.
+    ///
+    /// The astronomical day-length formula wants a real date, and monthly
+    /// rain-day counts are per real day, so both come through here.
+    pub fn real_day_of_year(&self) -> f32 {
+        let doy = (self.tick as f32 / TICKS_PER_DAY as f32) % DAYS_PER_YEAR as f32;
+        let cmc = (YEAR_START_MONTH as f32 + doy / DAYS_PER_MONTH as f32) % 12.0;
+        let m = Month::from_index(cmc.floor() as u64);
+        m.start_day_of_year() + (cmc - cmc.floor()) * m.days()
+    }
+
+    /// The month's mean temperature here, interpolated smoothly through the
     /// year's monthly midpoints (see `year_interp`). Continuous across every
     /// month and the year wrap, so there's no overnight snap between months or
     /// seasons.
-    pub fn blended_base_temp(&self) -> f32 {
-        self.year_interp(Month::base_temp)
+    pub fn daily_mean_temp(&self, climate: &Climate) -> f32 {
+        self.year_interp(|m| climate.normals[m as usize].mean())
+    }
+
+    /// Half the mean daily temperature range here, interpolated the same way:
+    /// the amplitude of the day's warming and cooling about
+    /// [`Clock::daily_mean_temp`].
+    pub fn daily_temp_amplitude(&self, climate: &Climate) -> f32 {
+        self.year_interp(|m| climate.normals[m as usize].half_range())
+    }
+
+    /// The chance that today sees measurable rain here, interpolated through
+    /// the year from the station's mean rain days per month.
+    fn rain_day_chance(&self, climate: &Climate) -> f32 {
+        self.year_interp(|m| climate.normals[m as usize].rain_days / m.days())
+            .clamp(0.0, 1.0)
+    }
+
+    /// Where in the daily temperature cycle we are, −1 at the daily minimum
+    /// (sunrise) to +1 at the daily maximum (mid afternoon).
+    ///
+    /// Two half-cosines meet at those two turning points, so the curve is
+    /// smooth and flat at both — air temperature really does linger near its
+    /// extremes rather than turning a corner — and, because each half averages
+    /// zero over its own span, the mean of the whole day is exactly the
+    /// station's mean. Hot afternoons therefore sit at the station's mean daily
+    /// maximum and dawn at its mean daily minimum, by construction.
+    fn diurnal_phase(&self) -> f32 {
+        let t = self.time_of_day();
+        let (sunrise, _) = self.sun_times();
+        if t >= sunrise && t < TEMP_PEAK_FRAC {
+            // Warming: −cos goes −1 → +1 over sunrise → mid afternoon.
+            -(PI * (t - sunrise) / (TEMP_PEAK_FRAC - sunrise)).cos()
+        } else {
+            // Cooling: +cos goes +1 → −1 over mid afternoon → next sunrise,
+            // carrying on through midnight.
+            let span = 1.0 - (TEMP_PEAK_FRAC - sunrise);
+            let into = if t >= TEMP_PEAK_FRAC {
+                t - TEMP_PEAK_FRAC
+            } else {
+                t + 1.0 - TEMP_PEAK_FRAC
+            };
+            (PI * into / span).cos()
+        }
     }
 
     /// Fraction through the current day, 0.0 = midnight .. 1.0 = next midnight.
@@ -246,10 +357,12 @@ impl Clock {
         (self.tick % TICKS_PER_DAY) as f32 / TICKS_PER_DAY as f32
     }
 
-    /// The daylight fraction (photoperiod) of the current day, interpolated
-    /// smoothly through the year so days lengthen and shorten gradually.
+    /// The daylight fraction (photoperiod) of the current day, from the
+    /// astronomical sunrise equation at [`REF_LAT`] and today's real date.
+    /// Peaks at ≈ 15.3 h around the December solstice and bottoms out at
+    /// ≈ 9.1 h at the June one.
     fn photoperiod(&self) -> f32 {
-        self.year_interp(Month::day_length)
+        day_length_hours(REF_LAT, self.real_day_of_year()) / 24.0
     }
 
     /// Fraction of the day-of-day at which the sun rises / sets right now.
@@ -422,62 +535,128 @@ impl Sky {
     }
 
     /// This weather's contribution to the outside temperature, in °C.
+    ///
+    /// The station normals the day's curve is anchored to are averages over
+    /// *all* skies, so these anomalies are centred on roughly zero across a
+    /// typical month's mix rather than being uniformly cooling: a clear day
+    /// runs a little warmer than the monthly mean and a wet one a little
+    /// cooler. A heatwave is the one large excursion — +7 °C on Hobart's
+    /// 22.7 °C January mean maximum gives the high-twenties-to-thirty day the
+    /// name implies.
     fn temp_offset(self) -> f32 {
         match self {
-            Sky::Clear => 0.0,
-            Sky::Cloudy => -1.0,
+            Sky::Clear => 1.0,
+            Sky::Cloudy => -0.5,
             Sky::Drizzle => -1.0,
-            Sky::Rain => -2.0,
-            Sky::Snow => -4.0,
-            Sky::Fog => -1.5,
-            Sky::Windy => -1.5,
-            Sky::Thunderstorm => -5.0,
-            Sky::Heatwave => 9.0,
+            Sky::Rain => -1.5,
+            Sky::Snow => -3.0,
+            Sky::Fog => -1.0,
+            Sky::Windy => -0.5,
+            // A southerly change: the storm itself is brief, but it drags
+            // cooler air in behind it.
+            Sky::Thunderstorm => -1.0,
+            Sky::Heatwave => 7.0,
         }
     }
 }
 
-/// A region's climate character, applied on top of the seasonal baseline. The
-/// multipliers scale a season's weather-menu weights (so the wet west coast
-/// rains more, the highlands see more snow, the east is sunnier), and
-/// `temp_delta` shifts the local temperature. A [`Climate::default`] is the
-/// neutral, temperate baseline. Kept as plain numbers so `time` need not know
-/// about the island's regions (those live in `sim::tasmania`).
+/// A region's local climate: the weather station whose Bureau of Meteorology
+/// normals stand for it, plus the character of the skies that are left once the
+/// month's rain days have been accounted for.
+///
+/// The normals carry the absolute temperatures and the rain frequency, so there
+/// is no "offset from a national baseline" to get wrong; `wind` and `sun` only
+/// shape how the *dry* part of the month is split between clear, cloudy, windy
+/// and foggy. Kept as plain data so `time` need not know about the island's
+/// regions (those live in `sim::tasmania`).
 #[derive(Clone, Copy, Debug)]
 pub struct Climate {
-    /// °C added to the seasonal baseline temperature here.
-    pub temp_delta: f32,
-    /// Multiplier on rain/drizzle likelihood.
-    pub wet: f32,
-    /// Multiplier on windy likelihood.
+    /// The station these normals come from, for doc comments and reports.
+    pub station: &'static str,
+    /// The station's latitude in degrees (negative = south).
+    pub lat: f32,
+    /// January–December normals for the station.
+    pub normals: &'static YearNormals,
+    /// Multiplier on windy likelihood on a dry day (Bass Strait is the windiest
+    /// place in the state).
     pub wind: f32,
-    /// Multiplier on snow likelihood (cold uplands).
-    pub snow: f32,
-    /// Multiplier on clear-sky likelihood (sunny, dry regions).
+    /// Multiplier on clear-sky likelihood on a dry day (the sunny Midlands
+    /// against the clouded West Coast).
     pub sun: f32,
 }
 
 impl Default for Climate {
     fn default() -> Self {
+        // Hobart stands for the island's temperate lowlands, so a `Weather`
+        // that has never been told its region still reads as plausibly
+        // Tasmanian. Every live apiary is given its own region's climate on the
+        // first tick (see `Weather::update`).
         Climate {
-            temp_delta: 0.0,
-            wet: 1.0,
+            station: crate::sim::tasmania::HOBART_STATION,
+            lat: -42.89,
+            normals: &crate::sim::tasmania::HOBART,
             wind: 1.0,
-            snow: 1.0,
             sun: 1.0,
         }
     }
 }
 
-/// Slowly-changing weather layered on top of the seasonal baseline.
+/// Weather spells a game-day's worth of rain frequency has to be spread over.
+///
+/// Spells run `SPELL_TICKS` long — 1,200 ticks (0.6 of a day) on average — so a
+/// day holds about 1.67 of them, and each one straddles a day boundary often
+/// enough to mark 1.6 days wet on average. Together that makes each spell count
+/// toward ≈ 2.67 wet days' worth of a day-level frequency, which is the number
+/// a *per-day* rain chance (what the Bureau publishes) must be thinned by to
+/// give the *per-spell* probability the sky menu needs.
+const SPELLS_PER_DAY: f32 = 2.667;
+
+/// How long one weather spell lasts, in ticks: between about a seventh and a
+/// half of a day.
+const SPELL_TICKS: std::ops::Range<u64> = 600..1800;
+
+/// Thunder-days a year, island-wide. Tasmania is the least thunder-prone state
+/// in Australia; the Bureau's thunder-day maps put most of the island at
+/// roughly 5–10 days a year, concentrated in the warm months.
+const STORM_DAYS_PER_YEAR: f32 = 7.0;
+
+/// Share of those storm days falling in the four warm months, November–February
+/// — the rest are spread thinly over the other eight.
+const STORM_SUMMER_SHARE: f32 = 0.7;
+
+/// Air temperature at or below which falling precipitation reaches the ground
+/// as snow rather than rain. Snow in Tasmania is a *cold hour* phenomenon
+/// rather than a cold *month* one: Liawenee's July mean is 2.1 °C, but its
+/// nights sit near −1.5 °C, which is when the plateau whitens.
+const SNOW_TEMP_C: f32 = 2.0;
+
+/// Slowly-changing weather layered on top of the local station's normals.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Weather {
     pub sky: Sky,
     pub temp_offset: f32,
-    /// The local region's steady temperature shift (from its [`Climate`]),
-    /// folded into every temperature reading here.
+    /// What this spell's sky menu has to be corrected by so the month still
+    /// averages out to the station's normals: minus the mean of
+    /// [`Sky::temp_offset`] over the menu the sky was drawn from.
+    ///
+    /// Without it the per-sky anomalies only cancel if a month's mix of skies
+    /// happens to be the one they were balanced against. It never is: the
+    /// Midlands are dry and sunny, so they draw far more of the warm clear
+    /// skies than of the cool wet ones and ran 1.1 °C above Launceston's
+    /// January normal, while the drenched west coast ran cool. Subtracting the
+    /// menu's own mean makes the correction exact in every region and every
+    /// month, which is the point of anchoring to published normals at all.
+    ///
+    /// Defaulted rather than versioned: a save written before this existed
+    /// reads 0.0 and behaves as it used to until the current spell runs out,
+    /// which is at most `SPELL_TICKS`.
     #[serde(default)]
-    pub temp_delta: f32,
+    sky_bias: f32,
+    /// The local region's climate, refreshed from the apiary's region every
+    /// tick. Not saved: it is derived from the yard's map tile, so reloading a
+    /// game re-derives it, and a `&'static` table cannot be serialised anyway.
+    #[serde(skip, default = "Climate::default")]
+    climate: Climate,
     next_change: u64,
 }
 
@@ -492,75 +671,123 @@ impl Weather {
         Weather {
             sky: Sky::Clear,
             temp_offset: 0.0,
-            temp_delta: 0.0,
+            sky_bias: 0.0,
+            climate: Climate::default(),
             next_change: 0,
         }
     }
 
+    /// The climate this weather is currently rolling against.
+    pub fn climate(&self) -> &Climate {
+        &self.climate
+    }
+
     pub fn update(&mut self, clock: &Clock, climate: &Climate, rng: &mut impl rand::Rng) {
-        self.temp_delta = climate.temp_delta;
+        self.climate = *climate;
         if clock.tick < self.next_change {
             return;
         }
-        let season = clock.season();
-        // Each season draws from its own weighted menu of skies — except during
-        // the opening fair-weather window, when only benign skies appear.
-        let fair_start = clock.tick < FAIR_WEATHER_DAYS * TICKS_PER_DAY;
-        let menu: &[(Sky, f32)] = if fair_start {
-            &[(Sky::Clear, 0.7), (Sky::Cloudy, 0.3)]
+        // During the opening fair-weather window only benign skies appear.
+        let menu: Vec<(Sky, f32)> = if clock.tick < FAIR_WEATHER_DAYS * TICKS_PER_DAY {
+            vec![(Sky::Clear, 0.7), (Sky::Cloudy, 0.3)]
         } else {
-            match season {
-                Season::Winter => &[
-                    (Sky::Clear, 0.35),
-                    (Sky::Cloudy, 0.20),
-                    (Sky::Snow, 0.20),
-                    (Sky::Fog, 0.15),
-                    (Sky::Windy, 0.10),
-                ],
-                Season::Summer => &[
-                    (Sky::Clear, 0.40),
-                    (Sky::Cloudy, 0.15),
-                    (Sky::Heatwave, 0.12),
-                    (Sky::Drizzle, 0.12),
-                    (Sky::Rain, 0.07),
-                    (Sky::Thunderstorm, 0.09),
-                    (Sky::Windy, 0.10),
-                ],
-                // Spring and autumn: mild and changeable, prone to fog.
-                _ => &[
-                    (Sky::Clear, 0.36),
-                    (Sky::Cloudy, 0.20),
-                    (Sky::Drizzle, 0.16),
-                    (Sky::Rain, 0.09),
-                    (Sky::Fog, 0.14),
-                    (Sky::Windy, 0.12),
-                ],
-            }
+            self.sky_menu(clock, climate)
         };
-        // Bend the season's menu toward the local region's character.
-        let biased: Vec<(Sky, f32)> = menu
-            .iter()
-            .map(|&(sky, w)| {
-                let f = match sky {
-                    Sky::Rain | Sky::Drizzle | Sky::Thunderstorm => climate.wet,
-                    Sky::Snow => climate.snow,
-                    Sky::Windy => climate.wind,
-                    Sky::Clear | Sky::Heatwave => climate.sun,
-                    _ => 1.0,
-                };
-                (sky, w * f)
-            })
-            .collect();
-        self.sky = weighted_pick(&biased, rng.random());
+        self.sky = weighted_pick(&menu, rng.random());
+        // Centre the sky anomalies on this menu, not on a notional average
+        // one. No RNG draw: it is a property of the menu alone.
+        self.sky_bias = -mean_temp_offset(&menu);
         self.temp_offset = rng.random_range(-3.0..3.0);
-        self.next_change = clock.tick + rng.random_range(600..1800);
+        self.next_change = clock.tick + rng.random_range(SPELL_TICKS);
     }
 
-    pub fn temperature(&self, clock: &Clock) -> f32 {
-        let base = clock.blended_base_temp();
-        let daily = clock.sun_elevation() * 6.0;
-        base + daily + self.temp_delta + self.sky.temp_offset() + self.temp_offset
+    /// The weighted menu of skies for the spell about to start.
+    ///
+    /// Built from the station's own numbers rather than a hand-made seasonal
+    /// list: the month's mean rain days fix how much of the menu is wet, the
+    /// thunder-day rate how much of it storms, and whatever is left is split
+    /// between the dry skies according to the region's character. So a region
+    /// rains as often as its station does, by construction, in every month of
+    /// the year — including winter, which the old season-indexed menus made
+    /// impossible on the wettest coast in the state.
+    fn sky_menu(&self, clock: &Clock, climate: &Climate) -> Vec<(Sky, f32)> {
+        // A day is wet if *any* of its spells is, so the per-spell chance is
+        // the per-day chance thinned by the number of spells in a day.
+        let per_spell =
+            |per_day: f32| 1.0 - (1.0 - per_day.clamp(0.0, 1.0)).powf(1.0 / SPELLS_PER_DAY);
+        let wet = per_spell(clock.rain_day_chance(climate));
+
+        let month = clock.month();
+        let summer_storms = matches!(
+            month,
+            Month::November | Month::December | Month::January | Month::February
+        );
+        let storm_days = if summer_storms {
+            STORM_DAYS_PER_YEAR * STORM_SUMMER_SHARE / 120.0
+        } else {
+            STORM_DAYS_PER_YEAR * (1.0 - STORM_SUMMER_SHARE) / 245.0
+        };
+        let storm = per_spell(storm_days);
+
+        // Precipitation falls as snow when the air is near freezing, which is
+        // why the plateau sees it and the coast almost never does.
+        let ambient = clock.daily_mean_temp(climate)
+            + clock.daily_temp_amplitude(climate) * clock.diurnal_phase();
+        let frozen = ambient <= SNOW_TEMP_C;
+
+        let mut menu = Vec::with_capacity(6);
+        if frozen {
+            menu.push((Sky::Snow, wet));
+        } else {
+            // Light rain is the common case; steady rain the minority.
+            menu.push((Sky::Drizzle, wet * 0.6));
+            menu.push((Sky::Rain, wet * 0.4));
+        }
+        menu.push((Sky::Thunderstorm, storm));
+
+        // Split what is left of the day between the dry skies. A heatwave is a
+        // summer-only excursion and is drawn from the clear-sky share.
+        let dry = (1.0 - wet - storm).max(0.0);
+        let heat = if clock.season() == Season::Summer {
+            0.10
+        } else {
+            0.0
+        };
+        let dry_menu = [
+            (Sky::Clear, 0.50 * climate.sun * (1.0 - heat)),
+            (Sky::Heatwave, 0.50 * climate.sun * heat),
+            (Sky::Cloudy, 0.30),
+            (Sky::Windy, 0.12 * climate.wind),
+            (Sky::Fog, 0.08),
+        ];
+        let dry_total: f32 = dry_menu.iter().map(|(_, w)| w).sum();
+        for (sky, w) in dry_menu {
+            menu.push((sky, dry * w / dry_total));
+        }
+        menu
     }
+
+    /// The outside air temperature now: the station's annual curve, shaped by
+    /// the time of day, then shifted by today's sky — corrected so the sky mix
+    /// itself adds nothing on average — and by the spell's own random
+    /// day-to-day anomaly.
+    pub fn temperature(&self, clock: &Clock) -> f32 {
+        let mean = clock.daily_mean_temp(&self.climate);
+        let amplitude = clock.daily_temp_amplitude(&self.climate);
+        mean + amplitude * clock.diurnal_phase()
+            + self.sky.temp_offset()
+            + self.sky_bias
+            + self.temp_offset
+    }
+}
+
+/// The mean of [`Sky::temp_offset`] over a weighted sky menu.
+fn mean_temp_offset(menu: &[(Sky, f32)]) -> f32 {
+    let total: f32 = menu.iter().map(|(_, w)| w).sum();
+    if total <= 0.0 {
+        return 0.0;
+    }
+    menu.iter().map(|(s, w)| s.temp_offset() * w).sum::<f32>() / total
 }
 
 /// Pick a sky from a weighted menu given a roll in 0..1. Weights need not sum
@@ -657,27 +884,35 @@ mod tests {
     }
 
     #[test]
-    fn monthly_base_temperature_is_smooth_and_anchored() {
-        // A month's base temperature is reached at its midpoint; September (the
+    fn monthly_mean_temperature_is_smooth_and_anchored() {
+        // A month's mean temperature is reached at its midpoint; September (the
         // year-start month) sits at day-of-year 2.0.
+        //
+        // This used to compare against `Month::base_temp`, a single invented
+        // island-wide curve (January 27 °C, July 2 °C — about 9 °C too hot in
+        // summer and 7 °C too cold in winter). The curve now comes from the
+        // local station's published normals, so the anchor is the station's own
+        // `(mean max + mean min) / 2`.
+        let c = Climate::default(); // Hobart (Ellerslie Road)
         let sep_mid = Clock {
             tick: 2 * TICKS_PER_DAY,
         };
         assert_eq!(sep_mid.month(), Month::September);
         assert!(
-            (sep_mid.blended_base_temp() - Month::September.base_temp()).abs() < 0.01,
-            "mid-month should read the month's own baseline"
+            (sep_mid.daily_mean_temp(&c) - c.normals[Month::September as usize].mean()).abs()
+                < 0.01,
+            "mid-month should read the station's own September mean"
         );
 
         // No overnight snap at a month boundary (September→October, day 4)...
         let before = Clock {
             tick: 4 * TICKS_PER_DAY - 1,
         }
-        .blended_base_temp();
+        .daily_mean_temp(&c);
         let after = Clock {
             tick: 4 * TICKS_PER_DAY + 1,
         }
-        .blended_base_temp();
+        .daily_mean_temp(&c);
         assert!(
             (before - after).abs() < 0.1,
             "temperature must not jump at a month boundary ({before} vs {after})"
@@ -685,15 +920,16 @@ mod tests {
 
         // ...nor across the year wrap (August→September, day 47→0).
         let wrap = DAYS_PER_YEAR * TICKS_PER_DAY;
-        let pre = Clock { tick: wrap - 1 }.blended_base_temp();
-        let post = Clock { tick: wrap + 1 }.blended_base_temp();
+        let pre = Clock { tick: wrap - 1 }.daily_mean_temp(&c);
+        let post = Clock { tick: wrap + 1 }.daily_mean_temp(&c);
         assert!(
             (pre - post).abs() < 0.1,
             "temperature must not jump at the year wrap ({pre} vs {post})"
         );
 
-        // The curve tracks the seasons: deep summer (January) is far warmer
-        // than deep winter (July).
+        // The curve tracks the seasons: deep summer (January) is warmer than
+        // deep winter (July). Hobart's real annual range is 17.9 °C against
+        // 8.9 °C — a 9 °C swing, not the 25 °C the invented curve had.
         let jan = Clock {
             tick: 18 * TICKS_PER_DAY,
         };
@@ -703,9 +939,436 @@ mod tests {
         assert_eq!(jan.month(), Month::January);
         assert_eq!(jul.month(), Month::July);
         assert!(
-            jan.blended_base_temp() > jul.blended_base_temp() + 15.0,
-            "January should be far warmer than July"
+            jan.daily_mean_temp(&c) > jul.daily_mean_temp(&c) + 7.0,
+            "January should be well warmer than July"
         );
+    }
+
+    /// Every region, so a failure names the one that drifted.
+    fn all_climates() -> Vec<(&'static str, Climate)> {
+        use crate::sim::Region::*;
+        [
+            WestCoast, Highlands, Midlands, EastCoast, South, BassStrait, NorthWest,
+        ]
+        .iter()
+        .map(|r| (r.name(), r.climate()))
+        .collect()
+    }
+
+    /// Sample the modelled temperature every game-hour of a month.
+    fn month_samples(climate: &Climate, month_index: u64) -> Vec<f32> {
+        let w = Weather {
+            sky: Sky::Clear,
+            temp_offset: 0.0,
+            sky_bias: 0.0,
+            climate: *climate,
+            next_change: u64::MAX,
+        };
+        let day0 = month_index * DAYS_PER_MONTH;
+        (0..DAYS_PER_MONTH * 24)
+            .map(|h| {
+                let clock = Clock {
+                    tick: day0 * TICKS_PER_DAY + h * TICKS_PER_DAY / 24,
+                };
+                // The bare climate curve: no sky offset, no daily anomaly.
+                clock.daily_mean_temp(climate)
+                    + clock.daily_temp_amplitude(climate) * clock.diurnal_phase()
+                    + w.temp_offset
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_region_tracks_its_stations_monthly_normals() {
+        // The climate's whole purpose: a month in a region must read like the
+        // Bureau's normals for the station standing for it. Mean within
+        // ±1.5 °C, and the daily extremes within ±2 °C.
+        for (name, climate) in all_climates() {
+            for moy in 0..12u64 {
+                let month = Month::from_index((YEAR_START_MONTH + moy) % 12);
+                let n = &climate.normals[month as usize];
+                let s = month_samples(&climate, moy);
+                let mean = s.iter().sum::<f32>() / s.len() as f32;
+                let hi = s.iter().cloned().fold(f32::MIN, f32::max);
+                let lo = s.iter().cloned().fold(f32::MAX, f32::min);
+                assert!(
+                    (mean - n.mean()).abs() <= 1.5,
+                    "{name} {}: mean {mean:.1} vs normal {:.1}",
+                    month.name(),
+                    n.mean()
+                );
+                assert!(
+                    (hi - n.max).abs() <= 2.0,
+                    "{name} {}: daily max {hi:.1} vs normal {:.1}",
+                    month.name(),
+                    n.max
+                );
+                assert!(
+                    (lo - n.min).abs() <= 2.0,
+                    "{name} {}: daily min {lo:.1} vs normal {:.1}",
+                    month.name(),
+                    n.min
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_weather_a_colony_actually_feels_still_averages_out_to_the_normals() {
+        // `every_region_tracks_its_stations_monthly_normals` checks the bare
+        // climate curve. But no bee ever feels that curve: what reaches the
+        // colony is the curve *plus* the spell's sky offset and its random
+        // day-to-day anomaly. Those two are only centred on zero if the mix of
+        // skies a month actually rolls is the mix the offsets were balanced
+        // against — a clear day at +1 °C has to be paid for by the wet ones.
+        //
+        // That balance is the whole point of the work package ("weather and
+        // climate statistically match the BoM normals"), and nothing else here
+        // tests it: get the sky weights or `temp_offset` wrong and the bare
+        // curve stays perfect while the simulation runs warm.
+        use rand::SeedableRng;
+        use rand::rngs::StdRng;
+        for (name, climate) in all_climates() {
+            let mut rng: StdRng = StdRng::seed_from_u64(9);
+            let mut w = Weather::new();
+            let start = FAIR_WEATHER_DAYS * TICKS_PER_DAY;
+            let (mut sum, mut n) = ([0.0f64; 12], [0u64; 12]);
+            // Six game-years, sampled hourly: enough spells that the sky mix
+            // settles, cheap enough to stay in the normal test run.
+            for d in 0..6 * DAYS_PER_YEAR {
+                for h in 0..24 {
+                    let clock = Clock {
+                        tick: start + d * TICKS_PER_DAY + h * TICKS_PER_DAY / 24,
+                    };
+                    w.update(&clock, &climate, &mut rng);
+                    let m = clock.month() as usize;
+                    sum[m] += w.temperature(&clock) as f64;
+                    n[m] += 1;
+                }
+            }
+            for m in 0..12 {
+                let got = (sum[m] / n[m] as f64) as f32;
+                let want = climate.normals[m].mean();
+                assert!(
+                    (got - want).abs() <= 1.0,
+                    "{name} {}: lived-through mean {got:.1} against the station's {want:.1}",
+                    Month::from_index(m as u64).name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_day_is_coldest_at_dawn_and_warmest_mid_afternoon() {
+        // Hobart in January: the shape of the day, not just its average.
+        let c = Climate::default();
+        let jan = 16 * TICKS_PER_DAY; // first day of January (month 4 of the year)
+        let at = |frac: f32| Clock {
+            tick: jan + (frac * TICKS_PER_DAY as f32) as u64,
+        };
+        let temp = |frac: f32| {
+            let clock = at(frac);
+            clock.daily_mean_temp(&c) + clock.daily_temp_amplitude(&c) * clock.diurnal_phase()
+        };
+        let (sunrise, _) = at(0.0).sun_times();
+        let dawn = temp(sunrise + 0.001);
+        let afternoon = temp(TEMP_PEAK_FRAC);
+        let noon = temp(0.5);
+        let midnight = temp(0.999);
+        assert!(dawn < noon, "dawn {dawn:.1} should be colder than noon");
+        assert!(
+            noon < afternoon,
+            "mid afternoon {afternoon:.1} should beat noon {noon:.1}"
+        );
+        assert!(
+            midnight > dawn && midnight < afternoon,
+            "midnight {midnight:.1} should sit between dawn and the peak"
+        );
+        // Smooth across both turning points and across midnight.
+        for &f in &[sunrise, TEMP_PEAK_FRAC, 0.0, 1.0] {
+            let a = temp((f + 0.998) % 1.0);
+            let b = temp((f + 0.002) % 1.0);
+            assert!(
+                (a - b).abs() < 0.5,
+                "temperature jumps at {f}: {a:.2} vs {b:.2}"
+            );
+        }
+    }
+
+    #[test]
+    fn day_length_matches_published_sun_tables_at_hobart() {
+        // Hobart, 42.89° S. Reference day lengths (sunrise to sunset, upper
+        // limb, refraction included): ~15 h 22 m at the December solstice,
+        // ~9 h 01 m at the June one and ~12 h 09 m at the equinoxes. Allow
+        // 10 minutes, which also covers the 1-day granularity of the
+        // declination approximation.
+        let lat = -42.89;
+        let check = |doy: f32, want_h: f32, want_m: f32, what: &str| {
+            let got = day_length_hours(lat, doy);
+            let want = want_h + want_m / 60.0;
+            assert!(
+                (got - want).abs() <= 10.0 / 60.0,
+                "{what}: {:.0} h {:.0} m, expected {want_h} h {want_m} m",
+                got.floor(),
+                (got.fract() * 60.0).round()
+            );
+        };
+        check(355.0, 15.0, 22.0, "December solstice (21 Dec)");
+        check(171.0, 9.0, 1.0, "June solstice (21 Jun)");
+        check(79.0, 12.0, 9.0, "March equinox (20 Mar)");
+        check(265.0, 12.0, 9.0, "September equinox (23 Sep)");
+    }
+
+    #[test]
+    fn the_shortest_day_falls_at_the_june_solstice() {
+        // The old hand-written month table bottomed out in *July*, a month
+        // late, which put the colony's day-length cues out of step with the
+        // season. Walk the whole game year an hour at a time and find the
+        // shortest and longest days.
+        let mut shortest = (f32::MAX, Month::January);
+        let mut longest = (f32::MIN, Month::January);
+        for d in 0..DAYS_PER_YEAR {
+            let clock = Clock {
+                tick: d * TICKS_PER_DAY,
+            };
+            let p = clock.photoperiod();
+            if p < shortest.0 {
+                shortest = (p, clock.month());
+            }
+            if p > longest.0 {
+                longest = (p, clock.month());
+            }
+        }
+        assert_eq!(
+            shortest.1,
+            Month::June,
+            "the shortest day should fall in June, not {}",
+            shortest.1.name()
+        );
+        assert!(
+            matches!(longest.1, Month::December | Month::January),
+            "the longest day should fall around the December solstice, not {}",
+            longest.1.name()
+        );
+        // And the island's real figures, not the old 19.2 h midsummer.
+        assert!(
+            (longest.0 * 24.0 - 15.3).abs() < 0.3,
+            "midsummer day is {:.2} h",
+            longest.0 * 24.0
+        );
+        assert!(
+            (shortest.0 * 24.0 - 9.1).abs() < 0.3,
+            "midwinter day is {:.2} h",
+            shortest.0 * 24.0
+        );
+    }
+
+    #[test]
+    fn the_game_year_maps_onto_the_real_calendar() {
+        // Day 0 of the game year is 1 September; each game-month covers its
+        // real month evenly.
+        let doy = |d: u64| {
+            Clock {
+                tick: d * TICKS_PER_DAY,
+            }
+            .real_day_of_year()
+        };
+        assert!((doy(0) - Month::September.start_day_of_year()).abs() < 0.01);
+        assert!((doy(4) - Month::October.start_day_of_year()).abs() < 0.01);
+        assert!((doy(16) - Month::January.start_day_of_year()).abs() < 0.01);
+        // Months add up to a common year.
+        assert_eq!(Month::December.start_day_of_year(), 334.0);
+        assert_eq!(
+            Month::December.start_day_of_year() + Month::December.days(),
+            365.0
+        );
+    }
+
+    /// Run a region's weather for `years` game-years and report, per year,
+    /// how many days saw rain or snow and how many saw a thunderstorm.
+    fn weather_year_counts(climate: &Climate, years: u64, seed: u64) -> (f32, f32, bool) {
+        use rand::SeedableRng;
+        use rand::rngs::StdRng;
+        let mut rng: StdRng = StdRng::seed_from_u64(seed);
+        let mut w = Weather::new();
+        // Start past the opening fair-weather window.
+        let start = FAIR_WEATHER_DAYS * TICKS_PER_DAY;
+        let (mut wet, mut storm, mut winter_rain) = (0u64, 0u64, false);
+        for d in 0..years * DAYS_PER_YEAR {
+            let (mut day_wet, mut day_storm) = (false, false);
+            for t in 0..TICKS_PER_DAY {
+                let clock = Clock {
+                    tick: start + d * TICKS_PER_DAY + t,
+                };
+                w.update(&clock, climate, &mut rng);
+                match w.sky {
+                    Sky::Thunderstorm => {
+                        day_storm = true;
+                        day_wet = true;
+                    }
+                    Sky::Rain | Sky::Drizzle | Sky::Snow => {
+                        day_wet = true;
+                        if clock.season() == Season::Winter && w.sky != Sky::Snow {
+                            winter_rain = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            wet += day_wet as u64;
+            storm += day_storm as u64;
+        }
+        let y = years as f32;
+        (wet as f32 / y, storm as f32 / y, winter_rain)
+    }
+
+    #[test]
+    fn rain_days_match_each_stations_normals() {
+        // A game-year is 48 days, so compare *frequencies*: the share of days
+        // that are wet, scaled to a 365-day year, against the station's mean
+        // annual rain days. The old season-indexed menus could not rain at all
+        // in winter — on the wettest coast in the state.
+        for (name, climate) in all_climates() {
+            let want: f32 = climate.normals.iter().map(|n| n.rain_days).sum();
+            let (wet, storms, winter_rain) = weather_year_counts(&climate, 8, 20);
+            let got = wet / DAYS_PER_YEAR as f32 * 365.0;
+            assert!(
+                (got - want).abs() <= want * 0.25,
+                "{name}: {got:.0} rain days a year against the station's {want:.0}"
+            );
+            assert!(
+                storms <= 12.0,
+                "{name}: {storms:.1} thunder-days a game-year is too many"
+            );
+            assert!(winter_rain, "{name}: it must be able to rain in winter");
+        }
+    }
+
+    #[test]
+    fn storms_are_rare_and_fall_mostly_in_the_warm_months() {
+        // Tasmania sees roughly 5–10 thunder-days a year, overwhelmingly
+        // November–February. Against the old menu's 9% of every summer spell,
+        // which worked out at a storm every few days.
+        use rand::SeedableRng;
+        use rand::rngs::StdRng;
+        let climate = Climate::default();
+        let mut rng: StdRng = StdRng::seed_from_u64(5);
+        let mut w = Weather::new();
+        let start = FAIR_WEATHER_DAYS * TICKS_PER_DAY;
+        let years = 25u64;
+        let (mut warm, mut cool) = (0u64, 0u64);
+        for d in 0..years * DAYS_PER_YEAR {
+            let mut stormy = None;
+            for t in 0..TICKS_PER_DAY {
+                let clock = Clock {
+                    tick: start + d * TICKS_PER_DAY + t,
+                };
+                w.update(&clock, &climate, &mut rng);
+                if w.sky == Sky::Thunderstorm {
+                    stormy = Some(clock.month());
+                }
+            }
+            match stormy {
+                Some(Month::November | Month::December | Month::January | Month::February) => {
+                    warm += 1
+                }
+                Some(_) => cool += 1,
+                None => {}
+            }
+        }
+        // Scale the 48-day game year up to a real one.
+        let per_year = (warm + cool) as f32 / years as f32 / DAYS_PER_YEAR as f32 * 365.0;
+        assert!(
+            (3.0..=12.0).contains(&per_year),
+            "{per_year:.1} thunder-days a year, expected about 5–10"
+        );
+        assert!(
+            warm > cool,
+            "storms should favour Nov–Feb ({warm} warm against {cool} cool)"
+        );
+    }
+
+    #[test]
+    fn snow_falls_on_the_plateau_and_not_on_the_coast() {
+        // Snow is decided by the air temperature when the precipitation falls,
+        // not by the season, so Liawenee whitens on winter nights while
+        // Strahan — wetter still, but mild — almost never does.
+        use rand::SeedableRng;
+        use rand::rngs::StdRng;
+        let count = |climate: &Climate, seed: u64| {
+            let mut rng: StdRng = StdRng::seed_from_u64(seed);
+            let mut w = Weather::new();
+            let start = FAIR_WEATHER_DAYS * TICKS_PER_DAY;
+            let mut snow = 0u64;
+            for t in 0..4 * DAYS_PER_YEAR * TICKS_PER_DAY {
+                w.update(&Clock { tick: start + t }, climate, &mut rng);
+                snow += (w.sky == Sky::Snow) as u64;
+            }
+            snow
+        };
+        use crate::sim::Region;
+        let highlands = count(&Region::Highlands.climate(), 3);
+        let west = count(&Region::WestCoast.climate(), 3);
+        let east = count(&Region::EastCoast.climate(), 3);
+        assert!(highlands > 0, "the Central Plateau must see snow");
+        assert!(
+            highlands > west * 4,
+            "the plateau should out-snow the west coast ({highlands} vs {west})"
+        );
+        assert!(
+            east * 20 < highlands,
+            "the east coast should barely see snow ({east} vs {highlands})"
+        );
+    }
+
+    #[test]
+    fn a_saved_weather_reloads_and_re_derives_its_climate() {
+        // `Weather` is saved per apiary. The climate it rolls against is *not*
+        // saved — it comes from the yard's map tile — so a decoded `Weather`
+        // must still be usable, and the first `update` must restore the right
+        // station. Older saves carry a `temp_delta` field that no longer
+        // exists; unknown fields are ignored.
+        use rand::SeedableRng;
+        use rand::rngs::StdRng;
+        let mut w = Weather::new();
+        w.sky = Sky::Rain;
+        w.temp_offset = 1.25;
+        let bytes = rmp_serde::to_vec_named(&w).expect("encode");
+        let mut back: Weather = rmp_serde::from_slice(&bytes).expect("decode");
+        assert_eq!(back.sky, Sky::Rain);
+        assert_eq!(back.temp_offset, 1.25);
+        assert_eq!(back.climate().station, Climate::default().station);
+
+        // A save written before `sky_bias` existed has no such key; it must
+        // still decode, reading the field as 0.0 (the old behaviour) until the
+        // spell next rolls. Encode the old shape directly rather than trusting
+        // a hand-edited blob.
+        #[derive(Serialize)]
+        struct OldWeather {
+            sky: Sky,
+            temp_offset: f32,
+            next_change: u64,
+        }
+        let older = rmp_serde::to_vec_named(&OldWeather {
+            sky: Sky::Rain,
+            temp_offset: 1.25,
+            next_change: 0,
+        })
+        .expect("encode old shape");
+        let older: Weather = rmp_serde::from_slice(&older).expect("decode pre-sky_bias save");
+        assert_eq!(older.sky, Sky::Rain);
+        assert_eq!(older.sky_bias, 0.0);
+
+        let cold = crate::sim::Region::Highlands.climate();
+        let mut rng: StdRng = StdRng::seed_from_u64(1);
+        back.update(
+            &Clock {
+                tick: 40 * TICKS_PER_DAY,
+            },
+            &cold,
+            &mut rng,
+        );
+        assert_eq!(back.climate().station, cold.station);
     }
 
     #[test]
