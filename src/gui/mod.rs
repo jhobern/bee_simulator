@@ -35,6 +35,7 @@ use crate::sim::MsgLevel;
 use crate::sim::hex as sim_hex;
 use crate::sim::interior::FRAMES_PER_BOX;
 use crate::sim::time::{RainKind, Sky, TICKS_PER_DAY};
+use crate::units;
 
 /// Overworld zoom limits: the hex centre-to-corner radius in pixels. The floor
 /// is deliberately tiny so the player can pull right back and frame the whole
@@ -1139,10 +1140,10 @@ impl GuiApp {
         kv(ui, "Apiaries", format!("{}", a.apiaries.len()));
         kv(ui, "Hives", format!("{hives}"));
         if !on_dashboard {
-            kv(ui, "Bees", format!("{bees}"));
-            kv(ui, "Comb honey", format!("{comb_honey} u"));
+            kv(ui, "Colony", units::bees(bees as f32));
+            kv(ui, "Comb honey", units::honey_mass(comb_honey as f32));
         }
-        kv(ui, "Bulk honey", format!("{bulk} u"));
+        kv(ui, "Bulk honey", units::honey_mass(bulk as f32));
         kv(ui, "Packed jars", format!("{packed}"));
         operation::economy(ui, a);
         ui.label(
@@ -1231,12 +1232,12 @@ impl GuiApp {
             kv(
                 ui,
                 "Weather",
-                format!("{} · {:.0}°C", ap.weather.sky.name(), temp),
+                format!("{} · {}", ap.weather.sky.name(), units::fmt_temp_c(temp)),
             );
             kv(
                 ui,
                 "Hives",
-                format!("{} · {} bees", ap.hives.len(), yard_pop),
+                format!("{} · {}", ap.hives.len(), units::bees(yard_pop as f32)),
             );
             kv(
                 ui,
@@ -1252,7 +1253,7 @@ impl GuiApp {
             if show_supplies {
                 let s = &ap.stores;
                 hdr(ui, "Supplies");
-                kv(ui, "Bulk honey", format!("{} u", s.honey));
+                kv(ui, "Bulk honey", units::honey_mass(s.honey as f32));
                 let tiers =
                     |arr: &[u16]| format!("{} pine · {} cedar · {} poly", arr[0], arr[1], arr[2]);
                 kv(ui, "Boxes", tiers(&s.boxes));
@@ -1287,11 +1288,23 @@ impl GuiApp {
         } else {
             0.0
         };
-        kv(ui, "Population", format!("{pop}"));
+        kv(
+            ui,
+            "Population",
+            format!(
+                "{} · {}",
+                units::bees(pop as f32),
+                units::frames_of_bees(pop as f32)
+            ),
+        );
         ui.add(
             egui::ProgressBar::new(out_frac)
                 .desired_width(228.0)
-                .text(format!("{out} foraging ({:.0}%)", out_frac * 100.0)),
+                .text(format!(
+                    "{} foraging ({:.0}%)",
+                    units::bees(out as f32),
+                    out_frac * 100.0
+                )),
         );
 
         // Queen state.
@@ -1315,30 +1328,49 @@ impl GuiApp {
             );
         }
 
+        let brood_cells = (c.eggs + c.larvae + c.capped) as f32;
         kv(
             ui,
             "Brood",
-            format!("{} egg · {} larva · {} capped", c.eggs, c.larvae, c.capped),
+            format!(
+                "{} of brood · {} cells",
+                units::frames_of_brood(brood_cells),
+                units::real_cells(brood_cells)
+            ),
         );
-        kv(ui, "Honey", format!("{} u", c.honey));
-        kv(ui, "Nectar", format!("{} u", c.nectar));
+        kv(
+            ui,
+            "  of which",
+            format!(
+                "{} egg · {} larva · {} capped",
+                units::real_cells(c.eggs as f32),
+                units::real_cells(c.larvae as f32),
+                units::real_cells(c.capped as f32)
+            ),
+        );
+        kv(ui, "Honey", units::honey_mass(c.honey as f32));
+        kv(ui, "Nectar", units::honey_mass(c.nectar as f32));
         kv(
             ui,
             "Pollen",
-            format!("{} u · {} bee bread", c.pollen, c.bread),
+            format!(
+                "{} · {} cured",
+                units::pollen_mass(c.pollen as f32),
+                units::pollen_mass(c.bread as f32)
+            ),
         );
         if c.syrup > 0 {
-            kv(ui, "Syrup", format!("{} u", c.syrup));
+            kv(ui, "Syrup", units::honey_mass(c.syrup as f32));
         }
-        kv(ui, "Water", format!("{}", hive.water));
+        kv(ui, "Water carriers", units::bees(hive.water as f32));
         if ui
             .add_enabled(
                 a.wallet >= crate::sim::FEED_COST,
                 egui::Button::new(format!("🥣 Feed syrup (${})", crate::sim::FEED_COST)),
             )
             .on_hover_text(format!(
-                "Pour in {} units of sugar syrup — buys a short colony the days it needs",
-                crate::sim::FEED_PACK
+                "Pour in {} of sugar syrup — buys a short colony the days it needs",
+                units::honey_mass(crate::sim::FEED_PACK as f32)
             ))
             .clicked()
         {
@@ -1350,8 +1382,8 @@ impl GuiApp {
                 egui::Button::new(format!("🌼 Pollen patty (${})", crate::sim::PATTY_COST)),
             )
             .on_hover_text(format!(
-                "Lay {} units of pollen substitute by the brood — protein syrup can't give",
-                crate::sim::PATTY_PACK
+                "Lay {} of pollen substitute by the brood — protein syrup can't give",
+                units::pollen_mass(crate::sim::PATTY_PACK as f32)
             ))
             .clicked()
         {
@@ -1369,20 +1401,35 @@ impl GuiApp {
         ui.add(
             egui::ProgressBar::new(comb_frac)
                 .desired_width(228.0)
-                .text(format!("{used}/{drawn} cells used · {} box", hive.boxes())),
+                .text(format!(
+                    "{}/{} cells used · {} box",
+                    units::real_cells(used as f32),
+                    units::real_cells(drawn as f32),
+                    hive.boxes()
+                )),
         );
 
         // Nest temperature, flagged when it drifts out of the brood's safe band.
         let nest = if hive.nest_overheating() {
-            RichText::new(format!("Nest {:.0}°C · overheating", hive.hive_temp))
-                .strong()
-                .color(Color32::from_rgb(255, 120, 90))
+            RichText::new(format!(
+                "Nest {} · overheating",
+                units::fmt_temp_c(hive.hive_temp)
+            ))
+            .strong()
+            .color(Color32::from_rgb(255, 120, 90))
         } else if hive.nest_chilled() {
-            RichText::new(format!("Nest {:.0}°C · chilled", hive.hive_temp))
-                .strong()
-                .color(Color32::from_rgb(120, 180, 255))
+            RichText::new(format!(
+                "Nest {} · chilled",
+                units::fmt_temp_c(hive.hive_temp)
+            ))
+            .strong()
+            .color(Color32::from_rgb(120, 180, 255))
         } else {
-            RichText::new(format!("Nest {:.0}°C · steady", hive.hive_temp)).weak()
+            RichText::new(format!(
+                "Nest {} · steady",
+                units::fmt_temp_c(hive.hive_temp)
+            ))
+            .weak()
         };
         ui.label(nest);
 
@@ -1490,7 +1537,11 @@ impl GuiApp {
                 kv(
                     ui,
                     &format!("Frame {}", sel + 1),
-                    format!("{capped} u capped · {nectar} u nectar"),
+                    format!(
+                        "{} capped · {} nectar",
+                        units::honey_mass(capped as f32),
+                        units::honey_mass(nectar as f32)
+                    ),
                 );
                 ui.horizontal(|ui| {
                     if ui
@@ -1681,7 +1732,7 @@ impl GuiApp {
                 ui.label(
                     RichText::new(format!(
                         "Bulk honey {} · empty jars {} · packed {}{}",
-                        stores.honey,
+                        units::honey_mass(stores.honey as f32),
                         stores.jars,
                         stores.packed_jars,
                         if stores.extractor {
@@ -1763,7 +1814,7 @@ impl GuiApp {
                                     let value = (n as f32 * mb).round() as u64;
                                     (
                                         "Sell bulk honey".into(),
-                                        format!("{n} » ${value}"),
+                                        format!("{} » ${value}", units::honey_mass(n as f32)),
                                         "Sell".into(),
                                         true,
                                         n > 0,
@@ -1773,7 +1824,10 @@ impl GuiApp {
                                     let can = (stores.honey / HONEY_PER_JAR).min(stores.jars);
                                     (
                                         "Pack jars".into(),
-                                        format!("fill {can} ({HONEY_PER_JAR}/jar)"),
+                                        format!(
+                                            "fill {can} ({}/jar)",
+                                            units::honey_mass(HONEY_PER_JAR as f32)
+                                        ),
                                         "Pack".into(),
                                         true,
                                         can > 0,
@@ -2177,7 +2231,14 @@ impl GuiApp {
 
             // The frame currently in the comb detail.
             ui.label(RichText::new(format!("Viewing frame {}", sel + 1)).strong());
-            ui.label(RichText::new(format!("{honey} honey · {nectar} nectar")).weak());
+            ui.label(
+                RichText::new(format!(
+                    "{} honey · {} nectar",
+                    units::honey_mass(honey as f32),
+                    units::honey_mass(nectar as f32)
+                ))
+                .weak(),
+            );
             if let Some(slot) = sel_slot {
                 ui.label(RichText::new(format!("In nucleus slot {}", slot + 1)).weak());
             }
@@ -2193,7 +2254,11 @@ impl GuiApp {
                 } else if brood == 0 {
                     "No brood — it can't raise a queen without one.".to_string()
                 } else {
-                    format!("{brood} cells of brood")
+                    format!(
+                        "{} of brood — {} cells",
+                        units::frames_of_brood(brood as f32),
+                        units::real_cells(brood as f32)
+                    )
                 })
                 .weak(),
             );
@@ -3287,6 +3352,103 @@ mod tests {
             Duration::ZERO,
             "a running sim must repaint every frame"
         );
+    }
+
+    /// Every string the GUI lays out while drawing a panel, so a test can read
+    /// what the player would read.
+    fn laid_out_text(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    /// Draw `panel` twice (the first pass lays windows out, the second draws
+    /// them at that size) and return every string it put on screen.
+    fn drawn_text(
+        gui: &mut GuiApp,
+        mut panel: impl FnMut(&mut GuiApp, &mut egui::Ui),
+    ) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(1600.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input.clone(), |ui| panel(gui, ui));
+        let out = ctx.run_ui(input, |ui| panel(gui, ui));
+        laid_out_text(&out.shapes)
+    }
+
+    /// G4: nothing the player reads may be in the simulation's abstract store
+    /// units. The old readouts said "1480 u", which told a beekeeper nothing
+    /// and hid whether the simulation was realistic; they now say "1.2 kg".
+    ///
+    /// This walks the text the status panel, the shop and the dashboard
+    /// actually lay out, rather than the source, so a new readout added later
+    /// in abstract units fails here too.
+    #[test]
+    fn no_panel_shows_abstract_store_units() {
+        for view in [GuiView::Yard, GuiView::Comb, GuiView::Operation] {
+            let mut gui = test_gui();
+            gui.view = view;
+            // Enough of everything on hand that the mass readouts are exercised
+            // rather than all reading "0 g".
+            gui.app.apiaries[0].stores.honey = 6_000;
+            gui.app.apiaries[0].stores.jars = 10;
+            let mut text = drawn_text(&mut gui, |g, ui| g.status_panel(ui));
+            if view == GuiView::Operation {
+                text.extend(drawn_text(&mut gui, |g, ui| {
+                    operation::draw(ui, &g.app);
+                }));
+            }
+            gui.shop_open = true;
+            text.extend(drawn_text(&mut gui, |g, ui| g.shop_window(ui.ctx())));
+
+            assert!(!text.is_empty(), "{view:?} drew nothing");
+            for line in &text {
+                for part in line.split(['\n', '\u{00b7}']) {
+                    let part = part.trim();
+                    assert!(
+                        !part.ends_with(" u"),
+                        "{view:?} still shows abstract units: {line:?}"
+                    );
+                }
+            }
+            assert!(
+                text.iter().any(|t| t.contains("kg") || t.contains(" g")),
+                "{view:?} shows no mass at all: {text:?}"
+            );
+        }
+    }
+
+    /// The hive readout has to speak the beekeeper's units: a mass of honey, a
+    /// count of real bees and frames of bees and brood.
+    #[test]
+    fn the_hive_readout_is_in_beekeepers_units() {
+        let mut gui = test_gui();
+        gui.view = GuiView::Yard;
+        let text = drawn_text(&mut gui, |g, ui| g.status_panel(ui)).join("\n");
+        for want in ["bees", "frame", "kg"] {
+            assert!(
+                text.contains(want),
+                "no {want:?} in the hive readout: {text}"
+            );
+        }
     }
 
     /// A toast that fades while the sim is paused still gets the frame that

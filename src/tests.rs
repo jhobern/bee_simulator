@@ -4133,3 +4133,137 @@ fn a_save_of_a_different_shape_still_hands_back_the_apiary() {
         "a save with no fog-of-war overlay should load unexplored, not fail"
     );
 }
+
+/// G4: the terminal front-end reads in the same real-world units as the GUI.
+///
+/// The colony panel is the TUI's status readout, and it used to print the
+/// simulation's own store units as bare numbers — "Honey 1480" — which is
+/// meaningless to a beekeeper and hid whether the simulation was realistic.
+/// Rendering it through a `TestBackend` and reading the characters back checks
+/// what the player would actually see, so a readout added later in abstract
+/// units fails here as well.
+#[test]
+fn the_tui_colony_panel_reads_in_real_world_units() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let mut app = App::with_seed_map(5, crate::sim::MapKind::Procedural { w: 60, h: 40 });
+    app.view = crate::app::ViewMode::Hive;
+    // Enough bulk honey on hand that the apiary line has to reach kilograms.
+    app.apiaries[0].stores.honey = 6_000;
+
+    const W: u16 = 120;
+    const PANEL_W: usize = 38;
+    let mut terminal = Terminal::new(TestBackend::new(W, 44)).unwrap();
+    terminal.draw(|f| ui::render(f, &app)).unwrap();
+    let buf = terminal.backend().buffer().clone();
+    // The colony panel is the fixed-width column on the right (see
+    // `ui::render`); slicing it off keeps the keymap in the status bar, which
+    // legitimately contains a bare "u" shortcut, out of the check.
+    let rows: Vec<String> = (0..buf.area.height)
+        .map(|y| {
+            (W as usize - PANEL_W..W as usize)
+                .map(|x| buf[(x as u16, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect();
+    let panel = rows.join("\n");
+
+    for row in &rows {
+        assert!(
+            !row.ends_with(" u") && !row.contains(" u "),
+            "the colony panel still shows abstract units: {row:?}"
+        );
+    }
+    for want in ["kg", "bees", "frame"] {
+        assert!(
+            panel.contains(want),
+            "the colony panel never says {want:?}:\n{panel}"
+        );
+    }
+}
+
+/// Diagnostic: what the readouts actually say, so the real-world figures can be
+/// eyeballed against a beekeeper's expectations (a deep frame of honey ≈2.8 kg,
+/// a starter colony ≈5,000 bees ≈2 frames). Cites `plans/G4-real-world-units.md`
+/// for the acceptance figures.
+///
+/// Run with `cargo test --release --features gui --lib units_readout_report --
+/// --ignored --nocapture`.
+#[test]
+#[ignore = "diagnostic report; run with --release --ignored --nocapture"]
+fn units_readout_report() {
+    use crate::sim::interior::{CELL_UNITS, FRAME_COLS, FRAME_ROWS};
+    use crate::units;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let frame_units = FRAME_COLS as f32 * FRAME_ROWS as f32 * CELL_UNITS;
+    println!(
+        "full deep frame of capped honey: {}",
+        units::honey_mass(frame_units)
+    );
+    println!(
+        "one jar ({} units): {}",
+        crate::sim::HONEY_PER_JAR,
+        units::honey_mass(crate::sim::HONEY_PER_JAR as f32)
+    );
+    println!(
+        "a syrup pack ({} units): {}",
+        crate::sim::FEED_PACK,
+        units::honey_mass(crate::sim::FEED_PACK as f32)
+    );
+    println!(
+        "a pollen patty ({} units): {}",
+        crate::sim::PATTY_PACK,
+        units::pollen_mass(crate::sim::PATTY_PACK as f32)
+    );
+    for agents in [120.0f32, 240.0, 500.0, 2_500.0, 5_000.0] {
+        println!(
+            "{agents:>6} agents: {} · {}",
+            units::bees(agents),
+            units::frames_of_bees(agents)
+        );
+    }
+
+    let mut app = App::with_seed_map(5, crate::sim::MapKind::Procedural { w: 60, h: 40 });
+    app.view = crate::app::ViewMode::Hive;
+    let hive = app.current_hive();
+    println!(
+        "starter colony: {} agents, {} units of food, {} brood cells",
+        hive.population(),
+        hive.counts.food(),
+        hive.counts.eggs + hive.counts.larvae + hive.counts.capped
+    );
+    let mut terminal = Terminal::new(TestBackend::new(120, 44)).unwrap();
+    terminal.draw(|f| ui::render(f, &app)).unwrap();
+    let buf = terminal.backend().buffer().clone();
+    for y in 0..buf.area.height {
+        let row: String = (82..120)
+            .map(|x| buf[(x as u16, y)].symbol())
+            .collect::<String>()
+            .trim_end()
+            .to_string();
+        if !row.is_empty() {
+            println!("| {row}");
+        }
+    }
+
+    // The dashboard, after one inspection, so the projected readings show.
+    app.inspect_selected();
+    app.view = crate::app::ViewMode::Operation;
+    terminal.draw(|f| ui::render(f, &app)).unwrap();
+    let buf = terminal.backend().buffer().clone();
+    for y in 0..6.min(buf.area.height) {
+        let row: String = (0..82)
+            .map(|x| buf[(x as u16, y)].symbol())
+            .collect::<String>()
+            .trim_end()
+            .to_string();
+        if !row.is_empty() {
+            println!("> {row}");
+        }
+    }
+}

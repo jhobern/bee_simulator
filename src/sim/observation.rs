@@ -125,15 +125,38 @@ impl Estimate {
     /// The figure as the player sees it: a bare number when it was just
     /// measured, a `~value ±band` otherwise, or `?` when nothing is known.
     pub fn label(self) -> String {
+        self.label_with(|v| format!("{}", v.round() as i64))
+    }
+
+    /// [`Estimate::label`] in whatever unit the reading is really in.
+    ///
+    /// The dashboards show stores in kilograms and strength in frames of bees
+    /// (see [`crate::units`]), and a band is only worth printing when it is
+    /// visible at that unit's precision: "≈18 kg" with a band of 40 g is a
+    /// firm reading however many units the 40 g is. So the band is shown only
+    /// when the top and bottom of it format differently from the middle, which
+    /// makes the rule follow the formatter rather than guessing a threshold.
+    pub fn label_with(self, fmt: impl Fn(f32) -> String) -> String {
         match self {
             Estimate::Unknown => "?".to_string(),
             Estimate::Known { value, band, .. } => {
-                if band < 1.0 {
-                    format!("{}", value.round() as i64)
+                let mid = fmt(value);
+                if fmt((value - band).max(0.0)) == mid && fmt(value + band) == mid {
+                    mid
                 } else {
-                    format!("~{} \u{00b1}{}", value.round() as i64, band.round() as i64)
+                    format!("~{mid} \u{00b1}{}", fmt(band))
                 }
             }
+        }
+    }
+
+    /// [`Estimate::label_with`] with the unit written after it — "≈18.2 ±4.1
+    /// kg". An unknown reading stays a bare "?", since "? kg" claims to know
+    /// what is being measured when nothing is.
+    pub fn label_with_unit(self, fmt: impl Fn(f32) -> String, unit: &str) -> String {
+        match self {
+            Estimate::Unknown => "?".to_string(),
+            _ => format!("{} {unit}", self.label_with(fmt)),
         }
     }
 
