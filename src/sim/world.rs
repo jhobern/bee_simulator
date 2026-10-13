@@ -2,6 +2,7 @@ use noise::{Fbm, NoiseFn, Perlin};
 use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 use super::flora::{
     Plot, Species, frac, landmark_plot, landmark_sites, pick_species_form, procedural_flora,
@@ -93,12 +94,18 @@ impl FlowerPatch {
     }
 }
 
+/// One tile of the map: only the facts every tile has.
+///
+/// Flowers deliberately live *outside* the tile, in [`World::flora`]. About one
+/// tile in ten carries a patch, and the whole of Tasmania is 7.26M tiles, so an
+/// inline `Option<FlowerPatch>` cost ~290 MB of empty options — an order of
+/// magnitude more than the flowers themselves. Reach a tile's flowers through
+/// [`World::flowers`] / [`World::flowers_mut`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Tile {
     pub terrain: Terrain,
     pub elevation: f32,
     pub explored: bool,
-    pub flowers: Option<FlowerPatch>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -124,6 +131,23 @@ pub struct World {
     /// adds flowers to a tile afterwards must call [`World::reindex_flora`].
     #[serde(default)]
     pub flora_sites: Vec<u32>,
+    /// The flower patches themselves, **parallel to `flora_sites`**: `flora[n]`
+    /// is the patch on tile `flora_sites[n]`.
+    ///
+    /// Sparse storage is what keeps the map affordable (see [`Tile`]). The slot
+    /// is an `Option` because a site may outlive its patch: `flora_sites` is
+    /// the save's positional key, so a site must keep its position even if it
+    /// is left without flowers, or every later patch's saved level would be
+    /// restored onto the wrong tile.
+    #[serde(default)]
+    pub(crate) flora: Vec<Option<FlowerPatch>>,
+    /// Tile index -> position in `flora_sites`/`flora`, for looking a tile's
+    /// flowers up by coordinate. Kept in step by the mutators on this type
+    /// ([`World::set_flowers`], [`World::clear_flowers`]) and rebuilt wholesale
+    /// by [`World::reindex_flora`]; it is serialised with the rest rather than
+    /// skipped so a deserialised `World` can be used without a rebuild step.
+    #[serde(default)]
+    pub(crate) flora_at: HashMap<u32, u32>,
     /// The calendar month the presented species were last reseated for; the
     /// seasonal swap only runs when this falls behind the clock.
     #[serde(default)]
@@ -232,17 +256,102 @@ impl World {
         self.idx(x, y).map(move |i| &mut self.tiles[i])
     }
 
+    /// The flower patch on tile `(x, y)`, if it has one.
+    pub fn flowers(&self, x: i32, y: i32) -> Option<&FlowerPatch> {
+        let i = self.idx(x, y)?;
+        self.flowers_at(i as u32)
+    }
+
+    /// As [`World::flowers`], mutably. Note this does *not* put the patch on
+    /// the regrowth queue: taking forage from a patch goes through
+    /// [`World::forage_mut`], which does.
+    pub fn flowers_mut(&mut self, x: i32, y: i32) -> Option<&mut FlowerPatch> {
+        let i = self.idx(x, y)?;
+        self.flowers_at_mut(i as u32)
+    }
+
+    /// The patch on tile index `i`. The flora passes already hold tile indices
+    /// and use this rather than paying for coordinate arithmetic.
+    pub fn flowers_at(&self, i: u32) -> Option<&FlowerPatch> {
+        let n = *self.flora_at.get(&i)?;
+        self.flora.get(n as usize)?.as_ref()
+    }
+
+    pub fn flowers_at_mut(&mut self, i: u32) -> Option<&mut FlowerPatch> {
+        let n = *self.flora_at.get(&i)?;
+        self.flora.get_mut(n as usize)?.as_mut()
+    }
+
+    /// The `n`th flowering site: its tile index and its patch (if the site
+    /// still carries one). `n` is the position saves key forage levels by.
+    pub fn site(&self, n: usize) -> Option<(u32, Option<&FlowerPatch>)> {
+        let i = *self.flora_sites.get(n)?;
+        Some((i, self.flora[n].as_ref()))
+    }
+
+    /// Every flowering site's patch, in `flora_sites` order — the order saves
+    /// store forage levels in.
+    pub fn flora_slots(&self) -> &[Option<FlowerPatch>] {
+        &self.flora
+    }
+
+    pub fn flora_slots_mut(&mut self) -> &mut [Option<FlowerPatch>] {
+        &mut self.flora
+    }
+
+    /// Put a patch on tile `(x, y)`, registering it as a flowering site.
+    ///
+    /// `flora_sites` stays sorted by tile index and `flora` stays parallel to
+    /// it, so world-gen's ascending order (which saves depend on) is preserved
+    /// however a patch is added afterwards. Mostly for tests and tools;
+    /// world-gen fills both vectors directly as it walks the grid.
+    pub fn set_flowers(&mut self, x: i32, y: i32, patch: FlowerPatch) {
+        let Some(i) = self.idx(x, y).map(|i| i as u32) else {
+            return;
+        };
+        match self.flora_sites.binary_search(&i) {
+            Ok(n) => self.flora[n] = Some(patch),
+            Err(n) => {
+                self.flora_sites.insert(n, i);
+                self.flora.insert(n, Some(patch));
+                self.reindex_flora();
+            }
+        }
+    }
+
+    /// Take the flowers off tile `(x, y)`, dropping it from the flowering-site
+    /// index entirely. For tests and tools that need bare ground; the seasonal
+    /// passes never remove a site.
+    pub fn clear_flowers(&mut self, x: i32, y: i32) {
+        let Some(i) = self.idx(x, y).map(|i| i as u32) else {
+            return;
+        };
+        if let Ok(n) = self.flora_sites.binary_search(&i) {
+            self.flora_sites.remove(n);
+            self.flora.remove(n);
+            self.reindex_flora();
+        }
+    }
+
+    /// Strip every flower from the map. For tests that want a bare landscape
+    /// to put their own fixture patches on.
+    pub fn clear_all_flowers(&mut self) {
+        self.flora_sites.clear();
+        self.flora.clear();
+        self.flora_at.clear();
+        self.active.clear();
+    }
+
     /// Reveal a tile. Returns Some((x,y)) if this call *newly* explored a tile
     /// that carries flowers, so the caller can register it as a known forage
     /// source.
     pub fn reveal(&mut self, x: i32, y: i32) -> Option<(i32, i32)> {
-        if let Some(i) = self.idx(x, y) {
-            let tile = &mut self.tiles[i];
-            if !tile.explored {
-                tile.explored = true;
-                if tile.flowers.is_some() {
-                    return Some((x, y));
-                }
+        if let Some(i) = self.idx(x, y)
+            && !self.tiles[i].explored
+        {
+            self.tiles[i].explored = true;
+            if self.flowers_at(i as u32).is_some() {
+                return Some((x, y));
             }
         }
         None
@@ -276,11 +385,7 @@ impl World {
         let mut keep = 0;
         for slot in 0..self.active.len() {
             let i = self.active[slot];
-            let still_regrowing = match self
-                .tiles
-                .get_mut(i as usize)
-                .and_then(|t| t.flowers.as_mut())
-            {
+            let still_regrowing = match self.flowers_at_mut(i) {
                 Some(f) => {
                     let (want_n, want_p) = f.targets(month);
                     f.nectar = relax(f.nectar, want_n, step);
@@ -310,10 +415,10 @@ impl World {
     /// part-stocked, so they genuinely all have regrowth owing; the first few
     /// regeneration steps settle whatever turns out not to.
     pub fn queue_all_flora(&mut self) {
-        let (tiles, active) = (&mut self.tiles, &mut self.active);
+        let (sites, flora, active) = (&self.flora_sites, &mut self.flora, &mut self.active);
         active.clear();
-        for &i in &self.flora_sites {
-            if let Some(f) = tiles.get_mut(i as usize).and_then(|t| t.flowers.as_mut()) {
+        for (n, &i) in sites.iter().enumerate() {
+            if let Some(f) = flora[n].as_mut() {
                 f.regrowing = true;
                 active.push(i);
             }
@@ -333,9 +438,8 @@ impl World {
     /// first of every month and the regrowth queue would spend most of the year
     /// full, which defeats the point of having one.
     fn reflow_flora(&mut self, from: Month, to: Month) {
-        let tiles = &mut self.tiles;
-        for &i in &self.flora_sites {
-            let Some(f) = tiles.get_mut(i as usize).and_then(|t| t.flowers.as_mut()) else {
+        for slot in self.flora.iter_mut() {
+            let Some(f) = slot.as_mut() else {
                 continue;
             };
             let (was_n, was_p) = (
@@ -369,9 +473,9 @@ impl World {
     /// barely moved, has nothing to do and shouldn't be paid for.
     pub fn wake_all_flora(&mut self, month: Month) {
         self.active.clear();
-        let (tiles, active) = (&mut self.tiles, &mut self.active);
-        for &i in &self.flora_sites {
-            if let Some(f) = tiles.get_mut(i as usize).and_then(|t| t.flowers.as_mut()) {
+        let (sites, flora, active) = (&self.flora_sites, &mut self.flora, &mut self.active);
+        for (n, &i) in sites.iter().enumerate() {
+            if let Some(f) = flora[n].as_mut() {
                 f.regrowing = !f.at_rest(month);
                 if f.regrowing {
                     active.push(i);
@@ -384,30 +488,30 @@ impl World {
     /// regrowth. This is the route by which forage *leaves* a tile, so taking
     /// from a patch is exactly what wakes it up.
     pub fn forage_mut(&mut self, x: i32, y: i32) -> Option<&mut FlowerPatch> {
-        let idx = self.idx(x, y)?;
-        let fresh = self.tiles[idx]
-            .flowers
-            .as_ref()
-            .is_some_and(|f| !f.regrowing);
+        let idx = self.idx(x, y)? as u32;
+        let fresh = self.flowers_at(idx).is_some_and(|f| !f.regrowing);
         if fresh {
-            self.active.push(idx as u32);
-            if let Some(f) = self.tiles[idx].flowers.as_mut() {
+            self.active.push(idx);
+            if let Some(f) = self.flowers_at_mut(idx) {
                 f.regrowing = true;
             }
         }
-        self.tiles[idx].flowers.as_mut()
+        self.flowers_at_mut(idx)
     }
 
-    /// Rebuild [`World::flora_sites`] from the tile grid. World-gen maintains
-    /// the index as it lays the flowers down, so this is for callers that
-    /// assemble a `World` by hand or change which tiles carry a patch.
+    /// Rebuild the tile-index → site-position map from [`World::flora_sites`],
+    /// and put every patch back on the regrowth queue.
+    ///
+    /// Neither `flora_sites` nor `flora` is reordered or resized here: their
+    /// order *is* the save format's key for forage levels. This is for callers
+    /// that assemble a `World` by hand or change which tiles carry a patch.
     pub fn reindex_flora(&mut self) {
-        self.flora_sites = self
-            .tiles
+        self.flora.resize(self.flora_sites.len(), None);
+        self.flora_at = self
+            .flora_sites
             .iter()
             .enumerate()
-            .filter(|(_, t)| t.flowers.is_some())
-            .map(|(i, _)| i as u32)
+            .map(|(n, &i)| (i, n as u32))
             .collect();
         self.queue_all_flora();
     }
@@ -451,7 +555,8 @@ impl World {
             Vec::new()
         };
         let sites = std::mem::take(&mut self.flora_sites);
-        for &i in &sites {
+        let mut flora = std::mem::take(&mut self.flora);
+        for (n, &i) in sites.iter().enumerate() {
             let idx = i as usize;
             let (x, y) = (i as i32 % w, i as i32 / w);
             let want_tree = matches!(self.tiles[idx].terrain, Terrain::Forest);
@@ -466,13 +571,14 @@ impl World {
                     };
                     seasonal_species(menu, tile_seed, want_tree, month)
                 });
-            if let (Some(sp), Some(f)) = (active, self.tiles[idx].flowers.as_mut())
+            if let (Some(sp), Some(f)) = (active, flora[n].as_mut())
                 && f.species != sp
             {
                 reseat_patch(f, seed, i, sp, month);
             }
         }
         self.flora_sites = sites;
+        self.flora = flora;
     }
 
     pub fn generate(w: i32, h: i32, seed: u32, rng: &mut impl Rng) -> World {
@@ -546,6 +652,7 @@ impl World {
         let bscale = 0.018_f64;
         let mut tiles = Vec::with_capacity((w * h) as usize);
         let mut flora_sites: Vec<u32> = Vec::new();
+        let mut flora: Vec<Option<FlowerPatch>> = Vec::new();
 
         // On the real Tasmania map, place each named locality on the grid so
         // world-gen can plant Spreyton's orchards, Bridestowe's lavender, and so
@@ -668,17 +775,22 @@ impl World {
                     _ => None,
                 }
             };
-            if flowers.is_some() {
+            if let Some(f) = flowers {
                 flora_sites.push(i as u32);
+                flora.push(Some(f));
             }
             tiles.push(Tile {
                 terrain,
                 elevation: plan.elevation,
                 explored: false,
-                flowers,
             });
         }
 
+        let flora_at = flora_sites
+            .iter()
+            .enumerate()
+            .map(|(n, &i)| (i, n as u32))
+            .collect();
         let mut world = World {
             w,
             h,
@@ -687,6 +799,8 @@ impl World {
             seed,
             on_tasmania,
             flora_sites,
+            flora,
+            flora_at,
             flora_month: None,
             active: Vec::new(),
         };
@@ -710,12 +824,16 @@ impl World {
         // many barren tiles, and this is what dominated world-gen there.
         let stride = (w + 1) as usize;
         let mut psum = vec![0i32; stride * h as usize];
+        for (n, &i) in self.flora_sites.iter().enumerate() {
+            if self.flora[n].is_some() {
+                let (x, y) = (i as i32 % w, i as i32 / w);
+                psum[y as usize * stride + x as usize + 1] = 1;
+            }
+        }
         for y in 0..h {
             let base = y as usize * stride;
-            let row = y as usize * w as usize;
             for x in 0..w {
-                psum[base + x as usize + 1] =
-                    psum[base + x as usize] + self.tiles[row + x as usize].flowers.is_some() as i32;
+                psum[base + x as usize + 1] += psum[base + x as usize];
             }
         }
         // Count flowering tiles within a world-space disc of radius `r` around
@@ -757,7 +875,7 @@ impl World {
         let bloom_months = |x: i32, y: i32| -> usize {
             let mut per_month = [0.0f32; 12];
             for (tx, ty) in hex::disc(x, y, 16) {
-                if let Some(f) = self.get(tx, ty).and_then(|t| t.flowers.as_ref()) {
+                if let Some(f) = self.flowers(tx, ty) {
                     for (m, slot) in per_month.iter_mut().enumerate() {
                         *slot += f.species.bloom(Month::from_index(m as u64)) * f.density;
                     }
@@ -1005,10 +1123,7 @@ mod tests {
         let mut apples = 0;
         for dy in -6..=6 {
             for dx in -6..=6 {
-                let sp = world
-                    .get(sx + dx, sy + dy)
-                    .and_then(|t| t.flowers.as_ref())
-                    .map(|f| f.species);
+                let sp = world.flowers(sx + dx, sy + dy).map(|f| f.species);
                 if sp == Some(Species::AppleBlossom) {
                     apples += 1;
                 }
@@ -1034,11 +1149,7 @@ mod tests {
             let (mut apples, mut cherries) = (0, 0);
             for y in cy - r..=cy + r {
                 for x in cx - r..=cx + r {
-                    match world
-                        .get(x, y)
-                        .and_then(|t| t.flowers.as_ref())
-                        .map(|f| f.species)
-                    {
+                    match world.flowers(x, y).map(|f| f.species) {
                         Some(Species::AppleBlossom) => apples += 1,
                         Some(Species::CherryBlossom) => cherries += 1,
                         _ => {}
@@ -1072,16 +1183,17 @@ mod tests {
                     terrain: Terrain::Meadow,
                     elevation: 0.5,
                     explored: true,
-                    flowers: Some(patch),
                 }],
                 hive_pos: (0, 0),
                 seed: 1,
                 on_tasmania: false,
                 flora_sites: Vec::new(),
+                flora: Vec::new(),
+                flora_at: Default::default(),
                 flora_month: None,
                 active: Vec::new(),
             };
-            w.reindex_flora();
+            w.set_flowers(0, 0, patch);
             w
         };
         let mut spring = make_world();
@@ -1101,8 +1213,8 @@ mod tests {
             spring.regenerate(&spring_clock);
             winter.regenerate(&winter_clock);
         }
-        let s = spring.tiles[0].flowers.unwrap();
-        let w = winter.tiles[0].flowers.unwrap();
+        let s = spring.flowers_at(0).copied().unwrap();
+        let w = winter.flowers_at(0).copied().unwrap();
         assert!(
             s.nectar > w.nectar + 1.0,
             "spring nectar {} should beat winter {}",
@@ -1133,12 +1245,13 @@ mod tests {
                     terrain: Terrain::Meadow,
                     elevation: 0.5,
                     explored: true,
-                    flowers: Some(patch),
                 }],
                 hive_pos: (0, 0),
                 seed: 9,
                 on_tasmania: false,
                 flora_sites: vec![0],
+                flora: vec![Some(patch)],
+                flora_at: HashMap::from([(0, 0)]),
                 flora_month: None,
                 active: Vec::new(),
             }
@@ -1159,8 +1272,8 @@ mod tests {
             summer.regenerate(&summer_clock);
             winter.regenerate(&winter_clock);
         }
-        let s = summer.tiles[0].flowers.unwrap();
-        let w = winter.tiles[0].flowers.unwrap();
+        let s = summer.flowers_at(0).copied().unwrap();
+        let w = winter.flowers_at(0).copied().unwrap();
         assert!(
             s.in_bloom(Month::January),
             "summer site should be in blossom"
@@ -1189,19 +1302,20 @@ mod tests {
                 terrain: Terrain::Meadow,
                 elevation: 0.5,
                 explored: true,
-                flowers: Some(patch),
             }],
             hive_pos: (0, 0),
             seed: 5,
             on_tasmania: false,
             flora_sites: vec![0],
+            flora: vec![Some(patch)],
+            flora_at: HashMap::from([(0, 0)]),
             flora_month: None,
             active: Vec::new(),
         };
         world.regenerate(&Clock {
             tick: 40 * TICKS_PER_DAY,
         });
-        assert!((world.tiles[0].flowers.unwrap().density - density).abs() < 1e-6);
+        assert!((world.flowers_at(0).copied().unwrap().density - density).abs() < 1e-6);
     }
 
     /// A hand-built single-patch world, indexed so regeneration can find it.
@@ -1215,16 +1329,17 @@ mod tests {
                 terrain: Terrain::Meadow,
                 elevation: 0.5,
                 explored: true,
-                flowers: Some(patch),
             }],
             hive_pos: (0, 0),
             seed: 1,
             on_tasmania: false,
             flora_sites: Vec::new(),
+            flora: Vec::new(),
+            flora_at: Default::default(),
             flora_month: None,
             active: Vec::new(),
         };
-        w.reindex_flora();
+        w.set_flowers(0, 0, patch);
         w
     }
 
@@ -1251,7 +1366,7 @@ mod tests {
         for _ in 0..200 {
             world.regenerate(&noon);
         }
-        let now = world.tiles[0].flowers.as_ref().unwrap().nectar;
+        let now = world.flowers_at(0).unwrap().nectar;
         assert!(
             now > cap * 0.9,
             "a stripped patch should regrow to its bloom ceiling ({now:.2} of {cap:.2})"
@@ -1272,7 +1387,7 @@ mod tests {
             let mut w = one_patch_world(Species::AppleBlossom);
             w.regenerate(&noon);
             let ceiling = {
-                let f = w.tiles[0].flowers.as_ref().unwrap();
+                let f = w.flowers_at(0).unwrap();
                 f.max_nectar * f.species.bloom(noon.month())
             };
             let draw = ceiling * draw_frac;
@@ -1281,7 +1396,7 @@ mod tests {
                 let f = w.forage_mut(0, 0).unwrap();
                 f.nectar = (f.nectar - draw).max(0.0);
             }
-            w.tiles[0].flowers.as_ref().unwrap().nectar / ceiling
+            w.flowers_at(0).unwrap().nectar / ceiling
         };
 
         let idle = settle(0.0);
@@ -1372,7 +1487,7 @@ mod tests {
             w.regenerate(&september);
         }
         assert!(w.active.is_empty(), "settled within the month");
-        let before = w.tiles[0].flowers.as_ref().unwrap();
+        let before = w.flowers_at(0).unwrap();
         let (species, ceiling_ratio) = (
             before.species,
             before.nectar / (before.max_nectar * before.species.bloom(september.month())),
@@ -1389,7 +1504,7 @@ mod tests {
         assert_ne!(october.month(), september.month(), "should be a new month");
         w.regenerate(&october);
 
-        let after = w.tiles[0].flowers.as_ref().unwrap();
+        let after = w.flowers_at(0).unwrap();
         assert!(
             w.active.is_empty(),
             "an unworked patch has nothing to regrow when only the season moved"
@@ -1426,7 +1541,7 @@ mod tests {
         };
         w.regenerate(&october);
 
-        let after = w.tiles[0].flowers.as_ref().unwrap();
+        let after = w.flowers_at(0).unwrap();
         if after.species == species {
             let ceiling = after.max_nectar * after.species.bloom(october.month());
             assert!(ceiling > 0.0, "apple blossom still in bloom in October");
@@ -1442,5 +1557,161 @@ mod tests {
                 "and the patch should still be queued to recover"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // The flowering-site index is the save format's positional key: saves do
+    // not store the map, they rebuild it from the seed and restore each
+    // patch's forage level by its position in `flora_sites` (see
+    // `app::pack_forage`). The tests below are the guard on that index — its
+    // contents, its order and its length — surviving every change to how
+    // flowers are stored.
+    // -----------------------------------------------------------------------
+
+    /// A fingerprint of the whole flora index: its length, every tile index in
+    /// order, and each patch's species, density and capacities.
+    fn flora_fingerprint(w: &World) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x1000_0000_01b3);
+        };
+        mix(w.flora_sites.len() as u64);
+        for (n, &i) in w.flora_sites.iter().enumerate() {
+            mix(i as u64);
+            match w.flora_slots()[n].as_ref() {
+                Some(f) => {
+                    mix(f.species as u64);
+                    mix(f.density.to_bits() as u64);
+                    mix(f.max_nectar.to_bits() as u64);
+                    mix(f.max_pollen.to_bits() as u64);
+                }
+                None => mix(0xdead_beef),
+            }
+        }
+        h
+    }
+
+    #[test]
+    fn the_same_seed_builds_the_same_landscape_twice() {
+        let (a, b) = (
+            World::from_seed(12, MapKind::Procedural { w: 240, h: 160 }),
+            World::from_seed(12, MapKind::Procedural { w: 240, h: 160 }),
+        );
+        for (ta, tb) in a.tiles.iter().zip(b.tiles.iter()) {
+            assert_eq!(ta.terrain, tb.terrain);
+            assert_eq!(ta.elevation, tb.elevation);
+        }
+        assert_eq!(a.flora_sites, b.flora_sites);
+        assert_eq!(a.hive_pos, b.hive_pos);
+        assert_eq!(flora_fingerprint(&a), flora_fingerprint(&b));
+    }
+
+    #[test]
+    fn the_flora_index_is_the_one_the_players_saves_were_written_against() {
+        // The golden record. A save stores forage levels by position in
+        // `flora_sites`, so if this test fails the player's saved landscape
+        // will be restored onto the wrong patches — silently. Only change
+        // these numbers alongside a save migration.
+        let w = World::from_seed(12, MapKind::Procedural { w: 240, h: 160 });
+        assert_eq!(w.flora_sites.len(), 12_619);
+        assert_eq!(&w.flora_sites[..8], &[24, 25, 26, 27, 28, 29, 30, 31]);
+        assert_eq!(
+            &w.flora_sites[w.flora_sites.len() - 8..],
+            &[
+                38_265, 38_266, 38_267, 38_268, 38_269, 38_270, 38_271, 38_272
+            ]
+        );
+        assert_eq!(flora_fingerprint(&w), 0xe531_f042_9d33_3c91);
+    }
+
+    #[test]
+    fn different_seeds_still_grow_different_islands() {
+        // Seed variation is a feature: a new game has to be a new landscape.
+        let a = World::from_seed(12, MapKind::Procedural { w: 240, h: 160 });
+        let b = World::from_seed(13, MapKind::Procedural { w: 240, h: 160 });
+        assert_ne!(a.flora_sites, b.flora_sites);
+        assert!(
+            a.tiles
+                .iter()
+                .zip(b.tiles.iter())
+                .filter(|(x, y)| x.terrain != y.terrain)
+                .count()
+                > a.tiles.len() / 20,
+            "two seeds should disagree about the terrain over much of the map"
+        );
+    }
+
+    #[test]
+    fn the_flora_index_stays_sorted_and_in_step_with_its_patches() {
+        let mut w = World::from_seed(12, MapKind::Procedural { w: 240, h: 160 });
+        let check = |w: &World, when: &str| {
+            assert_eq!(w.flora_sites.len(), w.flora_slots().len(), "{when}");
+            assert!(
+                w.flora_sites.windows(2).all(|p| p[0] < p[1]),
+                "{when}: sites must stay sorted and unique"
+            );
+            for (n, &i) in w.flora_sites.iter().enumerate() {
+                let (x, y) = (i as i32 % w.w, i as i32 / w.w);
+                assert_eq!(
+                    w.flowers(x, y).map(|f| f.species),
+                    w.flora_slots()[n].as_ref().map(|f| f.species),
+                    "{when}: tile ({x}, {y}) disagrees with site {n}"
+                );
+            }
+        };
+        check(&w, "as generated");
+        w.settle_flora(Month::January);
+        check(&w, "after settling");
+        w.reindex_flora();
+        check(&w, "after reindexing");
+        let clock = Clock {
+            tick: 16 * TICKS_PER_DAY + 1000,
+        };
+        w.forage_mut(w.flora_sites[0] as i32 % w.w, w.flora_sites[0] as i32 / w.w)
+            .unwrap()
+            .nectar = 0.0;
+        w.regenerate(&clock);
+        check(&w, "after a regrowth pass");
+    }
+
+    #[test]
+    fn a_change_of_season_never_changes_how_many_sites_there_are() {
+        // A save holds two bytes per site, and demands exactly that many on
+        // load. If a seasonal reseat could add or drop a site, a game saved in
+        // one month would refuse its own forage in another.
+        let mut w = World::from_seed(12, MapKind::Procedural { w: 240, h: 160 });
+        let sites = w.flora_sites.clone();
+        for m in 0..12 {
+            w.settle_flora(Month::from_index(m));
+            assert_eq!(w.flora_sites, sites, "month {m} moved the index");
+            assert_eq!(w.flora_slots().len(), sites.len(), "month {m}");
+        }
+    }
+
+    #[test]
+    fn flowers_can_be_put_on_a_tile_and_taken_off_again() {
+        // The hand-built-world path: adding a patch keeps the index sorted, so
+        // a fixture world indexes exactly as world-gen would have left it.
+        let mut w = World::from_seed(12, MapKind::Procedural { w: 60, h: 40 });
+        w.clear_all_flowers();
+        assert!(w.flora_sites.is_empty());
+        let mut r = StdRng::seed_from_u64(3);
+        for &(x, y) in &[(20, 10), (5, 2), (31, 7)] {
+            w.set_flowers(x, y, make_patch(&mut r, Species::WhiteClover, 0.5, 0.51));
+        }
+        assert_eq!(w.flora_sites, {
+            let mut v: Vec<u32> = [(20, 10), (5, 2), (31, 7)]
+                .iter()
+                .map(|&(x, y)| (y * w.w + x) as u32)
+                .collect();
+            v.sort_unstable();
+            v
+        });
+        assert!(w.flowers(5, 2).is_some());
+        w.clear_flowers(5, 2);
+        assert!(w.flowers(5, 2).is_none());
+        assert_eq!(w.flora_sites.len(), 2);
+        assert!(w.flowers(20, 10).is_some() && w.flowers(31, 7).is_some());
     }
 }

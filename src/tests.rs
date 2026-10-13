@@ -1180,8 +1180,8 @@ fn foragers_fan_out_across_patches_weighted_by_distance() {
     let mut rng = StdRng::seed_from_u64(1);
     let mut world = World::generate(80, 60, 1, &mut rng);
     // Strip every naturally-generated patch so only our fixture remains.
+    world.clear_all_flowers();
     for t in world.tiles.iter_mut() {
-        t.flowers = None;
         t.explored = true;
     }
     let (hx, hy) = world.hive_pos;
@@ -1201,7 +1201,7 @@ fn foragers_fan_out_across_patches_weighted_by_distance() {
     let mut tiles = Vec::new();
     for &dx in &offsets {
         let (tx, ty) = (hx + dx, hy);
-        world.get_mut(tx, ty).unwrap().flowers = Some(patch());
+        world.set_flowers(tx, ty, patch());
         tiles.push((tx, ty));
     }
     let mut hive = Hive::new(world.hive_pos, 0, &mut rng);
@@ -1337,7 +1337,8 @@ fn resource_view_shows_bees_on_flowers() {
     let check = |app: &mut App, forest: bool, terminal: &mut Terminal<TestBackend>| {
         let tile = app.world.tiles.iter().enumerate().find_map(|(i, t)| {
             let is_forest = t.terrain == crate::sim::Terrain::Forest;
-            if t.explored && t.flowers.is_some() && is_forest == forest {
+            let (x, y) = ((i as i32) % w, (i as i32) / w);
+            if t.explored && app.world.flowers(x, y).is_some() && is_forest == forest {
                 Some(((i as i32) % w, (i as i32) / w))
             } else {
                 None
@@ -1405,8 +1406,7 @@ fn seasonal_foliage_renders_leaves_and_bare_branches() {
             }
         })
         .expect("a forest tile should be explored after 1500 ticks");
-    let idx = (pos.1 * w + pos.0) as usize;
-    app.world.tiles[idx].flowers = None;
+    app.world.clear_flowers(pos.0, pos.1);
     app.cursor = pos;
     app.resource_tile = Some(pos);
     app.view = crate::app::ViewMode::Resource;
@@ -1689,7 +1689,8 @@ fn render_dump() {
     let find = |forest: bool| -> Option<(i32, i32)> {
         app.world.tiles.iter().enumerate().find_map(|(i, t)| {
             let is_forest = t.terrain == crate::sim::Terrain::Forest;
-            if t.explored && t.flowers.is_some() && is_forest == forest {
+            let (x, y) = ((i as i32) % w, (i as i32) / w);
+            if t.explored && app.world.flowers(x, y).is_some() && is_forest == forest {
                 Some(((i as i32) % w, (i as i32) / w))
             } else {
                 None
@@ -1801,12 +1802,7 @@ fn save_size_report() {
         app.tick();
     }
     let explored = app.world.tiles.iter().filter(|t| t.explored).count();
-    let flowering = app
-        .world
-        .tiles
-        .iter()
-        .filter(|t| t.flowers.is_some())
-        .count();
+    let flowering = app.world.flora_slots().iter().flatten().count();
     let tiles = app.world.tiles.len();
     println!("flowering sites {flowering} of {tiles}");
     let bytes = app.encode_save().unwrap();
@@ -1937,18 +1933,26 @@ fn worldgen_timing() {
     use rand::{SeedableRng, rngs::StdRng};
     use std::time::Instant;
 
-    let bench = |label: &str, mut f: Box<dyn FnMut() -> (i32, i32)>| {
+    // Tiles plus the sparse flower storage: a patch costs its slot in `flora`
+    // and (tile index, position) in `flora_at`, so the map's cost is no longer
+    // the tile grid alone.
+    let bench = |label: &str, mut f: Box<dyn FnMut() -> (i32, i32, usize)>| {
         // Warm up, then take the best of a few runs.
         let _ = f();
         let mut best = f64::MAX;
-        let mut dims = (0, 0);
+        let mut dims = (0, 0, 0);
         for _ in 0..5 {
             let t = Instant::now();
             dims = f();
             best = best.min(t.elapsed().as_secs_f64() * 1000.0);
         }
         let tiles = dims.0 as i64 * dims.1 as i64;
-        let mib = tiles * std::mem::size_of::<crate::sim::world::Tile>() as i64 / (1 << 20);
+        let patch = std::mem::size_of::<Option<crate::sim::world::FlowerPatch>>() as i64
+            + 2 * std::mem::size_of::<u32>() as i64
+            + 9; // the hash map's entry and control byte, before its load factor
+        let mib = (tiles * std::mem::size_of::<crate::sim::world::Tile>() as i64
+            + dims.2 as i64 * patch)
+            / (1 << 20);
         println!(
             "{label:28} {}x{} = {:.2}M tiles -> {best:7.1} ms, {mib} MiB",
             dims.0,
@@ -1962,7 +1966,7 @@ fn worldgen_timing() {
         Box::new(|| {
             let mut rng = StdRng::seed_from_u64(42);
             let w = World::tasmania(42, &mut rng);
-            (w.w, w.h)
+            (w.w, w.h, w.flora_sites.len())
         }),
     );
     for &(w, h) in &[(574, 340), (1148, 680)] {
@@ -1971,7 +1975,7 @@ fn worldgen_timing() {
             Box::new(move || {
                 let mut rng = StdRng::seed_from_u64(42);
                 let world = World::generate(w, h, 42, &mut rng);
-                (world.w, world.h)
+                (world.w, world.h, world.flora_sites.len())
             }),
         );
     }
@@ -2550,11 +2554,7 @@ fn apiary_crowding_report() {
                     if dx * dx + dy * dy > r * r {
                         continue;
                     }
-                    if let Some(f) = app
-                        .world
-                        .get(ap.pos.0 + dx, ap.pos.1 + dy)
-                        .and_then(|t| t.flowers.as_ref())
-                    {
+                    if let Some(f) = app.world.flowers(ap.pos.0 + dx, ap.pos.1 + dy) {
                         nec[i] += f.nectar;
                         nec_cap[i] += f.max_nectar;
                         pol[i] += f.pollen;
@@ -2585,11 +2585,7 @@ fn apiary_crowding_report() {
                 for dy in -r..=r {
                     for dx in -r..=r {
                         if dx * dx + dy * dy <= r * r
-                            && app
-                                .world
-                                .get(ap.pos.0 + dx, ap.pos.1 + dy)
-                                .and_then(|t| t.flowers.as_ref())
-                                .is_some()
+                            && app.world.flowers(ap.pos.0 + dx, ap.pos.1 + dy).is_some()
                         {
                             flowered += 1;
                         }
@@ -2634,11 +2630,7 @@ fn apiary_crowding_report() {
                     if dx * dx + dy * dy > 32 * 32 {
                         continue;
                     }
-                    if let Some(f) = app
-                        .world
-                        .get(ap.pos.0 + dx, ap.pos.1 + dy)
-                        .and_then(|t| t.flowers.as_ref())
-                    {
+                    if let Some(f) = app.world.flowers(ap.pos.0 + dx, ap.pos.1 + dy) {
                         flowered += 1;
                         if f.in_bloom(month) {
                             blooming += 1;
@@ -3350,7 +3342,7 @@ fn forage_depletion_survives_a_save_and_load() {
     assert!(!sites.is_empty(), "the map should have flowering tiles");
     let mut drawn: Vec<(u32, f32, f32)> = Vec::new();
     for &i in &sites {
-        let f = app.world.tiles[i as usize].flowers.as_mut().unwrap();
+        let f = app.world.flowers_at_mut(i).unwrap();
         f.nectar *= 0.25;
         f.pollen *= 0.10;
         drawn.push((i, f.nectar, f.pollen));
@@ -3365,9 +3357,9 @@ fn forage_depletion_survives_a_save_and_load() {
     // of its capacity out of season); a restored level is within half a step.
     let month = loaded.clock.month();
     for (i, nectar, pollen) in drawn {
-        let f = loaded.world.tiles[i as usize]
-            .flowers
-            .as_ref()
+        let f = loaded
+            .world
+            .flowers_at(i)
             .expect("the patch should still be a flowering tile");
         let half_step = |max: f32| {
             let target = max * f.species.bloom(month);
@@ -3399,14 +3391,14 @@ fn a_worked_landscape_stays_worked_across_a_reload() {
     let sites: Vec<u32> = app.world.flora_sites.iter().copied().take(40).collect();
     let (worked, untouched) = sites.split_at(20);
     for &i in worked {
-        let f = app.world.tiles[i as usize].flowers.as_mut().unwrap();
+        let f = app.world.flowers_at_mut(i).unwrap();
         f.nectar *= 0.2;
     }
 
     let total = |a: &App, group: &[u32]| -> f32 {
         group
             .iter()
-            .filter_map(|&i| a.world.tiles[i as usize].flowers.as_ref())
+            .filter_map(|&i| a.world.flowers_at(i))
             .map(|f| f.nectar)
             .sum()
     };
@@ -3451,7 +3443,7 @@ fn an_old_save_without_forage_data_still_loads() {
         .world
         .flora_sites
         .iter()
-        .filter_map(|&i| loaded.world.tiles[i as usize].flowers.as_ref())
+        .filter_map(|&i| loaded.world.flowers_at(i))
         .any(|f| f.nectar > 0.0);
     assert!(
         lit,
@@ -4040,7 +4032,11 @@ fn a_save_of_a_different_shape_still_hands_back_the_apiary() {
     loaded.apply_snapshot(save);
 
     // What the other build did write came through, down to the comb.
-    assert_eq!(loaded.apiaries[0].hives.len(), hives, "hives should survive");
+    assert_eq!(
+        loaded.apiaries[0].hives.len(),
+        hives,
+        "hives should survive"
+    );
     assert_eq!(
         loaded.current_hive().population(),
         population,

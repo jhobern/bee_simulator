@@ -5,7 +5,7 @@ use ratatui::style::Color;
 use crate::app::App;
 use crate::geometry::{Vec2, hash01};
 use crate::sim::hex;
-use crate::sim::{FlowerPatch, Terrain, Tile, World};
+use crate::sim::{Terrain, Tile, World};
 
 use super::theme::{
     APIARY, BEE, FOG, FOLIAGE, braille_bit, braille_char, haze, lighten, night_shade, terrain_color,
@@ -94,9 +94,8 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
             let idx = cy * cols + cx;
             let x0 = ox + cx as f32 * ux;
             let y0 = oy + cy as f32 * uy;
-            let tile = match cell_tile(world, x0, y0, ux, uy) {
-                Some(t) => t,
-                None => continue, // off the map edge: leave as fog
+            let Some(tile) = cell_tile(world, x0, y0, ux, uy) else {
+                continue; // off the map edge: leave as fog
             };
             bg[idx] = terrain_color(tile.terrain);
             explored[idx] = tile.explored;
@@ -121,7 +120,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
                     let bit = braille_bit(subcol, subrow);
                     match dt.terrain {
                         Terrain::Forest => {
-                            if let Some(f) = &dt.flowers
+                            if let Some(f) = world.flowers(tx, ty)
                                 && hash01(tx, ty, dindex * 3 + 1) < f.density
                             {
                                 flower_bits[idx] |= bit;
@@ -133,7 +132,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
                             }
                         }
                         Terrain::Meadow => {
-                            if let Some(f) = &dt.flowers
+                            if let Some(f) = world.flowers(tx, ty)
                                 && hash01(tx, ty, dindex * 3 + 1) < f.density
                             {
                                 flower_bits[idx] |= bit;
@@ -318,8 +317,7 @@ fn world_to_cell(
 /// While a cell is no bigger than a hex this is simply the hex under its
 /// centre. Once a cell swallows several hexes it samples across them, preferring
 /// land so the coastline and thin peninsulas survive, marking the cell explored
-/// if any land hex in it was scouted and carrying a representative flower patch
-/// for detail.
+/// if any land hex in it was scouted.
 fn cell_tile(world: &World, x0: f32, y0: f32, ux: f32, uy: f32) -> Option<Tile> {
     let mid = Vec2::new(x0 + ux * 0.5, y0 + uy * 0.5);
     if ux <= hex::COL_STEP && uy <= 1.0 {
@@ -334,7 +332,6 @@ fn cell_tile(world: &World, x0: f32, y0: f32, ux: f32, uy: f32) -> Option<Tile> 
     let mut land: Option<Tile> = None;
     let mut water: Option<Tile> = None;
     let mut explored = false;
-    let mut flowers: Option<FlowerPatch> = None;
     for sy in 0..ny {
         for sx in 0..nx {
             let p = Vec2::new(
@@ -353,9 +350,6 @@ fn cell_tile(world: &World, x0: f32, y0: f32, ux: f32, uy: f32) -> Option<Tile> 
                     if t.explored {
                         explored = true;
                     }
-                    if flowers.is_none() {
-                        flowers = t.flowers;
-                    }
                     if land.is_none() {
                         land = Some(t.clone());
                     }
@@ -365,7 +359,6 @@ fn cell_tile(world: &World, x0: f32, y0: f32, ux: f32, uy: f32) -> Option<Tile> 
     }
     land.map(|mut t| {
         t.explored = explored;
-        t.flowers = flowers;
         t
     })
     .or(water)

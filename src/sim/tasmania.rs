@@ -512,7 +512,7 @@ mod tests {
             world.tiles.iter().any(|t| t.terrain != Terrain::Water),
             "no land"
         );
-        assert!(world.tiles.iter().any(|t| t.flowers.is_some()), "no forage");
+        assert!(!world.flora_sites.is_empty(), "no forage");
         // Rivers/lakes are stamped as water *inland*: find a water tile whose
         // four neighbours are all dry land (open sea never is), proving the
         // baked waterways survived into terrain.
