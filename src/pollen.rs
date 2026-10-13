@@ -108,8 +108,9 @@ pub fn species_hue(s: Species) -> (u8, u8, u8) {
         // Grey: a poppy patch in the band is startling, and real. The colour
         // guides describe opium-poppy loads as grey rather than the near-black
         // this used to be. (The project's review cites "Reiter 1947" for this;
-        // I could not trace any such work. The standard reference is Hodges,
-        // *A Colour Guide to the Pollen Loads of the Honey Bee*, 1952.)
+        // I could not trace any such work. The standard reference is Dorothy
+        // Hodges, *The Pollen Loads of the Honeybee*, Bee Research
+        // Association, 1952.)
         Species::Poppy => (128, 128, 132),
         Species::Tulip => (184, 164, 90),
         // Pale cream, nearly white.
