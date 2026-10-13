@@ -110,10 +110,26 @@ pub struct Stand {
     pub standing: f32,
 }
 
+/// Below this drawn radius, in points, a stand is shown as a single plant.
+///
+/// Three plants instead of one is a real cue at a readable size — it is how a
+/// thin patch is told from a field in full flow. Below a few points across it
+/// is not: the plants overlap into one smudge, and all the extra geometry buys
+/// is a slightly different smudge. Since the glyph is now drawn down to much
+/// smaller tiles than it once was (see `world.rs::FLOWER_SIZE`), and a wide
+/// view holds four times as many tiles as a close one, this is what keeps the
+/// cost of that bounded: the more tiles are on screen, the less each one costs.
+const CROWD_FROM: f32 = 7.0;
+
 /// How many plants a stand of `vigour` is drawn with, between `min` and
-/// `min + 2`. Three steps is as much as a symbol this size can carry: more
-/// reads as noise, fewer and a thin patch looks the same as a full one.
-fn plants(vigour: f32, min: usize) -> usize {
+/// `min + 2` — or just `min`, if the glyph is too small for the difference to
+/// be visible (see [`CROWD_FROM`]). Three steps is as much as a symbol this
+/// size can carry: more reads as noise, fewer and a thin patch looks the same
+/// as a full one.
+fn plants(vigour: f32, min: usize, r: f32) -> usize {
+    if r < CROWD_FROM {
+        return min;
+    }
     min + (vigour.clamp(0.0, 1.0) * 2.0).round() as usize
 }
 
@@ -143,7 +159,7 @@ pub fn add(mesh: &mut Mesh, c: Pos2, r: f32, stand: Stand, rot: f32, ground: Col
         // the centre for a tree, sprawling for a bramble, strung along a furrow
         // for a crop, scattered loose for open ground.
         GrowthForm::Tree => {
-            let n = plants(vigour, 1);
+            let n = plants(vigour, 1, r);
             if n == 1 {
                 blossom(mesh, c, r * 0.58, sp, rot, ground, soften);
             } else {
@@ -157,7 +173,7 @@ pub fn add(mesh: &mut Mesh, c: Pos2, r: f32, stand: Stand, rot: f32, ground: Col
         // A bramble: blossom sprawling wide and low, the way the mound it grows
         // on does.
         GrowthForm::Bush => {
-            let n = plants(vigour, 2);
+            let n = plants(vigour, 2, r);
             for i in 0..n {
                 let a = rot + i as f32 * std::f32::consts::TAU / n as f32;
                 let at = c + vec2(a.cos() * 0.52, a.sin() * 0.34) * r;
@@ -171,7 +187,7 @@ pub fn add(mesh: &mut Mesh, c: Pos2, r: f32, stand: Stand, rot: f32, ground: Col
         GrowthForm::Rows => {
             let a = ROW_ANGLE + (rot - std::f32::consts::PI) * 0.04;
             let dir = vec2(a.cos(), a.sin());
-            let n = plants(vigour, 2);
+            let n = plants(vigour, 2, r);
             for i in 0..n {
                 let t = i as f32 / (n - 1) as f32 - 0.5;
                 blossom(
@@ -187,7 +203,7 @@ pub fn add(mesh: &mut Mesh, c: Pos2, r: f32, stand: Stand, rot: f32, ground: Col
         }
         // Open meadow: low flowers sown across the grass, no structure to them.
         GrowthForm::Meadow => {
-            let n = plants(vigour, 2);
+            let n = plants(vigour, 2, r);
             for i in 0..n {
                 let a = rot + i as f32 * std::f32::consts::TAU / n as f32;
                 let at = c + vec2(a.cos(), a.sin()) * r * 0.48;
@@ -400,6 +416,45 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// The smaller the glyph, the cheaper it gets.
+    ///
+    /// The blossom is now drawn down to much smaller tiles than it once was, so
+    /// that it does not vanish the moment the player zooms out. A wide view
+    /// holds several times as many tiles as a close one, so that would be a
+    /// straight multiplication of the map's geometry if a small glyph cost the
+    /// same as a large one. It does not: below [`CROWD_FROM`] a stand is drawn
+    /// as a single plant, because at that size three overlapping plants are one
+    /// smudge anyway.
+    #[test]
+    fn a_small_glyph_costs_less_geometry_than_a_large_one() {
+        let count = |sp: Species, r: f32| {
+            let mut mesh = Mesh::default();
+            let stand = Stand {
+                species: sp,
+                vigour: 1.0,
+                standing: 1.0,
+            };
+            add(&mut mesh, Pos2::new(0.0, 0.0), r, stand, 0.0, Color32::GRAY);
+            mesh.vertices.len()
+        };
+        for sp in ALL_SPECIES {
+            let big = count(sp, 100.0);
+            let small = count(sp, CROWD_FROM - 0.1);
+            assert!(
+                small < big,
+                "{sp:?}: a glyph below the crowding size costs {small} vertices, \
+                 no less than the {big} of a full-sized one"
+            );
+            // A full stand is `min + 2` plants against a lone `min`, so the
+            // saving has to be a real fraction, not a rounding.
+            assert!(
+                small * 2 <= big,
+                "{sp:?}: {small} vertices small against {big} large is not a \
+                 saving worth having"
+            );
         }
     }
 
