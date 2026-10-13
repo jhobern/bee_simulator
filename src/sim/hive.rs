@@ -2702,7 +2702,10 @@ impl Hive {
             Resource::Pollen => POLLEN_CELL_UNITS,
             _ => CELL_UNITS,
         };
-        let room = (cap - c.amount()).max(0.0).round() as u32;
+        // How many single-unit deposits the cell has room for. Each adds one
+        // unit, clamped at the cap, so a cell holding 5.5 of 6 takes exactly
+        // one more — the top-up is a whole bee-load either way.
+        let room = (cap - c.amount()).max(0.0).ceil() as u32;
         let placed = want.min(room);
         if placed == 0 {
             return 0;
@@ -2748,7 +2751,11 @@ impl Hive {
         if !c.is_store() {
             return 0;
         }
-        let avail = c.amount().round() as u32;
+        // How many single-unit withdrawals this cell has in it. Each takes one
+        // unit off and empties the cell the moment half a unit or less would
+        // be left, so a cell holding 5.5 units yields five, not six — the
+        // last half unit is lost with the cell, exactly as it was before.
+        let avail = ((c.amount() - 0.5).ceil() as u32).max(1);
         let taken = want.min(avail);
         if taken == 0 {
             return 0;
