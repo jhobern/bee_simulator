@@ -6,8 +6,12 @@ use crate::pollen;
 
 use super::interior::*;
 use super::observation::{Observation, Snapshot};
+use super::scale::{
+    AGENTS_PER_BROOD_CELL, REAL_BEES_PER_AGENT, REAL_CELLS_PER_SIM_CELL, REAL_DAYS_PER_GAME_DAY,
+    real_days,
+};
 use super::stats::{DayCounters, DeathCause};
-use super::time::{Season, TICKS_PER_DAY};
+use super::time::{Clock, REF_LAT, Season, TICKS_PER_DAY, day_length_hours};
 
 mod economy;
 mod forage;
@@ -75,6 +79,16 @@ pub struct Bee {
     /// dance is for, and it is why a colony over-commits to a finished flow.
     #[serde(default)]
     pub news: Option<Sighting>,
+    /// True if this bee was reared as a *diutinus* (winter) bee: a long-lived
+    /// autumn bee with the fat body and vitellogenin stores to carry the
+    /// colony through to spring (Fluri 1982; Amdam & Omholt 2002).
+    ///
+    /// Caste is decided once, at emergence, from what the colony was doing at
+    /// the time — not from the date. Old saves predate the distinction and
+    /// default to summer bees; [`Hive::migrate_life_cycle`] sets it from the
+    /// lifespan they were given.
+    #[serde(default)]
+    pub winter: bool,
 }
 
 /// One thing a bee saw with her own eyes: a site, and what was on it at the
@@ -578,7 +592,11 @@ const QUEEN_LAY_LOITER: u64 = 4;
 const QUEEN_LAY_LOITER_BUSY: u64 = 2;
 /// Fastest she hurries (as a multiple of `QUEEN_SPEED`) when the lay outruns
 /// her; past this, eggs wait for her rather than her breaking into a sprint.
-const QUEEN_MAX_PACE: f32 = 1.5;
+///
+/// S2 roughly doubled her rate — a real queen's 1,500–2,000 eggs a day, rather
+/// than the slider's — so her round has to carry twice the traffic if the comb
+/// is not to fill with eggs she was never seen to lay.
+const QUEEN_MAX_PACE: f32 = 2.5;
 
 /// Ticks for a bee to walk a leg between two frame-space points at `pace` times
 /// her normal speed. Cells are about twice as tall as wide, so the vertical
@@ -908,6 +926,24 @@ pub struct Hive {
     #[serde(skip)]
     pollen_short: bool,
     lay_debt: f32,
+    /// Pollen units stored in the comb lately, decaying with a time constant of
+    /// [`POLLEN_FRESH_DAYS`] real days.
+    ///
+    /// Standing bee bread says what the colony has saved; this says what is
+    /// coming in the door, which is the signal a brood nest actually grows on.
+    /// A Tasmanian colony restarting brood in July is not doing it on its
+    /// winter stores — it is doing it on wattle pollen arriving that week.
+    /// Defaulted so saves written before it existed simply start with no
+    /// remembered flow.
+    #[serde(default)]
+    pollen_fresh: f32,
+    /// Fractional agents owed by emerged brood, carried between economy steps.
+    ///
+    /// One sim cell of brood is [`AGENTS_PER_BROOD_CELL`] agents (1.25), so
+    /// emergence cannot be counted in whole bees per cell without inventing or
+    /// destroying a fifth of every cohort.
+    #[serde(default)]
+    emerge_acc: f32,
     feed_debt: f32,
     build_debt: f32,
     build_food: f32,
@@ -1062,7 +1098,21 @@ const WATER_RESERVE_CAP: usize = 40;
 const ECON_INTERVAL: u64 = 25;
 /// Most adult workers a colony can hold — a strong summer colony at full size,
 /// roughly a tenth of a real one's numbers.
+///
+/// This is a *yardstick*, not a cap: it is what "a full colony" means for
+/// crowding and swarm thresholds. Nothing is discarded at it. The hard limit
+/// is [`POP_SAFETY_CAP`].
 const MAX_POP: usize = 5000;
+/// The one real ceiling on the bee list, and a performance guard rather than a
+/// biological statement.
+///
+/// Before S2 emergence simply stopped at [`MAX_POP`], throwing away bees the
+/// colony had already spent three weeks of honey and pollen rearing — so a
+/// strong colony's books never balanced and it could never show the cost of
+/// over-reaching. Three times the yardstick is far beyond anything the laying
+/// regulation can reach, so it should never bind; when it does, the colony
+/// says so.
+const POP_SAFETY_CAP: usize = 3 * MAX_POP;
 /// Workers in the starter colony a new game (or a new apiary) begins with —
 /// about a tenth of a strong colony, the size of a real nucleus.
 const STARTER_BEES: usize = 500;
@@ -1081,14 +1131,66 @@ pub const NUC_FRAMES: usize = 4;
 pub const NUC_BEES: usize = 250;
 /// Radius, in cells, of a nucleus colony's brood ball on each brood frame.
 const NUC_BROOD_RADIUS: f32 = 9.0;
-const LIFESPAN_MIN: u64 = 22_000;
-const LIFESPAN_MAX: u64 = 40_000;
-/// Bees reared in autumn and winter become long-lived "winter bees" (the
-/// diutinus caste): with no brood to feed and little foraging to wear them out,
-/// they must carry the colony through to spring, so they live several times
-/// longer than the summer foragers that burn out in a few weeks. Applied to the
-/// lifespan of any bee that emerges in autumn or winter.
-const WINTER_BEE_LIFESPAN_MULT: f32 = 3.5;
+/// Adult life of a bee reared in the brood-rearing season, in **real days**.
+///
+/// A summer worker is worn out by foraging within a few weeks: Winston 1987,
+/// *The Biology of the Honey Bee*, ch. 4 and 12 gives 15–38 days of adult life
+/// through the active season (cited from the work package; not independently
+/// verified here). The band used here is 25–45 days, a little longer at both
+/// ends, because until S9 adds flight wear every bee in the model lives the
+/// same sheltered life — there is nothing yet to shorten a hard-working
+/// forager's span relative to a house bee's, so the *mean* (≈35 days) is what
+/// has to be right rather than the floor.
+const SUMMER_LIFE_MIN_DAYS: f32 = 25.0;
+const SUMMER_LIFE_MAX_DAYS: f32 = 45.0;
+/// Adult life of a winter bee (the *diutinus* caste), in **real days**.
+///
+/// A bee reared into a broodless autumn does not forage and does not feed
+/// larvae; she lays down vitellogenin and fat body instead and lives through
+/// to spring. Fluri, P. et al. (1982), "Changes in weight of the pharyngeal
+/// gland and haemolymph titres of juvenile hormone, protein and vitellogenin
+/// in worker honey bees", *Journal of Insect Physiology* 28: 61–68, is the
+/// measurement behind that physiology; Amdam, G. V. & Omholt, S. W. (2002),
+/// "The regulatory anatomy of honeybee lifespan", *Journal of Theoretical
+/// Biology* 216: 209–228, is the model that ties the long life to not nursing.
+/// Both are cited from the work package rather than read here. Five to eight
+/// months is the span those give, so 150–240 days.
+const WINTER_LIFE_MIN_DAYS: f32 = 150.0;
+const WINTER_LIFE_MAX_DAYS: f32 = 240.0;
+/// What is left of an overwintered bee's span once brood rearing resumes, as a
+/// fraction of what she had.
+///
+/// The long life is conditional, not a gift: Amdam & Omholt 2002 make the
+/// point that it is *not nursing* that preserves her. Once there are larvae to
+/// feed, her vitellogenin goes into brood food and she ages like any summer
+/// bee — which is why the overwintered bees fade out over the spring build-up
+/// and the colony is entirely new by midsummer. Cutting what remains, rather
+/// than clamping the whole cohort to one date, keeps the spread of ages the
+/// autumn put there.
+const WINTER_BEE_SPRING_WEAR: f32 = 0.35;
+/// Open brood (real cells) per real adult bee that marks a nest in full work.
+///
+/// One number, read twice a year in opposite directions, because it is one
+/// fact about the colony: there is brood to nurse, or there is not.
+///
+/// - On a **shortening** day, falling below it is the cue that makes a winter
+///   bee. The cue a real colony uses is the state of the nest and the length
+///   of the day, not the date (Fluri 1982): a colony still rearing hard in May
+///   makes short-lived bees, and one winding down in March makes long-lived
+///   ones.
+/// - On a **lengthening** day, rising above it is the cue that the build-up
+///   has started and the overwintered bees are back at work (see
+///   [`WINTER_BEE_SPRING_WEAR`]).
+///
+/// At the summer peak a colony here carries ≈0.4 open-brood cells per bee, so
+/// this is a nest down to a quarter of its working load. It is calibrated:
+/// it sets how much of the autumn's emergence becomes the winter cluster, and
+/// so the winter low as a share of the summer peak (S0 target T1).
+const BROOD_WORKING_PER_BEE: f32 = 0.10;
+/// The multiplier pre-S2 saves applied to an autumn or winter bee's lifespan.
+/// Only [`Hive::migrate_life_cycle`] uses it, to read an old bee's span back
+/// off its old band.
+const WINTER_BEE_LIFESPAN_MULT_LEGACY: f32 = 3.5;
 /// Honey a single bee eats per day, in units.
 ///
 /// Derived from what a winter has to cost rather than from a bee's appetite,
@@ -1113,13 +1215,87 @@ const STARVE_GRACE_DAYS: f32 = 2.0;
 const COMFORT_TEMP: f32 = 18.0;
 /// Degrees below comfort that double the colony's food consumption.
 const COLD_FEED_SCALE: f32 = 14.0;
-/// Peak eggs the queen will lay in a day at full tilt. Sized so the brood ball
-/// genuinely spreads across six or more frames: brood spends ~5 days in the
-/// cell, so steady brood ≈ 5× the daily lay, and a strong spring lay of several
-/// hundred eggs a day fills a rounded ball spanning the central frames. A queen
-/// this prolific builds the colony toward its several-thousand-bee cap instead
-/// of stalling with too few bees to forage and build at once.
-const MAX_EGGS_DAY: f32 = 500.0;
+/// Eggs a good queen lays in a **real** day at full tilt.
+///
+/// 1,500–2,000 a day is the standard figure for a prolific Italian queen at
+/// the spring peak (Winston 1987 ch. 12; cited from the work package). 1,750 is
+/// the middle of it. Everything else about the brood nest follows from this
+/// number and the development time: 1,750 eggs a day held for 21 days is
+/// ≈36,750 cells of brood standing at the peak, which is the 30,000–40,000 the
+/// literature gives.
+const REAL_EGGS_PER_DAY: f32 = 1_750.0;
+/// Peak laying in the simulation's own units: **sim cells per game-day**
+/// (≈1,065 today).
+///
+/// The queen's rate is a real rate, so it converts twice — once for the
+/// calendar (a game-day is [`REAL_DAYS_PER_GAME_DAY`] of her days) and once
+/// for the comb (one sim cell is [`REAL_CELLS_PER_SIM_CELL`] of her cells).
+/// Before S2 this was a flat 500 a game-day behind a player slider, which is
+/// neither a real rate nor a thing a beekeeper can set.
+const MAX_EGGS_DAY: f32 = REAL_EGGS_PER_DAY * REAL_DAYS_PER_GAME_DAY / REAL_CELLS_PER_SIM_CELL;
+
+// --- the four factors that regulate laying ---------------------------------
+//
+// Laying is `MAX_EGGS_DAY × D × P × N × F`. Nothing the player sets appears in
+// it: a queen's rate is set by the season, the pollen coming in, the nurses
+// available to raise what she lays, and the food in the comb.
+
+/// Weight on the *level* of day length in the seasonal laying drive **D**.
+///
+/// Photoperiod is the colony's calendar — it is the one cue available inside a
+/// dark cavity — and brood rearing tracks it with a lead, rising before the
+/// solstice and falling after it. Tuned so **D** reaches 1.0 across October and
+/// November, the Tasmanian lowland build-up.
+const LAY_DRIVE_DAYLIGHT: f32 = 0.85;
+/// Weight on the *trend* of day length in **D**: positive while the days are
+/// lengthening, negative while they shorten.
+///
+/// This is what makes the drive asymmetric about the solstices, and it is why a
+/// colony is building hard in September on a nine-and-a-half-hour day but
+/// winding down in March on the same day length. Without it the model would
+/// rear as much brood in autumn as in spring.
+const LAY_DRIVE_TREND: f32 = 0.30;
+/// The floor under **D**: a queenright colony never stops laying outright, it
+/// only slows to a handful of cells. Tasmanian lowland colonies rarely go
+/// completely broodless, which is why there is brood to find in August.
+const LAY_DRIVE_FLOOR: f32 = 0.08;
+/// Real days the trend in **D** is measured over.
+const LAY_DRIVE_TREND_DAYS: f32 = 10.0;
+
+/// Real days of pollen income the brood decision smooths over, and the time
+/// constant of [`Hive::pollen_fresh`]'s decay.
+///
+/// A colony reads the flow it is on now, not the one it was on a month ago;
+/// five days is about how long a pollen flow has to hold before the nest
+/// responds to it.
+const POLLEN_FRESH_DAYS: f32 = 5.0;
+/// Weight on fresh pollen income against standing bee bread in the pollen
+/// drive **P**.
+///
+/// Fresh pollen is worth more than stored: the July–August brood restart in
+/// Tasmania runs on wattle and gorse coming in the door, at a time of year
+/// when what is left in the combs is not much.
+const POLLEN_FRESH_WEIGHT: f32 = 1.0;
+/// Half-saturation point of **P**: the pollen supply (stores plus fresh
+/// income, both as multiples of the colony's daily draw × [`POLLEN_TARGET_DAYS`])
+/// at which the queen lays at half her pollen-limited rate. Saturating rather
+/// than linear, so a colony sitting on full beebread combs is not laying ten
+/// times as hard as one that is merely comfortable.
+const POLLEN_DRIVE_HALF: f32 = 0.5;
+
+/// Real open-brood cells one real in-hive bee can nurse.
+///
+/// A nurse feeds a larva over a thousand times a day, and the ratio of open
+/// brood a colony will actually carry against its adult population is the
+/// practical limit on how fast it can grow — it is why a nucleus builds up
+/// slowly however good the queen is. 2.5 open cells per bee is the band's top
+/// end (Winston 1987 ch. 12, cited from the work package), i.e. the most a
+/// colony manages on a strong flow. With today's scales this works out at an
+/// open-brood cap of 2 sim cells per agent at home.
+const OPEN_BROOD_PER_NURSE: f32 = 2.5;
+/// Fraction of the nurse cap over which **N** tapers to zero, so the queen
+/// eases off as the nest fills rather than slamming shut at the line.
+const NURSE_SOFT_FRAC: f32 = 0.25;
 /// How far apart, in comb-cell widths, adjacent frames sit when measuring the
 /// brood ball's spread across the frame stack (see `nest_dist`). Small enough
 /// that a strong nest bulges across four or more frames, large enough that she
@@ -1188,6 +1364,11 @@ const POLLEN_TARGET_DAYS: f32 = 3.0;
 const BROOD_FOOD_FLOOR: f32 = 0.2;
 /// Pollen fill below which an inspection reports the brood as short of pollen.
 const POLLEN_SHORT_FILL: f32 = 0.5;
+/// Seasonal drive **D** above which the colony behaves as though it is in the
+/// brood-rearing season: house bees keep the queen's nest clear of nectar, and
+/// an inspection may report the brood short of pollen. Below it the colony is
+/// winding down and backfills the nest for winter, as a real one does.
+const LAY_SEASON_DRIVE: f32 = 0.2;
 const FOOD_TARGET_DAYS: f32 = 10.0;
 const FORAGE_AUTO_STRENGTH: f32 = 0.5;
 /// Honey/nectar burned to secrete the wax for one comb cell. Drawing fresh comb
@@ -1299,15 +1480,85 @@ fn frame_outerness(fi: usize) -> f32 {
     ((fi % FRAMES_PER_BOX) as f32 - (FRAMES_PER_BOX as f32 - 1.0) / 2.0).abs()
 }
 
-/// Lifespan for a bee emerging in the given season. Spring and summer bees get
-/// the base (short) span; autumn and winter bees are reared as long-lived
-/// winter bees so the colony can overwinter (see `WINTER_BEE_LIFESPAN_MULT`).
-fn birth_lifespan(season: Season, rng: &mut impl Rng) -> u64 {
-    let base = rng.random_range(LIFESPAN_MIN..LIFESPAN_MAX);
-    match season {
-        Season::Autumn | Season::Winter => (base as f32 * WINTER_BEE_LIFESPAN_MULT) as u64,
-        _ => base,
-    }
+/// Lifespan for a bee emerging now, in ticks.
+///
+/// The caste is decided by what the colony is doing, not by the date: a bee
+/// reared on a shortening day into a nest that has all but stopped gets the
+/// long *diutinus* life, and one reared into a working nest gets a summer
+/// worker's few weeks (see [`BROOD_WORKING_PER_BEE`]).
+fn birth_lifespan(winter_bee: bool, rng: &mut impl Rng) -> u64 {
+    let (lo, hi) = if winter_bee {
+        (WINTER_LIFE_MIN_DAYS, WINTER_LIFE_MAX_DAYS)
+    } else {
+        (SUMMER_LIFE_MIN_DAYS, SUMMER_LIFE_MAX_DAYS)
+    };
+    real_days(rng.random_range(lo..hi))
+}
+
+/// The seasonal laying drive **D**, `0..=1`, from the length of the day and
+/// which way it is going.
+///
+/// Photoperiod is the only calendar a colony inside a dark cavity has, and
+/// brood rearing leads it: the nest is growing through September on days
+/// barely longer than June's, and shutting down through March on days the same
+/// length as September's. Mixing the day-length *level* with its *trend* is
+/// what reproduces that asymmetry; a function of day length alone would make
+/// autumn a mirror of spring.
+///
+/// The day-length figure is S1's own astronomical one
+/// ([`day_length_hours`] at [`REF_LAT`]), so the drive is tied to the same sun
+/// the foragers fly under.
+fn laying_drive(clock: &Clock) -> f32 {
+    let (level, trend) = photoperiod(clock);
+    (LAY_DRIVE_DAYLIGHT * level + LAY_DRIVE_TREND * trend + LAY_DRIVE_FLOOR).clamp(0.0, 1.0)
+}
+
+/// Where the year stands at [`REF_LAT`]: the day length as a fraction of the
+/// span between the year's shortest and longest day, and which way it is going
+/// over a [`LAY_DRIVE_TREND_DAYS`] window, as a fraction of the fastest change
+/// the year holds. Both are `-1..=1` (the level `0..=1`).
+fn photoperiod(clock: &Clock) -> (f32, f32) {
+    let (shortest, longest, trend_scale) = *photoperiod_bounds();
+    let doy = clock.real_day_of_year();
+    let len = day_length_hours(REF_LAT, doy);
+    let prev = day_length_hours(REF_LAT, doy - LAY_DRIVE_TREND_DAYS);
+    let span = (longest - shortest).max(1e-3);
+    (
+        ((len - shortest) / span).clamp(0.0, 1.0),
+        ((len - prev) / trend_scale).clamp(-1.0, 1.0),
+    )
+}
+
+/// True while the days are drawing in — midsummer through to midwinter.
+///
+/// This is the half of the year in which a colony winds down, and it is one of
+/// the two cues that make a *diutinus* bee: shortening days plus a brood nest
+/// that has stopped growing (Fluri 1982). Taking the trend rather than a date
+/// keeps the cue on the same sun the foragers fly under, and keeps it correct
+/// in a hemisphere where "autumn" is March.
+pub fn season_closing(clock: &Clock) -> bool {
+    photoperiod(clock).1 < 0.0
+}
+
+/// The year's shortest and longest day at [`REF_LAT`], and the largest
+/// day-length change across a [`LAY_DRIVE_TREND_DAYS`] window anywhere in the
+/// year (which falls at an equinox). All three are pure functions of latitude,
+/// so they are swept out of the year once and cached rather than hard-coded:
+/// in the southern hemisphere the solstices sit the opposite way round from the
+/// northern convention, and a sweep cannot get that backwards.
+fn photoperiod_bounds() -> &'static (f32, f32, f32) {
+    static BOUNDS: std::sync::OnceLock<(f32, f32, f32)> = std::sync::OnceLock::new();
+    BOUNDS.get_or_init(|| {
+        let (mut shortest, mut longest, mut scale) = (f32::MAX, f32::MIN, 0.0f32);
+        for d in 0..365 {
+            let doy = d as f32;
+            let len = day_length_hours(REF_LAT, doy);
+            shortest = shortest.min(len);
+            longest = longest.max(len);
+            scale = scale.max((len - day_length_hours(REF_LAT, doy - LAY_DRIVE_TREND_DAYS)).abs());
+        }
+        (shortest, longest, scale.max(1e-3))
+    })
 }
 
 /// A box lifted clean off a hive — its frames, the timber it is built from,
@@ -1369,6 +1620,8 @@ impl Hive {
             obs: Observation::default(),
             pollen_short: false,
             lay_debt: 0.0,
+            pollen_fresh: 0.0,
+            emerge_acc: 0.0,
             feed_debt: 0.0,
             build_debt: 0.0,
             build_food: 0.0,
@@ -1422,7 +1675,7 @@ impl Hive {
         let center: Vec2 = self.pos.into();
         let now = self.now;
         for i in 0..n {
-            let lifespan = rng.random_range(LIFESPAN_MIN..LIFESPAN_MAX);
+            let lifespan = birth_lifespan(false, rng);
             self.bees.push(Bee {
                 pos: center,
                 state: BeeState::InHive {
@@ -1433,6 +1686,7 @@ impl Hive {
                 born: now,
                 dies: now + lifespan,
                 news: None,
+                winter: false,
             });
         }
     }
@@ -1976,6 +2230,91 @@ impl Hive {
         }
     }
 
+    /// Put a pre-S2 colony onto the real time scale.
+    ///
+    /// Before S2 a worker spent 1,800 / 3,200 / 5,000 ticks as egg, larva and
+    /// pupa — 5 game-days, i.e. 38 real days — and an adult lived 22,000–40,000
+    /// ticks, with autumn bees given 3.5× that. None of those numbers mean the
+    /// same thing now, and a saved colony is full of them. Two conversions put
+    /// it right, and neither may move the colony:
+    ///
+    /// - **Brood** keeps its *position within its stage*. A larva two-thirds of
+    ///   the way through its old stage is a larva two-thirds of the way through
+    ///   the new one, so nothing hatches early, nothing is stranded, and the
+    ///   nest the player left is the nest they come back to.
+    /// - **Adults** keep their *position within their life*. Giving a bee her
+    ///   new span measured from her old birthday would kill most of the colony
+    ///   on the spot — the old spans are longer than the new ones — so instead
+    ///   her birthday is moved to wherever it has to be for her to be the same
+    ///   fraction through a new-scale life. A colony of mixed ages stays a
+    ///   colony of mixed ages, and the first deaths come when they would have.
+    ///
+    /// The bees' new spans are read off their old ones rather than drawn fresh,
+    /// so a colony that was all young bees stays all young bees and the load
+    /// needs no RNG.
+    ///
+    /// Writing `cells` directly here leaves the derived bit planes stale; the
+    /// caller (`App::apply_snapshot`) calls `recount`, which rebuilds them.
+    /// Nothing changes a cell's *kind*, so the tallies are untouched either
+    /// way.
+    pub fn migrate_life_cycle(&mut self, now: u64) {
+        /// The brood stage lengths this save's ages were written against.
+        const OLD_EGG: u32 = 1_800;
+        const OLD_LARVA: u32 = 3_200;
+        const OLD_CAPPED: u32 = 5_000;
+        /// The adult lifespan band they were drawn from, and the threshold
+        /// above which one had been given the old 3.5× winter-bee multiplier.
+        const OLD_LIFE_MIN: f32 = 22_000.0;
+        const OLD_LIFE_MAX: f32 = 40_000.0;
+        const OLD_WINTER_MARK: u64 = 60_000;
+
+        let restage = |age: u32, old: u32, new: u32| -> u32 {
+            let frac = (age as f32 / old as f32).clamp(0.0, 1.0);
+            ((frac * new as f32) as u32).min(new.saturating_sub(1))
+        };
+        for f in &mut self.frames {
+            for cell in f.cells.iter_mut() {
+                *cell = match *cell {
+                    Cell::Egg { age } => Cell::Egg {
+                        age: restage(age, OLD_EGG, EGG_TICKS),
+                    },
+                    Cell::Larva { age } => Cell::Larva {
+                        age: restage(age, OLD_LARVA, LARVA_TICKS),
+                    },
+                    Cell::Capped { age } => Cell::Capped {
+                        age: restage(age, OLD_CAPPED, CAPPED_TICKS),
+                    },
+                    other => other,
+                };
+            }
+        }
+
+        for b in &mut self.bees {
+            let old_life = b.dies.saturating_sub(b.born).max(1) as f32;
+            let winter = b.dies.saturating_sub(b.born) > OLD_WINTER_MARK;
+            // Where she sat in the old band, so a bee that had been given a
+            // long life still gets one.
+            let base = if winter {
+                (old_life / WINTER_BEE_LIFESPAN_MULT_LEGACY - OLD_LIFE_MIN)
+                    / (OLD_LIFE_MAX - OLD_LIFE_MIN)
+            } else {
+                (old_life - OLD_LIFE_MIN) / (OLD_LIFE_MAX - OLD_LIFE_MIN)
+            }
+            .clamp(0.0, 1.0);
+            let (lo, hi) = if winter {
+                (WINTER_LIFE_MIN_DAYS, WINTER_LIFE_MAX_DAYS)
+            } else {
+                (SUMMER_LIFE_MIN_DAYS, SUMMER_LIFE_MAX_DAYS)
+            };
+            let new_life = real_days(lo + base * (hi - lo)).max(1);
+            let lived = (now.saturating_sub(b.born) as f32 / old_life).clamp(0.0, 1.0);
+            let into = (lived * new_life as f32) as u64;
+            b.born = now.saturating_sub(into);
+            b.dies = b.born + new_life;
+            b.winter = winter;
+        }
+    }
+
     pub fn bees_foraging(&self) -> usize {
         self.bees
             .iter()
@@ -2076,10 +2415,92 @@ impl Hive {
     /// Returns the pollen and honey factors separately; laying follows the
     /// smaller.
     fn brood_appetite(&self) -> (f32, f32) {
-        let pollen = self.pollen_fill().clamp(0.0, 1.0);
-        let food =
-            ((self.food_fill() - BROOD_FOOD_FLOOR) / (1.0 - BROOD_FOOD_FLOOR)).clamp(0.0, 1.0);
-        (pollen, food)
+        (self.pollen_drive(), self.food_drive())
+    }
+
+    /// The pollen factor **P** of the laying rate, `0..=1`.
+    ///
+    /// Supply is what is in the combs *plus* what is coming in the door
+    /// ([`POLLEN_FRESH_WEIGHT`]), both measured against the colony's own daily
+    /// protein draw, and the response saturates rather than growing without
+    /// bound: a colony with twice the pollen it needs does not lay twice as
+    /// hard, it simply isn't short. With neither stores nor income this is
+    /// exactly zero and the queen stops, which is what a pollen dearth does to
+    /// a real brood nest.
+    fn pollen_drive(&self) -> f32 {
+        let s = (self.pollen_fill() + POLLEN_FRESH_WEIGHT * self.pollen_income_fill()).max(0.0);
+        s / (s + POLLEN_DRIVE_HALF)
+    }
+
+    /// Recent pollen income, on the same scale [`Hive::pollen_fill`] uses: a
+    /// multiple of `POLLEN_TARGET_DAYS` of the colony's daily pollen draw.
+    ///
+    /// [`Hive::pollen_fresh`] holds the units stored over the last
+    /// [`POLLEN_FRESH_DAYS`] (exponentially weighted), so dividing it by that
+    /// window gives units per real day.
+    fn pollen_income_fill(&self) -> f32 {
+        let larvae = self.counts.larvae as f32;
+        let pop = self.bees.len() as f32;
+        let daily =
+            (larvae * NURSE_POLLEN_PER_LARVA_DAY + pop * ADULT_POLLEN_PER_BEE_DAY).max(1e-3);
+        // The draw is per *game*-day; the income window is in real days.
+        let per_game_day = self.pollen_fresh / POLLEN_FRESH_DAYS * REAL_DAYS_PER_GAME_DAY;
+        per_game_day / (daily * POLLEN_TARGET_DAYS).max(1.0)
+    }
+
+    /// The food factor **F** of the laying rate, `0..=1`: honey and nectar in
+    /// the comb against the colony's target buffer, shutting laying down as the
+    /// stores fall toward [`BROOD_FOOD_FLOOR`].
+    fn food_drive(&self) -> f32 {
+        ((self.food_fill() - BROOD_FOOD_FLOOR) / (1.0 - BROOD_FOOD_FLOOR)).clamp(0.0, 1.0)
+    }
+
+    /// The nurse-capacity factor **N** of the laying rate, `0..=1`.
+    ///
+    /// However willing the queen and however good the flow, a colony will only
+    /// carry so much open brood per bee at home to feed it
+    /// ([`OPEN_BROOD_PER_NURSE`]) — which is why a nucleus builds up at the
+    /// pace it does instead of exploding. The taper over the last
+    /// [`NURSE_SOFT_FRAC`] of the cap keeps the brood nest from oscillating
+    /// against a hard edge.
+    fn nurse_drive(&self, home: f32) -> f32 {
+        let cap = OPEN_BROOD_PER_NURSE * home * REAL_BEES_PER_AGENT / REAL_CELLS_PER_SIM_CELL;
+        if cap <= 0.0 {
+            return 0.0;
+        }
+        let open = self.open_brood() as f32;
+        ((cap - open) / (NURSE_SOFT_FRAC * cap)).clamp(0.0, 1.0)
+    }
+
+    /// Open brood — eggs and larvae — the cells that have to be fed. Capped
+    /// brood needs warmth but no nursing.
+    pub fn open_brood(&self) -> u32 {
+        self.counts.eggs + self.counts.larvae
+    }
+
+    /// Real open-brood cells per real adult bee: the cue the colony reads to
+    /// decide whether the bees it is rearing now are summer bees or winter
+    /// ones, and whether its overwintered bees are back at work.
+    fn open_brood_per_bee(&self) -> f32 {
+        let bees = self.bees.len() as f32 * REAL_BEES_PER_AGENT;
+        if bees <= 0.0 {
+            return 0.0;
+        }
+        self.open_brood() as f32 * REAL_CELLS_PER_SIM_CELL / bees
+    }
+
+    /// Bees currently inside the hive: the pool that nurses brood, draws comb
+    /// and clusters.
+    fn bees_at_home(&self) -> f32 {
+        self.bees
+            .iter()
+            .filter(|b| {
+                matches!(
+                    b.state,
+                    BeeState::InHive { .. } | BeeState::HoldingWater | BeeState::Unloading { .. }
+                )
+            })
+            .count() as f32
     }
 
     /// How well-stocked the food store (nectar + honey) is, as a multiple of the
