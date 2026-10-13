@@ -15,10 +15,14 @@
 //! whatever is drawn over it, at every zoom, and features fade with distance
 //! instead of blinking.
 //!
-//! Averaging millions of tiles is far too much to do per frame, and fog of war
-//! and the seasons keep changing the answer, so the pyramid is rebuilt on a
-//! timer — and then only a band at a time, spreading the work over a handful of
-//! frames so the map never stalls for it.
+//! Averaging millions of tiles is far too much to do per frame, so the pyramid
+//! is built once and then kept up to date row by row: the world stamps each of
+//! its rows whenever something the map can see changes there (see
+//! [`World::row_epoch`]), and a refresh re-derives only the rows whose stamp
+//! has moved since it last looked. On a quiet frame that is nothing at all; on
+//! a busy one it is the handful of rows the bees are flying over. Only a new
+//! map or a new month — which repaints every blossom at once — costs a sweep
+//! of the whole island.
 
 use egui::Color32;
 
@@ -27,21 +31,25 @@ use crate::sim::flora::Species;
 use crate::sim::time::Month;
 use crate::sim::world::World;
 
-/// Once the pyramid is this many sim ticks old, start a fresh sweep so newly
-/// explored ground and depleted forage show up. Matches the whole-map raster's
-/// refresh: fog spreads slowly enough that a little latency is invisible.
-const REFRESH_TICKS: u64 = 120;
+/// Rows of the finest level re-derived in one refresh — 32 rows of the world,
+/// some 85,000 tiles of Tasmania, a few milliseconds.
+///
+/// Almost every frame has far less than this owing, and most have none at all.
+/// The cap is for the one moment that does: the turn of the game-day, when the
+/// seasonal pass can move patches on thousands of rows at once. Those are real
+/// changes, not the timer this cache used to run on, but re-deriving them all
+/// in the frame that noticed would be the same stall by another name. Spread
+/// instead, the island is right again inside a couple of seconds and no frame
+/// pays more than a fraction of its budget.
+///
+/// Rows are taken in rotation from wherever the last refresh stopped, so a
+/// corner of the map under constant change cannot starve the rest.
+const BAND_ROWS: usize = 16;
 
 /// How many levels to keep, the finest holding 2×2 tiles per cell. Four levels
 /// reach 16 tiles to a cell, which is as coarse as any level of detail the map
 /// draws as hexes has use for (see `MAX_LOD` in [`super::world`]).
 const LEVELS: usize = 4;
-
-/// Rows of the finest level refreshed per sweep step. A step costs a fraction
-/// of a millisecond per thousand rows, so the whole map is re-summarised over a
-/// few frames rather than in one hitch. Kept a multiple of `2^(LEVELS-1)` so
-/// each band lines up with a whole number of cells on every coarser level.
-const BAND_ROWS: i32 = 128;
 
 /// One cell of one level: the blended look of the square of tiles beneath it.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -113,13 +121,16 @@ pub struct MapSummary {
     levels: Vec<Level>,
     /// World dimensions the pyramid was built for.
     dims: (i32, i32),
-    /// Sim tick the last complete sweep finished on, for staleness.
-    built_tick: u64,
+    /// The stamp each *world* row carried when it was last summarised, one
+    /// entry per row of the map. Comparing against [`World::row_epoch`] says
+    /// exactly which rows have to be re-derived; a row whose stamp has not
+    /// moved cannot look different, so it is left alone.
+    seen: Vec<u64>,
     /// Calendar month the pyramid was built for, so the bloom summary re-bakes
     /// when the season turns rather than waiting out the refresh window.
     built_month: Option<Month>,
-    /// Row of the finest level the next sweep step resumes at; zero when no
-    /// sweep is in progress.
+    /// World row the next search for changed rows starts at, so the work is
+    /// shared round the map rather than always restarting at the top.
     cursor: i32,
 }
 
@@ -134,7 +145,7 @@ impl MapSummary {
         Self {
             levels: Vec::new(),
             dims: (0, 0),
-            built_tick: 0,
+            seen: Vec::new(),
             built_month: None,
             cursor: 0,
         }
@@ -142,12 +153,13 @@ impl MapSummary {
 
     /// Bring the pyramid up to date, to be called once before sampling a frame.
     ///
-    /// A new map (or a new month, which repaints every blossom) is summarised in
-    /// full there and then, because a half-built pyramid would draw a map with a
-    /// seam across it. Ordinary staleness — fog of war creeping outward as the
-    /// bees fly — is caught up a band at a time instead, so the cost lands as a
-    /// slice of a few frames rather than one visible stutter.
-    pub fn refresh(&mut self, world: &World, tick: u64, month: Month) {
+    /// A new map (or a new month, which repaints every blossom) is summarised
+    /// in full there and then, because a half-built pyramid would draw a map
+    /// with a seam across it. Everything else — fog of war creeping outward as
+    /// the bees fly, a patch worked below the level at which it still reads as
+    /// being in flower — moves one row of the world at a time, and only those
+    /// rows are re-derived.
+    pub fn refresh(&mut self, world: &World, month: Month) {
         if self.dims != (world.w, world.h) {
             self.allocate(world);
             self.dims = (world.w, world.h);
@@ -156,26 +168,54 @@ impl MapSummary {
         if self.levels.is_empty() {
             return;
         }
-        let rows = self.levels[0].h;
         if self.built_month != Some(month) {
-            self.resummarise(world, month, 0, rows);
+            let rows: Vec<i32> = (0..self.levels[0].h).collect();
+            self.resummarise(world, month, &rows);
+            self.seen.clear();
+            self.seen.extend((0..world.h).map(|y| world.row_epoch(y)));
             self.built_month = Some(month);
-            self.built_tick = tick;
-            self.cursor = 0;
             return;
         }
-        if self.cursor == 0 && tick.saturating_sub(self.built_tick) < REFRESH_TICKS {
-            return;
+        let dirty = self.dirty_rows(world);
+        if !dirty.is_empty() {
+            self.resummarise(world, month, &dirty);
         }
-        let from = self.cursor;
-        let to = (from + BAND_ROWS).min(rows);
-        self.resummarise(world, month, from, to);
-        if to >= rows {
-            self.built_tick = tick;
-            self.cursor = 0;
-        } else {
-            self.cursor = to;
+    }
+
+    /// Up to [`BAND_ROWS`] rows of the finest level holding a world row that
+    /// has changed since the last refresh, in ascending order — and, as a side
+    /// effect, the point at which this refresh is recorded as having seen
+    /// them. Rows left over are picked up by the next refresh, starting from
+    /// where this one stopped.
+    fn dirty_rows(&mut self, world: &World) -> Vec<i32> {
+        let mut dirty = Vec::new();
+        let h = world.h;
+        if h <= 0 {
+            return dirty;
         }
+        let start = self.cursor.rem_euclid(h);
+        for k in 0..h {
+            if dirty.len() >= BAND_ROWS {
+                break;
+            }
+            let y = (start + k) % h;
+            self.cursor = (y + 1) % h;
+            if self.seen[y as usize] == world.row_epoch(y) {
+                continue;
+            }
+            // Summarising a row of the finest level reads both world rows
+            // under it as they stand now, so both count as seen.
+            let ry = y / 2;
+            for yy in [ry * 2, ry * 2 + 1] {
+                if yy < h {
+                    self.seen[yy as usize] = world.row_epoch(yy);
+                }
+            }
+            dirty.push(ry);
+        }
+        dirty.sort_unstable();
+        dirty.dedup();
+        dirty
     }
 
     /// The blended look of the level-of-detail cell `(cx, cy)` — the block of
@@ -279,7 +319,7 @@ impl MapSummary {
     /// Size the levels for a world, discarding whatever was there before.
     fn allocate(&mut self, world: &World) {
         self.levels.clear();
-        self.cursor = 0;
+        self.seen = vec![0; world.h.max(0) as usize];
         let (mut w, mut h) = (div_up(world.w, 2), div_up(world.h, 2));
         for l in 0..LEVELS {
             if w < 1 || h < 1 {
@@ -296,29 +336,42 @@ impl MapSummary {
         }
     }
 
-    /// Re-summarise rows `from..to` of the finest level from the world itself,
-    /// then fold that band up through the coarser levels.
-    fn resummarise(&mut self, world: &World, month: Month, from: i32, to: i32) {
+    /// Re-summarise the given rows of the finest level from the world itself,
+    /// then fold them up through the coarser levels. `rows` must be ascending.
+    ///
+    /// A coarse cell is rebuilt from all four of its children, clean ones
+    /// included, so re-deriving a single row leaves every level exactly as a
+    /// sweep of the whole map would have — no seam where a rebuilt row meets
+    /// its neighbour.
+    fn resummarise(&mut self, world: &World, month: Month, rows: &[i32]) {
         let (w, h) = (self.levels[0].w, self.levels[0].h);
-        let (from, to) = (from.max(0), to.min(h));
-        for ry in from..to {
+        for &ry in rows {
+            if ry < 0 || ry >= h {
+                continue;
+            }
             for rx in 0..w {
                 let cell = summarise_tiles(world, month, rx * 2, ry * 2);
                 self.levels[0].cells[(ry as usize) * (w as usize) + rx as usize] = cell;
             }
         }
-        let (mut from, mut to) = (from, to);
+        let mut rows = rows.to_vec();
+        let mut parents = Vec::with_capacity(rows.len());
         for l in 1..self.levels.len() {
-            // A band always starts on a cell boundary, but its far end may fall
-            // mid-cell at the coarsest levels, so round outward to redo the
-            // whole cell rather than half of it.
-            from /= 2;
-            to = div_up(to, 2);
+            parents.clear();
+            for &r in &rows {
+                let p = r / 2;
+                if parents.last() != Some(&p) {
+                    parents.push(p);
+                }
+            }
+            std::mem::swap(&mut rows, &mut parents);
             let (lower, upper) = self.levels.split_at_mut(l);
             let src = &lower[l - 1];
             let dst = &mut upper[0];
-            let to = to.min(dst.h);
-            for ry in from..to {
+            for &ry in &rows {
+                if ry < 0 || ry >= dst.h {
+                    continue;
+                }
                 for rx in 0..dst.w {
                     let cell = fold(src, rx * 2, ry * 2);
                     dst.cells[(ry as usize) * (dst.w as usize) + rx as usize] = cell;
@@ -448,7 +501,9 @@ fn fold(src: &Level, x: i32, y: i32) -> Cell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::App;
     use crate::gui::terrain;
+    use crate::sim::MapKind;
     use crate::sim::world::{Terrain, Tile};
 
     fn world(w: i32, h: i32) -> World {
@@ -472,6 +527,7 @@ mod tests {
             flora_day: None,
             flora_plan: Vec::new(),
             active: Vec::new(),
+            rows: Default::default(),
         }
     }
 
@@ -558,16 +614,17 @@ mod tests {
 
     fn built(world: &World) -> MapSummary {
         let mut s = MapSummary::new();
-        s.refresh(world, 0, Month::January);
+        s.refresh(world, Month::January);
         s
     }
 
     /// Mark a `n × n` blob of tiles explored, as a first flight out of a new
-    /// apiary leaves behind.
+    /// apiary leaves behind. Goes through [`World::reveal`], the same door the
+    /// bees use, so the rows are stamped as changed.
     fn explore(w: &mut World, x0: i32, y0: i32, n: i32) {
         for y in y0..y0 + n {
             for x in x0..x0 + n {
-                w.tiles[(y * w.w + x) as usize].explored = true;
+                w.reveal(x, y);
             }
         }
     }
@@ -693,31 +750,167 @@ mod tests {
         }
     }
 
+    /// Paint a recognisable colour straight into a finest-level cell, so a
+    /// later refresh that re-derives that row can be told from one that
+    /// leaves it alone.
+    fn poison(s: &mut MapSummary, rx: i32, ry: i32) -> Cell {
+        let w = s.levels[0].w;
+        let mark = Cell {
+            r: 1,
+            g: 2,
+            b: 3,
+            cover: 255,
+            elev: 7,
+            bloom: None,
+            bloom_cover: 0,
+        };
+        s.levels[0].cells[(ry * w + rx) as usize] = mark;
+        mark
+    }
+
     #[test]
-    fn a_stale_pyramid_catches_up_a_band_at_a_time() {
-        // Fog spread after the last sweep shows up without a full rebuild, and
-        // without stalling the frame it was noticed on.
+    fn only_the_rows_that_changed_are_re_derived() {
+        // Replaces the old `a_stale_pyramid_catches_up_a_band_at_a_time`,
+        // which pinned the timer this cache no longer runs on: it swept the
+        // whole of Tasmania every 120 ticks, a band to a frame, and the player
+        // felt the island bog down every game-hour and a half for it.
+        //
+        // The invariant that replaces it is the stronger one. Fog spread since
+        // the last look must show up at once — not a band at a time, and not
+        // after a wait — while ground that has not changed must not be read
+        // again at all. A cell painted by hand into an untouched row survives
+        // the refresh; if the sweep still ran over everything, it wouldn't.
         let mut w = world(64, 700);
         let mut s = built(&w);
-        for t in w.tiles.iter_mut() {
-            t.explored = true;
-        }
         let dark = s.block(0, 0, 4).unwrap().fill;
-        // Not yet due: the map still shows what it last swept.
-        s.refresh(&w, REFRESH_TICKS - 1, Month::January);
-        assert_eq!(s.block(0, 0, 4).unwrap().fill, dark);
-        // Due now. Sweeping takes several steps, and finishes.
-        let mut steps = 0;
-        loop {
-            s.refresh(&w, REFRESH_TICKS, Month::January);
-            steps += 1;
-            if s.cursor == 0 {
+
+        // Nothing has moved: the refresh is a no-op, marked cell and all.
+        let mark = poison(&mut s, 3, 300);
+        s.refresh(&w, Month::January);
+        assert_eq!(
+            s.levels[0].cells[(300 * s.levels[0].w + 3) as usize],
+            mark,
+            "an unchanged map was summarised again"
+        );
+
+        // A bee lifts the fog over the top-left corner. One refresh shows it:
+        // a handful of rows is well inside what a single refresh takes on.
+        explore(&mut w, 0, 0, 8);
+        s.refresh(&w, Month::January);
+        assert!(
+            s.block(0, 0, 4).unwrap().fill.r() > dark.r(),
+            "the fog the bee lifted never reached the map"
+        );
+        assert_eq!(
+            s.levels[0].cells[(300 * s.levels[0].w + 3) as usize],
+            mark,
+            "rows nowhere near the change were re-derived too"
+        );
+    }
+
+    #[test]
+    fn a_change_sweeping_the_whole_map_is_caught_up_over_several_frames() {
+        // A day's turn of the seasons moves patches on thousands of rows at
+        // once. Every one is a real change, so there is no timer to blame —
+        // but re-deriving them all in the frame that noticed would be the same
+        // stall by another name. The catch-up is bounded per refresh, shared
+        // round the map so no part of it starves, and it finishes.
+        let mut w = world(64, 700);
+        let mut s = built(&w);
+        let dark = s.block(0, 0, 4).unwrap().fill;
+        for y in 0..w.h {
+            for x in 0..w.w {
+                w.reveal(x, y);
+            }
+        }
+        s.refresh(&w, Month::January);
+        let mut lit = 0;
+        let rows = s.levels[0].h;
+        for _ in 0..rows {
+            if s.block(0, (rows - 1) / 2, 4).unwrap().fill.r() > dark.r() {
                 break;
             }
-            assert!(steps < 20, "the sweep never finished");
+            lit += 1;
+            s.refresh(&w, Month::January);
         }
-        assert!(steps > 1, "the whole map was rebuilt in one go");
-        assert!(s.block(0, 0, 4).unwrap().fill.r() > dark.r());
+        assert!(lit > 1, "the whole map was caught up in one frame");
+        settle(&mut s, &w, Month::January);
+        assert_matches_a_full_rebuild(&s, &w, Month::January, "after a map-wide change");
+    }
+
+    #[test]
+    fn a_coarse_level_has_no_seam_where_a_single_row_was_re_derived() {
+        // The banded sweep existed because a half-built pyramid draws a seam
+        // across the map. Row-at-a-time updating has to be free of that by
+        // construction: every level a changed row reaches must come out
+        // exactly as a sweep of the whole map would have left it.
+        let mut w = world(96, 96);
+        let mut s = built(&w);
+        explore(&mut w, 40, 45, 3);
+        s.refresh(&w, Month::January);
+        let whole = built(&w);
+        for l in 0..s.levels.len() {
+            assert_eq!(
+                s.levels[l].cells, whole.levels[l].cells,
+                "level {l} differs from a full rebuild"
+            );
+        }
+    }
+
+    #[test]
+    fn a_patch_worked_out_stops_colouring_the_map() {
+        // The other input that changes under the player: a forager drawing a
+        // patch below the level at which it still reads as being in flower.
+        // Out of season that is what takes the blossom off the map, and it
+        // used to wait out the refresh timer.
+        let mut w = world_in_bloom(16, 16, 16 * 16);
+        // A month apple blossom is out of bloom in, so the patches read as in
+        // flower only for as long as they hold forage.
+        let month = Month::February;
+        let mut s = MapSummary::new();
+        s.refresh(&w, month);
+        assert!(
+            s.block(0, 0, 16).unwrap().bloom_cover > 0.95,
+            "the field should start in full flower"
+        );
+        for y in 0..16 {
+            for x in 0..16 {
+                let mut f = w.forage_mut(x, y).unwrap();
+                f.nectar = 0.0;
+                f.pollen = 0.0;
+            }
+        }
+        s.refresh(&w, month);
+        let b = s.block(0, 0, 16).unwrap();
+        assert!(
+            b.bloom.is_none() && b.bloom_cover == 0.0,
+            "a stripped field is still drawn in blossom ({:?}, cover {:.3})",
+            b.bloom,
+            b.bloom_cover
+        );
+    }
+
+    #[test]
+    fn a_change_of_month_repaints_every_blossom() {
+        // Nothing stamps a row when the calendar moves — the month is the
+        // same for all of them — so the month is still watched in its own
+        // right, and moving it rebuilds the lot.
+        let w = world_in_bloom(16, 16, 16 * 16);
+        let mut s = MapSummary::new();
+        s.refresh(&w, Month::September);
+        let september = s.block(0, 0, 16).unwrap();
+        assert!(september.bloom.is_some());
+        // Apple blossom is out of flower in February, and these fixture
+        // patches are stocked, so what changes is the ground they colour...
+        s.refresh(&w, Month::February);
+        for l in 0..s.levels.len() {
+            let mut fresh = MapSummary::new();
+            fresh.refresh(&w, Month::February);
+            assert_eq!(
+                s.levels[l].cells, fresh.levels[l].cells,
+                "level {l} was not repainted for the new month"
+            );
+        }
     }
 
     /// A patch of apple blossom covering `blooms` of the tiles in a `w × h`
@@ -747,6 +940,90 @@ mod tests {
             );
         }
         world
+    }
+
+    /// Assert a pyramid kept up to date row by row is indistinguishable from
+    /// one built from scratch — at every level, cell for cell. This is the
+    /// test that would catch a change to the world nobody remembered to stamp
+    /// a row for.
+    /// Refresh until the pyramid has caught up, as a run of frames would.
+    /// A refresh re-derives at most [`BAND_ROWS`] rows, so a change sweeping
+    /// the whole map takes a few turns to land.
+    fn settle(s: &mut MapSummary, world: &World, month: Month) {
+        let turns = (world.h as usize).div_ceil(BAND_ROWS) + 2;
+        for _ in 0..turns {
+            s.refresh(world, month);
+        }
+    }
+
+    fn assert_matches_a_full_rebuild(s: &MapSummary, world: &World, month: Month, when: &str) {
+        let mut fresh = MapSummary::new();
+        fresh.refresh(world, month);
+        for l in 0..fresh.levels.len() {
+            let (got, want) = (&s.levels[l].cells, &fresh.levels[l].cells);
+            let wrong = got
+                .iter()
+                .zip(want)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .count();
+            assert_eq!(wrong, 0, "{when}: {wrong} cells of level {l} are stale");
+        }
+    }
+
+    #[test]
+    fn a_day_of_play_leaves_the_map_exactly_as_a_rebuild_would() {
+        // The whole design in one assertion. Run the game — bees flying,
+        // fog lifting, patches worked down and growing back, the flora pass
+        // turning over at the day boundary — refreshing the pyramid every tick
+        // as the overworld does, and it must come out identical to a pyramid
+        // built from the finished world. Anything the sim changes without
+        // stamping its row shows up here as a stale cell.
+        let mut app = App::with_seed_map(100, MapKind::Procedural { w: 60, h: 40 });
+        let mut s = MapSummary::new();
+        s.refresh(&app.world, app.clock.month());
+        let explored = |app: &App| app.world.tiles.iter().filter(|t| t.explored).count();
+        let before = explored(&app);
+        for _ in 0..6000 {
+            app.tick();
+            s.refresh(&app.world, app.clock.month());
+        }
+        assert!(
+            explored(&app) > before,
+            "the bees never went anywhere, so this proves nothing"
+        );
+        settle(&mut s, &app.world, app.clock.month());
+        assert_matches_a_full_rebuild(&s, &app.world, app.clock.month(), "after three days");
+    }
+
+    #[test]
+    fn a_restored_save_is_not_drawn_through_the_old_map() {
+        // A cache outlives the world it was built from: loading a game
+        // replaces the world under it with the same dimensions in the same
+        // month, so nothing else about it looks different. Every row of the
+        // restored world has to read as news, or the player goes on seeing the
+        // fog and blossom of the game they just left.
+        let mut app = App::with_seed_map(100, MapKind::Procedural { w: 60, h: 40 });
+        for _ in 0..6000 {
+            app.tick();
+        }
+        let bytes = app.encode_save().expect("a save should encode");
+
+        // A second game on the same map, far less of it explored, with a
+        // pyramid that has been kept up to date all along.
+        let mut other = App::with_seed_map(100, MapKind::Procedural { w: 60, h: 40 });
+        let mut s = MapSummary::new();
+        for _ in 0..200 {
+            other.tick();
+            s.refresh(&other.world, other.clock.month());
+        }
+        other.apply_snapshot(App::decode_save(&bytes).expect("a save should decode"));
+        settle(&mut s, &other.world, other.clock.month());
+        assert_matches_a_full_rebuild(&s, &other.world, other.clock.month(), "after a load");
+        assert!(
+            other.world.tiles.iter().filter(|t| t.explored).count() > 100,
+            "the restored game should have real ground explored to show"
+        );
     }
 
     #[test]
