@@ -1977,9 +1977,12 @@ fn water_reachability_report() {
 
     // Best-case water reach (max_out_dist) at dawn, midsummer, fair weather.
     // max_out_dist = (daylight_left - GATHER_TIME) * FLIGHT_SPEED * flight_mul / 2.
-    let peak_daylight = 0.80 * 2000.0; // Dec/Jan day_length * TICKS_PER_DAY
+    // Day length is astronomical now (S1), so take it from the clock itself at
+    // the two solstices rather than from a hand-written monthly table.
+    use crate::sim::{REF_LAT, day_length_hours};
+    let peak_daylight = day_length_hours(REF_LAT, 355.0) / 24.0 * 2000.0; // 21 Dec
     let reach_peak = (peak_daylight - 26.0) * 0.22 * 1.0 / 2.0;
-    let winter_daylight = 0.34 * 2000.0; // Jul day_length * TICKS_PER_DAY
+    let winter_daylight = day_length_hours(REF_LAT, 171.0) / 24.0 * 2000.0; // 21 Jun
     let reach_winter = (winter_daylight - 26.0) * 0.22 * 1.0 / 2.0;
 
     println!("Tasmania {w}x{h}, {land} land tiles");
