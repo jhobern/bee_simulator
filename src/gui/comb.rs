@@ -554,6 +554,7 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
             p,
             rect,
             &cell_info(
+                frame,
                 col,
                 row,
                 hive.shown_cell(hive.selected_frame, col, row, tick),
@@ -1068,24 +1069,73 @@ fn blur(src: &[f32], cols: usize, rows: usize, r: usize) -> Vec<f32> {
 }
 
 /// The lines shown in the hover inspection panel for comb cell `(x, y)`.
-fn cell_info(x: usize, y: usize, cell: Cell) -> Vec<String> {
+///
+/// This is the view's answer to "what am I looking at". Nothing on a frame is
+/// labelled, several classes of cell are necessarily close in colour, and the
+/// comb carries history — which flower a cell's pollen came off, how many
+/// generations of brood have been raised in it — that no amount of palette
+/// work can show. So the hover says it in words.
+///
+/// Amounts are given in grams off [`crate::sim::scale`], not in the game's own
+/// store units, because "about 3 g" is a thing a beekeeper can picture and
+/// "4 u" is not. (G4 does this for the whole interface; this is the comb's
+/// share of it.)
+fn cell_info(f: &Frame, x: usize, y: usize, cell: Cell) -> Vec<String> {
+    let ci = Frame::idx(x, y);
     // Each store is measured against its own cell capacity: a pollen cell
     // holds several times what a cell of open nectar does.
     let pct = |c: Cell| (c.fill_frac() * 100.0).clamp(0.0, 100.0);
+    // Liquid stores and bee bread are weighed on different scales: a cell of
+    // packed pollen is both denser and heavier than a cell of honey.
+    let grams = |c: Cell| {
+        let kg = if c.is_pollen_store() {
+            crate::sim::scale::pollen_kg(c.amount())
+        } else {
+            crate::sim::scale::honey_kg(c.amount())
+        };
+        let g = kg * 1000.0;
+        if g >= 10.0 {
+            format!("{g:.0} g")
+        } else {
+            format!("{g:.1} g")
+        }
+    };
+    let store = |what: &str, c: Cell| format!("{what} · {:.0}% full · {}", pct(c), grams(c));
     let line = match cell {
-        Cell::Bare => "Bare wax".to_string(),
-        Cell::Comb => "Drawn comb".to_string(),
-        Cell::Honey(_) => format!("Ripe honey · {:.0}% full", pct(cell)),
-        Cell::CappedHoney(_) => format!("Capped honey · {:.0}% full", pct(cell)),
-        Cell::Nectar(_) => format!("Nectar · {:.0}% full", pct(cell)),
-        Cell::Pollen(_) => format!("Raw pollen · {:.0}% packed", pct(cell)),
-        Cell::BeeBread(_) => format!("Bee bread · {:.0}% packed", pct(cell)),
-        Cell::Syrup(_) => format!("Fed syrup · {:.0}% full", pct(cell)),
+        Cell::Bare => "Bare foundation, not yet drawn out".to_string(),
+        Cell::Comb => "Drawn comb, empty".to_string(),
+        Cell::Honey(_) => store("Ripe honey", cell),
+        Cell::CappedHoney(_) => store("Capped honey", cell),
+        Cell::Nectar(_) => store("Nectar, still ripening", cell),
+        Cell::Syrup(_) => store("Fed syrup", cell),
+        Cell::Pollen(_) => format!("Raw pollen{} · {}", pollen_from(f, ci), grams(cell)),
+        Cell::BeeBread(_) => format!("Bee bread{} · {}", pollen_from(f, ci), grams(cell)),
         Cell::Egg { age } => brood_line("Egg", age, EGG_TICKS, "hatch"),
         Cell::Larva { age } => brood_line("Larva", age, LARVA_TICKS, "cap"),
-        Cell::Capped { age } => brood_line("Capped brood", age, CAPPED_TICKS, "emerge"),
+        Cell::Capped { age } => brood_line("Capped worker brood", age, CAPPED_TICKS, "emerge"),
     };
-    vec![format!("Cell ({x}, {y})"), line]
+    let mut out = vec![format!("Cell ({x}, {y})"), line];
+    // What the comb itself has been used for. Every pupa leaves her cocoon
+    // behind, so this is both why the cell is the colour it is and a thing the
+    // beekeeper acts on: old brood comb is what gets culled out of a hive.
+    out.push(match f.cocoons_at(ci) {
+        0 => "Comb never used for brood".to_string(),
+        1 => "Comb used for 1 brood cycle".to_string(),
+        n => format!("Comb used for {n} brood cycles"),
+    });
+    out
+}
+
+/// " — white clover", where the flower a cell's pollen was packed from is
+/// recorded; nothing at all where it is not, which is the case for the comb a
+/// bought nucleus arrives on and for anything stored before the game recorded
+/// it. Reads [`Frame::pollen_at`], the same record the cell is coloured from.
+fn pollen_from(f: &Frame, ci: usize) -> String {
+    match f.pollen_at(ci) {
+        Some(crate::pollen::Source::Flower(s)) => format!(" — {}", s.name().to_lowercase()),
+        Some(crate::pollen::Source::Patty) => " — pollen substitute patty".to_string(),
+        None => String::new(),
+    }
 }
 
 /// Describe a brood cell's development in human terms: how long it has been in
@@ -1216,6 +1266,91 @@ mod tests {
         assert!(
             (a - 1.0).abs() < 1e-4,
             "phase {a} should be 1 radian into the turn"
+        );
+    }
+}
+
+#[cfg(test)]
+mod info_tests {
+    use super::*;
+    use crate::pollen::Source;
+    use crate::sim::flora::Species;
+    use crate::sim::interior::{CELL_UNITS, POLLEN_CELL_UNITS};
+
+    /// The hover panel is where the comb says in words what the palette can
+    /// only hint at: which flower a cell's pollen came off, how much is
+    /// actually in there in grams, and how many generations of brood the comb
+    /// has reared. If any of those silently stop being reported, the view goes
+    /// back to being a wall of unlabelled hexagons.
+    #[test]
+    fn the_hover_names_the_flower_the_weight_and_the_combs_history() {
+        let mut f = Frame::new();
+        let ci = Frame::idx(3, 4);
+        f.cells[ci] = Cell::BeeBread(POLLEN_CELL_UNITS);
+        f.set_pollen(ci, Some(Source::Flower(Species::WhiteClover)));
+        f.seed_cocoons(ci, 7);
+
+        let out = cell_info(&f, 3, 4, f.cells[ci]);
+        assert_eq!(out[0], "Cell (3, 4)");
+        assert!(
+            out[1].starts_with("Bee bread — white clover · "),
+            "bee bread must name its flower: {:?}",
+            out[1]
+        );
+        assert!(out[1].ends_with(" g"), "and weigh it: {:?}", out[1]);
+        assert_eq!(out[2], "Comb used for 7 brood cycles");
+    }
+
+    /// Pollen with no recorded source (bought comb, or anything stored before
+    /// the game tracked it) must say nothing rather than guess a flower.
+    #[test]
+    fn unrecorded_pollen_names_no_flower() {
+        let mut f = Frame::new();
+        let ci = Frame::idx(1, 1);
+        f.cells[ci] = Cell::Pollen(POLLEN_CELL_UNITS / 2.0);
+        let out = cell_info(&f, 1, 1, f.cells[ci]);
+        assert!(
+            out[1].starts_with("Raw pollen · "),
+            "no source must mean no flower named: {:?}",
+            out[1]
+        );
+        assert!(!out[1].contains('—'), "{:?}", out[1]);
+        assert_eq!(out[2], "Comb never used for brood");
+    }
+
+    /// Sealed brood and sealed honey look alike at a glance and are the two
+    /// cells it matters most not to confuse, so each must name itself.
+    #[test]
+    fn sealed_brood_and_sealed_honey_name_themselves_apart() {
+        let mut f = Frame::new();
+        let b = Frame::idx(5, 5);
+        let h = Frame::idx(6, 5);
+        f.cells[b] = Cell::Capped { age: 0 };
+        f.cells[h] = Cell::CappedHoney(CELL_UNITS);
+        assert!(
+            cell_info(&f, 5, 5, f.cells[b])[1].starts_with("Capped worker brood · "),
+            "{:?}",
+            cell_info(&f, 5, 5, f.cells[b])[1]
+        );
+        assert!(
+            cell_info(&f, 6, 5, f.cells[h])[1].starts_with("Capped honey · "),
+            "{:?}",
+            cell_info(&f, 6, 5, f.cells[h])[1]
+        );
+    }
+
+    /// A patty is not a flower, and the hover should not pretend otherwise.
+    #[test]
+    fn a_substitute_patty_is_named_as_one() {
+        let mut f = Frame::new();
+        let ci = Frame::idx(2, 2);
+        f.cells[ci] = Cell::BeeBread(POLLEN_CELL_UNITS);
+        f.set_pollen(ci, Some(Source::Patty));
+        assert!(
+            cell_info(&f, 2, 2, f.cells[ci])[1]
+                .starts_with("Bee bread — pollen substitute patty · "),
+            "{:?}",
+            cell_info(&f, 2, 2, f.cells[ci])[1]
         );
     }
 }

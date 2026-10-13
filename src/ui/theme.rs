@@ -93,23 +93,52 @@ pub const QUEEN: Color = Color::Rgb(240, 140, 200);
 /// Drones: the fat, dark males that loaf on the comb in the warm months. Drawn
 /// noticeably darker and chunkier than the amber worker bees.
 pub const DRONE: Color = Color::Rgb(70, 58, 44);
+/// The comb's own colours come from [`crate::comb_palette`], the one table
+/// both front-ends paint a frame from. The terminal used to keep its own set,
+/// which is how the two views drifted apart on what a frame looks like and how
+/// the strips ended up with pairs of bands a colour-blind player cannot tell
+/// apart — the palette module measures every pair in ΔE and the terminal gets
+/// the benefit of that for nothing.
+const fn rgb(c: crate::comb_palette::Rgb) -> Color {
+    Color::Rgb(c.0, c.1, c.2)
+}
+
 /// Capped, ripe honey: a warm gold cell sealed under a pale wax capping.
-pub const HONEY: Color = Color::Rgb(236, 190, 70);
+pub const HONEY: Color = rgb(crate::comb_palette::HONEY);
 /// The pale wax cappings drawn over sealed honey cells.
-pub const WAXCAP: Color = Color::Rgb(242, 230, 198);
-/// Fresh, uncapped nectar: a deeper, glistening wet gold, distinct from the
-/// pale-capped honey beside it.
-pub const NECTAR: Color = Color::Rgb(206, 152, 44);
-pub const POLLEN: Color = Color::Rgb(226, 142, 40);
+pub const WAXCAP: Color = rgb(crate::comb_palette::CAPPING);
+/// Fresh, uncapped nectar: a dark, wet russet, distinct from the ripe gold and
+/// the pale-capped honey beside it.
+pub const NECTAR: Color = rgb(crate::comb_palette::NECTAR);
+/// Raw stored pollen, as the key paints it: a representative colour out of the
+/// species table, since a real pollen cell takes the hue of its own flower.
+pub fn pollen() -> Color {
+    rgb(crate::comb_palette::CellClass::Pollen.swatch())
+}
 /// Cured bee bread: the same pollen, darkened and dulled by the ferment and
 /// the honey glaze over it, so a cured cell reads as older than the raw load
 /// rammed in beside it.
-pub const BEE_BREAD: Color = Color::Rgb(158, 92, 30);
-/// Fed sugar syrup: clear and pale, so it never reads as the colony's honey.
-pub const SYRUP: Color = Color::Rgb(196, 210, 214);
-pub const BROOD: Color = Color::Rgb(150, 120, 80);
-pub const COMB: Color = Color::Rgb(58, 46, 22);
-pub const BARE: Color = Color::Rgb(20, 17, 13);
+pub fn bee_bread() -> Color {
+    rgb(crate::comb_palette::CellClass::BeeBread.swatch())
+}
+/// Fed sugar syrup: clear and cool, so it never reads as the colony's honey.
+pub const SYRUP: Color = rgb(crate::comb_palette::SYRUP);
+/// A brood capping, tinted out of the comb it is spun from.
+pub const BROOD: Color = rgb(crate::comb_palette::BROOD_CAP_LEGEND);
+/// Empty drawn comb, at the stain of a frame a couple of seasons old.
+pub const COMB: Color = rgb(crate::comb_palette::COMB_LEGEND);
+/// Bare foundation, not yet drawn out.
+pub const BARE: Color = rgb(crate::comb_palette::FOUNDATION);
+
+/// The base a part-filled store is shaded up from.
+///
+/// Not the comb's own colour: a terminal cell is a block of flat colour with no
+/// shape to it, so "nearly empty" has to be read off brightness alone, and
+/// blending from the mid-tan of drawn comb leaves a lightly stocked cell within
+/// a few ΔE of the empty one beside it. Shading up out of the dark of an unlit
+/// cell mouth gives the fill the whole range to move over, and matches what the
+/// graphical view does with light and depth instead.
+const FILL_FLOOR: Color = Color::Rgb(58, 46, 22);
 
 /// Glyph + foreground + background for a comb cell in the interior view.
 pub fn cell_style(cell: crate::sim::interior::Cell) -> (char, Color, Color) {
@@ -125,31 +154,35 @@ pub fn cell_style(cell: crate::sim::interior::Cell) -> (char, Color, Color) {
         Cell::CappedHoney(_) => (
             '\u{2580}',
             WAXCAP,
-            fill_shade(COMB, HONEY, cell.fill_frac()),
+            fill_shade(FILL_FLOOR, HONEY, cell.fill_frac()),
         ),
-        Cell::Honey(_) => (' ', Color::Reset, fill_shade(COMB, HONEY, cell.fill_frac())),
+        Cell::Honey(_) => (
+            ' ',
+            Color::Reset,
+            fill_shade(FILL_FLOOR, HONEY, cell.fill_frac()),
+        ),
         Cell::Nectar(_) => (
             ' ',
             Color::Reset,
-            fill_shade(COMB, NECTAR, cell.fill_frac()),
+            fill_shade(FILL_FLOOR, NECTAR, cell.fill_frac()),
         ),
         Cell::Pollen(_) => (
             ' ',
             Color::Reset,
-            fill_shade(COMB, POLLEN, cell.fill_frac()),
+            fill_shade(FILL_FLOOR, pollen(), cell.fill_frac()),
         ),
         Cell::BeeBread(_) => (
             ' ',
             Color::Reset,
-            fill_shade(COMB, BEE_BREAD, cell.fill_frac()),
+            fill_shade(FILL_FLOOR, bee_bread(), cell.fill_frac()),
         ),
-        Cell::Syrup(_) => (' ', Color::Reset, fill_shade(COMB, SYRUP, cell.fill_frac())),
-        Cell::Egg { .. } => ('\u{00b7}', Color::Rgb(245, 245, 245), COMB),
-        Cell::Larva { .. } => (
-            '\u{25e6}',
-            Color::Rgb(246, 235, 200),
-            Color::Rgb(74, 60, 30),
+        Cell::Syrup(_) => (
+            ' ',
+            Color::Reset,
+            fill_shade(FILL_FLOOR, SYRUP, cell.fill_frac()),
         ),
+        Cell::Egg { .. } => ('\u{00b7}', rgb(crate::comb_palette::BROOD_WHITE), COMB),
+        Cell::Larva { .. } => ('\u{25e6}', rgb(crate::comb_palette::BROOD_WHITE), COMB),
         Cell::Capped { .. } => ('\u{2229}', Color::Rgb(120, 96, 60), BROOD),
     }
 }
@@ -196,7 +229,9 @@ pub fn bee_bread_color(
 /// stores use.
 pub fn pollen_legend_hues(cured: bool) -> [Color; 4] {
     crate::pollen::LEGEND.map(|s| {
-        let h = crate::pollen::species_hue(s);
+        // Through the same lightness band a stored cell goes through, so the
+        // key is painted in colours the comb can actually show.
+        let h = crate::pollen::band(crate::pollen::species_hue(s));
         let (r, g, b) = if cured { crate::pollen::cured(h) } else { h };
         Color::Rgb(r, g, b)
     })

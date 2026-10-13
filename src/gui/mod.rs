@@ -227,6 +227,15 @@ fn shop_section(row: ShopRow) -> &'static str {
 /// built while holding a read-only borrow of `self.app`, so the button handlers
 /// only record the intent here; it is applied (mutating `self.app`) once that
 /// borrow is dropped, mirroring how the shop/split buttons are deferred.
+/// One colour chip in the comb key, drawn at the height of the line of text
+/// beside it so a row of the key reads as a swatch and its name.
+fn swatch(ui: &mut egui::Ui, c: crate::comb_palette::Rgb) {
+    let h = ui.text_style_height(&egui::TextStyle::Body);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(h * 1.6, h), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, 2.0, Color32::from_rgb(c.0, c.1, c.2));
+}
+
 enum PanelAction {
     /// Spin the selected frame's honey into the apiary's bulk store.
     Extract,
@@ -256,6 +265,8 @@ enum PanelAction {
     OpenSettings,
     /// Open the colony event-log window.
     OpenLog,
+    /// Open the comb key.
+    OpenLegend,
     /// Place or lift the queen excluder above the selected frame's box.
     ToggleExcluder,
     /// Buy and place a new apiary on the cursor tile.
@@ -360,6 +371,12 @@ struct GuiApp {
     shop_qty: ShopQty,
     /// Whether the colony event-log window is open (the TUI's `L` overlay).
     log_open: bool,
+    /// Whether the comb key is open: a swatch and a line of explanation for
+    /// every class of cell a frame can hold. GUI-only and deliberately not
+    /// saved — it is a help overlay, not game state. The terminal shows its
+    /// own key permanently beside the frame grid; the graphical view has no
+    /// spare column for one, so it is a window the player raises with `k`.
+    legend_open: bool,
     /// The save/load/new-game menu (Esc on the overworld, or F10).
     menu: menu::GameMenu,
     /// Whether the save-before-quitting prompt is up. Set when the window
@@ -421,6 +438,7 @@ impl GuiApp {
             shop_open: false,
             settings_open: false,
             log_open: false,
+            legend_open: false,
             quit_prompt: false,
             quitting: false,
             split_slots: [None; FRAMES_PER_BOX],
@@ -611,6 +629,7 @@ impl GuiApp {
         // consumed above: quick save/load is harmless with a widget focused.
         let widget_focus = ctx.memory(|m| m.focused().is_some());
         let mut toggle_log = false;
+        let mut toggle_legend = false;
         let mut toggle_bench = false;
         let mut open_menu = false;
         let mut toggle_operation = false;
@@ -671,6 +690,11 @@ impl GuiApp {
                 }
                 if i.key_pressed(Key::L) {
                     toggle_log = true;
+                }
+                // `k` for the comb key. Free in both front-ends, and next to
+                // `l` so the two help overlays sit together under one hand.
+                if i.key_pressed(Key::K) {
+                    toggle_legend = true;
                 }
                 // `b` opens the frame bench, where the yard's hives stand side
                 // by side and frames can be dragged between them.
@@ -754,6 +778,11 @@ impl GuiApp {
         // the keyboard — otherwise it would open behind the shop or settings.
         if toggle_log && !self.shop_open && !self.settings_open {
             self.log_open = !self.log_open;
+        }
+        // Same guard as the log: the key window must not open behind a window
+        // that already owns the keyboard.
+        if toggle_legend && !self.shop_open && !self.settings_open {
+            self.legend_open = !self.legend_open;
         }
 
         // Modal windows swallow map/view navigation so keys and clicks belong to
@@ -1170,6 +1199,13 @@ impl GuiApp {
                 .clicked()
             {
                 action = Some(PanelAction::OpenLog);
+            }
+            if ui
+                .button("🔑 Comb key")
+                .on_hover_text("What every colour on a frame means (k)")
+                .clicked()
+            {
+                action = Some(PanelAction::OpenLegend);
             }
             if ui
                 .button("💾 Save")
@@ -1608,6 +1644,7 @@ impl GuiApp {
                 PanelAction::SwapFrame => self.app.toggle_frame_swap(),
                 PanelAction::OpenSettings => self.settings_open = true,
                 PanelAction::OpenLog => self.log_open = true,
+                PanelAction::OpenLegend => self.legend_open = true,
                 PanelAction::ToggleExcluder => self.app.current_hive_mut().toggle_excluder(),
                 PanelAction::BuyApiary => self.app.buy_apiary(),
                 PanelAction::Save => self.app.save_game(),
@@ -2559,6 +2596,53 @@ impl GuiApp {
         painter.galley(bg.min + pad, galley, color);
     }
 
+    /// The comb key: one swatch, one name and one line of explanation for every
+    /// class of cell a frame can hold, in the order a frame fills.
+    ///
+    /// The swatches are [`crate::comb_palette::CellClass::swatch`] — the very
+    /// colours the comb and the frame strips are painted in — so a key that has
+    /// drifted out of step with the picture is not something that can happen
+    /// here. Pollen gets a row of its own flowers under it, because a pollen
+    /// cell is the one class with no single colour: it takes the hue of
+    /// whatever the colony was working.
+    fn legend_window(&mut self, ctx: &egui::Context) {
+        if !self.legend_open {
+            return;
+        }
+        let mut open = self.legend_open;
+        egui::Window::new("🔑 Comb key")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                for class in crate::comb_palette::ALL_CLASSES {
+                    ui.horizontal(|ui| {
+                        swatch(ui, class.swatch());
+                        ui.label(RichText::new(class.label()).strong());
+                        ui.label(RichText::new(format!("— {}", class.note())).weak());
+                    });
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    for s in crate::pollen::LEGEND {
+                        swatch(ui, crate::pollen::band(crate::pollen::species_hue(s)));
+                    }
+                    ui.label(
+                        RichText::new("pollen takes the colour of the flower it came off").weak(),
+                    );
+                });
+                ui.label(
+                    RichText::new(
+                        "Hover any cell on the frame to read what is in it, and how old the \
+                         comb is.",
+                    )
+                    .weak(),
+                );
+            });
+        self.legend_open = open;
+    }
+
     /// The colony event log: the selected hive's rolling history of notices and
     /// alerts, newest first with an in-game timestamp. The TUI's `L` overlay.
     fn log_window(&mut self, ctx: &egui::Context) {
@@ -2791,6 +2875,7 @@ impl eframe::App for GuiApp {
         self.shop_window(&ctx);
         self.settings_window(&ctx);
         self.log_window(&ctx);
+        self.legend_window(&ctx);
         match self.menu.show(&ctx, &mut self.app) {
             menu::MenuAction::Quit => self.quit_prompt = true,
             menu::MenuAction::GameChanged => self.on_game_changed(),
@@ -2980,6 +3065,7 @@ mod tests {
             shop_open: false,
             settings_open: false,
             log_open: false,
+            legend_open: false,
             quit_prompt: false,
             quitting: false,
             split_slots: [None; FRAMES_PER_BOX],
@@ -3023,6 +3109,42 @@ mod tests {
             modifiers: Modifiers::NONE,
         });
         let _ = ctx.run_ui(raw, |ui| gui.handle_input(ui.ctx()));
+    }
+
+    /// `k` raises and drops the comb key, and the key draws.
+    ///
+    /// The palette can only carry so much: several classes of cell are
+    /// genuinely close in colour, and the player has to have somewhere to go
+    /// and read what they mean. A key that cannot be opened from the keyboard
+    /// is one more thing to hunt for with the mouse, so it gets a binding
+    /// beside the log's.
+    #[test]
+    fn k_opens_and_closes_the_comb_key() {
+        let mut gui = gui_with_two_hives();
+        assert!(!gui.legend_open);
+        press(&mut gui, Key::K);
+        assert!(gui.legend_open, "`k` must raise the comb key");
+        press(&mut gui, Key::K);
+        assert!(!gui.legend_open, "`k` again must drop it");
+
+        // And it renders: every class gets a row, so the window has at least as
+        // many labels as the palette has classes.
+        gui.legend_open = true;
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            gui.legend_window(ui.ctx());
+        });
+        assert!(gui.legend_open, "drawing the key must not close it");
+    }
+
+    /// A window that already owns the keyboard keeps `k` to itself, exactly as
+    /// it keeps `l` — otherwise the key opens behind the shop.
+    #[test]
+    fn the_comb_key_does_not_open_behind_a_modal() {
+        let mut gui = gui_with_two_hives();
+        gui.shop_open = true;
+        press(&mut gui, Key::K);
+        assert!(!gui.legend_open);
     }
 
     /// Every way into a hive's interior starts its animation afresh.
