@@ -239,13 +239,19 @@ pub enum SettingField {
 }
 
 impl SettingField {
-    pub const ALL: [SettingField; 8] = [
+    /// The settings the player can actually reach, in display order.
+    ///
+    /// [`SettingField::EggRate`] is deliberately absent: since S2 the queen's
+    /// laying rate is set by day length, pollen, nurses and stores, not by a
+    /// slider — a beekeeper cannot tell a queen to lay less. The variant and
+    /// the underlying `HiveSettings::egg_rate` field stay so that saves written
+    /// with it still load; G12 retires the settings screen altogether.
+    pub const ALL: [SettingField; 7] = [
         SettingField::Season,
         SettingField::PollenRatio,
         SettingField::Gatherer,
         SettingField::Water,
         SettingField::Scout,
-        SettingField::EggRate,
         SettingField::TargetEmpty,
         SettingField::ScoutRange,
     ];
@@ -680,7 +686,23 @@ pub struct SaveGame {
     selected_setting: usize,
     #[serde(default = "default_edit_season")]
     edit_season: Season,
+    /// Which generation of the colony life cycle wrote this save.
+    ///
+    /// `0` (the default, so every save written before S2 reads as one) means
+    /// the brood ages and bee lifespans inside are on the **old** time scale,
+    /// where a worker took 5 game-days from egg to emergence and an adult
+    /// lived 11–20 of them. [`App::apply_snapshot`] converts those to the real
+    /// time scale on the way in. `1` means they are already on it.
+    ///
+    /// A defaulted marker rather than a [`SAVE_VERSION`] bump, deliberately:
+    /// bumping the version would turn every existing save away at the door,
+    /// which is the one outcome worse than a slightly stale colony.
+    #[serde(default)]
+    life_cycle: u8,
 }
+
+/// The life-cycle generation this build writes (see [`SaveGame::life_cycle`]).
+const LIFE_CYCLE: u8 = 1;
 
 fn default_edit_season() -> Season {
     Season::Spring
@@ -704,6 +726,57 @@ impl SaveGame {
     #[cfg(test)]
     pub(crate) fn clear_forage_for_test(&mut self) {
         self.forage.clear();
+    }
+
+    /// Put the colonies back on the pre-S2 time scale and drop the life-cycle
+    /// marker, reproducing a save written by a build that still ran brood
+    /// through 1800/3200/5000 ticks and drew adult spans from 22000..40000
+    /// (×3.5 for a winter bee). The load path should then migrate it. Returns
+    /// how many bees were in the apiaries when it was written.
+    #[cfg(test)]
+    pub(crate) fn make_legacy_for_test(&mut self) -> usize {
+        use crate::sim::interior::Cell;
+        self.life_cycle = 0;
+        let now = self.clock.tick;
+        for yard in &mut self.apiaries {
+            for hive in &mut yard.hives {
+                for f in &mut hive.frames {
+                    for cell in f.cells.iter_mut() {
+                        *cell = match *cell {
+                            Cell::Egg { age } => Cell::Egg {
+                                age: age.min(1_799) * 1_799 / 788,
+                            },
+                            Cell::Larva { age } => Cell::Larva {
+                                age: age.min(1_576) * 3_199 / 1_576,
+                            },
+                            Cell::Capped { age } => Cell::Capped {
+                                age: age.min(3_153) * 4_999 / 3_153,
+                            },
+                            other => other,
+                        };
+                    }
+                    f.rebuild_bits();
+                }
+                for (i, b) in hive.bees.iter_mut().enumerate() {
+                    // A spread across the old summer band, with every fifth
+                    // bee an old-style winter bee.
+                    let base = (i % 5) as f32 / 4.0;
+                    let mut life = 22_000.0 + base * 18_000.0;
+                    if i % 5 == 4 {
+                        life *= 3.5;
+                    }
+                    let life = life as u64;
+                    b.winter = false;
+                    b.born = now.saturating_sub(life / 2);
+                    b.dies = b.born + life;
+                }
+            }
+        }
+        self.apiaries
+            .iter()
+            .flat_map(|a| &a.hives)
+            .map(|h| h.bees.len())
+            .sum()
     }
 }
 
@@ -1043,6 +1116,7 @@ impl App {
             settings_mode: self.settings_mode,
             selected_setting: self.selected_setting,
             edit_season: self.edit_season,
+            life_cycle: LIFE_CYCLE,
         }
     }
 
@@ -1085,6 +1159,12 @@ impl App {
         for ap in &mut self.apiaries {
             for hive in &mut ap.hives {
                 hive.normalize_frames();
+                // A save from before S2 holds brood ages and bee lifespans on
+                // the old, inconsistent time scale; put them on this one before
+                // anything reads them.
+                if save.life_cycle < 1 {
+                    hive.migrate_life_cycle(save.clock.tick);
+                }
                 // Some tallies (fed syrup) aren't saved; rebuild them all.
                 hive.recount();
             }

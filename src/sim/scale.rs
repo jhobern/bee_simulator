@@ -33,10 +33,9 @@ pub const REAL_DAYS_PER_YEAR: f32 = 365.25;
 ///
 /// The calendar packs a whole year — twelve months of
 /// [`crate::sim::time::DAYS_PER_MONTH`] — into [`DAYS_PER_YEAR`] game-days, so
-/// one game-day is a real week and a half. **This is the number the biology
-/// currently disagrees with**: brood takes 5 game-days where it should take 21
-/// real days (≈2.8 game-days), and a "winter bee" outlives the year. S2 is the
-/// work package that reconciles them; S0 only states the rate.
+/// one game-day is a real week and a half. Every biological duration in the
+/// simulation is stated in real days and converted through here (S2), so the
+/// calendar and the bees keep the same time.
 pub const REAL_DAYS_PER_GAME_DAY: f32 = REAL_DAYS_PER_YEAR / DAYS_PER_YEAR as f32;
 
 /// Ticks that pass while one real day goes by (≈ 262.8).
@@ -52,6 +51,16 @@ pub const TICKS_PER_REAL_DAY: f32 = TICKS_PER_DAY as f32 / REAL_DAYS_PER_GAME_DA
 /// cooldown in the simulation ought to be derived from.
 pub fn real_days(days: f32) -> u64 {
     (days * TICKS_PER_REAL_DAY).round().max(0.0) as u64
+}
+
+/// The same conversion in a form a `const` item can use, rounded to nearest.
+///
+/// `f32::round` is not available in a constant, so the brood-stage constants in
+/// [`crate::sim::interior`] spell the rounding out. Kept beside [`real_days`]
+/// so the two can never drift: the round-trip test below holds them to each
+/// other.
+pub const fn real_days_const(days: f32) -> u64 {
+    (days * TICKS_PER_REAL_DAY + 0.5) as u64
 }
 
 /// Real days spanned by `ticks` — the inverse of [`real_days`], for reporting
@@ -95,6 +104,16 @@ pub const BEES_PER_DEEP_FRAME: f32 = 2_400.0;
 /// [`REAL_BEES_PER_AGENT`] (240 today). The yardstick for "frames of bees" in
 /// the UI and for crowding/swarm thresholds.
 pub const AGENTS_PER_DEEP_FRAME: f32 = BEES_PER_DEEP_FRAME / REAL_BEES_PER_AGENT;
+
+/// Agents one emerging simulated brood cell is worth (1.25 today).
+///
+/// A sim cell stands for [`REAL_CELLS_PER_SIM_CELL`] real cells, so when one
+/// of them hatches it is 12.5 real bees walking out, and 12.5 real bees are
+/// 1.25 agents. The two abstractions — comb scale and bee scale — are not the
+/// same number, and pretending they were (one cell, one agent) is what made
+/// the colony's brood and its population describe two different colonies. The
+/// emerging fraction is carried between steps rather than rounded away.
+pub const AGENTS_PER_BROOD_CELL: f32 = REAL_CELLS_PER_SIM_CELL / REAL_BEES_PER_AGENT;
 
 // --- Comb ------------------------------------------------------------------
 
@@ -263,6 +282,27 @@ mod tests {
         assert!(
             (0.4..=1.0).contains(&REAL_BEEBREAD_CELLS_PER_WORKER),
             "{REAL_BEEBREAD_CELLS_PER_WORKER} cells"
+        );
+    }
+
+    /// The `const` conversion and the runtime one have to agree, or a brood
+    /// stage written as a constant would not be the same duration as the same
+    /// span written as a lifespan.
+    #[test]
+    fn the_const_tick_conversion_agrees_with_the_runtime_one() {
+        for d in [0.5f32, 1.0, 3.0, 5.5, 6.0, 12.0, 21.0, 45.0, 240.0] {
+            assert_eq!(real_days(d), real_days_const(d), "{d} real days");
+        }
+    }
+
+    /// Comb scale and bee scale are different numbers; an emerging cell is
+    /// worth more than one agent and the simulation has to say so.
+    #[test]
+    fn an_emerging_cell_is_worth_more_than_one_bee() {
+        assert!((AGENTS_PER_BROOD_CELL - 1.25).abs() < 1e-4);
+        assert!(
+            (real_cells(1) - AGENTS_PER_BROOD_CELL * REAL_BEES_PER_AGENT).abs() < 1e-3,
+            "a cell's worth of bees must be the cell's worth of bees"
         );
     }
 }
