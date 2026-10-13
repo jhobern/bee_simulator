@@ -10,6 +10,12 @@ impl Hive {
     pub fn interior_step(&mut self, clock: &Clock, forage_factor: f32, rng: &mut impl Rng) {
         let tick = clock.tick;
         let sel = self.selected_frame;
+        // Whether this is the tick the view opened on: the hall is empty only
+        // after `reset_interior_anim`, which entering a hive does. The crowd is
+        // stocked already settled on that tick, and the queen's court has to be
+        // too, or the bees nearest her are called up and visibly rush in to
+        // close the ring while the player watches.
+        let opening = self.hall_bees.is_empty();
 
         // Make sure the queen's animated walk is live before anything else: on
         // a fresh entry (or if a frame she was planned on has been removed)
@@ -84,7 +90,7 @@ impl Hive {
                     if on_duty {
                         let (_, q) = court.expect("checked just above");
                         let rows = self.frames[b.frame].rows;
-                        take_station(&mut b, q, rows, tick, rng);
+                        take_station(&mut b, q, rows, tick, rng, false);
                         crowd.claim(b.frame, b.to);
                     } else {
                         leave_court(&mut b);
@@ -137,7 +143,7 @@ impl Hive {
         self.restock_residents(tick, rng);
 
         // 2b. Top the queen's court back up from the bees already around her.
-        self.hold_court(tick, rng);
+        self.hold_court(tick, rng, opening);
 
         // 2c. Gather an audience round whatever dances are being performed.
         self.watch_dances(sel, tick, rng);
@@ -888,7 +894,11 @@ impl Hive {
     /// the whole point — a bee joins the court by walking the last step over to
     /// the queen and leaves it by wandering off, so no bee ever has to fade in
     /// or out of the view to keep the ring around her full.
-    fn hold_court(&mut self, tick: u64, rng: &mut impl Rng) {
+    /// `opening` marks the tick the view was entered on, where the court is
+    /// placed around her already formed instead of walking in: the crowd it is
+    /// drawn from was itself stocked settled, and a queen who has been laying
+    /// for weeks is not attended by bees who have only just reached her.
+    fn hold_court(&mut self, tick: u64, rng: &mut impl Rng, opening: bool) {
         let Some((qf, q)) = self.queen_anim.at(tick as f64) else {
             return;
         };
@@ -913,7 +923,7 @@ impl Hive {
                 // She sets off from where she actually is, not from the spot
                 // she was walking to, or she would snap forward onto it.
                 b.to = b.pos(tick as f64);
-                take_station(b, q, rows, tick, rng);
+                take_station(b, q, rows, tick, rng, false);
             }
         }
 
@@ -944,7 +954,7 @@ impl Hive {
         for (_, i) in near.into_iter().take(want - have) {
             let b = &mut self.hall_bees[i];
             join_court(b);
-            take_station(b, q, rows, tick, rng);
+            take_station(b, q, rows, tick, rng, opening);
         }
     }
 
@@ -1454,7 +1464,7 @@ const WATCH_EACH: usize = 5;
 /// How close an attendant stands to the queen, and how far out the ring
 /// reaches, in comb columns.
 const COURT_NEAR: f32 = 0.75;
-const COURT_FAR: f32 = 1.7;
+pub(super) const COURT_FAR: f32 = 1.7;
 /// How far away a resident can be and still be called up into the court. Bees
 /// are only ever recruited from the crowd the queen is already walking through.
 const COURT_CALL: f32 = 4.0;
@@ -1612,7 +1622,20 @@ impl Hive {
 /// She shuffles rather than strides: the step is short, the dwell is brief, and
 /// she re-reads her position every few ticks because the queen she is keeping
 /// station on is herself on the move.
-fn take_station(b: &mut HallBee, q: (f32, f32), rows: usize, tick: u64, rng: &mut impl Rng) {
+/// Put `b` on a station of her own around the queen at `q`.
+///
+/// With `settle` she is placed on it already, which is what the tick the view
+/// opened on needs: the court is a standing ring around a queen who has been
+/// laying for weeks, not a huddle that forms as the player arrives. Otherwise
+/// she walks there, which is how the ring keeps up with a queen on the move.
+fn take_station(
+    b: &mut HallBee,
+    q: (f32, f32),
+    rows: usize,
+    tick: u64,
+    rng: &mut impl Rng,
+    settle: bool,
+) {
     let angle = rng.random_range(0.0..std::f32::consts::TAU);
     let reach = rng.random_range(COURT_NEAR..COURT_FAR);
     let to = (
@@ -1620,7 +1643,17 @@ fn take_station(b: &mut HallBee, q: (f32, f32), rows: usize, tick: u64, rng: &mu
         (q.1 + angle.sin() * reach).clamp(0.5, (rows as f32 - 1.5).max(0.5)),
     );
     let (lo, hi) = Chore::Attend.dwell();
-    b.walk_to(to, tick, rng.random_range(lo..=hi));
+    // Drawn once and reused, so settling costs the generator no extra draw and
+    // leaves the random stream where the walking case leaves it.
+    let dwell = rng.random_range(lo..=hi);
+    b.walk_to(to, tick, dwell);
+    if settle {
+        // Already on station: no leg to walk, and her dwell starts now.
+        b.from = to;
+        b.depart = tick;
+        b.arrive = tick;
+        b.until = tick + dwell;
+    }
     // An attendant faces the queen she is tending, not the way she last
     // stepped, which is what makes a court read as a court.
     b.heading = (q.1 - b.to.1).atan2(q.0 - b.to.0);
