@@ -6,6 +6,7 @@ use crate::pollen;
 
 use super::interior::*;
 use super::observation::{Observation, Snapshot};
+use super::stats::{DayCounters, DeathCause};
 use super::time::{Season, TICKS_PER_DAY};
 
 mod economy;
@@ -893,6 +894,17 @@ pub struct Hive {
     /// indefinitely and slowly draws the beebread hoard down over winter.
     #[serde(default)]
     adult_pollen_debt: f32,
+    /// Measurement only (see [`crate::sim::stats`]): what the colony has taken
+    /// in, eaten, reared and lost since the last daily rollover. Nothing in the
+    /// simulation reads it, so it is never persisted — a save that reloads
+    /// mid-day simply starts the day's tally again.
+    #[serde(skip)]
+    pub day: DayCounters,
+    /// The completed previous day's counters, rolled over by
+    /// `App::record_day`. This is what [`Hive::day_stats`] reports, so a
+    /// reader always sees a whole day rather than a part of one.
+    #[serde(skip)]
+    pub prev_day: DayCounters,
 }
 
 fn default_hive_temp() -> f32 {
@@ -1295,6 +1307,8 @@ impl Hive {
             brood_starve_debt: 0.0,
             starve_debt: 0.0,
             adult_pollen_debt: 0.0,
+            day: DayCounters::default(),
+            prev_day: DayCounters::default(),
         }
     }
 
@@ -1878,6 +1892,14 @@ impl Hive {
 
     pub fn population(&self) -> usize {
         self.bees.len()
+    }
+
+    /// Close off the day's measurements: the running tallies become
+    /// [`Hive::prev_day`] and a fresh day starts. Called once per game-day from
+    /// `App::record_day`. Measurement only — it touches nothing the simulation
+    /// reads.
+    pub fn roll_day(&mut self) {
+        self.prev_day = std::mem::take(&mut self.day);
     }
 
     /// How well-stocked the pollen store is, as a multiple of the colony's
@@ -2902,6 +2924,7 @@ impl Hive {
                         if self.counts.food() == 0 || !self.take_food() {
                             return budget - left;
                         }
+                        self.day.honey_curing += 1.0;
                         let amt = c.amount();
                         self.frames[fi].set(x, y, Cell::BeeBread(amt));
                         // Still the same pollen, only cured, so the pollen
@@ -3199,6 +3222,11 @@ impl Hive {
         // The oldest go first: a starving cluster loses the bees with the least
         // left in them before it loses the young ones.
         self.bees.sort_unstable_by_key(|b| b.dies);
+        let now = self.now;
+        let day = &mut self.day;
+        for bee in &self.bees[0..n] {
+            day.record_death(bee.born, now, DeathCause::Starved);
+        }
         self.bees.drain(0..n);
         n
     }

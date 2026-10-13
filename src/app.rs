@@ -1586,6 +1586,19 @@ impl App {
         }
     }
 
+    /// Close off every colony's daily measurements, so a day's counters cover
+    /// exactly one game-day's worth of ticks and the state beside them is that
+    /// day's closing state. Called at the end of the day's last tick, after the
+    /// hives have stepped. Diagnostic only (see [`crate::sim::stats`]):
+    /// nothing in the simulation reads these counters.
+    fn roll_hive_days(&mut self) {
+        for ap in &mut self.apiaries {
+            for hive in &mut ap.hives {
+                hive.roll_day();
+            }
+        }
+    }
+
     /// Cash and honey earned per day over the ledger's window, and the span it
     /// covers. `None` until there are two days to compare.
     pub fn rates(&self) -> Option<(f32, f32, u64)> {
@@ -1716,6 +1729,9 @@ impl App {
             self.set_banner(level, msg);
         }
         self.collect_deadouts();
+        if self.clock.tick.is_multiple_of(TICKS_PER_DAY) {
+            self.roll_hive_days();
+        }
     }
 
     /// Clear out any colony that has died, returning its woodenware to the yard.
