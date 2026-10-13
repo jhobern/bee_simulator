@@ -21,7 +21,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::hex;
-use super::time::Climate;
+use super::time::{Climate, MonthNormals, YearNormals};
 use crate::geometry::Vec2;
 
 /// How finely the world grid divides Tasmania, as a multiple of the reference
@@ -233,16 +233,168 @@ pub fn lonlat_of_tile(x: i32, y: i32) -> (f32, f32) {
     (lon, lat)
 }
 
+/// A station's twelve months of normals, written in calendar order so the table
+/// reads like the Bureau's own page.
+///
+/// `max` and `min` are the mean daily maximum and minimum temperature in °C;
+/// `rain` is the mean number of days in the month with measurable rain
+/// (≥ 0.2 mm, except where a table says otherwise).
+///
+/// **Provenance.** The figures were transcribed from each town's Wikipedia
+/// climate box, which reproduces the Bureau of Meteorology's climate statistics
+/// for the station named in its caption. They are therefore BoM numbers at one
+/// remove, not read off the Bureau's own pages; the station numbers given below
+/// are the Bureau's identifiers for those stations and have *not* been
+/// independently re-checked against bom.gov.au. Each table records the
+/// averaging period its source quotes, which is the 1991–2020 normal for some
+/// stations and a longer or later record for others.
+const fn year(max: [f32; 12], min: [f32; 12], rain: [f32; 12]) -> YearNormals {
+    let mut out = [MonthNormals {
+        max: 0.0,
+        min: 0.0,
+        rain_days: 0.0,
+    }; 12];
+    let mut i = 0;
+    while i < 12 {
+        out[i] = MonthNormals {
+            max: max[i],
+            min: min[i],
+            rain_days: rain[i],
+        };
+        i += 1;
+    }
+    out
+}
+
+pub const HOBART_STATION: &str = "Hobart (Ellerslie Road) 094029";
+/// Hobart (Ellerslie Road, Battery Point), station 094029, 1991–2020 normals.
+/// 42.89° S, 51 m. January 22.7/13.0 °C, July 12.6/5.2 °C.
+pub const HOBART: YearNormals = year(
+    [
+        22.7, 22.2, 20.7, 17.9, 15.3, 12.7, 12.6, 13.7, 15.7, 17.6, 19.1, 21.0,
+    ],
+    [
+        13.0, 12.8, 11.6, 9.4, 7.6, 5.5, 5.2, 5.6, 6.9, 8.3, 10.0, 11.6,
+    ],
+    [
+        9.5, 9.1, 11.3, 11.1, 12.0, 12.4, 14.1, 15.3, 15.7, 15.0, 13.5, 11.7,
+    ],
+);
+
+/// Launceston (Ti Tree Bend), station 091237, 1991–2020 normals. 41.42° S, 5 m.
+/// The inland north: the hottest summer days in the state and the coldest
+/// lowland winter nights, a continental swing the coasts never see.
+///
+/// The Bureau publishes Ti Tree Bend's rain days on the ≥ 1 mm threshold
+/// (87.5 a year) rather than the ≥ 0.2 mm one the other stations here use, so
+/// the monthly counts are scaled by Hobart's ratio between the two thresholds
+/// (150.7 / 91.0 = 1.656), giving ≈ 145 days a year. That conversion is an
+/// estimate, not a published figure.
+pub const LAUNCESTON: YearNormals = year(
+    [
+        24.8, 24.6, 22.7, 18.9, 15.8, 13.3, 12.8, 13.8, 15.7, 18.2, 20.6, 22.7,
+    ],
+    [
+        12.6, 12.5, 10.3, 7.5, 5.0, 2.9, 2.5, 3.5, 5.2, 7.0, 9.1, 10.9,
+    ],
+    [
+        7.9, 7.6, 7.3, 10.8, 12.6, 13.7, 16.2, 18.1, 16.6, 12.6, 11.6, 9.9,
+    ],
+);
+
+/// Devonport Airport, station 091126, 1991–2020 normals. 41.17° S, 8 m. The
+/// north-west coast, where a new game's apiary stands at Spreyton: maritime,
+/// with mild summers and the mildest winter minima on the main island.
+pub const DEVONPORT: YearNormals = year(
+    [
+        21.6, 21.8, 20.5, 17.8, 15.4, 13.5, 12.8, 13.1, 14.3, 16.0, 18.0, 19.8,
+    ],
+    [
+        12.4, 12.7, 11.0, 8.8, 6.8, 5.1, 4.7, 4.9, 6.1, 7.4, 9.3, 10.7,
+    ],
+    [
+        7.1, 6.9, 7.8, 9.7, 12.4, 13.0, 15.6, 16.0, 15.1, 12.0, 10.9, 8.8,
+    ],
+);
+
+/// Swansea, station 092038, 42.12° S, 6 m. The east coast — the *driest* part
+/// of Tasmania and the sunniest, but not the hottest: at 22.2 °C its January
+/// mean maximum is half a degree *below* Hobart's, because the sea breeze caps
+/// the afternoon. The record here is long (1884–2008) rather than the
+/// 1991–2020 normal period, so these are slightly cooler than a present-day
+/// normal would be.
+pub const SWANSEA: YearNormals = year(
+    [
+        22.2, 22.2, 20.9, 18.6, 15.9, 13.8, 13.3, 14.2, 16.0, 17.7, 19.1, 20.7,
+    ],
+    [
+        11.7, 11.8, 10.4, 8.2, 6.2, 4.4, 3.6, 4.4, 5.8, 7.2, 8.0, 10.6,
+    ],
+    [
+        8.4, 7.3, 9.0, 9.6, 9.6, 10.4, 10.8, 10.8, 11.0, 11.6, 10.3, 10.0,
+    ],
+);
+
+/// Liawenee, station 096033, on the Central Plateau at 1,057 m. 41.90° S.
+/// The coldest place in Australia with a permanent weather station: July
+/// 5.7/−1.5 °C, with frost on most winter nights and snow through the cold
+/// months. Averaging period 2001–2025 — the station is too young for a
+/// 1991–2020 normal.
+pub const LIAWENEE: YearNormals = year(
+    [
+        19.1, 18.2, 16.0, 12.3, 9.0, 6.5, 5.7, 6.7, 9.1, 11.9, 15.0, 16.6,
+    ],
+    [
+        5.6, 5.2, 3.9, 1.9, 0.2, -1.0, -1.5, -1.2, -0.4, 0.8, 2.8, 4.0,
+    ],
+    [
+        9.3, 9.2, 11.8, 13.0, 15.9, 17.3, 19.0, 20.1, 17.4, 16.1, 13.9, 12.7,
+    ],
+);
+
+/// Strahan Aerodrome, station 097072, 42.16° S, 21 m. The west coast: 1,497 mm
+/// of rain on 243 days a year — two days in three — yet mild, because the same
+/// westerlies that bring the rain keep the sea air over it. Averaging period
+/// 1981–2024.
+pub const STRAHAN: YearNormals = year(
+    [
+        21.1, 21.2, 19.6, 16.8, 14.4, 12.8, 12.3, 13.1, 14.4, 16.3, 18.1, 19.5,
+    ],
+    [
+        11.0, 10.8, 10.0, 8.6, 7.5, 5.7, 5.4, 5.7, 6.4, 7.3, 8.5, 9.8,
+    ],
+    [
+        15.7, 13.3, 18.4, 19.7, 23.3, 22.2, 23.9, 25.2, 23.3, 21.7, 18.1, 18.1,
+    ],
+);
+
+/// Flinders Island Airport, station 099005, 40.09° S, 10 m. Bass Strait:
+/// the warmest nights in the state and the least seasonal swing of any station
+/// here, the sea holding both ends of the year in. 1991–2020 normals.
+pub const FLINDERS: YearNormals = year(
+    [
+        22.6, 22.7, 21.4, 18.7, 16.3, 14.3, 13.6, 13.9, 15.3, 17.0, 18.9, 20.7,
+    ],
+    [
+        13.9, 14.1, 12.6, 10.6, 9.0, 7.1, 6.7, 6.8, 7.8, 8.7, 10.5, 12.3,
+    ],
+    [
+        8.1, 7.3, 8.5, 11.6, 14.6, 15.9, 17.0, 17.3, 14.5, 12.3, 10.0, 10.2,
+    ],
+);
+
 /// Broad climate regions of Tasmania (design §11.2 / §11.4). Boundaries are
 /// stylised lon/lat bands rather than real shire lines — enough to give the
-/// island distinct local weather without a full climate model.
+/// island distinct local weather without a full climate model — but each one is
+/// anchored to a real Bureau of Meteorology station whose normals it uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Region {
-    /// Wet, cool, cloudy — the west coast and its rainforest.
+    /// Wet, cool, cloudy — the west coast and its rainforest (Strahan,
+    /// Queenstown, Zeehan).
     WestCoast,
     /// Cold, snowy uplands of the central plateau.
     Highlands,
-    /// Dry, sunny interior — the Midlands and northern farmland.
+    /// Dry, sunny interior — the Midlands and the Tamar.
     Midlands,
     /// Mild and sunny with low rainfall — the east coast.
     EastCoast,
@@ -250,6 +402,11 @@ pub enum Region {
     South,
     /// Breezy, mild and maritime — King & Flinders out in Bass Strait.
     BassStrait,
+    /// The north-west coastal strip — Smithton, Burnie, Devonport and the
+    /// apple country around Spreyton. Maritime and much wetter than the
+    /// Midlands it used to be lumped in with, with the mildest winters on the
+    /// main island.
+    NorthWest,
 }
 
 impl Region {
@@ -261,59 +418,71 @@ impl Region {
             Region::EastCoast => "East Coast",
             Region::South => "South",
             Region::BassStrait => "Bass Strait",
+            Region::NorthWest => "North-West Coast",
         }
     }
 
-    /// This region's steady climate character, layered on the seasonal baseline
-    /// by [`crate::sim::Weather`].
+    /// This region's climate: the station standing for it, and the character of
+    /// its dry days. Temperature and rain frequency come wholly from the
+    /// station's normals, so there is no regional "offset" to get wrong — the
+    /// east coast is drier *and* no warmer than Hobart because Swansea's
+    /// numbers say so.
+    ///
+    /// `sun` is set from each station's mean annual sunshine where the Bureau
+    /// publishes it — Launceston 2,589 h, Liawenee 2,453 h, Hobart 2,393 h,
+    /// Devonport 2,370 h, Flinders 2,351 h, Swansea 2,267 h — and from the
+    /// west coast's reputation (no sunshine record at Strahan) for the rest.
+    /// `wind` is a judgement call: Bass Strait is the windiest place in the
+    /// state and the sheltered Midlands the calmest.
     pub fn climate(self) -> Climate {
         match self {
-            // Cool and very wet; rarely clear.
             Region::WestCoast => Climate {
-                temp_delta: -1.5,
-                wet: 2.4,
+                station: "Strahan Aerodrome 097072",
+                lat: -42.16,
+                normals: &STRAHAN,
                 wind: 1.4,
-                snow: 1.2,
                 sun: 0.6,
             },
-            // Cold uplands: frequent snow, below-average warmth.
             Region::Highlands => Climate {
-                temp_delta: -4.5,
-                wet: 1.5,
+                station: "Liawenee 096033",
+                lat: -41.90,
+                normals: &LIAWENEE,
                 wind: 1.3,
-                snow: 3.0,
-                sun: 0.8,
+                sun: 1.1,
             },
-            // Dry, sunny interior.
             Region::Midlands => Climate {
-                temp_delta: 1.0,
-                wet: 0.6,
+                station: "Launceston (Ti Tree Bend) 091237",
+                lat: -41.42,
+                normals: &LAUNCESTON,
                 wind: 0.9,
-                snow: 0.7,
-                sun: 1.4,
+                sun: 1.3,
             },
-            // Mild and sunny, the driest coast.
             Region::EastCoast => Climate {
-                temp_delta: 1.5,
-                wet: 0.55,
+                station: "Swansea 092038",
+                lat: -42.12,
+                normals: &SWANSEA,
                 wind: 1.0,
-                snow: 0.4,
-                sun: 1.5,
+                sun: 1.1,
             },
-            // Temperate and changeable.
             Region::South => Climate {
-                temp_delta: 0.0,
-                wet: 1.1,
+                station: HOBART_STATION,
+                lat: -42.89,
+                normals: &HOBART,
                 wind: 1.0,
-                snow: 0.8,
                 sun: 1.0,
             },
-            // Maritime: breezy and mild, seldom frosty or snowy.
             Region::BassStrait => Climate {
-                temp_delta: 0.5,
-                wet: 1.2,
+                station: "Flinders Island Airport 099005",
+                lat: -40.09,
+                normals: &FLINDERS,
                 wind: 2.0,
-                snow: 0.3,
+                sun: 1.0,
+            },
+            Region::NorthWest => Climate {
+                station: "Devonport Airport 091126",
+                lat: -41.17,
+                normals: &DEVONPORT,
+                wind: 1.1,
                 sun: 1.0,
             },
         }
@@ -321,16 +490,26 @@ impl Region {
 }
 
 /// Which climate region a map tile belongs to, from its geographic position.
-/// Stylised lon/lat bands (with the Bass Strait islands split off to the north).
+/// Stylised lon/lat bands (with the Bass Strait islands split off to the
+/// north). The order of the tests matters: the plateau is cut out first, then
+/// the north-west coastal strip, and only then the broad east/west split.
 pub fn region_of(x: i32, y: i32) -> Region {
     let (lon, lat) = lonlat_of_tile(x, y);
     // King & Flinders sit north of the main island's coast.
     if lat > -40.4 {
         return Region::BassStrait;
     }
-    // Cold central plateau: a lon/lat box over the highlands.
-    if (145.4..=146.8).contains(&lon) && (-42.4..=-41.4).contains(&lat) {
+    // Cold central plateau: a lon/lat box over the highlands. Its western edge
+    // stops short of the Queenstown–Strahan valleys, which are near sea level
+    // and belong to the west coast however close to the plateau they look on a
+    // flat map.
+    if (145.9..=147.0).contains(&lon) && (-42.3..=-41.4).contains(&lat) {
         return Region::Highlands;
+    }
+    // The north-west coastal strip, from Smithton through Burnie and Devonport
+    // to the Spreyton orchards, stopping short of the Tamar.
+    if lat > -41.5 && (145.0..147.0).contains(&lon) {
+        return Region::NorthWest;
     }
     if lon < 145.6 {
         return Region::WestCoast;
@@ -582,12 +761,81 @@ mod tests {
 
     #[test]
     fn regional_climate_has_the_expected_character() {
-        // The west coast is far wetter than the dry Midlands.
-        assert!(Region::WestCoast.climate().wet > Region::Midlands.climate().wet);
-        // The highlands run cold; the east coast runs warm.
-        assert!(Region::Highlands.climate().temp_delta < 0.0);
-        assert!(Region::EastCoast.climate().temp_delta > 0.0);
+        // This used to assert on `wet`, `snow` and `temp_delta` — hand-set
+        // multipliers and offsets that no longer exist. The same character now
+        // falls out of the stations' own normals, so assert on those instead.
+        let annual_rain =
+            |r: Region| -> f32 { r.climate().normals.iter().map(|n| n.rain_days).sum() };
+        let january = |r: Region| r.climate().normals[0];
+        let july = |r: Region| r.climate().normals[6];
+
+        // The west coast is far wetter than the dry Midlands: Strahan sees rain
+        // on two days in three, Launceston on two in five.
+        assert!(annual_rain(Region::WestCoast) > annual_rain(Region::Midlands) * 1.5);
+        // The highlands run cold — Liawenee's July nights are below freezing.
+        assert!(july(Region::Highlands).min < 0.0);
+        assert!(january(Region::Highlands).mean() < january(Region::South).mean() - 3.0);
+        // The east coast is *not* warmer than Hobart in summer, for all that
+        // the old model gave it +1.5 °C: Swansea's sea breeze caps the
+        // afternoon half a degree below Hobart's.
+        assert!(january(Region::EastCoast).max < january(Region::South).max);
+        // But it is the driest coast.
+        assert!(annual_rain(Region::EastCoast) < annual_rain(Region::South));
         // The east coast is sunnier than the cloudy west.
         assert!(Region::EastCoast.climate().sun > Region::WestCoast.climate().sun);
+        // Bass Strait is the mildest: the sea holds both ends of the year in.
+        let swing = |r: Region| january(r).mean() - july(r).mean();
+        assert!(swing(Region::BassStrait) < swing(Region::Midlands));
+        // Every region names a real station.
+        for r in [
+            Region::WestCoast,
+            Region::Highlands,
+            Region::Midlands,
+            Region::EastCoast,
+            Region::South,
+            Region::BassStrait,
+            Region::NorthWest,
+        ] {
+            assert!(
+                !r.climate().station.is_empty(),
+                "{} has no station",
+                r.name()
+            );
+            assert!(
+                (-44.0..-39.0).contains(&r.climate().lat),
+                "{} is not in Tasmania",
+                r.name()
+            );
+        }
+    }
+
+    #[test]
+    fn the_west_coast_valleys_and_the_north_west_coast_sit_in_their_own_regions() {
+        let reg = |lon, lat| {
+            let (x, y) = tile_of_lonlat(lon, lat);
+            region_of(x, y)
+        };
+        // Queenstown (129 m, ~2,400 mm of rain a year) used to fall inside the
+        // "Central Highlands" box; it is a west-coast valley town.
+        assert_eq!(reg(145.54, -42.08), Region::WestCoast, "Queenstown");
+        assert_eq!(reg(145.33, -42.15), Region::WestCoast, "Strahan");
+        // The north-west coast used to be lumped in with the dry Midlands.
+        assert_eq!(reg(146.33, -41.23), Region::NorthWest, "Spreyton");
+        assert_eq!(reg(146.36, -41.18), Region::NorthWest, "Devonport");
+        assert_eq!(reg(145.91, -41.05), Region::NorthWest, "Burnie");
+        assert_eq!(reg(145.12, -40.84), Region::NorthWest, "Smithton");
+        // ...but the Tamar and the Midlands behind it are unchanged.
+        assert_eq!(reg(147.14, -41.44), Region::Midlands, "Launceston");
+        assert_eq!(reg(147.14, -41.80), Region::Midlands, "Campbell Town-ish");
+        // And the plateau still is the plateau.
+        assert_eq!(reg(146.67, -41.90), Region::Highlands, "Liawenee");
+        // A new game's apiary stands at Spreyton, so it must get the
+        // north-west coast's maritime climate.
+        let (sx, sy) = tile_of_lonlat(146.32, -41.25);
+        assert_eq!(region_of(sx, sy), Region::NorthWest);
+        assert_eq!(
+            region_of(sx, sy).climate().station,
+            "Devonport Airport 091126"
+        );
     }
 }
