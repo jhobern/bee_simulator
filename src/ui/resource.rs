@@ -284,6 +284,27 @@ fn tree_profile(sp: Option<Species>) -> TreeProfile {
             ry_frac: 0.34,
             blossom: 0.62,
         },
+        // The other eucalypts carry like blue gum: tall, open, lightly
+        // flecked. Stringybark is the shaggiest of them.
+        Some(Species::WhiteGum) | Some(Species::BlackGum) => TreeProfile {
+            cy_frac: 0.30,
+            rx_frac: 0.32,
+            ry_frac: 0.33,
+            blossom: 0.18,
+        },
+        Some(Species::Stringybark) => TreeProfile {
+            cy_frac: 0.28,
+            rx_frac: 0.35,
+            ry_frac: 0.36,
+            blossom: 0.14,
+        },
+        // Banksia: low, dense and stiff, studded with its candles.
+        Some(Species::Banksia) => TreeProfile {
+            cy_frac: 0.46,
+            rx_frac: 0.38,
+            ry_frac: 0.32,
+            blossom: 0.40,
+        },
         // Rounded orchard tree heavy with spring blossom.
         Some(Species::AppleBlossom) | Some(Species::CherryBlossom) => TreeProfile {
             cy_frac: 0.42,
