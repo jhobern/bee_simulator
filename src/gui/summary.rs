@@ -373,7 +373,7 @@ fn summarise_tiles(world: &World, month: Month, x: i32, y: i32) -> Cell {
             if tile.explored {
                 // Only tiles whose flowers are actually in blossom this month
                 // carry the bloom cue; off-season sites read bare.
-                if let Some(f) = tile.flowers.as_ref().filter(|f| f.in_bloom(month)) {
+                if let Some(f) = world.flowers(x + dx, y + dy).filter(|f| f.in_bloom(month)) {
                     blooming += 1;
                     if bloom.is_none() {
                         bloom = Some(f.species);
@@ -460,7 +460,6 @@ mod tests {
                     terrain: Terrain::Grass,
                     elevation: 0.5,
                     explored: false,
-                    flowers: None,
                 };
                 (w * h) as usize
             ],
@@ -468,6 +467,8 @@ mod tests {
             seed: 1,
             on_tasmania: false,
             flora_sites: Vec::new(),
+            flora: Vec::new(),
+            flora_at: Default::default(),
             flora_month: None,
             active: Vec::new(),
         }
@@ -724,10 +725,14 @@ mod tests {
         use crate::sim::flora::Species;
         use crate::sim::world::FlowerPatch;
         let mut world = world(w, h);
-        for (i, t) in world.tiles.iter_mut().enumerate() {
+        for t in world.tiles.iter_mut() {
             t.explored = true;
-            if i < blooms {
-                t.flowers = Some(FlowerPatch {
+        }
+        for i in 0..blooms as i32 {
+            world.set_flowers(
+                i % w,
+                i / w,
+                FlowerPatch {
                     species: Species::AppleBlossom,
                     density: 1.0,
                     pollen_ratio: 0.5,
@@ -737,10 +742,9 @@ mod tests {
                     max_pollen: 10.0,
                     color: (240, 240, 230),
                     regrowing: false,
-                });
-            }
+                },
+            );
         }
-        world.reindex_flora();
         world
     }
 

@@ -131,8 +131,7 @@ pub(super) fn pollen_loads(
             // The flower she actually worked, which the world knows and the
             // bee only points at.
             let species = from
-                .and_then(|(x, y)| app.world.get(x, y))
-                .and_then(|t| t.flowers.as_ref())
+                .and_then(|(x, y)| app.world.flowers(x, y))
                 .map(|f| f.species);
             (seed, (fill, species))
         })

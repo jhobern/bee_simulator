@@ -9,7 +9,7 @@ use ratatui::widgets::Block;
 use crate::app::App;
 use crate::sim::flora::GrowthForm;
 use crate::sim::flora::Species;
-use crate::sim::world::{FlowerPatch, Tile};
+use crate::sim::world::FlowerPatch;
 use crate::sim::{Season, Terrain};
 
 use super::theme::{BEE, night_shade};
@@ -52,10 +52,8 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     let terrain_name = tile.as_ref().map(|t| t.terrain.name()).unwrap_or("?");
     // Name the crop in bloom here, so the resource view reads as a real place
     // (a field of apple blossom, a leatherwood stand, and so on).
-    let flora_name = tile
-        .as_ref()
-        .and_then(|t| t.flowers.as_ref())
-        .map(|f| f.species.name());
+    let patch = app.world.flowers(tx, ty).copied();
+    let flora_name = patch.map(|f| f.species.name());
     let title = match flora_name {
         Some(name) => format!(
             " Resource \u{2500} {} ({},{})  \u{00b7}  {}  \u{00b7}  {} bees here  \u{00b7}  {} incoming ",
@@ -91,25 +89,26 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     // Choose the scene from the plant growing here: a flowering tree, a
     // bramble bush, cultivated crop rows, or an open meadow. With no known
     // patch we fall back to the terrain (forest tiles get a tree).
-    match tile.flowers.as_ref().map(|f| f.species.form()) {
+    let flowers = patch.as_ref();
+    match flowers.map(|f| f.species.form()) {
         Some(GrowthForm::Tree) => draw_tree(
-            buf, inner, &tile, season, &resting, &arriving, &departing, seed, tick, light,
+            buf, inner, flowers, season, &resting, &arriving, &departing, seed, tick, light,
         ),
         Some(GrowthForm::Bush) => draw_bush(
-            buf, inner, &tile, season, &resting, &arriving, &departing, seed, tick, light,
+            buf, inner, flowers, season, &resting, &arriving, &departing, seed, tick, light,
         ),
         Some(GrowthForm::Rows) => draw_rows(
-            buf, inner, &tile, season, &resting, &arriving, &departing, seed, tick, light,
+            buf, inner, flowers, season, &resting, &arriving, &departing, seed, tick, light,
         ),
         Some(GrowthForm::Meadow) => draw_meadow(
-            buf, inner, &tile, season, &resting, &arriving, &departing, seed, tick, light,
+            buf, inner, flowers, season, &resting, &arriving, &departing, seed, tick, light,
         ),
         None => match tile.terrain {
             Terrain::Forest => draw_tree(
-                buf, inner, &tile, season, &resting, &arriving, &departing, seed, tick, light,
+                buf, inner, flowers, season, &resting, &arriving, &departing, seed, tick, light,
             ),
             _ => draw_meadow(
-                buf, inner, &tile, season, &resting, &arriving, &departing, seed, tick, light,
+                buf, inner, flowers, season, &resting, &arriving, &departing, seed, tick, light,
             ),
         },
     }
@@ -296,7 +295,7 @@ fn tree_profile(sp: Option<Species>) -> TreeProfile {
 fn draw_tree(
     buf: &mut Buffer,
     inner: Rect,
-    tile: &Tile,
+    flowers: Option<&FlowerPatch>,
     season: Season,
     resting: &[u64],
     arriving: &[(f32, u64)],
@@ -306,7 +305,6 @@ fn draw_tree(
     light: f32,
 ) {
     let mut rng = StdRng::seed_from_u64(seed);
-    let flowers = tile.flowers.as_ref();
     let gtop = ground_top(inner);
     let trunk_color = night_shade(Color::Rgb(110, 80, 45), light);
     let branch_color = night_shade(Color::Rgb(96, 68, 40), light);
@@ -402,7 +400,7 @@ fn draw_tree(
 fn draw_meadow(
     buf: &mut Buffer,
     inner: Rect,
-    tile: &Tile,
+    flowers: Option<&FlowerPatch>,
     season: Season,
     resting: &[u64],
     arriving: &[(f32, u64)],
@@ -412,7 +410,6 @@ fn draw_meadow(
     light: f32,
 ) {
     let mut rng = StdRng::seed_from_u64(seed);
-    let flowers = tile.flowers.as_ref();
     let gtop = ground_top(inner);
     let stem_color = grass_shade(season, light);
     let (cover, tall) = grass_lushness(season);
@@ -466,7 +463,7 @@ fn draw_meadow(
 fn draw_bush(
     buf: &mut Buffer,
     inner: Rect,
-    tile: &Tile,
+    flowers: Option<&FlowerPatch>,
     _season: Season,
     resting: &[u64],
     arriving: &[(f32, u64)],
@@ -476,7 +473,6 @@ fn draw_bush(
     light: f32,
 ) {
     let mut rng = StdRng::seed_from_u64(seed);
-    let flowers = tile.flowers.as_ref();
     let gtop = ground_top(inner);
     let cane = night_shade(Color::Rgb(96, 74, 58), light); // woody, thorny
     let leaf_a = night_shade(Color::Rgb(52, 96, 46), light);
@@ -589,7 +585,7 @@ fn draw_bush(
 fn draw_rows(
     buf: &mut Buffer,
     inner: Rect,
-    tile: &Tile,
+    flowers: Option<&FlowerPatch>,
     _season: Season,
     resting: &[u64],
     arriving: &[(f32, u64)],
@@ -599,7 +595,6 @@ fn draw_rows(
     light: f32,
 ) {
     let mut rng = StdRng::seed_from_u64(seed);
-    let flowers = tile.flowers.as_ref();
     let gtop = ground_top(inner);
     let stem_color = night_shade(Color::Rgb(72, 118, 52), light);
     let sky_top = inner.y + 1;

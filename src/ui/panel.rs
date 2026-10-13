@@ -137,7 +137,7 @@ fn selected_tile_section(lines: &mut Vec<Line>, app: &App) {
                     "Forage unknown \u{2014} send bees to scout",
                     Style::default().fg(Color::Rgb(120, 120, 130)),
                 )));
-            } else if let Some(f) = &t.flowers {
+            } else if let Some(f) = app.world.flowers(app.cursor.0, app.cursor.1) {
                 lines.push(Line::from(vec![
                     label("Flora "),
                     Span::styled(

@@ -565,7 +565,6 @@ fn advertised_patches_recruit_more_foragers() {
             terrain: Terrain::Grass,
             elevation: 0.5,
             explored: true,
-            flowers: None,
         });
     }
     let mut world = World {
@@ -576,13 +575,15 @@ fn advertised_patches_recruit_more_foragers() {
         seed: 0,
         on_tasmania: false,
         flora_sites: Vec::new(),
+        flora: Vec::new(),
+        flora_at: Default::default(),
         flora_month: None,
         active: Vec::new(),
     };
     let advertised = (1, 5);
     let plain = (9, 5);
-    world.get_mut(advertised.0, advertised.1).unwrap().flowers = Some(nectar_patch());
-    world.get_mut(plain.0, plain.1).unwrap().flowers = Some(nectar_patch());
+    world.set_flowers(advertised.0, advertised.1, nectar_patch());
+    world.set_flowers(plain.0, plain.1, nectar_patch());
     hive.learn_flowers(&world, &[advertised, plain]);
 
     let from = Vec2::from((5, 5));
@@ -1140,7 +1141,6 @@ fn heavy_rain_recalls_foragers_but_light_rain_lets_them_shelter() {
                 terrain: Terrain::Grass,
                 elevation: 0.5,
                 explored: true,
-                flowers: None,
             });
         }
         World {
@@ -1151,6 +1151,8 @@ fn heavy_rain_recalls_foragers_but_light_rain_lets_them_shelter() {
             seed: 0,
             on_tasmania: false,
             flora_sites: Vec::new(),
+            flora: Vec::new(),
+            flora_at: Default::default(),
             flora_month: None,
             active: Vec::new(),
         }
@@ -1234,6 +1236,7 @@ fn a_forager_hops_to_a_nearby_patch_when_its_blossom_runs_dry() {
     let empty = (2, 5);
     let full = (3, 5);
     let mut tiles = Vec::with_capacity(11 * 11);
+    let mut patches: Vec<(i32, i32, FlowerPatch)> = Vec::new();
     for i in 0..(11 * 11) {
         let x = i % 11;
         let y = i / 11;
@@ -1253,11 +1256,13 @@ fn a_forager_hops_to_a_nearby_patch_when_its_blossom_runs_dry() {
         } else {
             None
         };
+        if let Some(f) = flowers {
+            patches.push((x, y, f));
+        }
         tiles.push(Tile {
             terrain: Terrain::Grass,
             elevation: 0.5,
             explored: true,
-            flowers,
         });
     }
     let mut world = World {
@@ -1268,9 +1273,14 @@ fn a_forager_hops_to_a_nearby_patch_when_its_blossom_runs_dry() {
         seed: 0,
         on_tasmania: false,
         flora_sites: Vec::new(),
+        flora: Vec::new(),
+        flora_at: Default::default(),
         flora_month: None,
         active: Vec::new(),
     };
+    for (x, y, f) in patches {
+        world.set_flowers(x, y, f);
+    }
     hive.learn_flowers(&world, &[empty, full]);
 
     hive.bees.push(Bee {
@@ -1317,6 +1327,7 @@ fn a_forager_heads_home_when_no_nearby_patch_has_forage() {
     // nothing to hop to, so it flies home with its partial load.
     let empty = (2, 5);
     let mut tiles = Vec::with_capacity(11 * 11);
+    let mut patches: Vec<(i32, i32, FlowerPatch)> = Vec::new();
     for i in 0..(11 * 11) {
         let x = i % 11;
         let y = i / 11;
@@ -1335,11 +1346,13 @@ fn a_forager_heads_home_when_no_nearby_patch_has_forage() {
         } else {
             None
         };
+        if let Some(f) = flowers {
+            patches.push((x, y, f));
+        }
         tiles.push(Tile {
             terrain: Terrain::Grass,
             elevation: 0.5,
             explored: true,
-            flowers,
         });
     }
     let mut world = World {
@@ -1350,9 +1363,14 @@ fn a_forager_heads_home_when_no_nearby_patch_has_forage() {
         seed: 0,
         on_tasmania: false,
         flora_sites: Vec::new(),
+        flora: Vec::new(),
+        flora_at: Default::default(),
         flora_month: None,
         active: Vec::new(),
     };
+    for (x, y, f) in patches {
+        world.set_flowers(x, y, f);
+    }
     hive.learn_flowers(&world, &[empty]);
 
     hive.bees.push(Bee {
@@ -2302,7 +2320,6 @@ fn bare_world(n: i32) -> crate::sim::world::World {
             terrain: Terrain::Grass,
             elevation: 0.5,
             explored: true,
-            flowers: None,
         })
         .collect();
     World {
@@ -2313,6 +2330,8 @@ fn bare_world(n: i32) -> crate::sim::world::World {
         seed: 0,
         on_tasmania: false,
         flora_sites: Vec::new(),
+        flora: Vec::new(),
+        flora_at: Default::default(),
         flora_month: None,
         active: Vec::new(),
     }
@@ -2328,8 +2347,8 @@ fn foragers_pass_over_a_worked_out_patch_for_a_stocked_one() {
     // sip left in it, one with loads. Distance can't break the tie, so only how
     // much forage is actually on offer can.
     let (thin, full) = ((6, 10), (14, 10));
-    world.get_mut(thin.0, thin.1).unwrap().flowers = Some(clover_with(1.0));
-    world.get_mut(full.0, full.1).unwrap().flowers = Some(clover_with(100.0));
+    world.set_flowers(thin.0, thin.1, clover_with(1.0));
+    world.set_flowers(full.0, full.1, clover_with(100.0));
     hive.learn_flowers(&world, &[thin, full]);
 
     let from = Vec2::from((10, 10));
@@ -2359,12 +2378,12 @@ fn foragers_work_the_doorstep_before_the_far_side_of_the_map() {
     // which is exactly the situation that used to send bees streaming past good
     // forage: there are simply many more distant tiles than near ones.
     let near = (22, 20);
-    world.get_mut(near.0, near.1).unwrap().flowers = Some(clover_with(100.0));
+    world.set_flowers(near.0, near.1, clover_with(100.0));
     hive.learn_flowers(&world, &[near]);
     let mut far = Vec::new();
     for y in 10..30 {
         let p = (38, y);
-        world.get_mut(p.0, p.1).unwrap().flowers = Some(clover_with(100.0));
+        world.set_flowers(p.0, p.1, clover_with(100.0));
         hive.learn_flowers(&world, &[p]);
         far.push(p);
     }
@@ -2447,6 +2466,7 @@ fn scouts_stay_within_the_colonys_scout_range() {
 fn one_patch_world(patch: (i32, i32), nectar: f32) -> crate::sim::world::World {
     use crate::sim::world::{FlowerPatch, Terrain, Tile, World};
     let mut tiles = Vec::with_capacity(11 * 11);
+    let mut patches: Vec<(i32, i32, FlowerPatch)> = Vec::new();
     for i in 0..(11 * 11) {
         let (x, y) = (i % 11, i / 11);
         let flowers = if (x, y) == patch {
@@ -2464,14 +2484,16 @@ fn one_patch_world(patch: (i32, i32), nectar: f32) -> crate::sim::world::World {
         } else {
             None
         };
+        if let Some(f) = flowers {
+            patches.push((x, y, f));
+        }
         tiles.push(Tile {
             terrain: Terrain::Grass,
             elevation: 0.5,
             explored: true,
-            flowers,
         });
     }
-    World {
+    let mut world = World {
         w: 11,
         h: 11,
         tiles,
@@ -2479,9 +2501,15 @@ fn one_patch_world(patch: (i32, i32), nectar: f32) -> crate::sim::world::World {
         seed: 0,
         on_tasmania: false,
         flora_sites: Vec::new(),
+        flora: Vec::new(),
+        flora_at: Default::default(),
         flora_month: None,
         active: Vec::new(),
+    };
+    for (x, y, f) in patches {
+        world.set_flowers(x, y, f);
     }
+    world
 }
 
 #[test]
@@ -2688,17 +2716,6 @@ fn landing_on_a_flower_opens_up_the_ground_around_it() {
             terrain: Terrain::Grass,
             elevation: 0.5,
             explored: false,
-            flowers: Some(FlowerPatch {
-                species: crate::sim::flora::Species::WhiteClover,
-                density: 1.0,
-                pollen_ratio: 0.0,
-                nectar: 20.0,
-                max_nectar: 20.0,
-                pollen: 0.0,
-                max_pollen: 20.0,
-                color: (255, 200, 0),
-                regrowing: true,
-            }),
         });
     }
     let mut world = World {
@@ -2709,9 +2726,28 @@ fn landing_on_a_flower_opens_up_the_ground_around_it() {
         seed: 0,
         on_tasmania: false,
         flora_sites: Vec::new(),
+        flora: Vec::new(),
+        flora_at: Default::default(),
         flora_month: None,
         active: Vec::new(),
     };
+    for i in 0..(11 * 11) {
+        world.set_flowers(
+            i % 11,
+            i / 11,
+            FlowerPatch {
+                species: crate::sim::flora::Species::WhiteClover,
+                density: 1.0,
+                pollen_ratio: 0.0,
+                nectar: 20.0,
+                max_nectar: 20.0,
+                pollen: 0.0,
+                max_pollen: 20.0,
+                color: (255, 200, 0),
+                regrowing: true,
+            },
+        );
+    }
 
     hive.bees.push(Bee {
         pos: Vec2::from(patch),
