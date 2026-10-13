@@ -523,9 +523,13 @@ impl Hive {
 
     /// The drawn (non-bare) cell on frame `fi` nearest `near`, if any.
     fn nearest_drawn(&self, fi: usize, near: (f32, f32)) -> Option<(usize, usize)> {
+        #[cfg(test)]
+        scans::charge_frame_scan();
         let rows = self.frames[fi].rows;
         let mut best: Option<((usize, usize), f32)> = None;
         for y in 0..rows {
+            #[cfg(test)]
+            scans::charge_scanned_cells(FRAME_COLS);
             for x in 0..FRAME_COLS {
                 if !self.frames[fi].get(x, y).is_bare() {
                     let dx = x as f32 - near.0;
@@ -710,12 +714,50 @@ impl Hive {
     /// comb without being "inside" the hive — the frame bench, which runs as
     /// an apiary view — would otherwise go on showing a cell's old contents
     /// for as long as it was left open.
+    ///
+    /// This searches the whole work-spot list, which is the right shape for the
+    /// one cell under the pointer. A renderer drawing the frame wants
+    /// [`Hive::shown_frame`] instead.
     pub fn shown_cell(&self, fi: usize, x: usize, y: usize, tick: u64) -> Cell {
+        #[cfg(test)]
+        scans::charge_work_spot_read();
         let idx = y * FRAME_COLS + x;
         self.work_spots
             .iter()
             .find(|w| w.frame == fi && w.idx == idx && tick < w.reveal_at)
             .map_or_else(|| self.frames[fi].get(x, y), |w| w.display)
+    }
+
+    /// Frame `fi` as the interior view shows it at `tick`, with the pending
+    /// [`WorkSpot`] holds resolved once for the whole frame.
+    ///
+    /// Both front-ends draw every cell of the open frame, and asking
+    /// [`Hive::shown_cell`] for each of them walks the work-spot list again
+    /// each time — a frame's worth of cells times every spot in the hive,
+    /// every drawn frame, for a handful of held cells. Reading the list once
+    /// into the frame's own shape costs a pass over the spots and nothing per
+    /// cell. The same first-spot-wins rule applies, so a cell held by two
+    /// spots shows what `shown_cell` would have shown.
+    pub fn shown_frame(&self, fi: usize, tick: u64) -> ShownFrame<'_> {
+        #[cfg(test)]
+        scans::charge_work_spot_read();
+        let frame = &self.frames[fi];
+        let mut held: Vec<Option<Cell>> = Vec::new();
+        for w in self
+            .work_spots
+            .iter()
+            .filter(|w| w.frame == fi && tick < w.reveal_at && w.idx < frame.cells.len())
+        {
+            // Nothing held on this frame is the common case, so the overlay is
+            // only allocated once there is something to put in it.
+            if held.is_empty() {
+                held = vec![None; frame.cells.len()];
+            }
+            if held[w.idx].is_none() {
+                held[w.idx] = Some(w.display);
+            }
+        }
+        ShownFrame { frame, held }
     }
 
     /// Whether a cell change is one a worker bee visibly works at (building
@@ -1614,6 +1656,71 @@ impl Hive {
         );
         self.nearest_drawn(fi, near)
             .map(|(x, y)| (x as f32, y as f32))
+    }
+}
+
+/// Counters for the work the interior view's searches do, for the geometry
+/// diagnostic. Only the test build keeps them; the views themselves work out
+/// how much searching a frame needs, so counting it anywhere else counts
+/// something else.
+#[cfg(test)]
+pub(crate) mod scans {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static FRAME_SCANS: AtomicUsize = AtomicUsize::new(0);
+    static SCANNED_CELLS: AtomicUsize = AtomicUsize::new(0);
+    static WORK_SPOT_READS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) fn reset() {
+        FRAME_SCANS.store(0, Ordering::Relaxed);
+        SCANNED_CELLS.store(0, Ordering::Relaxed);
+        WORK_SPOT_READS.store(0, Ordering::Relaxed);
+    }
+
+    /// One search of a frame for the drawn cell nearest a point.
+    pub(super) fn charge_frame_scan() {
+        FRAME_SCANS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Cells that search actually looked at, rows it could skip aside.
+    pub(super) fn charge_scanned_cells(n: usize) {
+        SCANNED_CELLS.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// One walk of the work-spot list.
+    pub(super) fn charge_work_spot_read() {
+        WORK_SPOT_READS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `(frame searches, cells read by them, work-spot list walks)` since
+    /// [`reset`].
+    pub(crate) fn counts() -> (usize, usize, usize) {
+        (
+            FRAME_SCANS.load(Ordering::Relaxed),
+            SCANNED_CELLS.load(Ordering::Relaxed),
+            WORK_SPOT_READS.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// One frame of comb as the interior view should draw it, built by/// [`Hive::shown_frame`]: the frame itself, plus the looks any pending
+/// [`WorkSpot`] is still holding over it.
+///
+/// It borrows the hive, so it lives for one draw and cannot go stale.
+pub struct ShownFrame<'a> {
+    frame: &'a Frame,
+    /// Held look per cell index, or empty when this frame holds nothing back.
+    held: Vec<Option<Cell>>,
+}
+
+impl ShownFrame<'_> {
+    /// What cell `(x, y)` shows: the held look if one is pending there, else
+    /// the cell's own contents. Matches [`Hive::shown_cell`] exactly.
+    pub fn get(&self, x: usize, y: usize) -> Cell {
+        match self.held.get(y * FRAME_COLS + x) {
+            Some(Some(c)) => *c,
+            _ => self.frame.get(x, y),
+        }
     }
 }
 

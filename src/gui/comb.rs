@@ -191,12 +191,14 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
         }
     }
 
+    // A cell being built, filled or laid keeps its old look until the bee (or,
+    // for a new egg, the queen) working it has walked over and settled —
+    // mirroring the terminal view — so nothing pops into place. The holds are
+    // read once for the frame rather than searched for per cell.
+    let shown = hive.shown_frame(sel, tick);
     for y in 0..rows {
         for x in 0..cols {
-            // A cell being built, filled or laid keeps its old look until the
-            // bee (or, for a new egg, the queen) working it has walked over and
-            // settled — mirroring the terminal view — so nothing pops into place.
-            let cell = hive.shown_cell(sel, x, y, tick);
+            let cell = shown.get(x, y);
             let center = offset_center(origin, size, x, y);
             // The flower this cell's pollen was actually packed from, so the
             // stores read as a record of what the colony has been working.
