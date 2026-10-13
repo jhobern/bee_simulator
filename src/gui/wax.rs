@@ -632,12 +632,37 @@ fn brood_capping(mesh: &mut Mesh, c: Pos2, cup: Socket, st: &Style) {
 /// one. A dark pool under each bee puts a hard edge between her and the comb
 /// wherever her own colour does not, which is how you pick the bees out of a
 /// photograph of a frame too.
-pub fn bee_shadow(top: &mut Vec<Shape>, c: Pos2, r: f32, vis: f32) {
-    top.push(Shape::circle_filled(
-        c + LIGHT * r * 0.26,
-        r * 0.84,
-        Color32::from_rgba_unmultiplied(14, 9, 3, (90.0 * vis) as u8),
-    ));
+pub fn bee_shadow(top: &mut Mesh, c: Pos2, r: f32, vis: f32) {
+    // A flat disc, cut into twelve, rather than a `Shape::circle_filled`: every
+    // bee on the frame casts one, and they go into a mesh the whole crowd
+    // shares rather than becoming hundreds of separate shapes to tessellate.
+    let fill = Color32::from_rgba_unmultiplied(14, 9, 3, (90.0 * vis) as u8);
+    if fill.a() == 0 {
+        return;
+    }
+    const N: u32 = 12;
+    let c = c + LIGHT * r * 0.26;
+    let r = r * 0.84;
+    #[cfg(test)]
+    super::bee::charge(1 + N as usize);
+    let base = top.vertices.len() as u32;
+    top.vertices.push(Vertex {
+        pos: c,
+        uv: WHITE_UV,
+        color: fill,
+    });
+    for i in 0..N {
+        let a = i as f32 * std::f32::consts::TAU / N as f32;
+        let (sin, cos) = a.sin_cos();
+        top.vertices.push(Vertex {
+            pos: c + vec2(cos, sin) * r,
+            uv: WHITE_UV,
+            color: fill,
+        });
+    }
+    for i in 0..N {
+        top.add_triangle(base, base + 1 + i, base + 1 + (i + 1) % N);
+    }
 }
 
 /// A slow darkening toward the corners of the frame. A hive is a box with one
