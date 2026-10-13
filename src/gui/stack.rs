@@ -13,21 +13,17 @@ use crate::sim::interior::{BoxKind, FRAMES_PER_BOX, MAX_BOXES};
 
 use super::yard::{box_units, wood_colors};
 
-// Frame-composition colours, matching the terminal theme (src/ui/theme.rs) so
-// the two front-ends read the same.
-const HONEY: Color32 = Color32::from_rgb(236, 190, 70);
-/// The pale wax capping over sealed honey. Sealed stores are the one thing a
-/// strip has to answer at a glance — a capped frame is a frame worth taking —
-/// so they are drawn as their own band rather than lumped in with open honey.
-const CAPPED: Color32 = Color32::from_rgb(242, 230, 198);
-const NECTAR: Color32 = Color32::from_rgb(206, 152, 44);
-/// Fed sugar syrup: clear and pale, so it never reads as the colony's honey.
-const SYRUP: Color32 = Color32::from_rgb(196, 210, 214);
-const POLLEN: Color32 = Color32::from_rgb(226, 142, 40);
-const BEE_BREAD: Color32 = Color32::from_rgb(158, 92, 30);
-const BROOD: Color32 = Color32::from_rgb(150, 120, 80);
-const DRAWN: Color32 = Color32::from_rgb(92, 76, 44);
-const BARE: Color32 = Color32::from_rgb(34, 29, 22);
+// Frame-composition colours. Every one of them is a [`CellClass`] swatch out
+// of [`crate::comb_palette`] — the same table the comb itself is painted from
+// and the same table the legend shows — so a band on a strip, a cell on the
+// open frame and a line in the key are all the one colour, and all of them are
+// held to the same measured ΔE spacing. The strips used to carry a private
+// copy of the terminal theme's colours, which is how nectar and pollen ended
+// up 1.6 ΔE apart for a protanope.
+const fn c32(c: crate::comb_palette::Rgb) -> Color32 {
+    Color32::from_rgb(c.0, c.1, c.2)
+}
+
 const QUEEN: Color32 = Color32::from_rgb(240, 140, 200);
 const SEL_CAP: Color32 = Color32::from_rgb(240, 220, 130);
 const ENTRANCE: Color32 = Color32::from_rgb(24, 17, 10);
@@ -604,7 +600,7 @@ fn draw_frame_strip(painter: &egui::Painter, r: Rect, hive: &Hive, fi: usize) {
     let h = r.height();
     let segments = strip_bands(f).map(|(n, col)| (n as f32 / cap * h, col));
 
-    painter.rect_filled(r, 0.0, BARE);
+    painter.rect_filled(r, 0.0, c32(crate::comb_palette::CellClass::Bare.swatch()));
     let mut y = r.top();
     for (sh, col) in segments {
         if sh <= 0.0 {
@@ -654,19 +650,11 @@ fn draw_frame_strip(painter: &egui::Painter, r: Rect, hive: &Hive, fi: usize) {
 }
 
 /// The bands of a frame strip, as a cell count and a colour each, in the order
-/// they are drawn from the top of the frame downward. See
-/// [`draw_frame_strip`] for why that is the order.
+/// they are drawn from the top of the frame downward. Both the counting and the
+/// order are [`crate::comb_palette::strip_bands`], shared with the terminal; all
+/// this adds is egui's colour type.
 fn strip_bands(f: &crate::sim::interior::Frame) -> [(usize, Color32); 8] {
-    [
-        (f.count(|c| c.is_capped_honey()), CAPPED),
-        (f.count(|c| c.is_honey() && !c.is_capped_honey()), HONEY),
-        (f.count(|c| c.is_syrup()), SYRUP),
-        (f.count(|c| c.is_nectar()), NECTAR),
-        (f.count(|c| c.is_bee_bread()), BEE_BREAD),
-        (f.count(|c| c.is_pollen()), POLLEN),
-        (f.count(|c| c.is_brood()), BROOD),
-        (f.count(|c| c.is_comb()), DRAWN),
-    ]
+    crate::comb_palette::strip_bands(f).map(|(n, k)| (n, c32(k.swatch())))
 }
 
 /// Whether slot `fi` has had its frame lifted out (see [`StackOpts::vacant`]).
@@ -676,7 +664,7 @@ fn is_vacant(opts: &StackOpts<'_>, fi: usize) -> bool {
 
 /// An empty slot where a frame has been lifted out of the box.
 fn draw_gap(painter: &egui::Painter, r: Rect) {
-    painter.rect_filled(r, 0.0, BARE);
+    painter.rect_filled(r, 0.0, c32(crate::comb_palette::CellClass::Bare.swatch()));
     painter.rect_stroke(r, 0.0, Stroke::new(1.0, LABEL), egui::StrokeKind::Inside);
 }
 
@@ -718,7 +706,11 @@ mod tests {
     fn a_syruped_frame_does_not_read_as_empty() {
         let f = frame_of(&[(Cell::Syrup(CELL_UNITS), 300), (Cell::Comb, 100)]);
         let bands = strip_bands(&f);
-        let syrup = bands.iter().find(|&&(_, c)| c == SYRUP).unwrap().0;
+        let syrup = bands
+            .iter()
+            .find(|&&(_, c)| c == c32(crate::comb_palette::CellClass::Syrup.swatch()))
+            .unwrap()
+            .0;
         assert_eq!(syrup, 300, "the syrup in the frame must be counted");
     }
 
@@ -739,12 +731,24 @@ mod tests {
         let bands = strip_bands(&f);
         let counts: Vec<usize> = bands.iter().map(|&(n, _)| n).collect();
         assert_eq!(counts, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        // Each band is painted in that class's own swatch out of the shared
+        // palette, in the order the frame fills.
+        use crate::comb_palette::CellClass as K;
         let colours: Vec<Color32> = bands.iter().map(|&(_, c)| c).collect();
         assert_eq!(
             colours,
-            vec![
-                CAPPED, HONEY, SYRUP, NECTAR, BEE_BREAD, POLLEN, BROOD, DRAWN
+            [
+                K::CappedHoney,
+                K::Honey,
+                K::Syrup,
+                K::Nectar,
+                K::BeeBread,
+                K::Pollen,
+                K::CappedBrood,
+                K::Comb,
             ]
+            .map(|k| c32(k.swatch()))
+            .to_vec()
         );
     }
 

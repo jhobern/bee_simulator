@@ -1,8 +1,15 @@
 //! Cartoony colour palettes for the graphical front-end.
 //!
 //! These are purpose-built for the GUI rather than reused from the terminal
-//! theme, which is tuned for character cells. The comb has its own colours and
-//! its own shading, in [`super::wax`].
+//! theme, which is tuned for character cells.
+//!
+//! This module is the *landscape* palette: terrain, fog, water, the overworld.
+//! Comb colours are deliberately not here. They live in
+//! [`crate::comb_palette`], outside `gui`, because the terminal front-end
+//! ([`crate::ui::theme`]) and the pollen model ([`crate::pollen`]) have to
+//! agree with them cell for cell; a GUI-only copy would be a second source of
+//! truth and would drift. [`super::wax`] shades those shared colours for
+//! drawing but does not define any.
 
 use egui::Color32;
 

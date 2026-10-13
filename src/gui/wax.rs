@@ -22,7 +22,7 @@
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use egui::{Color32, Pos2, Shape, Vec2, vec2};
 
-use crate::sim::interior::{CAPPED_TICKS, Cell, EGG_TICKS, LARVA_TICKS};
+use crate::sim::interior::{Cell, EGG_TICKS, LARVA_TICKS};
 
 use super::palette::lerp;
 
@@ -53,46 +53,39 @@ const MOUTH_SHADE: f32 = 0.18;
 /// How hard the inner wall splits between its lit and its shadowed side.
 const TUBE: f32 = 0.18;
 
-/// Fresh comb, drawn this season: pale gold.
+/// The comb palette, lifted straight out of [`crate::comb_palette`].
 ///
-/// Every colour in this table is kept deliberately below the brightness and
-/// the chroma of a bee. The comb is a *surface*, and what the player is
-/// watching is what the colony is doing on it; if the wax is as light and as
-/// warm as the bees standing on it then the bees vanish into it, which is
-/// exactly what a photograph of a real frame does not do — real wax is a
-/// muted, dusty, low-contrast thing and the bees on it are darker, furrier
-/// and sharply banded.
-const WAX_NEW: Color32 = Color32::from_rgb(196, 166, 112);
-/// Comb that has raised brood for years. Every grub that pupates in a cell
-/// leaves its cocoon behind in it, so brood comb darkens from gold through
-/// tobacco to very nearly black, while comb that has only ever held honey
-/// stays pale. That contrast is the single most recognisable thing about a
-/// real frame, and the old flat-gold comb had none of it.
-const WAX_OLD: Color32 = Color32::from_rgb(99, 72, 45);
+/// Not a second table: every colour a cell can be is defined once, above both
+/// front-ends, and measured there in ΔE against every other. All this layer
+/// does is put them into egui's colour type. A GUI-only copy of these values
+/// is exactly how the terminal and the graphical views came to disagree about
+/// what a frame looks like, and how the palette drifted into pairs the player
+/// could not tell apart.
+const fn c32(c: crate::comb_palette::Rgb) -> Color32 {
+    Color32::from_rgb(c.0, c.1, c.2)
+}
+
 /// Undrawn foundation: dark, waxed sheet with the hex pattern merely embossed.
-const FOUNDATION: Color32 = Color32::from_rgb(54, 44, 32);
+const FOUNDATION: Color32 = c32(crate::comb_palette::FOUNDATION);
 
 /// Ripe honey, lit. Open cells are drawn as liquid — darker down the tube,
 /// with a meniscus and a highlight — rather than as a flat colour.
-const HONEY: Color32 = Color32::from_rgb(198, 136, 40);
-/// Fresh nectar: thinner, paler and far wetter-looking than ripe honey.
-const NECTAR: Color32 = Color32::from_rgb(212, 184, 102);
+const HONEY: Color32 = c32(crate::comb_palette::HONEY);
+/// Fresh nectar: a dark wet russet, drawn far wetter than ripe honey and a
+/// clear step darker than it. See [`crate::comb_palette::NECTAR`].
+const NECTAR: Color32 = c32(crate::comb_palette::NECTAR);
 /// Fed syrup is water-clear and colourless, so it never reads as the colony's
 /// own crop.
-const SYRUP: Color32 = Color32::from_rgb(176, 188, 196);
+const SYRUP: Color32 = c32(crate::comb_palette::SYRUP);
 /// The wax capping over sealed honey, at its driest and whitest.
 ///
-/// Kept clearly paler and less yellow than [`WAX_NEW`], because the one
+/// Kept clearly paler and less yellow than new comb, because the one
 /// judgement this view exists to support is "is this frame worth taking", and
 /// that is answered by how much of it is sealed. A capping that sits at the
 /// same brightness as the empty comb around it makes that uncountable.
-const CAPPING: Color32 = Color32::from_rgb(234, 228, 212);
-/// A freshly sealed brood capping: pale biscuit, porous and matte.
-const BROOD_CAP_NEW: Color32 = Color32::from_rgb(176, 134, 86);
-/// A brood capping about to be chewed open — darkened by the pupa beneath.
-const BROOD_CAP_OLD: Color32 = Color32::from_rgb(128, 90, 54);
+const CAPPING: Color32 = c32(crate::comb_palette::CAPPING);
 /// An egg, and the glistening pearl-white of a young larva.
-const BROOD_WHITE: Color32 = Color32::from_rgb(246, 243, 230);
+const BROOD_WHITE: Color32 = c32(crate::comb_palette::BROOD_WHITE);
 
 /// The six corner directions of a pointy-top hexagon, starting straight up and
 /// going clockwise.
@@ -149,8 +142,10 @@ fn jitter(seed: u32, channel: u32, amount: f32) -> f32 {
 /// by different bees out of scales of wax of slightly different ages, and the
 /// uniformity of a single fill is most of what read as "drawn by a computer".
 pub fn wax(stain: f32, seed: u32) -> Color32 {
-    let c = lerp(WAX_NEW, WAX_OLD, stain.clamp(0.0, 1.0));
-    shade(c, 1.0 + jitter(seed, 1, 0.045))
+    shade(
+        c32(crate::comb_palette::wax(stain)),
+        1.0 + jitter(seed, 1, 0.045),
+    )
 }
 
 /// How round a surface filling a cell is made to look: `centre` brightness in
@@ -287,7 +282,7 @@ pub fn draw_cell(mesh: &mut Mesh, c: Pos2, size: f32, cell: Cell, st: &Style) {
         Cell::CappedHoney(_) => honey_capping(mesh, c, cup, fill, st),
         Cell::Egg { age } => egg(mesh, c, cup.mouth, age, st),
         Cell::Larva { age } => larva(mesh, c, cup.mouth, age, st),
-        Cell::Capped { age } => brood_capping(mesh, c, cup, age, st),
+        Cell::Capped { .. } => brood_capping(mesh, c, cup, st),
     }
 }
 
@@ -594,12 +589,17 @@ fn larva(mesh: &mut Mesh, c: Pos2, mouth: f32, age: u32, st: &Style) {
 /// A sealed brood cell. Unlike a honey capping, this one is domed — the pupa
 /// inside is longer than the cell is deep, so the bees build out over her — and
 /// it is porous, because she has to breathe through it, which is why it is matte
-/// biscuit-brown rather than wet and white. It darkens as she pupates, so a
-/// patch of brood shows its own age across it.
-fn brood_capping(mesh: &mut Mesh, c: Pos2, cup: Socket, age: u32, st: &Style) {
-    let t = (age as f32 / CAPPED_TICKS as f32).clamp(0.0, 1.0);
+/// biscuit-brown rather than wet and white.
+///
+/// Its colour is a tint of the comb's own wax — see
+/// [`crate::comb_palette::brood_capping`] — and takes no notice of how far the
+/// pupa underneath has developed. The old drawing ramped it with her age,
+/// which cannot be seen through an opaque lid in a real hive and which smeared
+/// a gradient across a patch of sealed brood, hiding the one thing the capping
+/// can honestly report: how old and how stained the comb it is spun from is.
+fn brood_capping(mesh: &mut Mesh, c: Pos2, cup: Socket, st: &Style) {
     let col = shade(
-        lerp(BROOD_CAP_NEW, BROOD_CAP_OLD, 0.18 + 0.72 * t),
+        c32(crate::comb_palette::brood_capping(st.stain)),
         1.0 + jitter(st.seed, 7, 0.09),
     );
     // Raised proud of the rim: it stands above the surrounding wax, which is
@@ -684,6 +684,123 @@ pub fn cell_seed(fi: usize, x: usize, y: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::sim::interior::{CAPPED_TICKS, CELL_UNITS, POLLEN_CELL_UNITS};
+
+    /// One cell drawn on its own, as the mesh it costs.
+    fn cell_mesh(cell: Cell, stain: f32) -> Mesh {
+        let mut mesh = Mesh::default();
+        let st = Style {
+            stain,
+            seed: 12345,
+            pollen: Color32::from_rgb(190, 150, 90),
+            patch: 999,
+        };
+        draw_cell(&mut mesh, Pos2::new(50.0, 50.0), 10.0, cell, &st);
+        mesh
+    }
+
+    /// Every class of cell a frame can hold, for the budget test below.
+    fn every_cell() -> Vec<(&'static str, Cell)> {
+        vec![
+            ("bare", Cell::Bare),
+            ("comb", Cell::Comb),
+            ("honey", Cell::Honey(CELL_UNITS)),
+            ("capped honey", Cell::CappedHoney(CELL_UNITS)),
+            ("nectar", Cell::Nectar(CELL_UNITS)),
+            ("syrup", Cell::Syrup(CELL_UNITS)),
+            ("pollen", Cell::Pollen(POLLEN_CELL_UNITS)),
+            ("bee bread", Cell::BeeBread(POLLEN_CELL_UNITS)),
+            ("egg", Cell::Egg { age: 0 }),
+            ("larva", Cell::Larva { age: 0 }),
+            ("capped brood", Cell::Capped { age: 0 }),
+        ]
+    }
+
+    /// A brood capping takes no notice of how far the pupa under it has
+    /// developed.
+    ///
+    /// You cannot see through an opaque wax lid, so a capping that darkened
+    /// with the pupa's age was reporting something no beekeeper can observe —
+    /// and worse, it smeared a gradient of colour across a patch of sealed
+    /// brood, which is the one place the view most needs to read as a single
+    /// solid slab.
+    #[test]
+    fn a_brood_capping_ignores_the_pupas_age() {
+        for stain in [0.0, 0.5, 1.0] {
+            let fresh = cell_mesh(Cell::Capped { age: 0 }, stain);
+            let old = cell_mesh(
+                Cell::Capped {
+                    age: CAPPED_TICKS - 1,
+                },
+                stain,
+            );
+            let cols = |m: &Mesh| m.vertices.iter().map(|v| v.color).collect::<Vec<_>>();
+            assert_eq!(
+                cols(&fresh),
+                cols(&old),
+                "capping colour moved with the pupa's age at stain {stain}"
+            );
+        }
+    }
+
+    /// ...and it does take notice of the comb it is spun from, which is the
+    /// one thing it can honestly report: the bees build it out of the wax to
+    /// hand, so a capping in a black old brood frame is a dark capping.
+    #[test]
+    fn a_brood_capping_takes_the_combs_own_colour() {
+        let new = cell_mesh(Cell::Capped { age: 0 }, 0.0);
+        let old = cell_mesh(Cell::Capped { age: 0 }, 1.0);
+        let lum = |m: &Mesh| {
+            let c = m.vertices[0].color;
+            crate::comb_palette::luma((c.r(), c.g(), c.b()))
+        };
+        assert!(
+            lum(&new) > lum(&old) + 10.0,
+            "a capping in old comb must be darker than one in new: {} vs {}",
+            lum(&new),
+            lum(&old)
+        );
+    }
+
+    /// The palette work must not have bought its legibility with more
+    /// geometry: a frame is hundreds of cells and every extra triangle is paid
+    /// for 560 times over, every frame.
+    ///
+    /// These are the counts as they stood before the palette was reworked —
+    /// nothing here draws a shape it did not draw before, and the capping
+    /// actually drops a `lerp` of two constants for a lookup. The budget is an
+    /// upper bound so that a later change which *removes* work is not a
+    /// failure, and a later change which adds a layer to a cell is.
+    #[test]
+    fn no_cell_costs_more_geometry_than_it_used_to() {
+        let budget = [
+            ("bare", 13),
+            ("comb", 13),
+            ("honey", 52),
+            ("capped honey", 26),
+            ("nectar", 52),
+            ("syrup", 52),
+            ("pollen", 117),
+            ("bee bread", 117),
+            ("egg", 130),
+            ("larva", 195),
+            ("capped brood", 117),
+        ];
+        for (name, cell) in every_cell() {
+            let m = cell_mesh(cell, 0.5);
+            let want = budget.iter().find(|(n, _)| *n == name).unwrap().1;
+            assert!(
+                m.vertices.len() <= want,
+                "{name}: {} vertices, budget {want}",
+                m.vertices.len()
+            );
+            assert!(
+                m.indices.len().is_multiple_of(3) && !m.indices.is_empty(),
+                "{name}: broken triangle list"
+            );
+        }
+    }
 
     #[test]
     fn wax_darkens_with_use() {
