@@ -1244,6 +1244,13 @@ fn draw_one_tree(
         })
         .collect();
     clumps.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Where the foliage actually ended up, kept so the blossom can be hung on
+    // it rather than scattered over the canopy's nominal circle. The clumps
+    // reach only about three-quarters of `canopy_r` and are placed at random,
+    // so blossom scattered over the full radius could — and did — come down on
+    // bare sky past the edge of the leaves, reading as a flower attached to
+    // nothing.
+    let foliage: Vec<(Pos2, f32)> = clumps.iter().map(|&(_, c, r, _)| (c, r)).collect();
     for (n, c, r, i) in clumps {
         let leaf = vary(tint, (rnd(seed, i + 860) - 0.5) * 0.3);
         blob(
@@ -1282,9 +1289,15 @@ fn draw_one_tree(
         let count = (10.0 + patch.density * 44.0) as u32;
         let r = (canopy_r * 0.075).max(1.2);
         for i in 0..count {
+            // Hung on a leaf clump rather than scattered over the canopy. A
+            // blossom sits on wood the leaves are already growing from, so
+            // picking a clump and staying inside it is both the truer placement
+            // and the one that cannot leave a flower floating in the sky.
+            let pick = (rnd(seed, i + 160) * foliage.len() as f32) as usize;
+            let (lc, lr) = foliage[pick.min(foliage.len() - 1)];
             let ang = rnd(seed, i + 200) * TAU;
-            let d = rnd(seed, i + 300).sqrt() * canopy_r;
-            let p = canopy + vec2(ang.cos() * d, ang.sin() * d * 0.7);
+            let d = rnd(seed, i + 300).sqrt() * lr * 0.85;
+            let p = lc + vec2(ang.cos() * d, ang.sin() * d * 0.7);
             draw_blossom(painter, air, p, r, bloss, shape, seed.wrapping_add(i * 17));
             if let Some(scale) = perch_scale.filter(|_| i % 3 == 0) {
                 anchors.push(Perch { pos: p, scale });
@@ -2357,6 +2370,83 @@ mod tests {
         };
         let out = ctx.run_ui(input, |ui| draw(ui.painter()));
         out.shapes.into_iter().map(|c| c.shape).collect()
+    }
+
+    /// No blossom may hang in mid-air.
+    ///
+    /// The leaf clumps reach only about three-quarters of the canopy's nominal
+    /// radius and are scattered at random within it, so blossom spread over the
+    /// full radius came down past the edge of the foliage — a flower attached
+    /// to nothing, which is what players saw. Every blossom is now hung on a
+    /// clump.
+    ///
+    /// Drawing the same tree twice, bare and then in bloom, isolates the
+    /// foliage: the tree is a pure function of its seed, so the shapes of the
+    /// bare pass are exactly the leaves and wood of the blooming one.
+    #[test]
+    fn no_blossom_floats_off_the_foliage() {
+        let air = Air::new(1.0, 0.5, 0.9);
+        let patch = FlowerPatch {
+            species: Species::AppleBlossom,
+            density: 1.0,
+            pollen_ratio: 0.5,
+            nectar: 50.0,
+            max_nectar: 50.0,
+            pollen: 50.0,
+            max_pollen: 50.0,
+            color: (240, 230, 240),
+            regrowing: false,
+        };
+        for seed in [1u32, 7, 23, 99, 512] {
+            let tree = |blooming: bool, anchors: &mut Vec<Perch>| {
+                let mut out = Vec::new();
+                let shapes = frame(|pt| {
+                    let mut a = Vec::new();
+                    draw_one_tree(
+                        pt,
+                        200.0,
+                        280.0,
+                        180.0,
+                        70.0,
+                        Color32::from_rgb(70, 110, 60),
+                        Some(&patch),
+                        blooming,
+                        seed,
+                        &air,
+                        0.2,
+                        Some(1.0),
+                        &mut a,
+                    );
+                    out = a;
+                });
+                anchors.extend(out);
+                shapes
+            };
+            let bare = tree(false, &mut Vec::new());
+            let mut anchors = Vec::new();
+            tree(true, &mut anchors);
+            assert!(!anchors.is_empty(), "seed {seed}: the tree drew no blossom");
+
+            // Where the tree's own wood and leaves actually are.
+            let mut solid: Vec<Rect> = Vec::new();
+            for sh in &bare {
+                if let egui::Shape::Path(p) = sh {
+                    if p.points.len() >= 3 {
+                        solid.push(Rect::from_points(&p.points));
+                    }
+                }
+            }
+            assert!(!solid.is_empty(), "seed {seed}: the bare tree drew nothing");
+            for a in &anchors {
+                assert!(
+                    solid.iter().any(|r| r.contains(a.pos)),
+                    "seed {seed}: a blossom at {:?} is on none of the tree's \
+                     {} leaf clumps or limbs — it is floating in the sky",
+                    a.pos,
+                    solid.len()
+                );
+            }
+        }
     }
 
     /// The scene and the map symbol draw the same plant, so they take the
