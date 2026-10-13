@@ -56,9 +56,18 @@ pub(super) fn box_units(kind: BoxKind) -> f32 {
 /// Timber fill and its darker edge shade for a box built of `m`.
 pub(super) fn wood_colors(m: Material) -> (Color32, Color32) {
     match m {
-        Material::Pine => (Color32::from_rgb(150, 110, 66), Color32::from_rgb(96, 68, 38)),
-        Material::Cedar => (Color32::from_rgb(160, 84, 52), Color32::from_rgb(104, 50, 30)),
-        Material::Poly => (Color32::from_rgb(224, 226, 218), Color32::from_rgb(180, 182, 174)),
+        Material::Pine => (
+            Color32::from_rgb(150, 110, 66),
+            Color32::from_rgb(96, 68, 38),
+        ),
+        Material::Cedar => (
+            Color32::from_rgb(160, 84, 52),
+            Color32::from_rgb(104, 50, 30),
+        ),
+        Material::Poly => (
+            Color32::from_rgb(224, 226, 218),
+            Color32::from_rgb(180, 182, 174),
+        ),
     }
 }
 
@@ -97,7 +106,13 @@ pub fn draw_yard(ui: &mut egui::Ui, app: &App, sub_tick: f32) -> Option<usize> {
     let max_units = apiary
         .hives
         .iter()
-        .map(|h| BASE_UNITS + LID_UNITS + (0..h.boxes()).map(|bi| box_units(h.box_kind(bi))).sum::<f32>())
+        .map(|h| {
+            BASE_UNITS
+                + LID_UNITS
+                + (0..h.boxes())
+                    .map(|bi| box_units(h.box_kind(bi)))
+                    .sum::<f32>()
+        })
         .fold(1.0f32, f32::max);
     let sky_h = (horizon - rect.top() - 24.0).max(24.0);
     let uh = (sky_h * 0.85 / max_units).clamp(6.0, 40.0);
@@ -116,7 +131,8 @@ pub fn draw_yard(ui: &mut egui::Ui, app: &App, sub_tick: f32) -> Option<usize> {
     let mut behind: Vec<Flyer> = Vec::new();
     let mut in_front: Vec<Flyer> = Vec::new();
     let traffic_id = egui::Id::new("yard_traffic");
-    let mut traffic: Traffic = ui.data_mut(|d| std::mem::take(d.get_temp_mut_or_default(traffic_id)));
+    let mut traffic: Traffic =
+        ui.data_mut(|d| std::mem::take(d.get_temp_mut_or_default(traffic_id)));
     for (hi, hive) in apiary.hives.iter().enumerate() {
         let cx = rect.left() + (hi as f32 + 0.5) * slot_w;
         let stack_top_gap = BASE_UNITS * uh; // entrance sits on the bottom box
@@ -139,7 +155,9 @@ pub fn draw_yard(ui: &mut egui::Ui, app: &App, sub_tick: f32) -> Option<usize> {
         let stack_top = horizon
             - (BASE_UNITS
                 + LID_UNITS
-                + (0..hive.boxes()).map(|bi| box_units(hive.box_kind(bi))).sum::<f32>())
+                + (0..hive.boxes())
+                    .map(|bi| box_units(hive.box_kind(bi)))
+                    .sum::<f32>())
                 * uh;
         let (out, home) = hive.bees_in_flight();
         let want = bee_count(hive.bees_foraging());
@@ -173,8 +191,18 @@ pub fn draw_yard(ui: &mut egui::Ui, app: &App, sub_tick: f32) -> Option<usize> {
             // the other.
             let face = bee_facing(u, ha(1), ha(2), ha(5), rmax, clear);
             let at = pos2(ex + dx, ey + dy);
-            let flyer = Flyer { at, r: bee_r, seed: (hi * 97 + j) as u64, face };
-            if at.y > stack_top { &mut in_front } else { &mut behind }.push(flyer);
+            let flyer = Flyer {
+                at,
+                r: bee_r,
+                seed: (hi * 97 + j) as u64,
+                face,
+            };
+            if at.y > stack_top {
+                &mut in_front
+            } else {
+                &mut behind
+            }
+            .push(flyer);
         }
     }
     ui.data_mut(|d| d.insert_temp(traffic_id, traffic));
@@ -193,11 +221,8 @@ pub fn draw_yard(ui: &mut egui::Ui, app: &App, sub_tick: f32) -> Option<usize> {
         let ly = horizon + 14.0;
         let anchor = pos2(cx, ly);
         if selected {
-            let galley = painter.layout_no_wrap(
-                label.clone(),
-                FontId::proportional(15.0),
-                Color32::BLACK,
-            );
+            let galley =
+                painter.layout_no_wrap(label.clone(), FontId::proportional(15.0), Color32::BLACK);
             let pad = vec2(7.0, 3.0);
             let pill = Rect::from_center_size(anchor, galley.size() + pad * 2.0);
             painter.rect_filled(pill, 4.0, Color32::from_rgb(240, 210, 120));
@@ -230,7 +255,9 @@ pub fn draw_yard(ui: &mut egui::Ui, app: &App, sub_tick: f32) -> Option<usize> {
     title(&painter, rect, app, apiary_name(app));
 
     // A click on the yard opens the hive whose vertical slot it fell in.
-    if resp.clicked() && let Some(p) = resp.interact_pointer_pos() {
+    if resp.clicked()
+        && let Some(p) = resp.interact_pointer_pos()
+    {
         let hi = ((p.x - rect.left()) / slot_w).floor() as i32;
         if hi >= 0 && (hi as usize) < n {
             return Some(hi as usize);
@@ -308,7 +335,10 @@ fn draw_hive_stack(
         // A darker seam line across the top of each box (between stacked boxes).
         painter.line_segment(
             [pos2(cx - half, top), pos2(cx + half, top)],
-            Stroke::new((uh * 0.08).max(1.0), dim(Color32::from_rgb(50, 35, 20), light)),
+            Stroke::new(
+                (uh * 0.08).max(1.0),
+                dim(Color32::from_rgb(50, 35, 20), light),
+            ),
         );
         // Entrance notch on the bottom box.
         if bi == 0 {
@@ -456,7 +486,9 @@ fn bee_count(foraging: usize) -> usize {
     if foraging == 0 {
         return 0;
     }
-    ((foraging as f32).sqrt() * 2.4).round().clamp(1.0, POOL as f32) as usize
+    ((foraging as f32).sqrt() * 2.4)
+        .round()
+        .clamp(1.0, POOL as f32) as usize
 }
 
 /// How much of a bee's loop each leg takes up, matching the phase windows in
@@ -534,11 +566,7 @@ fn cast(j: usize, want: usize, out: usize, home: usize, r: f32) -> Leg {
     }
     let o = out as f32 * HOME_SPAN;
     let h = home as f32 * OUT_SPAN;
-    if r * (o + h) < o {
-        Leg::Out
-    } else {
-        Leg::Home
-    }
+    if r * (o + h) < o { Leg::Out } else { Leg::Home }
 }
 
 /// A point on the quadratic Bézier through `p0`, `p1`, `p2` at `d`, together
@@ -595,7 +623,10 @@ fn bee_offset(
         let d = u / 0.42;
         let (p, n) = bez(
             vec2(side_out * clear * 0.35, 0.0),
-            vec2(side_out * (clear + reach_x * (1.0 + vo * 0.8)), -rmax * 0.12),
+            vec2(
+                side_out * (clear + reach_x * (1.0 + vo * 0.8)),
+                -rmax * 0.12,
+            ),
             vec2(side_out * reach_x * (0.30 + vo * 0.5), -rmax),
             d,
         );
@@ -686,7 +717,10 @@ mod tests {
         let out = (0..400)
             .filter(|&k| cast(0, 8, 0, 40, hash01(0, k, 7)) == Leg::Out)
             .count();
-        assert_eq!(out, 0, "{out} bees were sent out at dusk; none should have been");
+        assert_eq!(
+            out, 0,
+            "{out} bees were sent out at dusk; none should have been"
+        );
     }
 
     /// And the converse, so the fix is a mix rather than a blanket "always
@@ -742,16 +776,13 @@ mod tests {
                 if seen[f].iter().any(|&(k, _, _)| k == j) {
                     continue;
                 }
-                let now = seen[f]
-                    .iter()
-                    .find(|&&(k, _, _)| k == j)
-                    .map_or_else(
-                        || {
-                            let speed = 0.05 + hash01(0, j as i32, 4) * 0.08;
-                            (f as f32 * 0.25 * speed + hash01(0, j as i32, 3)).fract()
-                        },
-                        |&(_, _, u)| u,
-                    );
+                let now = seen[f].iter().find(|&&(k, _, _)| k == j).map_or_else(
+                    || {
+                        let speed = 0.05 + hash01(0, j as i32, 4) * 0.08;
+                        (f as f32 * 0.25 * speed + hash01(0, j as i32, 3)).fract()
+                    },
+                    |&(_, _, u)| u,
+                );
                 // Leaving the board is only ever allowed two ways: she wrapped
                 // round to the entrance, or she flew off the end of an outbound
                 // leg. A homebound bee is drawn right up to her wrap, so she can
@@ -791,7 +822,16 @@ mod tests {
     fn bow(r_ang: f32, r_ang2: f32, r_wob: f32) -> f32 {
         let (rmax, clear) = (300.0, 20.0);
         let path: Vec<_> = (0..=40)
-            .filter_map(|i| bee_offset(0.02 + 0.38 * (i as f32 / 40.0), r_ang, r_ang2, r_wob, rmax, clear))
+            .filter_map(|i| {
+                bee_offset(
+                    0.02 + 0.38 * (i as f32 / 40.0),
+                    r_ang,
+                    r_ang2,
+                    r_wob,
+                    rmax,
+                    clear,
+                )
+            })
             .collect();
         let (a, b) = (path[0], path[path.len() - 1]);
         let (cx, cy) = (b.0 - a.0, b.1 - a.1);
@@ -830,7 +870,10 @@ mod tests {
                 Some((p.0 - q.0).abs() + (p.1 - q.1).abs())
             })
             .fold(0.0f32, f32::max);
-        assert!(far > 20.0, "two bees on the same side flew together: {far:.1}px apart at most");
+        assert!(
+            far > 20.0,
+            "two bees on the same side flew together: {far:.1}px apart at most"
+        );
     }
 
     /// A bee faces the way she is flying. This used to be a coin flip fixed per
@@ -851,11 +894,7 @@ mod tests {
         let (rmax, clear) = (420.0, 26.0);
         let mut lowest = f32::NEG_INFINITY;
         for b in 0..64 {
-            let (ra, rb, rw) = (
-                hash01(0, b, 1),
-                hash01(0, b, 2),
-                hash01(0, b, 5),
-            );
+            let (ra, rb, rw) = (hash01(0, b, 1), hash01(0, b, 2), hash01(0, b, 5));
             for k in 0..=400 {
                 let u = k as f32 / 400.0;
                 if let Some((_, dy)) = bee_offset(u, ra, rb, rw, rmax, clear) {
@@ -863,7 +902,10 @@ mod tests {
                 }
             }
         }
-        assert!(lowest <= 0.0, "a bee reached {lowest}px below the entrance board");
+        assert!(
+            lowest <= 0.0,
+            "a bee reached {lowest}px below the entrance board"
+        );
     }
 
     #[test]
@@ -874,7 +916,10 @@ mod tests {
         let (rmax, clear) = (420.0, 26.0);
         let at = |u: f32| bee_offset(u, 0.8, 0.8, 0.5, rmax, clear).unwrap().1;
         let entry = at(0.81);
-        assert!(entry < -1.0, "she should join the spiral above the board, not at {entry}");
+        assert!(
+            entry < -1.0,
+            "she should join the spiral above the board, not at {entry}"
+        );
         assert!(
             at(0.99) > entry,
             "she should be settling onto the board by the end of the spiral"
@@ -888,7 +933,12 @@ mod tests {
         // she is actually getting to rather than which way the wobble has her
         // leaning at this instant.
         const SPAN: f32 = 0.05;
-        for (a, b, w) in [(0.2, 0.7, 0.1), (0.8, 0.3, 0.9), (0.55, 0.95, 0.5), (0.95, 0.2, 0.3)] {
+        for (a, b, w) in [
+            (0.2, 0.7, 0.1),
+            (0.8, 0.3, 0.9),
+            (0.55, 0.95, 0.5),
+            (0.95, 0.2, 0.3),
+        ] {
             let mut backwards = 0;
             let mut checked = 0;
             let mut faces = (false, false);
@@ -916,7 +966,10 @@ mod tests {
                 checked += 1;
                 backwards += ((x1 - x0).signum() != face) as i32;
             }
-            assert!(checked > 40, "not enough of the flight was sampled: {checked}");
+            assert!(
+                checked > 40,
+                "not enough of the flight was sampled: {checked}"
+            );
             assert_eq!(
                 backwards, 0,
                 "bee ({a}, {b}, {w}) flew backwards for {backwards} of {checked} samples"
