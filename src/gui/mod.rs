@@ -536,9 +536,11 @@ impl GuiApp {
     /// up on.
     fn drive(&mut self) {
         /// Most ticks one frame may run. Enough that the fastest speed still
-        /// keeps up on a slow display (12.5 ms a tick against a 60 ms frame),
-        /// but far too few to spend a hitch's worth of backlog.
-        const MAX_CATCH_UP: u32 = 5;
+        /// keeps up on a slow display — 32× is 6.25 ms a tick, so a 60 ms
+        /// frame owes ten of them — but far too few to spend a hitch's worth
+        /// of backlog. The backlog itself is clamped to the same budget just
+        /// below, so a long stall is dropped rather than replayed.
+        const MAX_CATCH_UP: u32 = 10;
 
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(self.last);
@@ -889,6 +891,9 @@ impl GuiApp {
                 }
                 if i.key_pressed(Key::Num5) {
                     speed_pick = Some(Speed::X16);
+                }
+                if i.key_pressed(Key::Num6) {
+                    speed_pick = Some(Speed::X32);
                 }
                 if i.key_pressed(Key::Equals) || i.key_pressed(Key::Plus) {
                     self.world_size = (self.world_size * 1.15).clamp(self.min_zoom, MAX_ZOOM);
@@ -1251,9 +1256,16 @@ impl GuiApp {
             {
                 self.app.toggle_pause();
             }
-            for (i, speed) in [Speed::X1, Speed::X2, Speed::X4, Speed::X8, Speed::X16]
-                .into_iter()
-                .enumerate()
+            for (i, speed) in [
+                Speed::X1,
+                Speed::X2,
+                Speed::X4,
+                Speed::X8,
+                Speed::X16,
+                Speed::X32,
+            ]
+            .into_iter()
+            .enumerate()
             {
                 let label = format!("{}\u{d7}", speed.label().trim_end_matches('x'));
                 if ui
@@ -1320,7 +1332,7 @@ impl GuiApp {
         ui.label("F1 — this help");
         ui.label("V — switch view");
         ui.label("Space — pause/resume");
-        ui.label("1–5 — speed 1×/2×/4×/8×/16×");
+        ui.label("1–6 — speed 1×/2×/4×/8×/16×/32×");
         ui.label("O — operation dashboard (all colonies)");
         ui.label("K — the comb key");
         ui.label(format!(

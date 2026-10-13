@@ -410,7 +410,7 @@ fn draw_help(frame: &mut Frame) {
         Line::from(Span::styled("Global", head)),
         kv("space", "pause / resume"),
         kv("1 / 2 / 3", "speed 1x / 2x / 4x"),
-        kv("4 / 5", "speed 8x / 16x"),
+        kv("4 / 5 / 6", "speed 8x / 16x / 32x"),
         kv("F5 / F9", "save / load game"),
         kv("$", "market: sell honey, jars & buy gear"),
         kv("s", "toggle hive settings sliders"),
