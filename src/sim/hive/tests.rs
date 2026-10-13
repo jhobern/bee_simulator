@@ -3672,3 +3672,499 @@ fn a_dancer_has_room_for_her_whole_dance() {
     }
     assert!(seen > 20, "too few dancers to judge: {seen}");
 }
+
+// --- Derived comb index -------------------------------------------------
+//
+// These guard the bookkeeping P3 introduced: the per-frame bit planes, the
+// centre-outward cell ordering, and the incrementally maintained tallies.
+// Their job is to catch the one failure mode that matters, which is a search
+// that finds a *valid* cell quickly but a *different* one from the cell the
+// original whole-comb scan would have found. If you add a cell kind or a
+// predicate, these are the tests that should fail first when you forget to
+// maintain a plane.
+
+/// A hive whose comb holds a bit of everything, laid out deterministically
+/// from `seed`: bare patches, spare comb, brood at all three stages, and
+/// stores of every kind at part-full, nearly-full and full levels. Built by
+/// writing `cells` directly and calling `recount`, which is also what loading
+/// a save does, so it doubles as a check that `recount` really is the
+/// recovery point for the derived structures.
+fn scrambled_hive(seed: u64) -> Hive {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut hive = Hive::new((10, 10), 0, &mut rng);
+    hive.add_box();
+    let wattle = Some(pollen::Source::Flower(crate::sim::flora::Species::Wattle));
+    for fi in 0..hive.frames.len() {
+        for ci in 0..hive.frames[fi].cells.len() {
+            // Levels straddle every threshold a candidate plane uses: below
+            // the cap, half a unit under it, and exactly at it.
+            let food = [1.0, 3.0, CELL_UNITS - 1.0, CELL_UNITS - 0.5, CELL_UNITS];
+            let f = food[rng.random_range(0..food.len())];
+            let p = [2.0, POLLEN_CELL_UNITS - 1.0, POLLEN_CELL_UNITS - 0.5][rng.random_range(0..3)];
+            let cell = match rng.random_range(0..13) {
+                0 => Cell::Bare,
+                1..=3 => Cell::Comb,
+                4 => Cell::Egg {
+                    age: rng.random_range(0..40),
+                },
+                5 => Cell::Larva {
+                    age: rng.random_range(0..40),
+                },
+                6 => Cell::Capped {
+                    age: rng.random_range(0..40),
+                },
+                7 => Cell::Nectar(f),
+                8 => Cell::Syrup(f),
+                9 => Cell::Honey(f),
+                10 => Cell::CappedHoney(CELL_UNITS),
+                11 => Cell::Pollen(p),
+                _ => Cell::BeeBread(p),
+            };
+            hive.frames[fi].cells[ci] = cell;
+        }
+    }
+    hive.recount();
+    if let Some(wattle) = wattle {
+        hive.last_pollen = Some(wattle);
+    }
+    hive
+}
+
+/// Every cell of every frame, so two hives can be compared exactly rather
+/// than through a summary that could hide a differently-chosen cell.
+fn comb_snapshot(hive: &Hive) -> Vec<Vec<Cell>> {
+    hive.frames.iter().map(|f| f.cells.clone()).collect()
+}
+
+fn assert_same_comb(a: &Hive, b: &Hive, what: &str) {
+    let (ca, cb) = (comb_snapshot(a), comb_snapshot(b));
+    for fi in 0..ca.len() {
+        for ci in 0..ca[fi].len() {
+            assert_eq!(
+                ca[fi][ci], cb[fi][ci],
+                "{what}: frame {fi} cell {ci} differs ({:?} vs {:?})",
+                ca[fi][ci], cb[fi][ci]
+            );
+        }
+    }
+    assert!(a.counts_exact(), "{what}: left tallies out of step");
+    assert!(b.counts_exact(), "{what}: right tallies out of step");
+}
+
+#[test]
+fn maintained_tallies_match_a_fresh_count_through_thousands_of_mutations() {
+    let mut rng = StdRng::seed_from_u64(99);
+    let mut hive = scrambled_hive(4);
+    for step in 0..4000 {
+        match rng.random_range(0..7) {
+            0 => {
+                hive.store(Resource::Nectar, rng.random_range(1..9), None);
+            }
+            1 => {
+                hive.store(
+                    Resource::Pollen,
+                    rng.random_range(1..9),
+                    Some(pollen::Source::Flower(crate::sim::flora::Species::Wattle)),
+                );
+            }
+            2 => {
+                hive.feed_syrup(rng.random_range(1..9));
+            }
+            3 => {
+                hive.take_food_units(rng.random_range(1..9));
+            }
+            4 => {
+                hive.take_food_centre_units(rng.random_range(1..9));
+            }
+            5 => {
+                hive.lay_eggs(rng.random_range(1..9));
+            }
+            _ => {
+                hive.kill_brood(rng.random_range(1..9));
+            }
+        }
+        assert!(
+            hive.counts_exact(),
+            "tallies drifted from the comb at step {step}"
+        );
+    }
+}
+
+#[test]
+fn the_planes_agree_with_the_cells_after_every_kind_of_mutation() {
+    let mut rng = StdRng::seed_from_u64(31);
+    let mut hive = scrambled_hive(5);
+    for step in 0..500 {
+        match rng.random_range(0..5) {
+            0 => {
+                hive.store(Resource::Nectar, rng.random_range(1..20), None);
+            }
+            1 => {
+                hive.store(
+                    Resource::Pollen,
+                    rng.random_range(1..20),
+                    Some(pollen::Source::Flower(crate::sim::flora::Species::Wattle)),
+                );
+            }
+            2 => {
+                hive.ripen(60.0);
+            }
+            3 => {
+                hive.cap_honey(60.0);
+            }
+            _ => {
+                hive.cure_bee_bread(120.0);
+            }
+        }
+        // Rebuilding from scratch must land on the bits the incremental
+        // updates have been keeping, for every plane.
+        let incremental: Vec<_> = hive.frames.iter().map(|f| f.bits.clone()).collect();
+        let mut fresh = hive.clone();
+        for f in &mut fresh.frames {
+            f.rebuild_bits();
+        }
+        for (fi, f) in fresh.frames.iter().enumerate() {
+            assert!(
+                f.bits.same_bits(&incremental[fi]),
+                "frame {fi} planes drifted from the cells at step {step}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_batched_nectar_delivery_lands_exactly_where_unit_by_unit_would() {
+    for seed in 0..6 {
+        let mut batched = scrambled_hive(seed);
+        let mut one_at_a_time = batched.clone();
+        let n = 40 + seed as u32 * 17;
+        let a = batched.store(Resource::Nectar, n, None);
+        let mut b = 0;
+        for _ in 0..n {
+            if one_at_a_time.store_unit(Resource::Nectar, None) {
+                b += 1;
+            } else {
+                break;
+            }
+        }
+        assert_eq!(a, b, "seed {seed}: different unit counts placed");
+        assert_same_comb(&batched, &one_at_a_time, "batched nectar store");
+    }
+}
+
+#[test]
+fn a_batched_pollen_delivery_lands_exactly_where_unit_by_unit_would() {
+    let wattle = Some(pollen::Source::Flower(crate::sim::flora::Species::Wattle));
+    for seed in 0..6 {
+        let mut batched = scrambled_hive(seed);
+        let mut one_at_a_time = batched.clone();
+        let n = 40 + seed as u32 * 13;
+        let a = batched.store(Resource::Pollen, n, wattle);
+        // The one-unit form takes the brood radius as an argument because the
+        // batched caller hoists it; adding pollen never grows the brood ball,
+        // so hoisting it is what the original did too.
+        let r = one_at_a_time.brood_radius();
+        let mut b = 0;
+        for _ in 0..n {
+            if one_at_a_time.store_pollen_unit(r, wattle) {
+                b += 1;
+            } else {
+                break;
+            }
+        }
+        assert_eq!(a, b, "seed {seed}: different unit counts placed");
+        assert_same_comb(&batched, &one_at_a_time, "batched pollen store");
+    }
+}
+
+#[test]
+fn batched_syrup_feeding_lands_exactly_where_unit_by_unit_would() {
+    for seed in 0..6 {
+        let mut batched = scrambled_hive(seed);
+        let mut one_at_a_time = batched.clone();
+        let n = 40 + seed as u32 * 11;
+        let a = batched.feed_syrup(n);
+        let mut b = 0;
+        for _ in 0..n {
+            if one_at_a_time.store_open_food(true) {
+                b += 1;
+            } else {
+                break;
+            }
+        }
+        assert_eq!(a, b, "seed {seed}: different unit counts placed");
+        assert_same_comb(&batched, &one_at_a_time, "batched syrup feed");
+    }
+}
+
+#[test]
+fn a_batched_ration_empties_exactly_the_cells_unit_by_unit_would() {
+    for seed in 0..6 {
+        let mut batched = scrambled_hive(seed);
+        let mut one_at_a_time = batched.clone();
+        let n = 300 + seed as u32 * 29;
+        let mut a = 0;
+        while a < n {
+            let got = batched.take_food_units(n - a);
+            if got == 0 {
+                break;
+            }
+            a += got;
+        }
+        let mut b = 0;
+        for _ in 0..n {
+            if one_at_a_time.take_food() {
+                b += 1;
+            } else {
+                break;
+            }
+        }
+        assert_eq!(a, b, "seed {seed}: different unit counts taken");
+        assert_same_comb(&batched, &one_at_a_time, "batched food draw");
+    }
+}
+
+#[test]
+fn a_batched_winter_ration_empties_exactly_the_cells_unit_by_unit_would() {
+    for seed in 0..6 {
+        let mut batched = scrambled_hive(seed);
+        let mut one_at_a_time = batched.clone();
+        let n = 300 + seed as u32 * 23;
+        let mut a = 0;
+        while a < n {
+            let got = batched.take_food_centre_units(n - a);
+            if got == 0 {
+                break;
+            }
+            a += got;
+        }
+        let mut b = 0;
+        for _ in 0..n {
+            if one_at_a_time.take_food_centre() {
+                b += 1;
+            } else {
+                break;
+            }
+        }
+        assert_eq!(a, b, "seed {seed}: different unit counts taken");
+        assert_same_comb(&batched, &one_at_a_time, "batched centre food draw");
+    }
+}
+
+#[test]
+fn batched_laying_puts_the_eggs_in_the_same_cells_one_by_one_would() {
+    for seed in 0..6 {
+        let mut batched = scrambled_hive(seed);
+        let mut one_at_a_time = batched.clone();
+        let n = 60 + seed as u32 * 7;
+        let a = batched.lay_eggs(n);
+        let mut b = 0;
+        for _ in 0..n {
+            if one_at_a_time.lay_egg() {
+                b += 1;
+            } else {
+                break;
+            }
+        }
+        assert_eq!(a, b, "seed {seed}: different egg counts laid");
+        assert_eq!(
+            (batched.queen_frame, batched.queen_cell),
+            (one_at_a_time.queen_frame, one_at_a_time.queen_cell),
+            "seed {seed}: the queen ended up somewhere else"
+        );
+        assert_same_comb(&batched, &one_at_a_time, "batched laying");
+    }
+}
+
+#[test]
+fn an_empty_comb_refuses_every_draw_and_a_solid_one_refuses_every_store() {
+    let mut rng = StdRng::seed_from_u64(2);
+    let mut empty = Hive::new((10, 10), 0, &mut rng);
+    draw_all_comb(&mut empty);
+    assert_eq!(empty.take_food_units(9), 0, "bare comb has no food");
+    assert_eq!(empty.take_food_centre_units(9), 0, "bare comb has no food");
+    assert!(!empty.take_pollen(), "bare comb has no pollen");
+    assert_eq!(empty.ripen(600.0), 0.0, "nothing to ripen");
+    assert_eq!(empty.cap_honey(600.0), 0.0, "nothing to cap");
+
+    let mut solid = Hive::new((10, 10), 0, &mut rng);
+    for f in &mut solid.frames {
+        f.cells.fill(Cell::CappedHoney(CELL_UNITS));
+    }
+    solid.recount();
+    assert_eq!(solid.store(Resource::Nectar, 9, None), 0, "no room left");
+    assert_eq!(solid.feed_syrup(9), 0, "no room left");
+    assert_eq!(solid.lay_eggs(9), 0, "nowhere to lay");
+}
+
+#[test]
+fn the_planes_are_rebuilt_when_a_save_is_loaded() {
+    let hive = scrambled_hive(12);
+    let wire = rmp_serde::to_vec_named(&hive).expect("hive serialises");
+    let mut loaded: Hive = rmp_serde::from_slice(&wire).expect("hive deserialises");
+    // The planes are `#[serde(skip)]`, so a freshly decoded hive has none
+    // until something rebuilds them — which is `recount`, the call every
+    // load path already makes.
+    assert!(
+        loaded.frames.iter().all(|f| f.bits.is_empty()),
+        "the planes should not have come off the wire"
+    );
+    loaded.recount();
+    for (fi, f) in loaded.frames.iter().enumerate() {
+        assert!(
+            f.bits.same_bits(&hive.frames[fi].bits),
+            "frame {fi}: recount did not restore the planes after a load"
+        );
+        assert_eq!(f.cells, hive.frames[fi].cells, "frame {fi}: cells differ");
+    }
+    assert!(loaded.counts_exact(), "tallies wrong after a load");
+}
+
+#[test]
+fn a_cell_joins_and_leaves_a_candidate_plane_at_the_consuming_threshold() {
+    let mut rng = StdRng::seed_from_u64(77);
+    let mut hive = Hive::new((10, 10), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    let ci = Frame::idx(3, 3);
+
+    // Ripening consumes cells at `CELL_UNITS - 0.5`, so that is exactly where
+    // a nectar cell must enter the ripe plane and leave the part-filled one.
+    hive.set_cell(0, ci, Cell::Nectar(CELL_UNITS - 1.0));
+    assert!(hive.frames[0].bits.first_cell(&[P_RIPE_NECTAR]).is_none());
+    assert_eq!(
+        hive.frames[0].bits.first_cell(&[P_PARTIAL_NECTAR]),
+        Some(ci)
+    );
+    hive.set_cell(0, ci, Cell::Nectar(CELL_UNITS - 0.5));
+    assert_eq!(hive.frames[0].bits.first_cell(&[P_RIPE_NECTAR]), Some(ci));
+    assert_eq!(
+        hive.frames[0].bits.first_cell(&[P_PARTIAL_NECTAR]),
+        Some(ci)
+    );
+    hive.set_cell(0, ci, Cell::Nectar(CELL_UNITS));
+    assert_eq!(hive.frames[0].bits.first_cell(&[P_RIPE_NECTAR]), Some(ci));
+    assert!(
+        hive.frames[0]
+            .bits
+            .first_cell(&[P_PARTIAL_NECTAR])
+            .is_none(),
+        "a full cell is not somewhere a storing bee may add to"
+    );
+
+    // Capping consumes honey at the same level.
+    hive.set_cell(0, ci, Cell::Honey(CELL_UNITS - 1.0));
+    assert!(hive.frames[0].bits.first_cell(&[P_CAP_READY]).is_none());
+    hive.set_cell(0, ci, Cell::Honey(CELL_UNITS - 0.5));
+    assert_eq!(hive.frames[0].bits.first_cell(&[P_CAP_READY]), Some(ci));
+    hive.set_cell(0, ci, Cell::CappedHoney(CELL_UNITS));
+    assert!(
+        hive.frames[0].bits.first_cell(&[P_CAP_READY]).is_none(),
+        "a capped cell is not waiting to be capped"
+    );
+
+    // Curing consumes pollen at `POLLEN_CELL_UNITS - 0.5`.
+    hive.set_cell(0, ci, Cell::Pollen(POLLEN_CELL_UNITS - 1.0));
+    assert!(hive.frames[0].bits.first_cell(&[P_CURE_READY]).is_none());
+    assert_eq!(
+        hive.frames[0].bits.first_cell(&[P_PARTIAL_POLLEN]),
+        Some(ci)
+    );
+    hive.set_cell(0, ci, Cell::Pollen(POLLEN_CELL_UNITS - 0.5));
+    assert_eq!(hive.frames[0].bits.first_cell(&[P_CURE_READY]), Some(ci));
+    hive.set_cell(0, ci, Cell::BeeBread(POLLEN_CELL_UNITS));
+    assert!(
+        hive.frames[0].bits.first_cell(&[P_CURE_READY]).is_none(),
+        "cured bread is not waiting to be cured"
+    );
+}
+
+#[test]
+fn the_cell_ranking_is_centre_outward_with_row_major_ties() {
+    for rows in [FRAME_ROWS, FRAME_ROWS_SHALLOW] {
+        let n = FRAME_COLS * rows;
+        let order = cell_order(n);
+        assert_eq!(order.cells.len(), n, "every cell is ranked exactly once");
+        let mut seen = vec![false; n];
+        let mut prev: Option<(f32, usize)> = None;
+        for pos in 0..n {
+            let ci = order.cells[pos] as usize;
+            assert!(!seen[ci], "cell {ci} ranked twice");
+            seen[ci] = true;
+            assert_eq!(
+                order.rank[ci] as usize, pos,
+                "rank and cell disagree at {pos}"
+            );
+            let d = order.dist2[pos];
+            if let Some((pd, pci)) = prev {
+                assert!(
+                    (d, ci) > (pd, pci),
+                    "ranking is not sorted on (distance, cell index) at {pos}"
+                );
+            }
+            prev = Some((d, ci));
+        }
+        assert!(seen.iter().all(|&s| s), "some cell was never ranked");
+    }
+}
+
+#[test]
+fn ranking_by_squared_distance_agrees_with_nest_dist_on_every_frame() {
+    // The searches use the shared ranking in place of `nest_dist`, which is
+    // only sound if the two never disagree about the order of two cells on
+    // the same frame. Both are exact in f32 at these magnitudes, so this is a
+    // strict check, not an approximate one.
+    let mut rng = StdRng::seed_from_u64(3);
+    let mut hive = Hive::new((10, 10), 0, &mut rng);
+    hive.add_box();
+    for fi in 0..hive.frames.len() {
+        let n = hive.frames[fi].cells.len();
+        let order = cell_order(n);
+        let mut prev = f32::NEG_INFINITY;
+        for pos in 0..n {
+            let d = hive.nest_dist_ci(fi, order.cells[pos] as usize);
+            assert!(
+                d >= prev,
+                "frame {fi}: nest_dist falls at rank {pos} ({d} after {prev})"
+            );
+            prev = d;
+        }
+    }
+}
+
+#[test]
+fn filling_a_cell_in_one_visit_matches_filling_it_a_unit_at_a_time() {
+    let mut rng = StdRng::seed_from_u64(21);
+    let mut batched = Hive::new((10, 10), 0, &mut rng);
+    draw_all_comb(&mut batched);
+    let mut one_at_a_time = batched.clone();
+    let wattle = Some(pollen::Source::Flower(crate::sim::flora::Species::Wattle));
+    for (ci, kind) in [
+        (Frame::idx(1, 1), Resource::Nectar),
+        (Frame::idx(2, 1), Resource::Pollen),
+    ] {
+        let (x, y) = (ci % FRAME_COLS, ci / FRAME_COLS);
+        batched.fill_cell(0, ci, kind, wattle, 9);
+        for _ in 0..9 {
+            one_at_a_time.deposit_cell(0, x, y, kind, wattle);
+        }
+    }
+    assert_same_comb(&batched, &one_at_a_time, "batched cell fill");
+}
+
+#[test]
+fn draining_a_cell_in_one_visit_matches_draining_it_a_unit_at_a_time() {
+    let mut rng = StdRng::seed_from_u64(22);
+    let mut batched = Hive::new((10, 10), 0, &mut rng);
+    draw_all_comb(&mut batched);
+    batched.set_cell(0, Frame::idx(1, 1), Cell::Nectar(CELL_UNITS));
+    batched.set_cell(0, Frame::idx(2, 1), Cell::CappedHoney(CELL_UNITS));
+    let mut one_at_a_time = batched.clone();
+    for ci in [Frame::idx(1, 1), Frame::idx(2, 1)] {
+        let (x, y) = (ci % FRAME_COLS, ci / FRAME_COLS);
+        batched.drain_cell(0, ci, 9);
+        for _ in 0..9 {
+            one_at_a_time.withdraw_cell(0, x, y);
+        }
+    }
+    assert_same_comb(&batched, &one_at_a_time, "batched cell drain");
+}
