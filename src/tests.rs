@@ -1197,10 +1197,18 @@ fn foragers_fan_out_across_patches_weighted_by_distance() {
         regrowing: false,
     };
     // Five patches at increasing distance from the hive, all richly stocked.
+    // Laid out towards whichever side of the hive has room for the farthest of
+    // them: the fixture only cares about the distances, and pinning it to east
+    // made it depend on where world-gen happens to seat the yard.
     let offsets = [3, 6, 10, 16, 24];
+    let dir = if hx + offsets[offsets.len() - 1] < world.w {
+        1
+    } else {
+        -1
+    };
     let mut tiles = Vec::new();
     for &dx in &offsets {
-        let (tx, ty) = (hx + dx, hy);
+        let (tx, ty) = (hx + dir * dx, hy);
         world.set_flowers(tx, ty, patch());
         tiles.push((tx, ty));
     }

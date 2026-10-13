@@ -875,7 +875,8 @@ mod tests {
             flora_sites: Vec::new(),
             flora: Vec::new(),
             flora_at: Default::default(),
-            flora_month: None,
+            flora_day: None,
+            flora_plan: Vec::new(),
             active: Vec::new(),
         };
         let mut put = |x: i32, y: i32| {
@@ -966,7 +967,8 @@ mod tests {
             flora_sites: Vec::new(),
             flora: Vec::new(),
             flora_at: Default::default(),
-            flora_month: None,
+            flora_day: None,
+            flora_plan: Vec::new(),
             active: Vec::new(),
         };
         let summary = super::super::summary::MapSummary::new();
@@ -1035,7 +1037,8 @@ mod tests {
             flora_sites: Vec::new(),
             flora: Vec::new(),
             flora_at: Default::default(),
-            flora_month: None,
+            flora_day: None,
+            flora_plan: Vec::new(),
             active: Vec::new(),
         };
         let summary = super::super::summary::MapSummary::new();

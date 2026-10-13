@@ -914,7 +914,8 @@ mod reveal_tests {
             flora_sites: Vec::new(),
             flora: Vec::new(),
             flora_at: Default::default(),
-            flora_month: None,
+            flora_day: None,
+            flora_plan: Vec::new(),
             active: Vec::new(),
         }
     }

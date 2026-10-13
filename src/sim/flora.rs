@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::hex;
 use super::tasmania::{Region, TAS_SCALE, tile_of_lonlat};
-use super::time::Month;
+use super::time::{DAYS_PER_MONTH, DAYS_PER_YEAR, Month, YEAR_START_MONTH};
 
 /// A flowering plant with its own season, forage character and appearance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +36,36 @@ pub enum Species {
     Poppy,
     /// Ornamental tulips — Table Cape; a spring spectacle, little forage.
     Tulip,
+    /// Tea-tree / manuka (*Leptospermum*) — late-spring and summer scrub
+    /// nectar, on wet heath and riverbanks.
+    TeaTree,
+    /// White or manna gum (*E. viminalis*) — the main autumn nectar source,
+    /// carrying colonies from the end of the leatherwood through to winter.
+    WhiteGum,
+    /// Black or swamp gum (*E. ovata*) — winter and early-spring blossom on
+    /// damp lowland flats, one of the few things open in June.
+    BlackGum,
+    /// Messmate stringybark (*E. obliqua*) — the wet-forest eucalypt of the
+    /// west, where blue gum (a lowland tree of the east) does not belong.
+    Stringybark,
+    /// Prickly box (*Bursaria spinosa*) — the "Tasmanian Christmas bush" of
+    /// the dry east, a summer nectar source.
+    Bursaria,
+    /// Silver banksia (*Banksia marginata*) — late-summer to early-winter
+    /// blossom on heath and poor coastal country.
+    Banksia,
+    /// Gorse (*Ulex europaeus*) — a weed, and a winter-to-spring pollen
+    /// source that gets colonies breeding before the wattle.
+    Gorse,
+    /// Flatweed / catsear (*Hypochaeris radicata*) and the dandelions with it —
+    /// the pasture weed that keeps something open through autumn.
+    Flatweed,
+    /// Canola (*Brassica napus*) — a spring broadacre crop, heavy in both
+    /// nectar and pollen while it lasts.
+    Canola,
+    /// Ivy (*Hedera helix*) — naturalised on old gardens and hedgerows, and
+    /// the classic last forage of autumn.
+    Ivy,
 }
 
 /// The rough shape a patch takes on the ground, which drives how the forage
@@ -67,8 +97,44 @@ impl Species {
             Species::Lavender => "Lavender",
             Species::Poppy => "Poppy",
             Species::Tulip => "Tulips",
+            Species::TeaTree => "Tea-tree",
+            Species::WhiteGum => "White gum",
+            Species::BlackGum => "Black gum",
+            Species::Stringybark => "Stringybark",
+            Species::Bursaria => "Prickly box",
+            Species::Banksia => "Silver banksia",
+            Species::Gorse => "Gorse",
+            Species::Flatweed => "Flatweed",
+            Species::Canola => "Canola",
+            Species::Ivy => "Ivy",
         }
     }
+
+    /// Every species, for menus, tests and colour tables. Order is the enum's
+    /// own and carries no meaning.
+    pub const ALL: [Species; 21] = [
+        Species::Leatherwood,
+        Species::WhiteClover,
+        Species::BlueGum,
+        Species::Blackberry,
+        Species::Wattle,
+        Species::Wildflower,
+        Species::AppleBlossom,
+        Species::CherryBlossom,
+        Species::Lavender,
+        Species::Poppy,
+        Species::Tulip,
+        Species::TeaTree,
+        Species::WhiteGum,
+        Species::BlackGum,
+        Species::Stringybark,
+        Species::Bursaria,
+        Species::Banksia,
+        Species::Gorse,
+        Species::Flatweed,
+        Species::Canola,
+        Species::Ivy,
+    ];
 
     /// Blossom colour for the map and the resource side-view.
     pub fn color(self) -> (u8, u8, u8) {
@@ -82,8 +148,23 @@ impl Species {
             Species::AppleBlossom => (250, 220, 228), // blush pink-white
             Species::CherryBlossom => (250, 200, 214), // pink
             Species::Lavender => (150, 110, 210),     // purple
-            Species::Poppy => (235, 70, 60),          // red
-            Species::Tulip => (230, 90, 140),         // bright pink-red
+            // Tasmanian opium-poppy crops are grown for alkaloid yield, not
+            // for the garden, and the commercial varieties are overwhelmingly
+            // white to pale lilac rather than the red of an ornamental poppy.
+            // Medium confidence: this is the review report's observation of
+            // the real crop; I could not reach a cultivar list to confirm it.
+            Species::Poppy => (240, 234, 246), // white, faintly lilac
+            Species::Tulip => (230, 90, 140),  // bright pink-red
+            Species::TeaTree => (250, 248, 242), // white
+            Species::WhiteGum => (236, 240, 220), // cream
+            Species::BlackGum => (230, 238, 214), // cream
+            Species::Stringybark => (226, 232, 208), // cream
+            Species::Bursaria => (242, 240, 226), // creamy white
+            Species::Banksia => (226, 206, 118), // pale yellow brush
+            Species::Gorse => (240, 196, 40),  // deep golden yellow
+            Species::Flatweed => (246, 214, 70), // dandelion yellow
+            Species::Canola => (244, 222, 70), // bright crop yellow
+            Species::Ivy => (190, 198, 130),   // greenish-yellow umbels
         }
     }
 
@@ -91,13 +172,17 @@ impl Species {
     pub fn glyph(self) -> char {
         match self {
             // Golden pollen sprays.
-            Species::Wattle => '\u{2733}', // ✳
-            // Cup-shaped garden blooms.
-            Species::Poppy | Species::Tulip => '\u{273f}', // ✿
+            Species::Wattle | Species::Banksia | Species::Gorse => '\u{2733}', // ✳
+            // Cup-shaped garden blooms and crop rows.
+            Species::Poppy | Species::Tulip | Species::Canola => '\u{273f}', // ✿
             // Lavender spikes.
             Species::Lavender => '\u{2660}', // ♠ (spike-like)
-            // Orchard/tree blossom.
-            Species::AppleBlossom | Species::CherryBlossom => '\u{273c}', // ✼
+            // Orchard/tree blossom, and the eucalypts' stamen starbursts.
+            Species::AppleBlossom
+            | Species::CherryBlossom
+            | Species::WhiteGum
+            | Species::BlackGum
+            | Species::Stringybark => '\u{273c}', // ✼
             // Everything else: a simple five-petal flower.
             _ => '\u{2740}', // ❀
         }
@@ -111,10 +196,21 @@ impl Species {
             | Species::BlueGum
             | Species::Wattle
             | Species::AppleBlossom
-            | Species::CherryBlossom => GrowthForm::Tree,
-            Species::Blackberry => GrowthForm::Bush,
-            Species::Lavender | Species::Poppy | Species::Tulip => GrowthForm::Rows,
-            Species::WhiteClover | Species::Wildflower => GrowthForm::Meadow,
+            | Species::CherryBlossom
+            | Species::WhiteGum
+            | Species::BlackGum
+            | Species::Stringybark
+            | Species::Banksia => GrowthForm::Tree,
+            // Scrub and hedgerow: low, wide and tangled.
+            Species::Blackberry
+            | Species::TeaTree
+            | Species::Bursaria
+            | Species::Gorse
+            | Species::Ivy => GrowthForm::Bush,
+            Species::Lavender | Species::Poppy | Species::Tulip | Species::Canola => {
+                GrowthForm::Rows
+            }
+            Species::WhiteClover | Species::Wildflower | Species::Flatweed => GrowthForm::Meadow,
         }
     }
 
@@ -127,13 +223,30 @@ impl Species {
             Species::BlueGum => Some((122, 152, 132)),
             Species::Leatherwood => Some((40, 92, 60)),
             Species::AppleBlossom | Species::CherryBlossom => Some((120, 168, 96)),
+            // The other eucalypts: the same grey-green cast as blue gum, but
+            // each a shade apart so a stand reads as its own tree.
+            Species::WhiteGum => Some((126, 148, 118)),
+            Species::BlackGum => Some((108, 134, 112)),
+            Species::Stringybark => Some((96, 124, 100)),
+            Species::Banksia => Some((86, 106, 72)),
+            // Scrub: gorse is near-black prickly green, ivy a glossy dark.
+            Species::Gorse => Some((62, 92, 56)),
+            Species::Ivy => Some((46, 86, 50)),
+            Species::TeaTree => Some((96, 118, 92)),
+            Species::Bursaria => Some((104, 116, 84)),
             _ => None,
         }
     }
 
     /// How much of the patch's yield is nectar vs pollen, and the overall
     /// richness, as `(nectar_share, pollen_share)` multipliers. Pollen-only
-    /// plants (wattle, poppy) give almost no nectar.
+    /// plants (wattle, poppy, gorse) give almost no nectar.
+    ///
+    /// The five species the procedural island grows — wildflower, clover,
+    /// blackberry, wattle and blue gum — are **frozen**: these numbers feed a
+    /// patch's capacities, and those are pinned by the flora-index golden test
+    /// that stands in for the player's saves (see
+    /// `World::flora_sites`). Changing them needs a save migration.
     pub fn yield_shares(self) -> (f32, f32) {
         match self {
             Species::Leatherwood => (1.0, 0.15),
@@ -147,99 +260,364 @@ impl Species {
             Species::Lavender => (0.85, 0.15),
             Species::Poppy => (0.0, 0.85),
             Species::Tulip => (0.05, 0.1),
+            // Manuka is worked for nectar; its pollen is a side-line.
+            Species::TeaTree => (0.8, 0.3),
+            // The autumn eucalypt flow, and a good pollen with it.
+            Species::WhiteGum => (0.9, 0.4),
+            // Winter blossom: the pollen matters more than the nectar does,
+            // because it is what restarts brood rearing.
+            Species::BlackGum => (0.7, 0.55),
+            Species::Stringybark => (0.6, 0.5),
+            Species::Bursaria => (0.7, 0.25),
+            // Banksia is a heavy pollen brush as much as a nectar source.
+            Species::Banksia => (0.6, 0.6),
+            // Gorse has no functional nectaries at all; it is worked purely
+            // for pollen, which is exactly what makes it a winter plant worth
+            // having near a yard.
+            Species::Gorse => (0.02, 0.8),
+            Species::Flatweed => (0.45, 0.5),
+            // Canola is famously heavy in both — and granulates in the comb.
+            Species::Canola => (0.9, 0.7),
+            Species::Ivy => (0.7, 0.5),
         }
     }
 
-    /// The month this species peaks, as a 0-based index (Jan = 0), plus the
-    /// half-width of its bloom window in months (yield falls to zero this many
-    /// months either side of the peak).
-    fn window(self) -> (f32, f32) {
+    /// This species' bloom window (see [`Window`]).
+    ///
+    /// **Phenology, and how far to trust it.** The windows below are the
+    /// Tasmanian calendar as set out in the project's review report §2f, which
+    /// collates the Tasmanian Beekeepers Association's flow calendar and
+    /// practitioner accounts. Where I could check a species against a
+    /// herbarium-derived flora (the eucalypts, wattle, banksia, bursaria) the
+    /// months agree and that is noted; several (tea-tree, canola, ivy, gorse,
+    /// flatweed, the orchard crops) I could **not** independently verify and
+    /// they are the review's figures taken on trust. One is a known conflict,
+    /// flagged on blue gum.
+    fn window(self) -> Window {
+        use Window as W;
         match self {
-            Species::Leatherwood => (0.5, 1.6),   // Dec–Feb
-            Species::WhiteClover => (0.0, 2.6),   // Oct–Mar (broad)
-            Species::BlueGum => (6.0, 2.6),       // May–Sep
-            Species::Blackberry => (0.5, 1.6),    // Dec–Feb
-            Species::Wattle => (7.0, 1.6),        // Jul–Sep
-            Species::Wildflower => (10.5, 3.0),   // Sep–Feb (broad)
-            Species::AppleBlossom => (8.5, 2.0),  // Aug–Nov
-            Species::CherryBlossom => (8.0, 1.5), // Aug–Oct, ahead of apple
-            Species::Lavender => (11.5, 1.3),     // Dec–Jan
-            Species::Poppy => (10.5, 1.3),        // Nov–Dec
-            Species::Tulip => (8.5, 2.0),         // Aug–Nov
+            // Jan–Apr, peaking mid-Jan to mid-Mar. The old model had it
+            // Dec–Feb, which cut the flow off a month and a half early. The
+            // genus is described as flowering "late summer and autumn", and
+            // the leatherwood harvest runs Jan–Mar, both consistent.
+            Species::Leatherwood => W::new(0.0, 0.5, 2.5, 4.0),
+            // Pasture clover: a long spring-to-autumn staple, fullest from
+            // late November through to the February heat.
+            Species::WhiteClover => W::new(9.0, 10.5, 13.5, 15.5),
+            // Spring and early summer. **Conflict:** Flora-of-Australia-derived
+            // records give the species as a whole May–January, which would put
+            // it in flower all winter; the Tasmanian accounts (and the swift
+            // parrot's Tasmanian breeding season, which is timed to it) put the
+            // Tasmanian flow in spring and early summer. The game follows the
+            // Tasmanian account. The old model peaked it in **July**, which no
+            // source supports.
+            Species::BlueGum => W::new(7.5, 8.5, 11.5, 12.5),
+            // Flowers Nov–Jan; the fruit the plant is notorious for comes
+            // after.
+            Species::Blackberry => W::new(10.0, 11.0, 12.5, 13.5),
+            // Jul–Nov, matching the herbarium record for *A. dealbata*. The
+            // late-winter pollen flood that restarts brood rearing.
+            Species::Wattle => W::new(6.0, 6.8, 8.5, 10.5),
+            // No single plant behind it: a broad spring-and-summer filler.
+            Species::Wildflower => W::new(8.0, 9.5, 13.0, 14.5),
+            // Real Tasmanian apple blossom is September–October. The old model
+            // opened it in August and ran it to November.
+            Species::AppleBlossom => W::new(8.2, 8.7, 9.6, 10.3),
+            // Cherry opens a little ahead of apple and is over sooner.
+            Species::CherryBlossom => W::new(8.0, 8.4, 9.2, 9.9),
+            // Bridestowe's rows are cut in January; the bloom is Dec–Jan.
+            Species::Lavender => W::new(10.8, 11.3, 12.5, 13.3),
+            Species::Poppy => W::new(10.2, 10.7, 11.7, 12.2),
+            // Table Cape opens the farm from late September and says the best
+            // of it is the first fortnight of October (verified: the farm's
+            // own visiting information).
+            Species::Tulip => W::new(8.6, 9.0, 9.7, 10.1),
+            // Late spring into summer. Unverified: I could not reach a
+            // Tasmanian flora for *Leptospermum* flowering months.
+            Species::TeaTree => W::new(9.8, 10.5, 12.3, 13.2),
+            // Dec–May (herbarium record), the main autumn source and the plant
+            // that fills the April hole the old calendar left. It is the only
+            // thing carrying several districts through May, so the tail really
+            // does run to the end of the month rather than its middle.
+            Species::WhiteGum => W::new(11.0, 12.0, 15.0, 17.0),
+            // Jun–Nov (herbarium record): blossom through the winter on damp
+            // lowland flats.
+            Species::BlackGum => W::new(5.0, 6.0, 9.5, 11.0),
+            // Summer into autumn. The record for *E. obliqua* only says
+            // "most months", so this is a judgement call: it is placed to
+            // overlap the leatherwood and carry the west into autumn.
+            Species::Stringybark => W::new(11.5, 12.5, 14.5, 15.5),
+            // "Mainly in summer" (herbarium record) — the Tasmanian Christmas
+            // bush.
+            Species::Bursaria => W::new(10.8, 11.5, 13.5, 14.5),
+            // "Late summer to early winter" (herbarium record): Feb–Jun.
+            Species::Banksia => W::new(1.0, 1.8, 4.5, 5.8),
+            // Mid-May into November. Unverified for Tasmania: the records I
+            // could reach describe the European native range, where it flowers
+            // mainly in spring. The Tasmanian account has it as the winter
+            // pollen plant, which is what it is here.
+            Species::Gorse => W::new(4.2, 6.0, 9.0, 10.5),
+            // Spring right through autumn — the weed that is always open.
+            // Deliberately given a low ceiling rather than a narrow window,
+            // because that is what it is really like to work.
+            Species::Flatweed => W::new(9.0, 10.0, 15.0, 17.0),
+            // Tasmanian spring canola. Unverified: I could only find
+            // Australian spring-sown canola generally, not a Tasmanian date.
+            Species::Canola => W::new(8.8, 9.3, 10.5, 11.3),
+            // Late summer to autumn — the northern hemisphere's September-to-
+            // November ivy flow, turned round the calendar. Inferred, not
+            // sourced from a Tasmanian record.
+            Species::Ivy => W::new(1.2, 2.0, 3.8, 4.8),
         }
     }
 
-    /// How strongly this species is in bloom in `month` (0 = dormant, 1 = full
-    /// flower), a linear window peaking at its season and tapering to nothing at
-    /// the window edges. Months wrap around the year.
+    /// How strongly this species is in bloom at calendar position `t` — a
+    /// continuous month coordinate where `0.0` is 1 January, `0.5` is the
+    /// middle of January and `12.0` wraps back to 1 January (see
+    /// [`day_coord`]). `0` = dormant, `1` = full flower.
+    pub fn bloom_at(self, t: f32) -> f32 {
+        self.window().at(t)
+    }
+
+    /// How strongly this species is in bloom in the middle of `month`.
+    ///
+    /// This is the *display* and *site-scoring* view of the calendar — the map
+    /// symbol, the forage panel, the hive-placement search. The simulation
+    /// itself runs on [`Species::bloom_at`], which moves every game-day instead
+    /// of jumping at the first of the month.
     pub fn bloom(self, month: Month) -> f32 {
-        let (peak, half) = self.window();
-        let m = (month as usize) as f32;
-        let raw = (m - peak).abs();
-        let dist = raw.min(12.0 - raw); // shortest way round the calendar
-        (1.0 - dist / half).clamp(0.0, 1.0)
+        self.bloom_at(month_coord(month))
+    }
+
+    /// The middle of this species' full flower, as a continuous month
+    /// coordinate in `0..12`.
+    pub fn peak(self) -> f32 {
+        let w = self.window();
+        ((w.full_from + w.full_to) / 2.0).rem_euclid(12.0)
     }
 }
 
-/// The weighted mix of species that grows in a climate region. World-gen draws
-/// each flowering tile's species from its region's list (landmark localities
-/// override this with their signature crops, see [`landmark_plot`]).
+/// A species' bloom window: a trapezoid on the calendar.
+///
+/// Flowering is not symmetric about a peak. Leatherwood opens in January and
+/// trails off through April; wattle comes on fast in July and hangs on into
+/// November. A peak-and-half-width model — what this replaces — cannot say
+/// either, so every window it described was the wrong shape, and the only way
+/// to make a long tail was to make the whole window long.
+///
+/// Positions are continuous month coordinates: `0.0` = 1 January, `1.0` =
+/// 1 February, `8.5` = mid-September. A window that runs over the end of the
+/// year simply keeps counting (`11.0 .. 14.0` is December to February); the
+/// whole window must be no more than twelve months long.
+#[derive(Clone, Copy, Debug)]
+pub struct Window {
+    /// First blossom.
+    open: f32,
+    /// Full flower from here...
+    full_from: f32,
+    /// ...to here.
+    full_to: f32,
+    /// Last blossom.
+    close: f32,
+}
+
+impl Window {
+    const fn new(open: f32, full_from: f32, full_to: f32, close: f32) -> Window {
+        Window {
+            open,
+            full_from,
+            full_to,
+            close,
+        }
+    }
+
+    /// Bloom strength at calendar position `t`, wrapping round the year.
+    fn at(self, t: f32) -> f32 {
+        // Measure everything from the window's opening, so the wrap is a
+        // single modulo and the rest is a plain trapezoid.
+        let since = (t - self.open).rem_euclid(12.0);
+        let (full_from, full_to, close) = (
+            self.full_from - self.open,
+            self.full_to - self.open,
+            self.close - self.open,
+        );
+        if since > close {
+            0.0
+        } else if since < full_from {
+            // Dividing by a zero-width ramp would be a NaN; a window that
+            // opens at full strength simply is at full strength.
+            if full_from > 0.0 {
+                since / full_from
+            } else {
+                1.0
+            }
+        } else if since <= full_to {
+            1.0
+        } else if close > full_to {
+            (close - since) / (close - full_to)
+        } else {
+            1.0
+        }
+    }
+}
+
+/// The continuous month coordinate of the middle of `month` — what
+/// [`Species::bloom`] reads the calendar at.
+pub fn month_coord(month: Month) -> f32 {
+    month as usize as f32 + 0.5
+}
+
+/// The continuous month coordinate of the middle of game-day `day`.
+///
+/// This is what the simulation reads the bloom calendar at, so a flow builds
+/// and fades over days rather than switching on at the first of the month. With
+/// four game-days to the month each day is a quarter of a month, and the half-
+/// day offset puts a day at the middle of the ground it covers rather than at
+/// its leading edge.
+pub fn day_coord(day: u64) -> f32 {
+    let doy = (day % DAYS_PER_YEAR) as f32 + 0.5;
+    (YEAR_START_MONTH as f32 + doy / DAYS_PER_MONTH as f32).rem_euclid(12.0)
+}
+
+/// A game-day in the middle of `month` — the inverse of [`day_coord`], to
+/// within the day. For callers that have a month in hand and need the
+/// simulation's day-based calendar: tests, mostly.
+pub fn month_day(month: Month) -> u64 {
+    let since_new_year = (month as u64 + 12 - YEAR_START_MONTH) % 12;
+    since_new_year * DAYS_PER_MONTH + DAYS_PER_MONTH / 2
+}
+
+/// The weighted mix of species that grows in a climate region. Each flowering
+/// tile draws its *own* plants from its region's list (see [`tile_plants`]), so
+/// the weights are the share of tiles a species gets, not a list everything
+/// grows at once. Landmark localities override this with their signature crops
+/// (see [`landmark_plot`]).
+///
+/// The lists are split by growth form behind the scenes — forest tiles draw
+/// from the trees, open ground from the rest — so every region needs enough of
+/// both that neither pool comes down to a single plant in any month. That is
+/// the mosaic's real constraint: a pool with one plant in flower in June is a
+/// region that is entirely that plant in June.
+///
+/// **Placement.** Species are listed only where they really grow:
+/// leatherwood only in the western wet forest (it was previously commoner
+/// around Hobart than on the West Coast); blue gum, a lowland tree of the east
+/// and south-east, nowhere in the west or the highlands, with stringybark in
+/// its place there.
 pub fn region_flora(region: Region) -> &'static [(Species, f32)] {
     use Species::*;
     match region {
-        // Cool, wet rainforest edges: leatherwood country.
+        // Cool, wet rainforest: leatherwood country, and the only place it
+        // grows. Stringybark is the wet-forest eucalypt here; tea-tree and
+        // gorse carry the open ground.
         Region::WestCoast => &[
-            (Leatherwood, 0.45),
-            (BlueGum, 0.2),
-            (Wildflower, 0.2),
-            (Wattle, 0.15),
+            (Leatherwood, 0.28),
+            (Stringybark, 0.16),
+            (WhiteGum, 0.10),
+            (BlackGum, 0.10),
+            (Banksia, 0.08),
+            (Wattle, 0.08),
+            (TeaTree, 0.12),
+            (Wildflower, 0.10),
+            (Gorse, 0.08),
         ],
-        // Cold uplands: sparse, hardy wildflowers and wattle.
-        Region::Highlands => &[(Wildflower, 0.5), (Wattle, 0.3), (WhiteClover, 0.2)],
-        // Farmed interior: clover pasture, blackberry, wattle, and enough blue
-        // gum to carry a colony through the winter months.
+        // Cold uplands: sparse, hardy things, and a long bare winter.
+        Region::Highlands => &[
+            (Wildflower, 0.28),
+            (Wattle, 0.18),
+            (Flatweed, 0.16),
+            (WhiteClover, 0.14),
+            (BlackGum, 0.10),
+            (TeaTree, 0.10),
+            (Banksia, 0.08),
+            (Gorse, 0.06),
+        ],
+        // Farmed interior: clover pasture and blackberry, with the gums and
+        // the weeds filling the shoulders of the year.
         Region::Midlands => &[
-            (WhiteClover, 0.35),
-            (Blackberry, 0.2),
-            (Wattle, 0.15),
-            (Wildflower, 0.15),
-            (BlueGum, 0.15),
+            (WhiteClover, 0.20),
+            (Blackberry, 0.12),
+            (BlueGum, 0.12),
+            (WhiteGum, 0.12),
+            (Wattle, 0.10),
+            (Flatweed, 0.08),
+            (Canola, 0.08),
+            (BlackGum, 0.06),
+            (Gorse, 0.06),
+            (Wildflower, 0.06),
+            (Banksia, 0.06),
         ],
-        // Warm dry coast: clover, blackberry, blue gum.
+        // Warm dry coast: bursaria and banksia on the poor ground, blue gum
+        // and white gum on the better.
         Region::EastCoast => &[
-            (WhiteClover, 0.3),
-            (Blackberry, 0.25),
-            (BlueGum, 0.2),
-            (Wattle, 0.15),
-            (Wildflower, 0.1),
+            (WhiteClover, 0.15),
+            (BlueGum, 0.15),
+            (WhiteGum, 0.12),
+            (Bursaria, 0.12),
+            (Blackberry, 0.10),
+            (Banksia, 0.10),
+            (BlackGum, 0.08),
+            (Wattle, 0.08),
+            (Wildflower, 0.08),
+            (Flatweed, 0.06),
+            (Gorse, 0.04),
         ],
-        // Southern orchards & forests: apples, blue gum, leatherwood, clover.
+        // The Derwent, Huon and Bruny: blue-gum country, with ivy and
+        // flatweed on the old gardens and pasture behind it.
         Region::South => &[
-            (BlueGum, 0.3),
-            (WhiteClover, 0.2),
-            (Leatherwood, 0.2),
-            (Blackberry, 0.1),
-            (Wildflower, 0.1),
-            (Wattle, 0.1),
+            (BlueGum, 0.18),
+            (WhiteClover, 0.15),
+            (WhiteGum, 0.12),
+            (Blackberry, 0.10),
+            (BlackGum, 0.10),
+            (Wattle, 0.08),
+            (TeaTree, 0.07),
+            (Flatweed, 0.07),
+            (Ivy, 0.07),
+            (Banksia, 0.06),
         ],
-        // Maritime islands: clover pasture, blue gum, coastal wildflowers.
+        // Maritime islands: clover pasture, coastal heath and scrub.
         Region::BassStrait => &[
-            (WhiteClover, 0.4),
-            (BlueGum, 0.25),
-            (Wildflower, 0.2),
-            (Wattle, 0.15),
+            (WhiteClover, 0.25),
+            (BlueGum, 0.15),
+            (Banksia, 0.12),
+            (Wildflower, 0.12),
+            (WhiteGum, 0.10),
+            (TeaTree, 0.10),
+            (BlackGum, 0.08),
+            (Wattle, 0.08),
+            (Flatweed, 0.08),
+            (Gorse, 0.06),
         ],
     }
 }
 
-/// Roughly what share of a landmark locality's ground is given over to its
-/// signature crops: the share of tiles planted in a [`Planting::Scattered`]
-/// locality, or of whole blocks in a [`Planting::Orchards`] one. The rest falls
-/// back to the regional mix, so a district has hedgerow and pasture between its
-/// crops. A pure monoculture looks spectacular for the three weeks it is in
-/// flower and is a dead zone for the rest of the year, which is punishing when
-/// the player's first apiary sits inside one.
+/// What share of a landmark locality's ground is *worked* ground — planted
+/// thickly and reliably, rather than left to whatever the terrain would grow.
+///
+/// **Do not change this.** It decides which tiles inside a locality get a
+/// flower patch at all, so it decides the contents of `World::flora_sites`,
+/// which saves restore forage levels against positionally. Moving it would
+/// silently corrupt every existing save. The knob for how *monocultural* a
+/// district is — which is the one that matters for play — is
+/// [`CROP_SHARE`], and that only chooses species.
 pub const LANDMARK_PURITY: f32 = 0.7;
+
+/// What share of a landmark locality's worked ground is actually under its
+/// signature crop: the share of planted tiles in a [`Planting::Scattered`]
+/// locality, or of blocks in a [`Planting::Orchards`] one. The rest grows the
+/// regional mix, so a district has hedgerow, pasture and scrub threaded
+/// through it.
+///
+/// A pure monoculture looks spectacular for the three weeks it is in flower
+/// and is a dead zone for the other forty-nine, which is punishing when the
+/// player's first apiary sits in the middle of one — as it does, in the
+/// Spreyton apples. Just over half keeps the district reading as apple country
+/// while leaving enough else in it to keep a hive fed in February.
+///
+/// Unlike [`LANDMARK_PURITY`] this is safe to tune: it only decides *which*
+/// species a planted tile grows, never whether the tile is planted.
+pub const CROP_SHARE: f32 = 0.55;
 
 /// Whether a tile inside a landmark footprint is densely planted, as
 /// [`LANDMARK_PURITY`] of them are (see [`Plot::dense`]). Driven by the tile's
@@ -256,9 +634,9 @@ fn densely_planted(tile_seed: u64) -> bool {
 /// How a landmark lays its crops out across its footprint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Planting {
-    /// Tile by tile: every densely planted tile grows a crop and the rest the
-    /// regional mix, so from a distance the locality reads as one broad wash
-    /// of colour.
+    /// Tile by tile: planted tiles grow the crop or the regional mix in the
+    /// proportion [`CROP_SHARE`] sets, so from a distance the locality reads
+    /// as one broad wash of colour with other things threaded through it.
     Scattered,
     /// In whole blocks about [`ORCHARD_BLOCK`] across, grouped into holdings
     /// about [`ORCHARD_HOLDING`] across. Each block grows its holding's crop or
@@ -408,10 +786,15 @@ pub fn landmark_plot(
     let landmark = sites.iter().find(|s| s.covers(tile))?.landmark;
     let dense = densely_planted(tile_seed);
     let crop = match landmark.planting {
-        Planting::Scattered => dense.then(|| {
-            let mut state = tile_seed ^ 0x2545_F491_4F6C_DD1D;
-            pick_species(landmark.crops, frac(&mut state))
-        }),
+        Planting::Scattered => dense
+            .then(|| {
+                let mut state = tile_seed ^ 0x2545_F491_4F6C_DD1D;
+                // Only part of the worked ground is under the crop; the rest
+                // is the regional mix. See `CROP_SHARE`.
+                (frac(&mut state) < CROP_SHARE)
+                    .then(|| pick_species(landmark.crops, frac(&mut state)))
+            })
+            .flatten(),
         Planting::Orchards => orchard_crop(landmark.crops, seed, tile),
     };
     Some(Plot { crop, dense })
@@ -420,12 +803,12 @@ pub fn landmark_plot(
 /// The crop of the orchard block that tile `(x, y)` falls in, or `None` if the
 /// block is a break. Blocks are the cells of a jittered-lattice Voronoi
 /// partition of world space, so they come out as irregular polygons like field
-/// boundaries rather than a grid, and [`LANDMARK_PURITY`] of them carry a crop:
+/// boundaries rather than a grid, and [`CROP_SHARE`] of them carry a crop:
 /// whatever their holding, a coarser partition of the same kind, has planted.
 fn orchard_crop(crops: &[(Species, f32)], seed: u32, (x, y): (i32, i32)) -> Option<Species> {
     let p = hex::center(x, y);
     let (mut block, at) = voronoi_cell(seed, 0, p.x / ORCHARD_BLOCK, p.y / ORCHARD_BLOCK);
-    if frac(&mut block) >= LANDMARK_PURITY {
+    if frac(&mut block) >= CROP_SHARE {
         return None;
     }
     // A block belongs to the holding its seed point falls in, so no block is
@@ -504,11 +887,23 @@ pub fn pick_species_form(menu: &[(Species, f32)], roll: f32, want_tree: bool) ->
     pick_species(&filtered, roll)
 }
 
-/// How many staggered-window plants a single flowering tile can carry across
-/// the year. A tile picks this many species from its region menu and presents
-/// whichever is most in bloom each month, so one field can show (say) apple
-/// blossom in spring, blackberry in summer and be bare in winter.
-pub const MAX_TILE_PLANTS: usize = 3;
+/// What share of flowering tiles carry a second, later-blooming plant
+/// alongside their main one (see [`TilePlants`]).
+///
+/// Most ground really is one thing: a paddock is clover, a stand is blue gum.
+/// But a hedgerow has blackberry under the gums and a roadside has three weeds
+/// in it, and a tile that carries two plants with different seasons stays
+/// useful for longer. Keeping this a minority means the region's menu weights
+/// still show through as the shares you actually see on the map.
+pub const SECONDARY_SHARE: f32 = 0.3;
+
+/// How far apart, in months, two plants' peaks must be before they count as
+/// different seasons and are worth growing on the same tile.
+///
+/// A tile with clover and wildflower on it is just a tile of summer: the
+/// second plant adds nothing the first did not already give. A tile with blue
+/// gum and white gum on it covers spring *and* autumn.
+const SECONDARY_SEPARATION: f32 = 1.5;
 
 /// Cheap deterministic PRNG (SplitMix64). The seasonal flora pass revisits
 /// hundreds of thousands of flowering tiles every time the calendar month rolls
@@ -527,109 +922,203 @@ pub(crate) fn frac(state: &mut u64) -> f32 {
     (splitmix(state) >> 8) as f32 / (1u32 << 24) as f32
 }
 
-/// The species a flowering tile presents in `month`. The tile draws a fixed set
-/// of up to [`MAX_TILE_PLANTS`] species from `menu` (restricted to trees when
-/// `want_tree`, matching the tile's terrain) using `seed`, then shows whichever
-/// of them is most in bloom this month. `seed` fixes the draw so a given tile
-/// cycles the same blossoms every year. Returns `None` only if `menu` is empty.
-pub fn seasonal_species(
-    menu: &[(Species, f32)],
-    seed: u64,
-    want_tree: bool,
-    month: Month,
-) -> Option<Species> {
-    // Restrict to the tile's growth form so a forest tile only ever shows
-    // trees and a meadow only ground flowers; fall back to the whole menu if
-    // the region has none of that form (as `pick_species_form` does).
-    let mut pool: [(Species, f32); 16] = [(Species::Wildflower, 0.0); 16];
-    let mut plen = 0;
-    for &(s, w) in menu {
-        if matches!(s.form(), GrowthForm::Tree) == want_tree && plen < pool.len() {
-            pool[plen] = (s, w);
-            plen += 1;
+/// The plants growing on one flowering tile: a mosaic rather than a single
+/// species.
+///
+/// Every tile draws its own plants from its region's menu, so a Midlands
+/// paddock might be clover where the next one over is canola and the one past
+/// that blackberry — the menu weight is the share of tiles, not a list of
+/// things that all grow everywhere. Most tiles carry one plant;
+/// [`SECONDARY_SHARE`] of them carry a second with a different season, which is
+/// what gives hedgerows and roadsides their long bloom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TilePlants {
+    /// The plant that makes up the bulk of the tile.
+    pub primary: Species,
+    /// A second plant with a different bloom season, on the minority of tiles
+    /// that have one.
+    pub secondary: Option<Species>,
+}
+
+impl TilePlants {
+    /// Which of the tile's plants is showing at calendar position `t` — the
+    /// one most in bloom. Ties go to the primary, so a tile out of season shows
+    /// its main plant standing bare rather than flickering between the two.
+    pub fn presented(self, t: f32) -> Species {
+        match self.secondary {
+            Some(s) if s.bloom_at(t) > self.primary.bloom_at(t) => s,
+            _ => self.primary,
         }
     }
-    if plen == 0 {
-        for &(s, w) in menu {
-            if plen < pool.len() {
-                pool[plen] = (s, w);
-                plen += 1;
-            }
-        }
-    }
-    if plen == 0 {
+}
+
+/// The species from `menu` matching the tile's growth form — trees when
+/// `want_tree`, ground plants otherwise — falling back to the whole menu if the
+/// region grows none of that form.
+fn form_pool(menu: &[(Species, f32)], want_tree: bool) -> Vec<(Species, f32)> {
+    let pool: Vec<(Species, f32)> = menu
+        .iter()
+        .copied()
+        .filter(|(s, _)| matches!(s.form(), GrowthForm::Tree) == want_tree)
+        .collect();
+    if pool.is_empty() { menu.to_vec() } else { pool }
+}
+
+/// The plants growing on one flowering tile, drawn from `menu` by weight and
+/// restricted to the tile's growth form. `seed` is the tile's stable flora
+/// seed, so a tile grows the same plants for the life of the world. Returns
+/// `None` only if `menu` is empty.
+pub fn tile_plants(menu: &[(Species, f32)], seed: u64, want_tree: bool) -> Option<TilePlants> {
+    let pool = form_pool(menu, want_tree);
+    if pool.is_empty() {
         return None;
     }
-
-    // Draw up to MAX_TILE_PLANTS distinct species, weighted, without
-    // replacement.
     let mut state = seed;
-    let mut chosen: [Species; MAX_TILE_PLANTS] = [pool[0].0; MAX_TILE_PLANTS];
-    let mut clen = 0;
-    let draws = MAX_TILE_PLANTS.min(plen);
-    for _ in 0..draws {
-        let total: f32 = pool[..plen].iter().map(|(_, w)| w).sum();
-        if total <= 0.0 {
-            break;
-        }
-        let target = frac(&mut state) * total;
-        let mut acc = 0.0;
-        let mut pick = plen - 1;
-        for (j, &(_, w)) in pool[..plen].iter().enumerate() {
-            acc += w;
-            if target < acc {
-                pick = j;
-                break;
-            }
-        }
-        chosen[clen] = pool[pick].0;
-        clen += 1;
-        for j in pick..plen - 1 {
-            pool[j] = pool[j + 1];
-        }
-        plen -= 1;
-    }
-    if clen == 0 {
-        return None;
-    }
+    // One weighted draw, so what the map shows really is the menu's weights.
+    let primary = pick_species(&pool, frac(&mut state));
 
-    // Present whichever drawn species is most in bloom now; ties keep the
-    // first (highest-weight) draw, so off-season the tile shows a stable bare
-    // plant.
-    let mut best = chosen[0];
-    let mut best_bloom = best.bloom(month);
-    for &s in &chosen[1..clen] {
-        let b = s.bloom(month);
-        if b > best_bloom {
-            best = s;
-            best_bloom = b;
-        }
-    }
-    Some(best)
+    // A minority of tiles take a second plant, and only one in a different
+    // season — see `SECONDARY_SEPARATION`.
+    let secondary = (frac(&mut state) < SECONDARY_SHARE)
+        .then(|| {
+            let apart: Vec<(Species, f32)> = pool
+                .iter()
+                .copied()
+                .filter(|&(s, _)| s != primary && season_gap(s, primary) > SECONDARY_SEPARATION)
+                .collect();
+            (!apart.is_empty()).then(|| pick_species(&apart, frac(&mut state)))
+        })
+        .flatten();
+    Some(TilePlants { primary, secondary })
+}
+
+/// How many months apart two species' bloom peaks are, the short way round the
+/// calendar.
+fn season_gap(a: Species, b: Species) -> f32 {
+    let raw = (a.peak() - b.peak()).abs();
+    raw.min(12.0 - raw)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Every climate region, for the tests that must hold island-wide.
+    const REGIONS: [Region; 6] = [
+        Region::WestCoast,
+        Region::Highlands,
+        Region::Midlands,
+        Region::EastCoast,
+        Region::South,
+        Region::BassStrait,
+    ];
+
     #[test]
     fn bloom_windows_peak_in_their_season() {
         // Wattle floods pollen in late winter, nothing at midsummer.
         assert!(Species::Wattle.bloom(Month::August) > 0.8);
         assert_eq!(Species::Wattle.bloom(Month::January), 0.0);
-        // Leatherwood is a high-summer flow.
-        assert!(Species::Leatherwood.bloom(Month::January) > 0.6);
+        // Leatherwood is a summer-into-autumn flow: the harvest runs Jan–Mar.
+        assert!(Species::Leatherwood.bloom(Month::February) > 0.5);
+        assert!(Species::Leatherwood.bloom(Month::March) > 0.5);
         assert_eq!(Species::Leatherwood.bloom(Month::July), 0.0);
-        // Apple blossom peaks in spring (Sep–Oct).
+        // Apple blossom is Sep–Oct, and genuinely over by November.
+        //
+        // This test used to assert apple was still in flower in November and
+        // already in flower in August, because the old window ran Aug–Nov.
+        // Tasmanian apples flower in September and October; an orchard in
+        // blossom in August is a crop failure, not a calendar.
         assert!(Species::AppleBlossom.bloom(Month::September) > 0.6);
+        assert!(Species::AppleBlossom.bloom(Month::October) > 0.5);
+        assert_eq!(Species::AppleBlossom.bloom(Month::August), 0.0);
+        assert_eq!(Species::AppleBlossom.bloom(Month::November), 0.0);
         assert_eq!(Species::AppleBlossom.bloom(Month::March), 0.0);
-        // Cherry opens ahead of apple and is over sooner.
+        // Cherry opens ahead of apple and is over sooner. The old test said
+        // this with August and November, which under the corrected windows are
+        // both months in which neither tree flowers at all — it would have
+        // compared zero with zero. September and October say the same thing
+        // about months the trees are actually in.
         assert!(
-            Species::CherryBlossom.bloom(Month::August)
-                > Species::AppleBlossom.bloom(Month::August)
+            Species::CherryBlossom.bloom(Month::September)
+                > Species::AppleBlossom.bloom(Month::September)
+        );
+        assert!(
+            Species::CherryBlossom.bloom(Month::October)
+                < Species::AppleBlossom.bloom(Month::October)
         );
         assert_eq!(Species::CherryBlossom.bloom(Month::November), 0.0);
-        assert!(Species::AppleBlossom.bloom(Month::November) > 0.0);
+        // Blue gum is a spring and early-summer flow, not a winter one. The
+        // old window peaked it in *July*, which is what made the model's
+        // forage year run three months early.
+        assert!(Species::BlueGum.bloom(Month::October) > 0.5);
+        assert!(Species::BlueGum.bloom(Month::November) > 0.5);
+        assert_eq!(Species::BlueGum.bloom(Month::July), 0.0);
+        // White gum carries the autumn, black gum and gorse the winter.
+        assert!(Species::WhiteGum.bloom(Month::March) > 0.5);
+        assert!(Species::WhiteGum.bloom(Month::April) > 0.5);
+        assert!(Species::BlackGum.bloom(Month::July) > 0.5);
+        assert!(Species::Gorse.bloom(Month::July) > 0.5);
+        assert!(Species::Banksia.bloom(Month::April) > 0.5);
+    }
+
+    #[test]
+    fn something_is_in_flower_every_month_of_the_year() {
+        // The island as a whole is never completely bare: there is always
+        // *something* out, even if a given district has nothing.
+        for m in 0..12 {
+            let month = Month::from_index(m);
+            let best = Species::ALL
+                .iter()
+                .map(|s| s.bloom(month))
+                .fold(0.0f32, f32::max);
+            assert!(
+                best > 0.5,
+                "{} has nothing in real flower (best {best:.2})",
+                month.name()
+            );
+        }
+    }
+
+    #[test]
+    fn bloom_moves_day_by_day_not_month_by_month() {
+        // The old model read the calendar a month at a time: a species took at
+        // most twelve values in a year and was flat inside each of them, so a
+        // flow arrived all at once on the first and vanished on the last. The
+        // calendar now moves every game-day.
+        let year: Vec<f32> = (0..DAYS_PER_YEAR)
+            .map(|d| Species::WhiteGum.bloom_at(day_coord(d)))
+            .collect();
+        let mut distinct = year.clone();
+        distinct.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        distinct.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+        assert!(
+            distinct.len() > 12,
+            "only {} distinct values in a year — still monthly",
+            distinct.len()
+        );
+        // And specifically: the level moves *within* a month, which under the
+        // old model it never did.
+        let moved_inside_a_month = year
+            .chunks(DAYS_PER_MONTH as usize)
+            .any(|days| days.iter().any(|v| (v - days[0]).abs() > 1e-6));
+        assert!(moved_inside_a_month, "still flat inside each month");
+    }
+
+    #[test]
+    fn a_window_that_wraps_the_new_year_is_continuous() {
+        // Lavender runs December into January, i.e. across the 12 -> 0 seam.
+        // Walk the whole year and check the curve never jumps.
+        let mut prev = Species::Lavender.bloom_at(0.0);
+        let mut t = 0.0;
+        while t < 12.0 {
+            t += 0.05;
+            let now = Species::Lavender.bloom_at(t % 12.0);
+            assert!(
+                (now - prev).abs() < 0.2,
+                "discontinuity at t={t:.2}: {prev:.3} -> {now:.3}"
+            );
+            prev = now;
+        }
     }
 
     #[test]
@@ -664,52 +1153,199 @@ mod tests {
 
     #[test]
     fn region_and_procedural_menus_are_non_empty() {
-        for r in [
-            Region::WestCoast,
-            Region::Highlands,
-            Region::Midlands,
-            Region::EastCoast,
-            Region::South,
-            Region::BassStrait,
-        ] {
+        for r in REGIONS {
             assert!(!region_flora(r).is_empty());
         }
         assert!(!procedural_flora().is_empty());
     }
 
     #[test]
-    fn seasonal_species_tracks_the_calendar() {
+    fn a_tile_shows_whichever_of_its_plants_is_in_flower() {
         use Species::*;
-        // Two trees with well-separated windows: wattle floods in late winter,
-        // leatherwood in high summer.
-        let menu = [(Wattle, 1.0f32), (Leatherwood, 1.0f32)];
-        let seed = 0x1234_5678;
-        assert_eq!(
-            seasonal_species(&menu, seed, true, Month::August),
-            Some(Wattle)
-        );
-        assert_eq!(
-            seasonal_species(&menu, seed, true, Month::January),
-            Some(Leatherwood)
-        );
+        // A tile carrying two trees with well-separated windows shows each in
+        // its own season: wattle floods in late winter, leatherwood in high
+        // summer. (The old `seasonal_species` this replaces drew up to three
+        // plants per tile and showed the best; the mosaic draws one, or two
+        // with different seasons, so the region's menu weights show through as
+        // the shares you see on the map.)
+        let plants = TilePlants {
+            primary: Wattle,
+            secondary: Some(Leatherwood),
+        };
+        assert_eq!(plants.presented(month_coord(Month::August)), Wattle);
+        assert_eq!(plants.presented(month_coord(Month::February)), Leatherwood);
+        // Out of season it stands as its primary rather than flickering.
+        assert_eq!(plants.presented(month_coord(Month::June)), Wattle);
+    }
+
+    #[test]
+    fn tile_plants_are_stable_and_respect_growth_form() {
+        use Species::*;
+        let menu = [(Wattle, 0.8f32), (WhiteClover, 0.2f32)];
+        // A ground tile never grows a tree while the menu holds a ground
+        // plant, and a wooded tile never grows pasture.
+        for seed in 0..200u64 {
+            let ground = tile_plants(&menu, seed, false).unwrap();
+            assert_eq!(ground.primary.form(), GrowthForm::Meadow);
+            assert!(
+                ground
+                    .secondary
+                    .is_none_or(|s| s.form() != GrowthForm::Tree)
+            );
+            let tree = tile_plants(&menu, seed, true).unwrap();
+            assert_eq!(tree.primary, Wattle);
+        }
         // Deterministic: the same tile answers the same way every time.
         assert_eq!(
-            seasonal_species(&menu, seed, true, Month::August),
-            seasonal_species(&menu, seed, true, Month::August),
+            tile_plants(&menu, 0x1234_5678, true),
+            tile_plants(&menu, 0x1234_5678, true)
         );
     }
 
     #[test]
-    fn seasonal_species_respects_growth_form() {
-        use Species::*;
-        // A ground (non-tree) tile never shows a tree species while the menu
-        // still holds a ground plant.
-        let menu = [(Wattle, 0.8f32), (WhiteClover, 0.2f32)];
-        let ground = seasonal_species(&menu, 7, false, Month::December).unwrap();
-        assert_eq!(ground.form(), GrowthForm::Meadow);
-        // ...and a wooded tile takes the tree.
-        let tree = seasonal_species(&menu, 7, true, Month::August).unwrap();
-        assert_eq!(tree, Wattle);
+    fn a_tiles_second_plant_is_always_a_different_season() {
+        // The point of a second plant is to cover a month the first does not.
+        for region in REGIONS {
+            for want_tree in [false, true] {
+                for seed in 0..500u64 {
+                    let plants = tile_plants(region_flora(region), seed, want_tree).unwrap();
+                    if let Some(second) = plants.secondary {
+                        assert_ne!(second, plants.primary);
+                        assert!(
+                            season_gap(second, plants.primary) > SECONDARY_SEPARATION,
+                            "{:?} + {:?} are the same season",
+                            plants.primary,
+                            second
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_region_is_a_mosaic_in_the_proportions_its_menu_asks_for() {
+        // The menu weight of a species is the share of *tiles* that grow it,
+        // which is the whole point of drawing per tile. Before this, a region
+        // menu was a list every tile drew three of, so a region read as one
+        // plant and the weights barely showed.
+        let menu = region_flora(Region::Midlands);
+        let ground: Vec<(Species, f32)> = form_pool(menu, false);
+        let total: f32 = ground.iter().map(|(_, w)| w).sum();
+        const TILES: u64 = 20_000;
+        let mut seen = [0u32; 32];
+        for seed in 0..TILES {
+            let p = tile_plants(menu, seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), false).unwrap();
+            let n = ground.iter().position(|&(s, _)| s == p.primary).unwrap();
+            seen[n] += 1;
+        }
+        for (n, &(sp, w)) in ground.iter().enumerate() {
+            let got = seen[n] as f32 / TILES as f32;
+            let want = w / total;
+            assert!(
+                (got - want).abs() < 0.05,
+                "{sp:?}: {got:.3} of tiles, menu asks for {want:.3}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_region_is_a_monoculture_in_any_month() {
+        // The mosaic's acceptance test: in every month, no one plant is more
+        // than 70% of what a region has in flower. A landscape where every
+        // tile shows the same thing at once is what this WP exists to fix.
+        const TILES: u64 = 4_000;
+        for region in REGIONS {
+            for m in 0..12 {
+                let month = Month::from_index(m);
+                let t = month_coord(month);
+                let mut seen: Vec<(Species, u32)> = Vec::new();
+                let mut flowering = 0u32;
+                for want_tree in [false, true] {
+                    for seed in 0..TILES {
+                        let key = seed
+                            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                            .wrapping_add(want_tree as u64);
+                        let sp = tile_plants(region_flora(region), key, want_tree)
+                            .unwrap()
+                            .presented(t);
+                        if sp.bloom_at(t) <= 0.0 {
+                            continue;
+                        }
+                        flowering += 1;
+                        match seen.iter_mut().find(|(s, _)| *s == sp) {
+                            Some(e) => e.1 += 1,
+                            None => seen.push((sp, 1)),
+                        }
+                    }
+                }
+                assert!(
+                    flowering > 0,
+                    "{region:?} has nothing at all in flower in {}",
+                    month.name()
+                );
+                for (sp, n) in seen {
+                    let share = n as f32 / flowering as f32;
+                    assert!(
+                        share <= 0.70,
+                        "{region:?} in {} is {:.0}% {sp:?}",
+                        month.name(),
+                        share * 100.0
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_region_grows_both_trees_and_ground_plants() {
+        // `form_pool` falls back to the whole menu when a region has none of a
+        // form, which would put pasture in a forest. No region may rely on it.
+        for region in REGIONS {
+            let menu = region_flora(region);
+            assert!(
+                menu.iter().any(|(s, _)| s.form() == GrowthForm::Tree),
+                "{region:?} has no trees"
+            );
+            assert!(
+                menu.iter().any(|(s, _)| s.form() != GrowthForm::Tree),
+                "{region:?} has no ground plants"
+            );
+        }
+    }
+
+    #[test]
+    fn leatherwood_grows_in_the_west_and_blue_gum_does_not() {
+        // Placement, not just presence: leatherwood is a western rainforest
+        // tree and was previously commoner around Hobart than on the West
+        // Coast. Blue gum is a lowland tree of the east and south-east.
+        let west = region_flora(Region::WestCoast);
+        assert!(west.iter().any(|(s, _)| *s == Species::Leatherwood));
+        assert!(!west.iter().any(|(s, _)| *s == Species::BlueGum));
+        assert!(
+            !region_flora(Region::Highlands)
+                .iter()
+                .any(|(s, _)| *s == Species::BlueGum)
+        );
+        for region in [Region::South, Region::EastCoast, Region::BassStrait] {
+            assert!(
+                region_flora(region)
+                    .iter()
+                    .any(|(s, _)| *s == Species::BlueGum),
+                "{region:?} should grow blue gum"
+            );
+        }
+        // And leatherwood only in the west.
+        for region in REGIONS {
+            if region != Region::WestCoast {
+                assert!(
+                    !region_flora(region)
+                        .iter()
+                        .any(|(s, _)| *s == Species::Leatherwood),
+                    "{region:?} should not grow leatherwood"
+                );
+            }
+        }
     }
 
     /// Every tile in `site`'s footprint.
@@ -796,10 +1432,16 @@ mod tests {
             clustering > 0.8,
             "neighbours match only {clustering:.2} of the time"
         );
-        // Blocks still share the ground out as intended.
+        // Blocks still share the ground out as intended. This used to be
+        // measured against `LANDMARK_PURITY`, which is now only how much of a
+        // locality is *worked* ground — it decides which tiles carry a patch
+        // at all and so is frozen by the save format. How much of that worked
+        // ground is under the signature crop, as opposed to the hedgerow and
+        // pasture between the blocks, is `CROP_SHARE`, and that is what this
+        // test was always really about.
         let planted = (apple + cherry) as f32 / (apple + cherry + breaks) as f32;
         assert!(
-            (planted - LANDMARK_PURITY).abs() < 0.1,
+            (planted - CROP_SHARE).abs() < 0.1,
             "{planted:.2} of the Huon planted"
         );
         let cherries = cherry as f32 / (apple + cherry) as f32;
