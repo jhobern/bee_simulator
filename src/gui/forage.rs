@@ -1995,7 +1995,13 @@ struct Gait {
 }
 
 const HONEYBEE_GAIT: Gait = Gait {
-    dwell: (1.5, 5.0),
+    // Seconds on one blossom before moving to the next. A forager works a head
+    // of clover or a blackberry flower for several seconds — she is emptying
+    // one floret after another, not touching and going — so the short end of
+    // this is already brisk. It used to be 1.5–5.0, which read as a patch of
+    // bees that could not settle. (The range is a judgement about what looks
+    // like working rather than a measured handling time; it is not cited.)
+    dwell: (3.5, 9.0),
     speed: 60.0,
     sit_buzz: 1.2,
     fly_buzz: 3.0,
@@ -2003,11 +2009,15 @@ const HONEYBEE_GAIT: Gait = Gait {
 
 /// Seconds one honeybee takes to fly into or out of the scene, on the wall
 /// clock — the same at every game speed and however short the sim's leg.
-const FLIGHT_SECS: f32 = 3.0;
-
-/// Seconds over which a crowd's members set off, so a group standing in for one
-/// simulated forager trickles in and out one bee at a time.
-const CROWD_SPREAD: f32 = 2.5;
+///
+/// Deliberately slower than a real bee, which would cross a patch this size in
+/// a fraction of a second. This is the one place the scene trades life for
+/// legibility: an arrival is a thing the player is meant to *see* happen, and
+/// at a bee's true speed it is a streak that is over before the eye finds it.
+/// She is decelerating, circling and choosing a flower over this stretch, all
+/// of which real bees do — it is the whole glide that is stretched, not her
+/// cruising speed misreported.
+const FLIGHT_SECS: f32 = 6.0;
 
 /// Seconds a bee keeps working the blossom after it has finished landing,
 /// before the scene will start flying it out again.
@@ -2016,7 +2026,7 @@ const CROWD_SPREAD: f32 = 2.5;
 /// counted in game ticks — typically about one load of nectar, after which the
 /// blossom runs dry and it heads home — while the flight in and out is a fixed
 /// stretch of wall time. At 1x a typical stay is around five seconds, already
-/// shorter than the eleven the two flights can want, and every faster speed
+/// shorter than the twelve the two flights can want, and every faster speed
 /// divides it again until at 16x it is a third of a second. Left alone the
 /// scene is told to fly a bee out before it has finished flying in, so nothing
 /// ever settles and the patch flickers.
@@ -2024,13 +2034,18 @@ const CROWD_SPREAD: f32 = 2.5;
 /// So the scene lets a bee linger: once the simulation is done with it, it
 /// stays on its blossom until it has had this long settled, and only then
 /// leaves. Arrivals and departures become occasional and unhurried at any game
-/// speed, and because the wait is measured from the moment the last of the
-/// crowd touches down, a bee is always fully landed before it departs.
-const MIN_STAY: f32 = 6.0;
+/// speed, and because the wait is measured from the moment it touches down, a
+/// bee is always fully landed before it departs.
+const MIN_STAY: f32 = 10.0;
 
-/// Most simulated foragers shown at once (each drawn as a crowd). Whether a
-/// forager is shown is settled when it first appears and never changes, so
-/// the cap can't make bees pop in or out.
+/// Most foragers drawn at once. Whether a forager is shown is settled when it
+/// first appears and never changes, so the cap can't make bees pop in or out.
+///
+/// One drawn bee is one simulated forager — the simulation tracks every bee in
+/// the colony individually, so there is nothing here to stand in for. The scene
+/// used to draw each forager as a knot of two to eight bees, on the theory that
+/// the sim tracked only a sample; it does not, and the result was a patch
+/// showing about five times the bees that were actually working it.
 const MAX_SHOWN: usize = 60;
 
 /// One simulated forager's visit as the scene animates it.
@@ -2041,8 +2056,8 @@ struct Visit {
     arrive_at: Option<f64>,
     /// Wall time it began flying out, once the simulation has it gone.
     leave_at: Option<f64>,
-    /// Wall time the last of its crowd touches down, after which [`MIN_STAY`]
-    /// has to pass before it may leave.
+    /// Wall time it touches down, after which [`MIN_STAY`] has to pass before
+    /// it may leave.
     settled_at: f64,
     shown: bool,
     /// Pollen-basket fill, remembered so a homebound load doesn't vanish once
@@ -2088,7 +2103,7 @@ impl Flights {
             };
         }
         self.last = now;
-        let total = FLIGHT_SECS + CROWD_SPREAD;
+        let total = FLIGHT_SECS;
 
         let mut here = HashSet::new();
         let mut add = |this: &mut Self, seed: u64, arrive_at: Option<f64>| {
@@ -2106,7 +2121,7 @@ impl Flights {
             this.shown += shown as usize;
             let (pollen, pollen_from) = pollen.get(&seed).copied().unwrap_or((0.0, None));
             // A bee seated as the scene opened is settled already; one flying
-            // in is settled once the slowest of its crowd has landed.
+            // in is settled once its flight is over.
             let settled_at = arrive_at.map_or(now, |a| a + total as f64);
             this.visits.insert(
                 seed,
@@ -2123,12 +2138,12 @@ impl Flights {
         for &seed in resting {
             add(self, seed, (!fresh).then_some(now));
         }
-        // Start a landing about when the crowd's middle would touch down as the
-        // simulation lands; opening the scene catches flights already under way.
+        // Begin the glide in so that it ends about when the simulation lands
+        // the bee; opening the scene catches flights already under way.
         for &(secs, seed) in inbound {
-            if secs <= FLIGHT_SECS + CROWD_SPREAD * 0.5 {
+            if secs <= FLIGHT_SECS {
                 let behind = if fresh {
-                    (FLIGHT_SECS + CROWD_SPREAD * 0.5 - secs) as f64
+                    (FLIGHT_SECS - secs) as f64
                 } else {
                     0.0
                 };
@@ -2169,88 +2184,57 @@ fn draw_bees(painter: &Painter, stage: &Stage, flights: &Flights) {
     /// How far along the flight to look to see which way a bee is going.
     const LOOK: f32 = 0.02;
     let now = stage.time as f64;
-    for (&bseed, v) in flights.visits.iter().filter(|(_, v)| v.shown) {
-        for seed in crowd(bseed) {
-            // Each member sets off at its own moment within the spread.
-            let delay = (h(seed, 3) * CROWD_SPREAD) as f64;
-            let progress =
-                |start: f64| ((now - start - delay) as f32 / FLIGHT_SECS).clamp(0.0, 1.0);
-            let arrived = v.arrive_at.map_or(1.0, progress);
-            let spot = stage.wander(seed, &HONEYBEE_GAIT);
-            let pollen = v.pollen * (0.75 + 0.25 * h(seed, 21));
-            // A bee settled on a blossom folds her wings over her abdomen; she
-            // only beats them in the air. Between flowers she is airborne for
-            // the length of the hop, which `flying` already measures.
-            let (p, scale, face, wing) = match v.leave_at {
-                Some(l) => {
-                    let gone = progress(l);
-                    if gone >= 1.0 {
-                        continue;
-                    }
-                    let away = seed ^ 0x5151_5151;
-                    let sky = stage.sky_pt(away);
-                    // Every member is down before the bee may leave (see
-                    // `MIN_STAY`), so a departure always begins on the blossom
-                    // rather than snapping there from mid-air.
-                    let t = 1.0 - gone;
-                    let (p, s) = stage.approach(sky, spot, t, away);
-                    // She flies back down the same path, so a little *earlier*
-                    // along it is where she is headed.
-                    let (q, _) = stage.approach(sky, spot, (t - LOOK).max(0.0), away);
-                    (p, s, facing(q.x - p.x, seed), 1.0)
+    for (&seed, v) in flights.visits.iter().filter(|(_, v)| v.shown) {
+        let progress = |start: f64| ((now - start) as f32 / FLIGHT_SECS).clamp(0.0, 1.0);
+        let arrived = v.arrive_at.map_or(1.0, progress);
+        let spot = stage.wander(seed, &HONEYBEE_GAIT);
+        let pollen = v.pollen;
+        // A bee settled on a blossom folds her wings over her abdomen; she
+        // only beats them in the air. Between flowers she is airborne for
+        // the length of the hop, which `flying` already measures.
+        let (p, scale, face, wing) = match v.leave_at {
+            Some(l) => {
+                let gone = progress(l);
+                if gone >= 1.0 {
+                    continue;
                 }
-                None if arrived <= 0.0 => continue,
-                None if arrived < 1.0 => {
-                    let sky = stage.sky_pt(seed);
-                    let (p, s) = stage.approach(sky, spot, arrived, seed);
-                    let (q, _) = stage.approach(sky, spot, (arrived + LOOK).min(1.0), seed);
-                    (p, s, facing(q.x - p.x, seed), 1.0)
-                }
-                // Settled on the blossom, where she may face either way — and
-                // where her wings are folded, not beating.
-                None => (spot.pos, spot.scale, facing(0.0, seed), spot.flying),
-            };
-            draw_bee(
-                painter,
-                stage,
-                p,
-                scale,
-                seed,
-                Load {
-                    pollen,
-                    from: v.pollen_from,
-                },
-                face,
-                wing,
-            );
-        }
+                let away = seed ^ 0x5151_5151;
+                let sky = stage.sky_pt(away);
+                // She is down before she may leave (see `MIN_STAY`), so a
+                // departure always begins on the blossom rather than
+                // snapping there from mid-air.
+                let t = 1.0 - gone;
+                let (p, s) = stage.approach(sky, spot, t, away);
+                // She flies back down the same path, so a little *earlier*
+                // along it is where she is headed.
+                let (q, _) = stage.approach(sky, spot, (t - LOOK).max(0.0), away);
+                (p, s, facing(q.x - p.x, seed), 1.0)
+            }
+            None if arrived <= 0.0 => continue,
+            None if arrived < 1.0 => {
+                let sky = stage.sky_pt(seed);
+                let (p, s) = stage.approach(sky, spot, arrived, seed);
+                let (q, _) = stage.approach(sky, spot, (arrived + LOOK).min(1.0), seed);
+                (p, s, facing(q.x - p.x, seed), 1.0)
+            }
+            // Settled on the blossom, where she may face either way — and
+            // where her wings are folded, not beating.
+            None => (spot.pos, spot.scale, facing(0.0, seed), spot.flying),
+        };
+        draw_bee(
+            painter,
+            stage,
+            p,
+            scale,
+            seed,
+            Load {
+                pollen,
+                from: v.pollen_from,
+            },
+            face,
+            wing,
+        );
     }
-}
-
-/// Fewest and most bees drawn per simulated forager.
-///
-/// A tile's forage is worked by far more bees than the simulation tracks
-/// individually, so each simulated forager is shown as a small knot of bees
-/// working the same patch. The knot's size varies forager to forager (about
-/// five on average) so the scene's head-count never steps in tidy multiples.
-const CROWD_MIN: u64 = 2;
-const CROWD_MAX: u64 = 8;
-
-/// The identity seeds of the little group standing in for one simulated bee.
-/// Every member is derived from the original seed, so the crowd is stable frame
-/// to frame while each bee picks its own blossom, phase and wing flicker.
-fn crowd(bseed: u64) -> impl Iterator<Item = u64> {
-    let size = CROWD_MIN + (h(bseed, 17) * (CROWD_MAX - CROWD_MIN + 1) as f32) as u64;
-    (0..size.min(CROWD_MAX)).map(move |k| {
-        if k == 0 {
-            bseed
-        } else {
-            bseed
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                .wrapping_add(k.wrapping_mul(0xBF58_476D_1CE4_E5B9))
-                .rotate_left(17)
-        }
-    })
 }
 
 /// A single honeybee seen side-on: a furry thorax, a banded abdomen tapering to
@@ -2547,7 +2531,7 @@ mod tests {
             .leave_at
             .expect("the stay is over, so it flies out");
         // Only then does it spend the wall clock flying out.
-        let total = (FLIGHT_SECS + CROWD_SPREAD) as f64;
+        let total = FLIGHT_SECS as f64;
         step_to(&mut f, left + total - 0.2, &mut now);
         assert!(f.visits.contains_key(&7));
         step_to(&mut f, left + total + 0.2, &mut now);
@@ -2571,7 +2555,7 @@ mod tests {
                 if let Some(left) = v.leave_at {
                     // Departing mid-descent would snap it onto the blossom from
                     // mid-air; it has to be fully down first.
-                    let landed = arrived + (FLIGHT_SECS + CROWD_SPREAD) as f64;
+                    let landed = arrived + FLIGHT_SECS as f64;
                     assert!(left >= landed, "left at {left} but only lands at {landed}");
                     return;
                 }
@@ -2610,5 +2594,30 @@ mod tests {
         let rest: Vec<u64> = many.iter().copied().filter(|&s| s != shown_one).collect();
         update(&mut f, 0.1, &rest, &[]);
         assert!(hidden.iter().all(|s| !f.visits[s].shown));
+    }
+
+    /// Every bee on screen is a bee the simulation is actually tracking.
+    ///
+    /// `hive.bees` holds each bee in the colony individually, so the foragers
+    /// handed to `update` are the whole truth about who is on this patch — not
+    /// a sample to be scaled up. The scene used to draw two to eight bees per
+    /// forager on the mistaken belief that it was seeing a sample, which put
+    /// roughly five times too many bees on the flowers.
+    #[test]
+    fn one_bee_is_shown_for_each_forager_on_the_patch() {
+        let mut f = Flights::default();
+        let foragers: Vec<u64> = (0..7).collect();
+        update(&mut f, 0.0, &foragers, &[]);
+        assert_eq!(f.visits.len(), foragers.len());
+        assert_eq!(
+            f.visits.values().filter(|v| v.shown).count(),
+            foragers.len(),
+            "a patch worked by {} foragers must show {} bees",
+            foragers.len(),
+            foragers.len()
+        );
+        for seed in &foragers {
+            assert!(f.visits.contains_key(seed), "forager {seed} is not shown");
+        }
     }
 }
