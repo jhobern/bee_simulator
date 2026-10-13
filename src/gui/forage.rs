@@ -1250,7 +1250,16 @@ fn draw_one_tree(
     // so blossom scattered over the full radius could — and did — come down on
     // bare sky past the edge of the leaves, reading as a flower attached to
     // nothing.
-    let foliage: Vec<(Pos2, f32)> = clumps.iter().map(|&(_, c, r, _)| (c, r)).collect();
+    //
+    // This is indexed by each clump's own number, *not* by its position in
+    // `clumps`, because `clumps` has just been sorted by how sunlit each one
+    // is and that order changes as the sun crosses the sky. Indexing the
+    // sorted order made every blossom jump to a different clump as the light
+    // moved, and dragged the bees perched on them along with it.
+    let mut foliage: Vec<(Pos2, f32)> = vec![(canopy, canopy_r * 0.16); clumps.len()];
+    for &(_, c, r, i) in &clumps {
+        foliage[i as usize] = (c, r);
+    }
     for (n, c, r, i) in clumps {
         let leaf = vary(tint, (rnd(seed, i + 860) - 0.5) * 0.3);
         blob(
@@ -2379,6 +2388,145 @@ mod tests {
         };
         let out = ctx.run_ui(input, |ui| draw(ui.painter()));
         out.shapes.into_iter().map(|c| c.shape).collect()
+    }
+
+    /// A bee does not teleport as the light changes.
+    ///
+    /// Bees do not stand on the leaf clumps, they stand on the blossom, and
+    /// each one's circuit is her perch plus its two *nearest* neighbours. So
+    /// when blossom was indexed by the sun-sorted clump order, a small
+    /// movement of the sun moved the flowers, which changed which perches were
+    /// nearest each other, which changed every bee's route and the timing of
+    /// her hops. She did not drift — she jumped.
+    ///
+    /// This pins the symptom directly: hold game time still, move the sun by a
+    /// single frame's worth, and ask where each bee is.
+    #[test]
+    fn a_bee_does_not_jump_when_the_sun_moves_a_little() {
+        let patch = FlowerPatch {
+            species: Species::AppleBlossom,
+            density: 1.0,
+            pollen_ratio: 0.5,
+            nectar: 50.0,
+            max_nectar: 50.0,
+            pollen: 50.0,
+            max_pollen: 50.0,
+            color: (240, 230, 240),
+            regrowing: false,
+        };
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(400.0, 300.0));
+        let bees_at = |elevation: f32| -> Vec<Pos2> {
+            let air = Air::new(1.0, 0.6, elevation);
+            let mut anchors = Vec::new();
+            frame(|pt| {
+                draw_one_tree(
+                    pt,
+                    200.0,
+                    280.0,
+                    180.0,
+                    70.0,
+                    Color32::from_rgb(70, 110, 60),
+                    Some(&patch),
+                    true,
+                    11,
+                    &air,
+                    0.2,
+                    Some(1.0),
+                    &mut anchors,
+                );
+            });
+            // Game time is held still, so any movement is the light's doing.
+            let stage = Stage::new(rect, 280.0, &anchors, 4.0, air);
+            (0..24u64)
+                .map(|s| stage.wander(s * 7 + 1, &HONEYBEE_GAIT).pos)
+                .collect()
+        };
+        // Walk the sun up the sky in small steps, as a morning does, and ask
+        // what the worst single step costs. One step rarely flips two clumps
+        // past each other; across a morning they flip constantly, and every
+        // flip is a visible jump.
+        const STEPS: u32 = 300;
+        let mut worst = 0.0f32;
+        let mut prev = bees_at(0.05);
+        for k in 1..=STEPS {
+            let elev = 0.05 + 0.94 * k as f32 / STEPS as f32;
+            let now = bees_at(elev);
+            let step = prev
+                .iter()
+                .zip(&now)
+                .map(|(a, b)| (*a - *b).length())
+                .fold(0.0f32, f32::max);
+            worst = worst.max(step);
+            prev = now;
+        }
+        assert!(
+            worst < 1.0,
+            "over a morning, a bee's worst single-step move was {worst:.1} px \
+             with game time held still; she is being teleported, not flown"
+        );
+    }
+
+    /// Blossom stays put as the sun crosses the sky.
+    ///
+    /// The leaf clumps are sorted by how sunlit each one is, so the brightest
+    /// paint on top. That order changes continuously through the day, because
+    /// the lighting term reads [`Air::slant`], which tracks the sun. Hanging
+    /// blossom on a clump by its *position in that sorted list* therefore
+    /// reshuffled every flower on the tree as the light moved — the blossom
+    /// flickered and shifted, and because bees perch on the blossom, they
+    /// jerked and teleported along with it. The clumps themselves never move;
+    /// only the paint order does.
+    #[test]
+    fn blossom_does_not_move_as_the_sun_crosses_the_sky() {
+        let patch = FlowerPatch {
+            species: Species::AppleBlossom,
+            density: 1.0,
+            pollen_ratio: 0.5,
+            nectar: 50.0,
+            max_nectar: 50.0,
+            pollen: 50.0,
+            max_pollen: 50.0,
+            color: (240, 230, 240),
+            regrowing: false,
+        };
+        let anchors_at = |time_of_day: f32, elevation: f32, seed: u32| -> Vec<Pos2> {
+            let air = Air::new(1.0, time_of_day, elevation);
+            let mut a = Vec::new();
+            frame(|pt| {
+                draw_one_tree(
+                    pt,
+                    200.0,
+                    280.0,
+                    180.0,
+                    70.0,
+                    Color32::from_rgb(70, 110, 60),
+                    Some(&patch),
+                    true,
+                    seed,
+                    &air,
+                    0.2,
+                    Some(1.0),
+                    &mut a,
+                );
+            });
+            a.into_iter().map(|p| p.pos).collect()
+        };
+        for seed in [1u32, 7, 23, 99, 512] {
+            // Morning, noon and evening: the sun swings from one side of the
+            // frame to the other, which is exactly what reorders the clumps.
+            let morning = anchors_at(0.25, 0.35, seed);
+            let noon = anchors_at(0.5, 0.95, seed);
+            let evening = anchors_at(0.8, 0.25, seed);
+            assert!(!noon.is_empty(), "seed {seed}: the tree drew no blossom");
+            assert_eq!(
+                morning, noon,
+                "seed {seed}: the blossom moved between morning and noon"
+            );
+            assert_eq!(
+                noon, evening,
+                "seed {seed}: the blossom moved between noon and evening"
+            );
+        }
     }
 
     /// No blossom may hang in mid-air.
