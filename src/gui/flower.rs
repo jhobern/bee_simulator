@@ -57,12 +57,22 @@ pub enum Bloom {
 /// forage scene.
 pub fn bloom_of(sp: Species) -> Bloom {
     match sp {
-        Species::Wattle => Bloom::Puff,
-        Species::BlueGum => Bloom::Filament,
-        Species::Lavender => Bloom::Spike,
+        // Acacia and ivy both flower in balls rather than petals.
+        Species::Wattle | Species::Ivy => Bloom::Puff,
+        // Eucalypt blossom has no petals at all: it is a brush of stamens.
+        Species::BlueGum | Species::WhiteGum | Species::BlackGum | Species::Stringybark => {
+            Bloom::Filament
+        }
+        // Lavender's flower spike, and banksia's great candle of one.
+        Species::Lavender | Species::Banksia => Bloom::Spike,
         Species::Poppy | Species::Tulip => Bloom::Cup,
-        // Leatherwood's four creamy petals; everything else the familiar five.
-        Species::Leatherwood => Bloom::Star(4),
+        // Leatherwood's four creamy petals, and the brassicas' four.
+        Species::Leatherwood | Species::Canola => Bloom::Star(4),
+        // Flatweed is a composite: a head of many ray florets, not a flower
+        // with five petals.
+        Species::Flatweed => Bloom::Star(8),
+        // Everything else the familiar five: tea-tree, bursaria, gorse,
+        // blackberry, clover, the orchard crops.
         _ => Bloom::Star(5),
     }
 }

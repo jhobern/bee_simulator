@@ -9,7 +9,7 @@ use rand::rngs::StdRng;
 use serde::{Deserialize, Serialize};
 
 use crate::keys::{KeyCode, KeyEvent, KeyEventKind};
-use crate::sim::flora::Species;
+use crate::sim::flora::{Species, day_coord};
 use crate::sim::hex;
 use crate::sim::time::DAYS_PER_YEAR;
 use crate::sim::{
@@ -743,11 +743,12 @@ fn apply_explored(world: &mut World, bits: &[u8]) {
 /// from a richer month, up to 1.275× its target.
 const FORAGE_AT_TARGET: f32 = 200.0;
 
-/// What a patch's saved level is measured against: its seasonal target for
-/// `month`, or its full capacity while it is out of bloom and the target is
-/// nothing. Both are regenerated from the seed, so the load sees the same one.
-fn forage_scale(level_max: f32, species: Species, month: Month) -> f32 {
-    let target = level_max * species.bloom(month);
+/// What a patch's saved level is measured against: its seasonal target at
+/// calendar position `t`, or its full capacity while it is out of bloom and
+/// the target is nothing. Both are regenerated from the seed, so the load sees
+/// the same one.
+fn forage_scale(level_max: f32, species: Species, t: f32) -> f32 {
+    let target = level_max * species.bloom_at(t);
     if target > level_max * 1e-3 {
         target
     } else {
@@ -762,12 +763,12 @@ fn forage_scale(level_max: f32, species: Species, month: Month) -> f32 {
 /// always encodes as [`FORAGE_AT_TARGET`], and the island's long runs of them
 /// shrink to almost nothing. Only the patches bees have worked cost anything,
 /// to a precision of half a percent of the target.
-fn pack_forage(world: &World, month: Month) -> Vec<u8> {
+fn pack_forage(world: &World, t: f32) -> Vec<u8> {
     let q = |level: f32, max: f32, species: Species| -> u8 {
         if max <= 0.0 {
             return 0;
         }
-        (level / forage_scale(max, species, month) * FORAGE_AT_TARGET)
+        (level / forage_scale(max, species, t) * FORAGE_AT_TARGET)
             .round()
             .clamp(0.0, u8::MAX as f32) as u8
     };
@@ -784,11 +785,17 @@ fn pack_forage(world: &World, month: Month) -> Vec<u8> {
     out
 }
 
-/// Put saved forage levels back against each regenerated patch's target for
-/// `month`. A save from before forage was persisted (or one whose flora index
-/// no longer lines up, e.g. after a world-gen change) is ignored, leaving the
-/// freshly regenerated levels in place.
-fn apply_forage(world: &mut World, packed: &[u8], month: Month) {
+/// Put saved forage levels back against each regenerated patch's target at
+/// calendar position `t`. A save from before forage was persisted (or one
+/// whose flora index no longer lines up, e.g. after a world-gen change) is
+/// ignored, leaving the freshly regenerated levels in place.
+///
+/// Saves written before the bloom calendar moved daily were quantised against
+/// a *monthly* target. Those still load — the index is what has to match, and
+/// that is unchanged — but their levels come back measured against the middle
+/// of the saved day rather than the middle of the saved month, so a patch can
+/// restore a few percent off where it was left. It regrows within a game-day.
+fn apply_forage(world: &mut World, packed: &[u8], t: f32) {
     if packed.len() != world.flora_sites.len() * 2 {
         return;
     }
@@ -796,9 +803,8 @@ fn apply_forage(world: &mut World, packed: &[u8], month: Month) {
         let Some(f) = slot.as_mut() else {
             continue;
         };
-        let level = |code: u8, max: f32| {
-            code as f32 / FORAGE_AT_TARGET * forage_scale(max, f.species, month)
-        };
+        let level =
+            |code: u8, max: f32| code as f32 / FORAGE_AT_TARGET * forage_scale(max, f.species, t);
         f.nectar = level(packed[n * 2], f.max_nectar);
         f.pollen = level(packed[n * 2 + 1], f.max_pollen);
     }
@@ -986,7 +992,7 @@ impl App {
             explored: pack_explored(&self.world),
             forage: pack_forage(
                 &self.world,
-                self.world.flora_month.unwrap_or(self.clock.month()),
+                day_coord(self.world.flora_day.unwrap_or(self.clock.total_days())),
             ),
             apiaries: self.apiaries.clone(),
             sel_apiary: self.sel_apiary,
@@ -1015,18 +1021,19 @@ impl App {
         self.map = save.map;
         let started = Instant::now();
         self.world = World::from_seed(save.seed, save.map);
-        // Order matters: bring the flora up to the saved month *first*. A
+        // Order matters: bring the flora up to the saved day *first*. A
         // rebuilt world has never reseated, and reseating resets each swapped
         // patch's levels — doing it afterwards would wipe the stocks we are
         // about to restore.
-        self.world.settle_flora(save.clock.month());
+        let day = save.clock.total_days();
+        self.world.settle_flora(day);
         self.worldgen_ms = started.elapsed().as_secs_f64() * 1000.0;
         self.worldgen_count += 1;
         apply_explored(&mut self.world, &save.explored);
-        apply_forage(&mut self.world, &save.forage, save.clock.month());
+        apply_forage(&mut self.world, &save.forage, day_coord(day));
         // Restored levels are wherever the bees left them, so every patch may
         // have regrowth owing; rebuild the queue rather than trusting it.
-        self.world.wake_all_flora(save.clock.month());
+        self.world.wake_all_flora(day_coord(day));
         self.apiaries = save.apiaries;
         self.sel_apiary = save.sel_apiary.min(self.apiaries.len().saturating_sub(1));
         let hive_count = self
