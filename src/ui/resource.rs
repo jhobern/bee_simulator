@@ -56,12 +56,21 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     let flora_name = patch.map(|f| f.species.name());
     let title = match flora_name {
         Some(name) => format!(
-            " Resource \u{2500} {} ({},{})  \u{00b7}  {}  \u{00b7}  {} bees here  \u{00b7}  {} incoming ",
-            terrain_name, tx, ty, name, here, incoming
+            " Resource \u{2500} {} ({},{})  \u{00b7}  {}  \u{00b7}  {} here  \u{00b7}  {} incoming ",
+            terrain_name,
+            tx,
+            ty,
+            name,
+            crate::units::bees(here as f32),
+            crate::units::bees(incoming as f32)
         ),
         None => format!(
-            " Resource \u{2500} {} ({},{})  \u{00b7}  {} bees here  \u{00b7}  {} incoming ",
-            terrain_name, tx, ty, here, incoming
+            " Resource \u{2500} {} ({},{})  \u{00b7}  {} here  \u{00b7}  {} incoming ",
+            terrain_name,
+            tx,
+            ty,
+            crate::units::bees(here as f32),
+            crate::units::bees(incoming as f32)
         ),
     };
     let block = Block::bordered().title(title);

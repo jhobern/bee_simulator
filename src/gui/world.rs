@@ -20,6 +20,7 @@ use crate::App;
 use crate::sim::hive::BeeState;
 use crate::sim::time::Month;
 use crate::sim::world::{Terrain, World};
+use crate::units;
 
 use crate::sim::hex;
 
@@ -831,8 +832,19 @@ fn tile_info(app: &App, x: i32, y: i32) -> Vec<String> {
                     f.density * 100.0
                 ));
                 if f.in_bloom(month) {
-                    out.push(format!("Nectar {:.0}/{:.0}", f.nectar, f.max_nectar));
-                    out.push(format!("Pollen {:.0}/{:.0}", f.pollen, f.max_pollen));
+                    // Patch stocks are held in the same store units a forager
+                    // brings home, so they read as the mass a colony would get
+                    // off the tile rather than as a bare number.
+                    out.push(format!(
+                        "Nectar {} / {}",
+                        units::honey_mass(f.nectar),
+                        units::honey_mass(f.max_nectar)
+                    ));
+                    out.push(format!(
+                        "Pollen {} / {}",
+                        units::pollen_mass(f.pollen),
+                        units::pollen_mass(f.max_pollen)
+                    ));
                 } else {
                     out.push("Dormant this season".into());
                 }
@@ -841,7 +853,7 @@ fn tile_info(app: &App, x: i32, y: i32) -> Vec<String> {
             }
             let n = super::bees_on_tile(app, (x, y));
             if n > 0 {
-                out.push(format!("{n} bee(s) foraging"));
+                out.push(format!("{} foraging", units::bees(n as f32)));
             }
         }
     }

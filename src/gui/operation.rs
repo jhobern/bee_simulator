@@ -13,6 +13,7 @@ use egui::{Color32, RichText};
 use crate::app::App;
 use crate::sim::observation::Concern;
 use crate::sim::{FEED_COST, PATTY_COST, TICKS_PER_DAY};
+use crate::units;
 
 /// What the player asked the dashboard to do this frame, applied by the caller
 /// once the read-only borrow of the app is released.
@@ -90,8 +91,14 @@ pub fn economy(ui: &mut egui::Ui, app: &App) {
                 .on_hover_text(format!(
                     "Change in cash (less debt) over the last {days} days"
                 ));
-                ui.label(RichText::new(format!("honey {honey:+.0}/day")).color(DIM))
-                    .on_hover_text("Honey on the comb, in bulk and in jars, across the operation");
+                ui.label(
+                    RichText::new(format!(
+                        "honey {:+.1} kg/day",
+                        crate::sim::scale::honey_kg(honey)
+                    ))
+                    .color(DIM),
+                )
+                .on_hover_text("Honey on the comb, in bulk and in jars, across the operation");
             }
             None => {
                 ui.label(RichText::new("rates pending").color(DIM));
@@ -152,10 +159,10 @@ pub fn draw(ui: &mut egui::Ui, app: &App) -> Option<OpAction> {
             .show(ui, |ui| {
                 for h in [
                     "Yard / hive",
-                    "Bees",
+                    "Bees (frames)",
                     "Stores",
                     "Days",
-                    "Brood",
+                    "Brood (frames)",
                     "Seen",
                     "Notes",
                     "",
@@ -185,17 +192,23 @@ pub fn draw(ui: &mut egui::Ui, app: &App) -> Option<OpAction> {
                     }
 
                     let pop = obs.population_measured(now, true_pop);
-                    ui.label(RichText::new(pop.label()).color(if obs.counter {
-                        INSTRUMENT
-                    } else {
-                        faded
-                    }));
+                    ui.label(
+                        RichText::new(pop.label_with_unit(units::frames_of_bees_short, "fr"))
+                            .color(if obs.counter { INSTRUMENT } else { faded }),
+                    )
+                    .on_hover_text(match pop.value() {
+                        Some(v) => format!(
+                            "{} — a fully covered deep frame is about {} bees",
+                            units::bees(v),
+                            units::grouped(crate::sim::scale::BEES_PER_DEEP_FRAME as i64)
+                        ),
+                        None => "Never opened, or the reading is too old to mean anything".into(),
+                    });
                     let food = obs.food_measured(now, true_food);
-                    ui.label(RichText::new(food.label()).color(if obs.scale {
-                        INSTRUMENT
-                    } else {
-                        faded
-                    }));
+                    ui.label(
+                        RichText::new(food.label_with_unit(units::honey_kg_short, "kg"))
+                            .color(if obs.scale { INSTRUMENT } else { faded }),
+                    );
 
                     // Days of food: the figure that says whether to drive out
                     // with syrup, in days so a nucleus and a production hive
@@ -207,7 +220,21 @@ pub fn draw(ui: &mut egui::Ui, app: &App) -> Option<OpAction> {
                         None => ("?".to_string(), DIM),
                     };
                     ui.label(RichText::new(days).color(days_color));
-                    ui.label(RichText::new(obs.brood(now).label()).color(faded));
+                    let brood = obs.brood(now);
+                    ui.label(
+                        RichText::new(brood.label_with_unit(units::frames_of_brood_short, "fr"))
+                            .color(faded),
+                    )
+                    .on_hover_text(match brood.value() {
+                        Some(v) => format!(
+                            "{} of brood — {} cells",
+                            units::frames_of_brood(v),
+                            units::real_cells(v)
+                        ),
+                        None => {
+                            "Brood goes dark first: it turns over faster than anything else".into()
+                        }
+                    });
                     let seen = obs
                         .days_since(now)
                         .map(ago)
