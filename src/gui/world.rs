@@ -100,12 +100,22 @@ const EDGE_SIZE: f32 = 11.0;
 const BLOOM_DOT_SIZE: f32 = 4.0;
 
 /// At or above this hex radius a blooming tile is drawn as a little flower of
-/// its own species (see [`super::flower`]) rather than a bare dot. Set well
-/// above the point where petals first become *visible*: between the two the
-/// glyph is too coarse to tell one species from another yet big enough to
-/// clutter a wide view, so the plain species-coloured dot — which says the same
-/// thing more quietly — carries the middle zooms.
-const FLOWER_SIZE: f32 = 20.0;
+/// its own species (see [`super::flower`]) rather than a bare dot.
+///
+/// This sits just below [`EDGE_SIZE`], so the blossom lasts for as long as the
+/// map is drawing tiles as tiles at all. It used to be 20.0 — twice this — on
+/// the theory that a glyph smaller than that was too coarse to tell one species
+/// from another and would only clutter a wide view. That reasoning does not
+/// survive the land being washed with the species' colour at every zoom: the
+/// species is already legible from the ground, so the glyph's remaining job is
+/// the much easier one of saying *this tile is in flower*, which it does
+/// perfectly well small. At 20.0 the flowers vanished the moment the player
+/// zoomed out even slightly, which is exactly what was reported.
+///
+/// The cost of showing them over four times as many tiles is paid for in
+/// [`super::flower::add`], which draws a single plant rather than a stand of
+/// three once the glyph is small enough that the difference cannot be seen.
+const FLOWER_SIZE: f32 = 10.0;
 
 /// How far a tile in full flower is washed toward its species' blossom colour.
 ///
@@ -604,19 +614,25 @@ pub fn draw_overworld(
                 }
                 if let Some((stand, col)) = petals.filter(|_| detail.mark) {
                     if detail.flower {
-                        // Room for petals: draw the species' own blossom, sized
-                        // to sit inside its tile with ground showing around it,
-                        // and softened onto the terrain it stands on.
-                        // Nudged and resized per tile. Identical blossoms
-                        // stamped dead centre of every hex read as a decal
-                        // sheet; a field wants its flowers standing where they
-                        // happened to come up.
-                        let jx = super::terrain::jitter(cx, cy, 0xB10_5500) - 0.5;
-                        let jy = super::terrain::jitter(cx, cy, 0x50FA_11E0) - 0.5;
+                        // Room for petals: draw the species' own blossom in the
+                        // middle of its tile, sized to sit inside it with
+                        // ground showing around it, and softened onto the
+                        // terrain it stands on.
+                        //
+                        // Centred, deliberately. The blossom used to be nudged
+                        // off-centre so that a field did not read as a decal
+                        // sheet of identical stamps — which was the right call
+                        // while a canopy silhouette filled the tile and the
+                        // blossom only had to sit somewhere within it. With the
+                        // canopy gone the glyph is the only thing in the tile,
+                        // and a lone mark set off-centre does not read as a
+                        // flower that happened to come up there; it reads as a
+                        // mark that has slipped. The variety now comes from
+                        // size and from `tile_rot`, neither of which can look
+                        // like a mistake.
                         let jr = super::terrain::jitter(cx, cy, 0x01EA_F1E5);
                         let r = cell * (0.33 + 0.12 * jr);
-                        let at = c + vec2(jx, jy) * cell * 0.26;
-                        flower::add(&mut blossoms, at, r, stand, flower::tile_rot(cx, cy), fill);
+                        flower::add(&mut blossoms, c, r, stand, flower::tile_rot(cx, cy), fill);
                     } else {
                         // Too small for petals, but the dot can still carry how
                         // much is on offer: a thin or worked-over patch makes a
