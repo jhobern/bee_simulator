@@ -475,28 +475,6 @@ pub struct CellOrder {
     pub min_row_term: f32,
 }
 
-impl CellOrder {
-    /// How many cells this ranking covers.
-    pub fn len(&self) -> usize {
-        self.cells.len()
-    }
-
-    /// The cell index ranked at `pos`.
-    pub fn cell_at(&self, pos: usize) -> usize {
-        self.cells[pos] as usize
-    }
-
-    /// Where cell `ci` sits in the ranking.
-    pub fn rank_of(&self, ci: usize) -> usize {
-        self.rank[ci] as usize
-    }
-
-    /// The squared in-frame distance of the cell ranked at `pos`.
-    pub fn dist2_at(&self, pos: usize) -> f32 {
-        self.dist2[pos]
-    }
-}
-
 fn build_order(n: usize) -> CellOrder {
     let rows = n / FRAME_COLS;
     let cx = FRAME_COLS as f32 / 2.0;
