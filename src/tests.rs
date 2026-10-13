@@ -4457,6 +4457,13 @@ fn gui_geometry_report() {
         g.build_ms,
         g.tess_ms
     );
+    // What the frame's searches cost, per drawn frame. The drones' loafing
+    // spots are the frame searches; the work-spot walks are the held cells.
+    // Both used to scale with the comb rather than with the crowd on it.
+    println!(
+        "view=comb frame_scans={} scanned_cells={} work_spot_reads={}",
+        g.frame_scans, g.scanned_cells, g.work_spot_reads
+    );
 
     // The forage scene of whichever tile the colony is working hardest, which
     // is where its crowd of drawn bees is.

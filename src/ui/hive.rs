@@ -931,11 +931,13 @@ pub(super) fn draw_frame_detail(buf: &mut Buffer, area: Rect, app: &App, inline_
         Color::Rgb(120, 90, 50),
     );
 
+    // A cell being built/filled keeps its old look until the worker on it has
+    // finished loitering (see WorkSpot) — read once for the frame rather than
+    // searched for per cell.
+    let held = app.current_hive().shown_frame(sel, app.clock.tick);
     for y in 0..frame_rows {
         for x in 0..FRAME_COLS {
-            // A cell being built/filled keeps its old look until the worker on
-            // it has finished loitering (see WorkSpot).
-            let shown = app.current_hive().shown_cell(sel, x, y, app.clock.tick);
+            let shown = held.get(x, y);
             let (ch, fg, bg) = cell_style(shown);
             // Stored pollen ("bee bread") is drawn in the colour of the flower
             // it was packed from, so a pollen frame reads as the most colourful

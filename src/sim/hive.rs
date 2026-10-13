@@ -11,7 +11,9 @@ use super::time::{Season, TICKS_PER_DAY};
 
 mod economy;
 mod forage;
-mod interior_anim;
+// Crate-visible so the geometry diagnostic can read its search counters and
+// so the types its public methods hand back can be named.
+pub(crate) mod interior_anim;
 
 /// What a foraging bee is collecting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

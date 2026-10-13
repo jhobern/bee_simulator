@@ -2235,6 +2235,101 @@ fn a_held_cell_reveals_itself_once_its_reveal_tick_passes() {
     );
 }
 
+/// The whole-frame read the renderers use must show exactly what asking cell by
+/// cell would, holds and all — it is the same picture, built once instead of
+/// per cell.
+#[test]
+fn the_frames_shown_cells_match_asking_for_them_one_at_a_time() {
+    let (mut hive, mut rng) = laying_colony(7);
+    let sel = hive.selected_frame;
+    let mut clock = Clock::new();
+    let compare = |hive: &Hive, tick: u64| {
+        let shown = hive.shown_frame(sel, tick);
+        for y in 0..hive.frames[sel].rows {
+            for x in 0..FRAME_COLS {
+                assert_eq!(
+                    shown.get(x, y),
+                    hive.shown_cell(sel, x, y, tick),
+                    "cell ({x},{y}) at tick {tick}"
+                );
+            }
+        }
+    };
+    // Run the colony on so the frame fills with brood and stores, and compare
+    // the whole picture on every tick a cell is held back.
+    let mut held_ticks = 0;
+    for _ in 0..600 {
+        clock.tick += 1;
+        hive.economy_step(&clock, 20.0, &mut rng);
+        hive.interior_step(&clock, 1.0, &mut rng);
+        if hive
+            .work_spots
+            .iter()
+            .any(|w| w.frame == sel && clock.tick < w.reveal_at)
+        {
+            held_ticks += 1;
+            compare(&hive, clock.tick);
+        }
+    }
+    assert!(held_ticks > 20, "cells held back on {held_ticks} ticks");
+
+    // And once every hold has expired, so the frame's own contents show
+    // through (G2: the hold ends at `reveal_at` whether or not anything has
+    // pruned the spot, which nothing here has).
+    let last = hive
+        .work_spots
+        .iter()
+        .map(|w| w.reveal_at)
+        .max()
+        .unwrap_or(0);
+    compare(&hive, last.max(clock.tick));
+}
+
+/// The frame read borrows the hive for one draw, so a work spot added, moved or
+/// dropped since the last one is in the very next picture.
+#[test]
+fn a_work_spot_added_or_moved_shows_up_in_the_next_frame_read() {
+    let mut rng = StdRng::seed_from_u64(71);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    let sel = hive.selected_frame;
+    hive.work_spots.clear();
+    hive.frames[sel].set(1, 1, Cell::Honey(CELL_UNITS));
+    hive.frames[sel].set(2, 1, Cell::Honey(CELL_UNITS));
+    let tick = 100;
+    assert_eq!(
+        hive.shown_frame(sel, tick).get(1, 1),
+        Cell::Honey(CELL_UNITS)
+    );
+
+    hive.work_spots.push(WorkSpot {
+        frame: sel,
+        idx: Frame::idx(1, 1),
+        display: Cell::Comb,
+        reveal_at: tick + 10,
+    });
+    assert_eq!(hive.shown_frame(sel, tick).get(1, 1), Cell::Comb);
+
+    // Moved to the cell next door.
+    hive.work_spots[0].idx = Frame::idx(2, 1);
+    let shown = hive.shown_frame(sel, tick);
+    assert_eq!(shown.get(1, 1), Cell::Honey(CELL_UNITS));
+    assert_eq!(shown.get(2, 1), Cell::Comb);
+
+    // A spot on another frame holds nothing on this one.
+    hive.work_spots[0].frame = sel + 1;
+    assert_eq!(
+        hive.shown_frame(sel, tick).get(2, 1),
+        Cell::Honey(CELL_UNITS)
+    );
+
+    hive.work_spots.clear();
+    assert_eq!(
+        hive.shown_frame(sel, tick).get(2, 1),
+        Cell::Honey(CELL_UNITS)
+    );
+}
+
 /// Opening a hive starts its interior from a clean baseline. The GUI used to
 /// skip this, so a colony you came back to after a season judged every egg
 /// laid while you were away against a season-old snapshot.
