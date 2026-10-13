@@ -14,6 +14,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
 use crate::app::{App, ViewMode};
+use crate::units;
 
 pub fn render(frame: &mut Frame, app: &App) {
     let area = frame.area();
@@ -199,7 +200,7 @@ fn draw_shop(frame: &mut Frame, app: &App) {
     lines.push(Line::from(vec![
         Span::styled("  Bulk honey ", dim),
         Span::styled(
-            format!("{}", stores.honey),
+            units::honey_mass(stores.honey as f32),
             Style::default().fg(Color::Rgb(233, 190, 70)),
         ),
         Span::styled("   Jars ", dim),
@@ -233,7 +234,7 @@ fn draw_shop(frame: &mut Frame, app: &App) {
                     let value = (n as f32 * app.market.bulk).round() as u64;
                     (
                         "Sell bulk honey".into(),
-                        format!("{n} \u{2192} ${value}"),
+                        format!("{} \u{2192} ${value}", units::honey_mass(n as f32)),
                         None,
                         true,
                         n > 0,
@@ -243,7 +244,10 @@ fn draw_shop(frame: &mut Frame, app: &App) {
                     let can = (stores.honey / HONEY_PER_JAR).min(stores.jars);
                     (
                         "Pack jars".into(),
-                        format!("fill {can}  ({HONEY_PER_JAR} honey each)"),
+                        format!(
+                            "fill {can}  ({} each)",
+                            units::honey_mass(HONEY_PER_JAR as f32)
+                        ),
                         None,
                         true,
                         can > 0,

@@ -107,14 +107,18 @@ pub const AGENTS_PER_DEEP_FRAME: f32 = BEES_PER_DEEP_FRAME / REAL_BEES_PER_AGENT
 /// per-face range is also the figure quoted throughout the review report (§5).
 pub const REAL_CELLS_PER_DEEP_FRAME: f32 = 7_000.0;
 
+/// Simulated cells on one `Frame` — the grid that stands for both faces of a
+/// Langstroth full-depth frame. Named here so the display code (G4) can say
+/// "frames of brood" without reaching into the grid's dimensions itself.
+pub const SIM_CELLS_PER_DEEP_FRAME: f32 = FRAME_COLS as f32 * FRAME_ROWS as f32;
+
 /// Real comb cells one simulated cell stands for (12.5 today).
 ///
 /// The scale knob the larger-frames work (L1, L2) turns: at the review's scale
 /// factor S the grid holds `560 × S` cells and this falls to `12.5 / S`.
 /// Durations and per-cell costs are independent of it; per-bee rates, forage
 /// loads and store thresholds all scale with it.
-pub const REAL_CELLS_PER_SIM_CELL: f32 =
-    REAL_CELLS_PER_DEEP_FRAME / (FRAME_COLS as f32 * FRAME_ROWS as f32);
+pub const REAL_CELLS_PER_SIM_CELL: f32 = REAL_CELLS_PER_DEEP_FRAME / SIM_CELLS_PER_DEEP_FRAME;
 
 /// Grams of honey a single *real* comb cell holds when capped.
 ///
@@ -200,7 +204,13 @@ pub fn real_cells(cells: u32) -> f32 {
 
 /// Deep frames of comb `cells` simulated cells amount to.
 pub fn deep_frames(cells: u32) -> f32 {
-    cells as f32 / (FRAME_COLS as f32 * FRAME_ROWS as f32)
+    cells as f32 / SIM_CELLS_PER_DEEP_FRAME
+}
+
+/// Deep frames of bees `agents` simulated bees would cover — colony strength
+/// in the unit beekeepers actually count in ("four frames of bees").
+pub fn frames_of_bees(agents: f32) -> f32 {
+    agents / AGENTS_PER_DEEP_FRAME
 }
 
 #[cfg(test)]

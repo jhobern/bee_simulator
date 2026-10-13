@@ -9,6 +9,7 @@ use crate::sim::interior::{
     Cell, MAX_BOXES, frame_box, is_brood_frame, is_honey_frame, is_pollen_frame,
 };
 use crate::sim::{MAX_HIVES_PER_APIARY, Season, TICKS_PER_DAY, season_flower_desc};
+use crate::units;
 
 use super::theme::terrain_color;
 
@@ -70,7 +71,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
         value(app.weather().sky.name().to_string()),
         Span::raw("  "),
         label("Temp "),
-        value(format!("{:.0}\u{00b0}C", temp)),
+        value(units::fmt_temp_c(temp)),
     ]));
     lines.push(Line::from(vec![
         label("Region "),
@@ -161,7 +162,11 @@ fn selected_tile_section(lines: &mut Vec<Line>, app: &App) {
                 ]));
                 lines.push(Line::from(vec![
                     label("Available "),
-                    value(format!("N {:.0}  P {:.0}", f.nectar, f.pollen)),
+                    value(format!(
+                        "N {}  P {}",
+                        units::honey_mass(f.nectar),
+                        units::pollen_mass(f.pollen)
+                    )),
                 ]));
             } else {
                 lines.push(Line::from(label("no flowers here")));
@@ -223,8 +228,8 @@ fn apiary_section(lines: &mut Vec<Line>, app: &App) {
         label("Selected "),
         value(format!("hive {}", app.sel_hive + 1)),
         Span::raw("  "),
-        label("Bees "),
-        value(total_pop.to_string()),
+        label("Strength "),
+        value(units::bees(total_pop as f32)),
     ];
     if apiary
         .hives
@@ -250,7 +255,7 @@ fn apiary_section(lines: &mut Vec<Line>, app: &App) {
     ]));
     let mut honey_line = vec![
         label("Honey "),
-        value(format!("{}", s.honey)),
+        value(units::honey_mass(s.honey as f32)),
         Span::raw("  "),
         label("Jars "),
         value(format!("{} ({} packed)", s.jars, s.packed_jars)),
@@ -298,39 +303,46 @@ fn selected_frame_section(lines: &mut Vec<Line>, app: &App) {
 
     let frame = &app.current_hive().frames[fi];
     let c = |p: fn(Cell) -> bool| frame.count(p);
-    let units = |p: fn(Cell) -> bool| {
+    // Store units held on this frame by cells matching `p`; the readouts turn
+    // them into a mass (see [`crate::units`]).
+    let stored = |p: fn(Cell) -> bool| {
         frame
             .cells
             .iter()
             .filter(|x| p(**x))
             .map(|x| x.amount())
             .sum::<f32>()
-            .round() as u32
     };
     lines.push(Line::from(vec![
         label("Comb "),
-        value(format!("{}", c(|x| x.is_comb()))),
+        value(format!(
+            "{} cells",
+            units::real_cells(c(|x| x.is_comb()) as f32)
+        )),
         Span::raw("  "),
         label("Bare "),
-        value(format!("{}", c(|x| x.is_bare()))),
+        value(format!(
+            "{} cells",
+            units::real_cells(c(|x| x.is_bare()) as f32)
+        )),
     ]));
     lines.push(Line::from(vec![
         label("Honey "),
-        value(format!("{}", units(|x| x.is_honey()))),
+        value(units::honey_mass(stored(|x| x.is_honey()))),
         Span::raw("  "),
         label("Nectar "),
-        value(format!("{}", units(|x| x.is_nectar()))),
+        value(units::honey_mass(stored(|x| x.is_nectar()))),
         Span::raw("  "),
         label("Pollen "),
-        value(format!("{}", units(|x| x.is_pollen_store()))),
+        value(units::pollen_mass(stored(|x| x.is_pollen_store()))),
     ]));
     lines.push(Line::from(vec![
         label("Brood "),
         value(format!(
-            "{}e {}l {}c",
-            c(|x| matches!(x, Cell::Egg { .. })),
-            c(|x| matches!(x, Cell::Larva { .. })),
-            c(|x| matches!(x, Cell::Capped { .. }))
+            "{}e {}l {}c cells",
+            units::real_cells(c(|x| matches!(x, Cell::Egg { .. })) as f32),
+            units::real_cells(c(|x| matches!(x, Cell::Larva { .. })) as f32),
+            units::real_cells(c(|x| matches!(x, Cell::Capped { .. })) as f32)
         )),
     ]));
     if app.current_hive().queen_frame == fi {
@@ -347,7 +359,10 @@ fn selected_frame_section(lines: &mut Vec<Line>, app: &App) {
         let has_ext = app.current_apiary().stores.extractor;
         lines.push(Line::from(vec![
             Span::styled(
-                format!("\u{1f36f} {honey} honey \u{2014} "),
+                format!(
+                    "\u{1f36f} {} honey \u{2014} ",
+                    units::honey_mass(honey as f32)
+                ),
                 Style::default().fg(Color::Rgb(233, 190, 70)),
             ),
             Span::styled(
@@ -366,7 +381,10 @@ fn selected_frame_section(lines: &mut Vec<Line>, app: &App) {
         let nectar = app.current_hive().frame_nectar(fi);
         if nectar > 0 {
             lines.push(Line::from(Span::styled(
-                format!("  \u{26a0} {nectar} uncapped nectar lost if harvested now"),
+                format!(
+                    "  \u{26a0} {} uncapped nectar lost if harvested now",
+                    units::honey_mass(nectar as f32)
+                ),
                 Style::default().fg(Color::Rgb(210, 150, 90)),
             )));
         }
@@ -415,17 +433,25 @@ fn stores_section(lines: &mut Vec<Line>, app: &App) {
     lines.push(heading("\u{2500}\u{2500} Hive stores \u{2500}\u{2500}"));
     lines.push(Line::from(vec![
         label("Nectar "),
-        value(format!("{}", c.nectar)),
+        value(units::honey_mass(c.nectar as f32)),
         Span::raw("  "),
         label("Honey "),
-        value(format!("{}", c.honey)),
+        value(units::honey_mass(c.honey as f32)),
         Span::raw("  "),
         label("Pollen "),
-        value(format!("{} ({} bread)", c.pollen, c.bread)),
+        value(format!(
+            "{} ({} cured)",
+            units::pollen_mass(c.pollen as f32),
+            units::pollen_mass(c.bread as f32)
+        )),
     ]));
     lines.push(Line::from(vec![
         label("Comb "),
-        value(format!("{}/{} used", c.used(), c.drawn())),
+        value(format!(
+            "{}/{} cells used",
+            units::real_cells(c.used() as f32),
+            units::real_cells(c.drawn() as f32)
+        )),
         Span::raw("  "),
         label("Boxes "),
         value(format!("{}/{}", hive.boxes(), MAX_BOXES)),
@@ -433,19 +459,26 @@ fn stores_section(lines: &mut Vec<Line>, app: &App) {
     lines.push(Line::from(vec![
         label("Brood "),
         value(format!(
-            "{} eggs  {} larvae  {} capped",
-            c.eggs, c.larvae, c.capped
+            "{} \u{2014} {} eggs  {} larvae  {} capped cells",
+            units::frames_of_brood((c.eggs + c.larvae + c.capped) as f32),
+            units::real_cells(c.eggs as f32),
+            units::real_cells(c.larvae as f32),
+            units::real_cells(c.capped as f32)
         )),
     ]));
     lines.push(Line::from(vec![
-        label("Bees "),
-        value(format!("{}", hive.population())),
+        label("Colony "),
+        value(format!(
+            "{} ({})",
+            units::bees(hive.population() as f32),
+            units::frames_of_bees(hive.population() as f32)
+        )),
         Span::raw("  "),
         label("Foraging "),
-        value(format!("{}", hive.bees_foraging())),
+        value(units::bees(hive.bees_foraging() as f32)),
         Span::raw("  "),
-        label("Water held "),
-        value(format!("{}", hive.water)),
+        label("On water "),
+        value(units::bees(hive.water as f32)),
     ]));
     // Effective forage split: the season's aim slider is the resting bias, but
     // a store running short of need pulls the actual split toward it. Showing

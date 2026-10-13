@@ -1497,8 +1497,9 @@ impl App {
             return;
         }
         self.wallet -= FEED_COST;
-        self.apiaries[ai].hives[hi].note(MsgLevel::Notice, format!("Fed {placed} units of syrup"));
-        self.set_toast(format!("Fed {placed} units of syrup for ${FEED_COST}"));
+        let fed = crate::units::honey_mass(placed as f32);
+        self.apiaries[ai].hives[hi].note(MsgLevel::Notice, format!("Fed {fed} of syrup"));
+        self.set_toast(format!("Fed {fed} of syrup for ${FEED_COST}"));
     }
 
     /// Put a pollen patty on a colony: cash turned into the protein its brood
@@ -1524,11 +1525,10 @@ impl App {
             return;
         }
         self.wallet -= PATTY_COST;
-        self.apiaries[ai].hives[hi].note(
-            MsgLevel::Notice,
-            format!("Gave a pollen patty ({placed} units)"),
-        );
-        self.set_toast(format!("Pollen patty ({placed} units) for ${PATTY_COST}"));
+        let given = crate::units::pollen_mass(placed as f32);
+        self.apiaries[ai].hives[hi]
+            .note(MsgLevel::Notice, format!("Gave a pollen patty ({given})"));
+        self.set_toast(format!("Pollen patty ({given}) for ${PATTY_COST}"));
     }
 
     /// Give a pollen patty to whichever colony the dashboard cursor is on.
@@ -2744,7 +2744,10 @@ impl App {
         let earned = (honey as f32 * self.market.bulk).round() as u64;
         self.current_apiary_mut().stores.honey = 0;
         self.wallet += earned;
-        self.set_toast(format!("Sold {honey} bulk honey for ${earned}"));
+        self.set_toast(format!(
+            "Sold {} of bulk honey for ${earned}",
+            crate::units::honey_mass(honey as f32)
+        ));
     }
 
     /// Pack as many jars as the apiary's bulk honey and empty jars allow.
@@ -2753,7 +2756,8 @@ impl App {
         let possible = (s.honey / HONEY_PER_JAR).min(s.jars);
         if possible == 0 {
             self.set_toast(format!(
-                "Need {HONEY_PER_JAR} honey + an empty jar per jar packed"
+                "Need {} of honey + an empty jar per jar packed",
+                crate::units::honey_mass(HONEY_PER_JAR as f32)
             ));
             return;
         }
@@ -2800,7 +2804,8 @@ impl App {
         let s = &mut self.current_apiary_mut().stores;
         s.honey = s.honey.saturating_add(n);
         self.set_toast(format!(
-            "Extracted {n} honey from frame {} into bulk",
+            "Extracted {} of honey from frame {} into bulk",
+            crate::units::honey_mass(n as f32),
             fi + 1
         ));
     }
