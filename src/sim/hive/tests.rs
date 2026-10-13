@@ -3568,3 +3568,47 @@ fn the_hive_remembers_the_flow_the_last_load_came_off() {
     hive.store(Resource::Pollen, 5, Some(wattle));
     assert_eq!(hive.last_pollen, Some(wattle), "the newest flow shows");
 }
+
+/// A dancer keeps her whole figure-eight on the comb.
+///
+/// The dance floor sits low on the frame, which is right — dancing happens
+/// near the entrance. But a dancer anchored on the bottom row ran her waggle
+/// clean off the bottom of the comb, and both views fade a bee out as she
+/// leaves the frame: she dimmed away on the run and faded back in on the
+/// return loop, over and over, for as long as she danced.
+///
+/// The margin has to hold whichever way the run points, because the sun
+/// swings it round through the dance, and in *drawn* rows rather than cells,
+/// because a comb row is taller than a column is wide.
+#[test]
+fn a_dancer_has_room_for_her_whole_dance() {
+    let mut rng = StdRng::seed_from_u64(11);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    hive.flower_ads.insert((7, 5), WAGGLE_MAX);
+
+    let margin = Dance::max_extent();
+    let base = TICKS_PER_DAY / 2;
+    let mut seen = 0;
+    for i in 0..4_000 {
+        let c = Clock { tick: base + i };
+        hive.interior_step(&c, 1.0, &mut rng);
+        for b in hive.hall_bees.iter() {
+            if !matches!(b.job, HallJob::Dancing { .. }) {
+                continue;
+            }
+            seen += 1;
+            let rows = hive.frames[b.frame].rows as f32;
+            let (x, y) = b.to;
+            assert!(
+                x >= margin - 0.01 && x <= FRAME_COLS as f32 - 1.0 - margin + 0.01,
+                "dancer at column {x} has no room for a {margin}-wide dance"
+            );
+            assert!(
+                y >= margin * COMB_ROW_ASPECT - 0.01
+                    && y <= rows - 1.0 - margin * COMB_ROW_ASPECT + 0.01,
+                "dancer at row {y} of {rows} runs off the comb"
+            );
+        }
+    }
+    assert!(seen > 20, "too few dancers to judge: {seen}");
+}
