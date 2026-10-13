@@ -392,7 +392,7 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
     }
 
     let explored = tile.as_ref().map(|t| t.explored).unwrap_or(false);
-    let patch = tile.as_ref().and_then(|t| t.flowers);
+    let patch = app.world.flowers(tx, ty).copied();
     // A flowering site keeps its patch year-round; it only reads as *in bloom*
     // (blossoms + working bees) while its plant is in season this month. Out of
     // season the plant is still drawn — in its right form — but bare.

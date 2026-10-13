@@ -112,8 +112,7 @@ impl Hive {
                                     world.reveal(x, y);
                                 }
                                 let seen = world
-                                    .get(tile.0, tile.1)
-                                    .and_then(|t| t.flowers.as_ref())
+                                    .flowers(tile.0, tile.1)
                                     .map(|f| (f.nectar, f.pollen))
                                     .unwrap_or((0.0, 0.0));
                                 bee.news = Some(Sighting {
@@ -162,8 +161,7 @@ impl Hive {
                                 } else {
                                     if bee.carry >= 1.0 {
                                         let from = worked
-                                            .and_then(|t| world.get(t.0, t.1))
-                                            .and_then(|t| t.flowers.as_ref())
+                                            .and_then(|t| world.flowers(t.0, t.1))
                                             .map(|f| crate::pollen::Source::Flower(f.species));
                                         deposits.push((bee.carry_kind, bee.carry as u32, from));
                                     }
@@ -195,9 +193,7 @@ impl Hive {
                                 let mut best: Option<Sighting> = None;
                                 for (x, y) in hex::disc(here.0, here.1, SCOUT_SIGHT) {
                                     world.reveal(x, y);
-                                    if let Some(f) =
-                                        world.get(x, y).and_then(|t| t.flowers.as_ref())
-                                    {
+                                    if let Some(f) = world.flowers(x, y) {
                                         let here = Sighting {
                                             tile: (x, y),
                                             nectar: f.nectar,
@@ -277,8 +273,7 @@ impl Hive {
                         };
                         if kind != Resource::Water {
                             let left = world
-                                .get(tile.0, tile.1)
-                                .and_then(|t| t.flowers.as_ref())
+                                .flowers(tile.0, tile.1)
                                 .map(|f| (f.nectar, f.pollen))
                                 .unwrap_or((0.0, 0.0));
                             bee.news = Some(Sighting {
@@ -403,11 +398,8 @@ impl Hive {
         // no flowers at all. A patch remembered as *empty* is kept on purpose:
         // that memory is exactly what stops the colony sending bees back, and
         // it is only corrected when a scout goes and looks again.
-        self.known_flowers.retain(|m| {
-            world
-                .get(m.tile.0, m.tile.1)
-                .is_some_and(|t| t.flowers.is_some())
-        });
+        self.known_flowers
+            .retain(|m| world.flowers(m.tile.0, m.tile.1).is_some());
         // Stalest news falls out of mind first once the colony is full up.
         if self.known_flowers.len() > MAX_KNOWN_FLOWERS {
             self.known_flowers
@@ -559,8 +551,7 @@ impl Hive {
         let tick = self.now;
         for &tile in tiles {
             let (nectar, pollen) = world
-                .get(tile.0, tile.1)
-                .and_then(|t| t.flowers.as_ref())
+                .flowers(tile.0, tile.1)
                 .map(|f| (f.nectar, f.pollen))
                 .unwrap_or((0.0, 0.0));
             match self.known_flowers.iter_mut().find(|m| m.tile == tile) {
@@ -670,7 +661,7 @@ impl Hive {
         // rather than shuttling up and down the one-tile corridor a scout's
         // flight line happened to cut through it.
         for (x, y) in hex::disc(here.0, here.1, FORAGER_SIGHT) {
-            if let Some(f) = world.get(x, y).and_then(|t| t.flowers.as_ref()) {
+            if let Some(f) = world.flowers(x, y) {
                 let avail = if kind == Resource::Pollen {
                     f.pollen
                 } else {
@@ -783,9 +774,8 @@ fn scout_target(hive: (i32, i32), range: f32, world: &World, rng: &mut impl Rng)
             break;
         }
         if stocked.is_none()
-            && tile
-                .flowers
-                .as_ref()
+            && world
+                .flowers(x, y)
                 .is_some_and(|f| f.has_nectar() || f.has_pollen())
         {
             stocked = Some((x, y));
@@ -873,7 +863,7 @@ fn best_flower_near(
 ) -> Option<((i32, i32), Resource)> {
     let mut best: Option<((i32, i32), Resource, f32)> = None;
     for (x, y) in hex::disc(center.0, center.1, SCOUT_SIGHT) {
-        let Some(f) = world.get(x, y).and_then(|t| t.flowers.as_ref()) else {
+        let Some(f) = world.flowers(x, y) else {
             continue;
         };
         let pick = if want_pollen && f.has_pollen() {
@@ -905,7 +895,6 @@ mod reveal_tests {
                 terrain: Terrain::Grass,
                 elevation: 0.5,
                 explored: false,
-                flowers: None,
             });
         }
         World {
@@ -916,6 +905,8 @@ mod reveal_tests {
             seed: 0,
             on_tasmania: false,
             flora_sites: Vec::new(),
+            flora: Vec::new(),
+            flora_at: Default::default(),
             flora_month: None,
             active: Vec::new(),
         }

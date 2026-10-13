@@ -772,8 +772,8 @@ fn pack_forage(world: &World, month: Month) -> Vec<u8> {
             .clamp(0.0, u8::MAX as f32) as u8
     };
     let mut out = Vec::with_capacity(world.flora_sites.len() * 2);
-    for &i in &world.flora_sites {
-        match world.tiles.get(i as usize).and_then(|t| t.flowers.as_ref()) {
+    for slot in world.flora_slots() {
+        match slot {
             Some(f) => {
                 out.push(q(f.nectar, f.max_nectar, f.species));
                 out.push(q(f.pollen, f.max_pollen, f.species));
@@ -792,12 +792,8 @@ fn apply_forage(world: &mut World, packed: &[u8], month: Month) {
     if packed.len() != world.flora_sites.len() * 2 {
         return;
     }
-    for (n, &i) in world.flora_sites.iter().enumerate() {
-        let Some(f) = world
-            .tiles
-            .get_mut(i as usize)
-            .and_then(|t| t.flowers.as_mut())
-        else {
+    for (n, slot) in world.flora_slots_mut().iter_mut().enumerate() {
+        let Some(f) = slot.as_mut() else {
             continue;
         };
         let level = |code: u8, max: f32| {
@@ -1813,6 +1809,7 @@ impl App {
             }
             KeyCode::Char('-') | KeyCode::Char('_') => self.zoom = self.zoom.saturating_sub(1),
             KeyCode::Enter => {
+                let blossom = self.world.flowers(self.cursor.0, self.cursor.1).is_some();
                 if let Some(ai) = self.apiary_at(self.cursor) {
                     // Open the zoomed-in apiary yard.
                     self.sel_apiary = ai;
@@ -1823,15 +1820,14 @@ impl App {
                 } else if self
                     .world
                     .get(self.cursor.0, self.cursor.1)
-                    .map(|t| {
+                    .is_some_and(|t| {
                         t.explored
-                            && (t.flowers.is_some()
+                            && (blossom
                                 || matches!(
                                     t.terrain,
                                     Terrain::Forest | Terrain::Meadow | Terrain::Grass
                                 ))
                     })
-                    .unwrap_or(false)
                 {
                     self.resource_tile = Some(self.cursor);
                     self.view = ViewMode::Resource;
