@@ -2215,6 +2215,14 @@ mod tests {
         assert_eq!(b.flora_sites.len(), 729_990);
         assert_eq!(&b.flora_sites[..4], &[130_994, 133_637, 133_638, 133_639]);
         assert_eq!(flora_site_fingerprint(&b), 0x9499_7549_af81_66f6);
+
+        // The site list is what a save is keyed on, but the RNG stream that
+        // fills it is what decides every patch's size, and a change there would
+        // be just as silent. These cover both: species, density and both
+        // capacities for all 1.45M patches across the two seeds, in order.
+        // Recorded on `e2d78fb`, before the open sea stopped being stored.
+        assert_eq!(flora_fingerprint(&a), 0x0b1f_6d82_d707_d34c);
+        assert_eq!(flora_fingerprint(&b), 0x6ace_f5e6_0719_5821);
     }
 
     #[test]
