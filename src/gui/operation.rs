@@ -72,6 +72,21 @@ fn hours(ticks: u64) -> f32 {
 /// The money line for the status panel: wallet, debt, and the rates that say
 /// whether the operation is paying for itself.
 pub fn economy(ui: &mut egui::Ui, app: &App) {
+    wallet_line(ui, app);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(format!("fees ${}/season", app.season_fees())).color(DIM))
+            .on_hover_text(
+                "Hive levy on every colony plus a site fee on every yard, due as each season turns",
+            );
+        ui.label(RichText::new(format!("round {:.0} jars/day", app.retail_demand())).color(DIM))
+            .on_hover_text("Jars a day your customers will take. Keep them supplied and it grows");
+    });
+}
+
+/// The compact form of [`economy`]: one row of wallet, debt and the cash and
+/// honey rates. The top bar shows this much of the books on every screen; the
+/// status panel follows it with the fees and the retail round.
+pub fn wallet_line(ui: &mut egui::Ui, app: &App) {
     ui.horizontal_wrapped(|ui| {
         ui.label(
             RichText::new(format!("${}", app.wallet))
@@ -104,14 +119,6 @@ pub fn economy(ui: &mut egui::Ui, app: &App) {
                 ui.label(RichText::new("rates pending").color(DIM));
             }
         }
-    });
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(format!("fees ${}/season", app.season_fees())).color(DIM))
-            .on_hover_text(
-                "Hive levy on every colony plus a site fee on every yard, due as each season turns",
-            );
-        ui.label(RichText::new(format!("round {:.0} jars/day", app.retail_demand())).color(DIM))
-            .on_hover_text("Jars a day your customers will take. Keep them supplied and it grows");
     });
 }
 
