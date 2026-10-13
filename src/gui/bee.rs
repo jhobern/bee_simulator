@@ -1187,8 +1187,46 @@ fn oval(mesh: &mut Mesh, c: Pos2, rx: f32, ry: f32, angle: f32, segs: usize, fil
     }
 }
 
+/// The narrowest line worth drawing solid, in points.
+///
+/// A quad narrower than a pixel has no antialiasing to save it: the rasteriser
+/// either covers a pixel centre or does not, so a sub-pixel line shimmers as it
+/// moves and drops out of the frame altogether wherever it happens to fall
+/// between centres. A bee's legs are drawn around half a point wide and she
+/// walks, so this is exactly the case that goes wrong.
+///
+/// egui's own tessellator refuses to draw one: `stroke_path` takes a separate
+/// branch for strokes under the feather width (`tessellator.rs:1006`), widens
+/// them to it, and scales the opacity by `width / feathering` instead —
+/// trading a line too thin to survive for a wider, fainter one of the same
+/// visual weight. Hand-built meshes never reach that code, so [`bar`] does the
+/// same trade itself. It costs nothing: the quad has four corners either way.
+///
+/// The figure mirrors `TessellationOptions::feathering_size_in_pixels`, which
+/// is pinned by a test. It is one *physical pixel* there, so a display drawing
+/// two pixels to the point needs only half a point — but the machines this
+/// matters on are the ones drawing one, and widening a little too far costs a
+/// touch of sharpness where drawing too thin costs the line.
+const HAIRLINE: f32 = 1.0;
+
 /// A straight line from `a` to `b`, `w` wide, as a quad.
+///
+/// Asked for a line thinner than [`HAIRLINE`] it draws a hairline faded in
+/// proportion instead, which is what the renderer can actually put on screen.
 fn bar(mesh: &mut Mesh, a: Pos2, b: Pos2, w: f32, color: Color32) {
+    let (w, color) = if w < HAIRLINE {
+        (
+            HAIRLINE,
+            Color32::from_rgba_unmultiplied(
+                color.r(),
+                color.g(),
+                color.b(),
+                (color.a() as f32 * (w / HAIRLINE).clamp(0.0, 1.0)).round() as u8,
+            ),
+        )
+    } else {
+        (w, color)
+    };
     if color.a() == 0 {
         return;
     }
@@ -1209,8 +1247,8 @@ fn bar(mesh: &mut Mesh, a: Pos2, b: Pos2, w: f32, color: Color32) {
 
 /// A polyline `w` wide, one quad a segment. The corners are left unmitred: at
 /// the widths anything here is drawn — legs, antennae and the abdominal bands,
-/// none of them much over a point — the notch a mitre would fill is well under
-/// a pixel.
+/// a hairline or a little over — the notch a mitre would fill is a fraction of
+/// a pixel across.
 fn path(mesh: &mut Mesh, pts: &[Pos2], w: f32, color: Color32) {
     for pair in pts.windows(2) {
         bar(mesh, pair[0], pair[1], w, color);
@@ -1519,7 +1557,7 @@ mod tests {
     #[test]
     #[ignore = "a measurement, not a check"]
     fn vertex_counts() {
-        for r in [3.0_f32, 7.0, 15.0, 28.8, 40.0] {
+        for r in [3.0_f32, 7.0, 14.6, 15.0, 28.8, 40.0] {
             for caste in [Caste::Worker, Caste::Drone, Caste::Queen] {
                 for wing in [0.0, 1.0] {
                     println!(
@@ -1530,6 +1568,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A line too thin for the rasteriser to hold on to is drawn at the width
+    /// it can hold, faded to keep its weight — and still as one quad, because
+    /// the whole point of doing it this way is that it is free.
+    ///
+    /// A bee's legs are about half a point wide and she walks. Drawn as a
+    /// sub-pixel opaque quad they shimmer and drop out between pixel centres,
+    /// which is why egui's tessellator will not draw one either.
+    #[test]
+    fn a_line_too_thin_to_draw_is_widened_and_faded_instead() {
+        let ink = Color32::from_rgba_unmultiplied(20, 30, 40, 200);
+        for w in [0.4_f32, 0.5, 0.6, 0.7, HAIRLINE, 1.6, 3.0] {
+            let mut mesh = Mesh::default();
+            bar(&mut mesh, pos2(10.0, 10.0), pos2(30.0, 10.0), w, ink);
+            assert_eq!(mesh.vertices.len(), 4, "a bar of {w} is still one quad");
+            let ys: Vec<f32> = mesh.vertices.iter().map(|v| v.pos.y).collect();
+            let drawn = ys.iter().cloned().fold(f32::MIN, f32::max)
+                - ys.iter().cloned().fold(f32::MAX, f32::min);
+            assert!(
+                (drawn - w.max(HAIRLINE)).abs() < 1e-4,
+                "a bar asked for {w} was drawn {drawn} wide"
+            );
+            let want = (200.0 * (w / HAIRLINE).min(1.0)).round() as u8;
+            let got = mesh.vertices[0].color.a();
+            assert_eq!(got, want, "a bar of {w} came out at alpha {got}");
+        }
+    }
+
+    /// And the bee herself never asks for one that would vanish entirely: the
+    /// thinnest thing she draws is an abdominal band at 0.4 pt, so the fade
+    /// bottoms out at two fifths rather than at nothing, and needs no floor
+    /// under it. Legs and antennae are drawn at `Full` only, where she is wide
+    /// enough that they are faint rather than absent.
+    #[test]
+    fn a_small_bee_still_draws_her_legs_in_something_visible() {
+        // The smallest bee that still has legs at all, and the band-only tiers
+        // below her.
+        for r in [FULL_FROM, 12.0, 14.6, 7.0] {
+            let mesh = bee_mesh(r, Caste::Worker, 1.0, POLLEN_UNKNOWN);
+            let faintest = mesh
+                .vertices
+                .iter()
+                .map(|v| v.color.a())
+                .filter(|&a| a > 0)
+                .min()
+                .unwrap_or(0);
+            assert!(
+                faintest >= 20,
+                "at radius {r} the faintest thing drawn is alpha {faintest}"
+            );
+        }
+    }
+
+    /// The hairline is egui's own feather width, not a number picked here. If
+    /// egui ever changes it, this is where it shows up.
+    #[test]
+    fn the_hairline_is_egui_s_own_feather_width() {
+        let opts = egui::epaint::TessellationOptions::default();
+        assert!(opts.feathering, "egui antialiases by default");
+        assert_eq!(HAIRLINE, opts.feathering_size_in_pixels);
     }
 
     /// Every tier draws the *same animal*, smaller — so each one has to fit the
