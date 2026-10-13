@@ -15,7 +15,8 @@
 
 use std::f32::consts::{PI, TAU};
 
-use egui::{Color32, Painter, Pos2, Shape, Stroke, pos2, vec2};
+use egui::epaint::{Vertex, WHITE_UV};
+use egui::{Color32, Mesh, Painter, Pos2, Shape, pos2, vec2};
 
 /// A bee's own colours, before any light is put on them. The hive views colour
 /// their bees by what the bee is *doing* — carrying pollen, carrying nectar,
@@ -316,9 +317,134 @@ pub fn scale_for(r: f32) -> f32 {
     r / REACH
 }
 
+/// How much of a bee is worth drawing at the size she is on screen.
+///
+/// Thresholds are the bee's on-screen *radius* in screen points — `s * REACH`,
+/// which is exactly the room a caller asked for through [`scale_for`].
+///
+/// They are set where the drawing's own detail already runs out rather than at
+/// round numbers, so that no tier boundary takes away something the player
+/// could see:
+/// - a leg or an antenna is stroked at `0.26 * s`, which falls under a pixel
+///   below `r ≈ 3.7` and is already clamped to a 0.6 pt hairline below
+///   `r ≈ 11`: a grey haze under the body rather than legs;
+/// - the ring of thoracic pile is already switched off below `r = 9.6`;
+/// - an abdominal band is `~0.34` of its plate's pitch, so below `r ≈ 5` the
+///   five of them are each a third of a pixel and read as a single smear.
+///
+/// So `Full` starts at the pile's own cutoff and `Blob` at the point the
+/// banding stops being banding. Note what this is *not*: the comb derives its
+/// cell size from the window rather than from a zoom the player sets, and at
+/// 1600×1000 with the status panel open a comb bee is about 15 pt of radius.
+/// A `Full` threshold at the 20 pt the plan suggested would have put every bee
+/// on every ordinary comb into `Simple` — a downgrade in the common case, not
+/// in the far one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lod {
+    /// Everything: legs, fur, antennae, tongue, bands, eyes.
+    Full,
+    /// Body, bands, head, eyes, wings and baskets. No legs, pile, antennae or
+    /// tongue — all of them sub-pixel here.
+    Simple,
+    /// Three ellipses and a pollen dot, plus one blurred wing while flying.
+    Blob,
+}
+
+/// Where `r` screen points of bee falls on the ladder. See [`Lod`].
+pub fn lod_for(r: f32) -> Lod {
+    if r < BLOB_UNDER {
+        Lod::Blob
+    } else if r < FULL_FROM {
+        Lod::Simple
+    } else {
+        Lod::Full
+    }
+}
+
+/// Below this on-screen radius the banding stops reading as banding.
+const BLOB_UNDER: f32 = 5.0;
+/// At and above this the ring of thoracic pile is worth drawing, which is the
+/// last thing `Full` adds over `Simple`.
+const FULL_FROM: f32 = 9.6;
+
+/// How many bees the drawing has been asked for since [`drawn_reset`].
+///
+/// Only the geometry diagnostic needs this, and it is the one honest way to
+/// count the crowd in a view: the views work out for themselves which bees are
+/// worth drawing, so counting them anywhere else is counting something else.
+#[cfg(test)]
+static DRAWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(super) fn drawn_reset() {
+    DRAWN.store(0, std::sync::atomic::Ordering::Relaxed);
+    VERTS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(super) fn drawn_count() -> usize {
+    DRAWN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Vertices the crowd itself has cost since [`drawn_reset`] — the bees and the
+/// shadows they cast, and nothing else on the frame.
+///
+/// The geometry diagnostic needs this to say what share of a view is bees and
+/// what share is the scene they stand on, which is the difference between a
+/// budget this work package can move and one it cannot.
+#[cfg(test)]
+static VERTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(super) fn charge(n: usize) {
+    VERTS.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(super) fn drawn_vertices() -> usize {
+    VERTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Draw one bee centred on `p` at scale `s` (an ordinary worker is about
 /// `8.8 * s` long).
+///
+/// A thin wrapper over [`add`]: it builds a mesh holding just this bee and
+/// hands it to the painter. A view drawing a crowd should call [`add`] into one
+/// shared mesh instead — that is the whole point of the mesh — but a view
+/// drawing one bee at a time loses nothing here.
 pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
+    let mut mesh = Mesh::default();
+    add(&mut mesh, p, s, bee);
+    if !mesh.is_empty() {
+        painter.add(Shape::mesh(mesh));
+    }
+}
+
+/// Add one bee centred on `p` at scale `s` to `mesh`.
+///
+/// Every view that shows more than one bee accumulates them all into a single
+/// mesh and emits that once, because the browser build re-uploads every mesh to
+/// the GPU every frame: a crowd of five hundred separate shapes is five hundred
+/// buffers to build, tessellate and upload, where one mesh is one of each.
+///
+/// How much of the animal is actually drawn follows her size on screen — see
+/// [`Lod`]. Nothing about *where* she is, which way she faces or how she is
+/// animated depends on it; only how much detail is worth spending on her.
+pub fn add(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
+    #[cfg(test)]
+    let before = mesh.vertices.len();
+    body(mesh, p, s, bee);
+    #[cfg(test)]
+    {
+        DRAWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        charge(mesh.vertices.len() - before);
+    }
+}
+
+/// The drawing itself. Split from [`add`] only so that the test-build tally can
+/// measure what one call put in the mesh without threading a return value
+/// through every early exit in it.
+fn body(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
     let Bee {
         lit,
         light,
@@ -343,6 +469,15 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
         eye_gap,
     } = caste.build();
     let s = s.max(0.35);
+    let lod = lod_for(s * REACH);
+    // How many straight steps an ellipse is cut into at this tier. Twelve is
+    // past the point a curve on screen stops looking cut; six is enough for
+    // something a few pixels across.
+    let segs = match lod {
+        Lod::Full => 12,
+        Lod::Simple => 8,
+        Lod::Blob => 6,
+    };
     // The animal below is built facing left, so one asked to face right is
     // built mirrored; a bee seen from above is never mirrored, only turned.
     let (dir, turn, top) = match pose {
@@ -371,6 +506,83 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
     let lean = tilt + turn;
     let head = at(-3.1, -0.3);
     let thorax = at(-1.2, -0.2);
+    let half_long = ABDOMEN_HALF * long;
+    let half_wide = 1.88 * wide;
+    let wing = wing.clamp(0.0, 1.0);
+    let sides: &[f32] = if top { &[1.0, -1.0] } else { &[1.0] };
+    // The pollen basket's radius, and the colour of the load in it. Both are
+    // wanted at every tier: a bee's load is the one thing about her a beekeeper
+    // reads off the comb at any size, and it is read as *colour*.
+    let load = (0.45 + 0.75 * pollen) * s;
+    let basket = *pollen_color;
+
+    // Blob. Three ellipses, a dot of pollen and — only if she is actually
+    // using them — one smear of wing. At this size (under five points of
+    // radius, so a bee about ten points nose to tip) a leg is a sixth of a
+    // pixel wide and the five abdominal bands are a third of one each: they do
+    // not read as legs or as bands, they read as a grubby edge.
+    //
+    // What survives is what can still be *seen*: the silhouette, which is what
+    // tells a queen from a worker because her abdomen ellipse carries her
+    // caste's length; the body colour, which is what the comb uses to say what
+    // a bee is doing; and the basket colour, which says what she is carrying.
+    if lod == Lod::Blob {
+        if wing > 0.01 {
+            // One ellipse through the middle of the arc the pair beat over,
+            // faint, rather than three overlapping ones. A folded-winged bee
+            // gets none, exactly as at the tiers above.
+            let a = (54.0 * light.max(0.45) * wing) as u8;
+            oval(
+                mesh,
+                at(-1.0, -1.4),
+                3.2 * s,
+                1.0 * s,
+                lean,
+                segs,
+                Color32::from_rgba_unmultiplied(234, 242, 255, a),
+            );
+        }
+        oval(
+            mesh,
+            at(ax, 0.5),
+            half_long * s,
+            half_wide * s,
+            lean,
+            segs,
+            col(coat.band, 1.0),
+        );
+        oval(
+            mesh,
+            thorax,
+            1.78 * bulk * s,
+            1.78 * bulk * s,
+            lean,
+            segs,
+            col(mix(coat.fuzz, coat.dark, 0.18), 1.0),
+        );
+        oval(
+            mesh,
+            head,
+            1.0 * bulk * s,
+            1.18 * bulk * s,
+            lean,
+            segs,
+            col(mix(coat.dark, coat.fuzz, 0.3), 0.85),
+        );
+        if *pollen > 0.05 {
+            let (bx, by) = if top { (0.3, 2.4) } else { (-0.2, 2.3) };
+            oval(
+                mesh,
+                at(bx, by),
+                load * 1.3,
+                load,
+                lean,
+                segs,
+                col(basket, 1.0),
+            );
+        }
+        return;
+    }
 
     // Fore, mid and hind legs. Each pair points its own way, which is what
     // stops them reading as a spider's: a bee's forelegs reach *forward* (she
@@ -387,17 +599,19 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
     // Seen from above a bee's legs go out to both sides, so the top view gets
     // both ranks; from the side the far rank is hidden behind the near one and
     // drawing it would only put feet in the air.
-    if s > 1.0 {
+    //
+    // Below `Full` they are not drawn at all. The stroke is `0.26 * s` wide and
+    // floored at 0.6 pt, so under about eleven points of radius a leg is
+    // already a hairline the renderer cannot thin any further: what the player
+    // sees there is a faint smudge under the body, not six legs.
+    if lod == Lod::Full && s > 1.0 {
         // Thin, and well short of the body's dark. Seen from above, a real bee
         // keeps nearly all of her legs tucked underneath her: in a photograph
         // of a working frame most of the crowd show no legs at all, and the
         // ones that do show a few fine dark hairs past the edge of the thorax.
         // Drawn thick and near-black they instead radiate like a crab's.
-        let leg = Stroke::new(
-            (0.26 * s).max(0.6),
-            col(mix(coat.dark, coat.band, 0.38), 0.85),
-        );
-        let sides: &[f32] = if top { &[1.0, -1.0] } else { &[1.0] };
+        let lw = (0.26 * s).max(0.6);
+        let lc = col(mix(coat.dark, coat.band, 0.38), 0.85);
         // (root x, knee x, knee y, foot x, foot y) in body units.
         // The feet have to clear the body to be seen at all: the abdomen is two
         // units across and the thorax a shade more, so a foot at 2.5 is hidden
@@ -422,14 +636,16 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
                 // Fore-and-aft swing, and a tuck inward while the foot is up.
                 let swing = ph.sin() * 0.85 * walk;
                 let lift = ph.cos().max(0.0) * 0.45 * walk;
-                painter.add(Shape::line(
-                    vec![
+                path(
+                    mesh,
+                    &[
                         at(rx, 1.0 * side),
                         at(kx + swing * 0.45, (ky - lift * 0.5) * side),
                         at(fx + swing, (fy - lift) * side),
                     ],
-                    leg,
-                ));
+                    lw,
+                    lc,
+                );
             }
         }
     }
@@ -437,17 +653,21 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
     // The proboscis, run out ahead of her head. A bee feeding a larva, taking
     // syrup from a cell or passing a drop to a nestmate does it with her
     // tongue, and at the size these are drawn it is the one part of her that
-    // can show the work. Folded away it is simply not drawn.
+    // can show the work. Folded away it is simply not drawn — and below `Full`
+    // it is a sub-pixel thread that only fogs her face.
     //
     // Drawn before the body, so its root disappears under her head rather than
     // being painted across her face.
     let tongue = tongue.clamp(0.0, 1.0);
-    if tongue > 0.01 {
+    if lod == Lod::Full && tongue > 0.01 {
         // A worker's tongue is about half her body long when fully run out.
-        painter.add(Shape::line(
-            vec![at(-3.0, -0.1), at(-3.1 - 2.4 * tongue, -0.2)],
-            Stroke::new((0.2 * s).max(0.5), col(mix(coat.dark, coat.band, 0.5), 0.8)),
-        ));
+        bar(
+            mesh,
+            at(-3.0, -0.1),
+            at(-3.1 - 2.4 * tongue, -0.2),
+            (0.2 * s).max(0.5),
+            col(mix(coat.dark, coat.band, 0.5), 0.8),
+        );
     }
 
     // Wings: a few faint, overlapping ellipses sweeping through the arc they
@@ -457,8 +677,6 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
     // Only a bee that is *using* them beats them. A bee crawling over the comb
     // folds hers flat back along her abdomen, and those are drawn later, over
     // the body rather than under it, because that is where they lie.
-    let wing = wing.clamp(0.0, 1.0);
-    let sides: &[f32] = if top { &[1.0, -1.0] } else { &[1.0] };
     if wing > 0.01 {
         let flap = (beat * 26.0).sin();
         for &side in sides {
@@ -467,12 +685,13 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
                 let a = (70.0 - 16.0 * k as f32) * light.max(0.45) * wing;
                 let bx = -1.2 + 0.2 + 2.1 * sweep.cos();
                 let by = (-1.4 - 1.4 * sweep.sin().abs()) * side;
-                ellipse(
-                    painter,
+                oval(
+                    mesh,
                     at(bx, by),
                     3.2 * s,
                     1.0 * s,
                     (sweep - 0.35) * side * dir + turn,
+                    segs,
                     Color32::from_rgba_unmultiplied(234, 242, 255, a as u8),
                 );
             }
@@ -491,8 +710,6 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
     //
     // `on` maps a point given as (along the abdomen axis, across it), both in
     // body units measured from the abdomen's centre.
-    let half_long = ABDOMEN_HALF * long;
-    let half_wide = 1.88 * wide;
     let (ts, tc) = 0.18f32.sin_cos();
     let on = |u: f32, v: f32| at(ax + u * tc - v * ts, 0.5 + u * ts + v * tc);
     // Half the abdomen's width at a fraction `t` of the way along it.
@@ -502,20 +719,21 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
     // ellipse, so the banding and the dark tip sit on the body they are meant
     // to divide however blunt it is.
     {
-        let mut path = Vec::with_capacity(2 * ABDOMEN_STEPS);
-        for k in 0..=ABDOMEN_STEPS {
-            let t = -1.0 + 2.0 * k as f32 / ABDOMEN_STEPS as f32;
+        let steps = if lod == Lod::Full {
+            ABDOMEN_STEPS
+        } else {
+            ABDOMEN_STEPS / 2
+        };
+        let mut path = Vec::with_capacity(2 * steps);
+        for k in 0..=steps {
+            let t = -1.0 + 2.0 * k as f32 / steps as f32;
             path.push(on(t * half_long, -across(t)));
         }
-        for k in (1..ABDOMEN_STEPS).rev() {
-            let t = -1.0 + 2.0 * k as f32 / ABDOMEN_STEPS as f32;
+        for k in (1..steps).rev() {
+            let t = -1.0 + 2.0 * k as f32 / steps as f32;
             path.push(on(t * half_long, across(t)));
         }
-        painter.add(Shape::convex_polygon(
-            path,
-            col(coat.band, 1.0),
-            Stroke::NONE,
-        ));
+        fan(mesh, &path, col(coat.band, 1.0));
     }
     // The bands sit clear of the thorax, which would otherwise bury the first.
     // A small bee gets two rather than three: below a few pixels across, a
@@ -559,6 +777,10 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
     // across. A segment edge on a rounded body is an arc, and straight chords
     // are the other half of the barcode look.
     const BOW: f32 = 0.30;
+    // How many points the bow is traced through. The arc spans the abdomen's
+    // width, so one point every few points of screen is as fine as it can be
+    // seen; below that the bow is a straight chord and nobody can tell.
+    let bow_steps = ((2.0 * half_wide * s / 3.5) as usize).clamp(1, 4);
     for k in 0..bands {
         let q = k as f32 / bands as f32;
         let f = -0.42 + 1.62 * band_at(k, bands);
@@ -584,13 +806,13 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
         let width = (pitch * 0.34 * hump * s).max(0.4);
         let paint = col(mix(band_col, coat.band, 1.0 - hump), 0.5 + 0.3 * grade);
         // Drawn as a short arc: a handful of points bowed towards the tip.
-        let arc: Vec<Pos2> = (0..=4)
+        let arc: Vec<Pos2> = (0..=bow_steps)
             .map(|i| {
-                let t = -1.0 + i as f32 * 0.5;
+                let t = -1.0 + 2.0 * i as f32 / bow_steps as f32;
                 on(u + BOW * 2.2 * long / bands as f32 * (1.0 - t * t), hw * t)
             })
             .collect();
-        painter.add(Shape::line(arc, Stroke::new(width, paint)));
+        path(mesh, &arc, width, paint);
     }
     // The dark end of the abdomen. It is built as a wedge cut from the
     // abdomen's own outline rather than as an ellipse laid on top of it,
@@ -601,7 +823,7 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
     // worker's point or the drone's blunt stingless curve without being told.
     {
         let tip = col(coat.dark, 0.7);
-        let steps = 8;
+        let steps = if lod == Lod::Full { 8 } else { 4 };
         // The dark tip is a *fixed length of bee*, not a fixed fraction of the
         // abdomen. As a fraction it grows with the queen, and 42% of an abdomen
         // half again as long is a black cap covering most of her — she comes
@@ -609,16 +831,16 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
         // 1.3 units keeps it the neat dark point it is meant to be, and on the
         // queen it becomes the small tapered tip the reference photographs show.
         let start = 1.0 - (0.42 * ABDOMEN_HALF / half_long).min(0.42);
-        let mut path = Vec::with_capacity(2 * steps + 2);
+        let mut wedge = Vec::with_capacity(2 * steps + 2);
         for k in 0..=steps {
             let t = start + (1.0 - start) * k as f32 / steps as f32;
-            path.push(on(t * half_long, -across(t)));
+            wedge.push(on(t * half_long, -across(t)));
         }
         for k in (0..=steps).rev() {
             let t = start + (1.0 - start) * k as f32 / steps as f32;
-            path.push(on(t * half_long, across(t)));
+            wedge.push(on(t * half_long, across(t)));
         }
-        painter.add(Shape::convex_polygon(path, tip, Stroke::NONE));
+        fan(mesh, &wedge, tip);
     }
 
     // Folded wings lie *on* the abdomen, not under it, so they are drawn after
@@ -669,14 +891,17 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
             // part of her that a longer body does not lengthen.
             let c = at(WING_ROOT, off);
             let half = WING_HALF * s;
-            ellipse(painter, c, half, 0.66 * s, lean + skew, pane);
+            oval(mesh, c, half, 0.66 * s, lean + skew, segs, pane);
             if s > 0.9 {
                 let ang = lean + skew;
                 let along = vec2(ang.cos(), ang.sin()) * half * 0.94;
                 let out = vec2(-ang.sin(), ang.cos()) * 0.34 * s * side * dir;
-                painter.line_segment(
-                    [c - along + out, c + along * 0.85 + out],
-                    Stroke::new((0.26 * s).max(0.5), rib),
+                bar(
+                    mesh,
+                    c - along + out,
+                    c + along * 0.85 + out,
+                    (0.26 * s).max(0.5),
+                    rib,
                 );
             }
         }
@@ -693,44 +918,61 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
     // A drone is the bulkier animal from the front end back, not merely a
     // worker with a fat abdomen, so the thorax carries his `bulk` too.
     let fuzz = col(coat.fuzz, 1.0);
-    painter.circle_filled(
+    oval(
+        mesh,
         thorax,
         2.15 * bulk * s,
+        2.15 * bulk * s,
+        0.0,
+        segs,
         Color32::from_rgba_unmultiplied(fuzz.r(), fuzz.g(), fuzz.b(), 120),
     );
-    painter.circle_filled(
+    oval(
+        mesh,
         thorax,
         1.78 * bulk * s,
+        1.78 * bulk * s,
+        0.0,
+        segs,
         col(mix(coat.fuzz, coat.dark, 0.18), 1.0),
     );
     // At any size worth looking at, a ring of short pile around the rim. A
     // worker's thorax is the furriest part of her and the one place the
     // silhouette should *not* have a clean edge; a hard-edged disc reads as a
     // bead threaded onto her, however well its colour is judged.
-    if s > 2.0 {
+    if lod == Lod::Full && s > 2.0 {
         let fur = col(coat.fuzz, 1.0);
-        let pile = Stroke::new(
-            (0.1 * s).max(0.5),
-            Color32::from_rgba_unmultiplied(fur.r(), fur.g(), fur.b(), 120),
-        );
-        for k in 0..30 {
-            let a = k as f32 * TAU / 30.0 + 0.2;
+        let pw = (0.1 * s).max(0.5);
+        let pc = Color32::from_rgba_unmultiplied(fur.r(), fur.g(), fur.b(), 120);
+        // One bristle every couple of points around the rim, up to the thirty
+        // the ring is laid out on. A thorax ten points across has room for
+        // fifteen and no more: drawn at thirty they are half a point apart,
+        // which is not a ragged rim but a solid one, and costs twice the mesh
+        // to say the same thing.
+        let rim = 1.68 * bulk * s;
+        let want = (TAU * rim / 2.0) as usize;
+        let spokes = PILE_COUNTS
+            .iter()
+            .copied()
+            .find(|&c| c <= want)
+            .unwrap_or(6);
+        for k in (0..PILE_STEPS).step_by(PILE_STEPS / spokes) {
             // Even spokes of even length read as a cogwheel, which is worse
             // than the clean disc they were meant to break up. Rattling the
             // length makes the rim ragged, which is what fur is.
             let ragged = 0.42 + 0.58 * ((k * 7 % 5) as f32 / 4.0);
-            let (ps, pc) = a.sin_cos();
+            let (pcos, psin) = PILE[k];
             // Skip the arc the head covers, where pile would only fringe the face.
-            if pc * dir < -0.72 {
+            if pcos * dir < -0.72 {
                 continue;
             }
-            let d = vec2(pc, ps);
-            painter.line_segment(
-                [
-                    thorax + d * 1.68 * bulk * s,
-                    thorax + d * (1.68 * bulk + 0.5 * ragged) * s,
-                ],
-                pile,
+            let d = vec2(pcos, psin);
+            bar(
+                mesh,
+                thorax + d * rim,
+                thorax + d * (1.68 * bulk + 0.5 * ragged) * s,
+                pw,
+                pc,
             );
         }
     }
@@ -741,12 +983,13 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
     // just one black ball. From above both eyes show, one either side.
     // The head is a touch wider than it is long, like a real one seen from
     // overhead, rather than a ball.
-    ellipse(
-        painter,
+    oval(
+        mesh,
         head,
         1.0 * bulk * s,
         1.18 * bulk * s,
         lean,
+        segs,
         col(mix(coat.dark, coat.fuzz, 0.3), 0.85),
     );
     if s > 0.8 {
@@ -774,25 +1017,36 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
                 -0.45
             };
             let (w, h) = if top { (0.46, 0.78) } else { (0.85, 1.0) };
-            ellipse(
-                painter,
+            // An eye is a fraction of the head and never more than a few points
+            // across, so it is cut at the coarsest the ladder has whatever tier
+            // the rest of her is drawn at.
+            oval(
+                mesh,
                 at(-3.2, y),
                 w * eye * bulk * s,
                 h * eye * bulk * s,
                 lean,
+                segs.min(8),
                 eye_col,
             );
         }
     }
-    if s > 2.5 && !top {
-        painter.circle_filled(
+    if lod == Lod::Full && s > 2.5 && !top {
+        oval(
+            mesh,
             at(-3.6, -0.9),
             0.22 * s,
+            0.22 * s,
+            0.0,
+            segs.min(8),
             Color32::from_rgba_unmultiplied(255, 255, 255, 90),
         );
     }
-    if s > 1.0 {
-        let ant = Stroke::new((0.3 * s).max(0.7), col(coat.dark, 0.9));
+    // Antennae, like the legs, are a hairline below `Full` and only fog her
+    // head there.
+    if lod == Lod::Full && s > 1.0 {
+        let aw = (0.3 * s).max(0.7);
+        let ac = col(coat.dark, 0.9);
         for k in 0..2 {
             let (root, bend, tip) = if top {
                 // From above the pair splay out either side of the head.
@@ -811,7 +1065,7 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
                     at(-5.7, -2.0 + 1.1 * o),
                 )
             };
-            painter.add(Shape::line(vec![root, bend, tip], ant));
+            path(mesh, &[root, bend, tip], aw, ac);
         }
     }
 
@@ -819,18 +1073,32 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
     // lumps slung under the back of the thorax rather than as a load carried
     // anywhere else on the animal.
     if *pollen > 0.05 {
-        let r = (0.45 + 0.75 * pollen) * s;
-        // The load's own colour, which is the flower's: see `pollen_color`.
-        let basket = *pollen_color;
         // Side on the two baskets overlap, one behind the other; from above
         // they sit out on either side.
-        if top {
-            ellipse(painter, at(0.3, 2.4), r * 1.3, r, lean, col(basket, 1.0));
-            ellipse(painter, at(0.3, -2.4), r * 1.3, r, lean, col(basket, 0.8));
+        let (a, b) = if top {
+            ((0.3, 2.4), (0.3, -2.4))
         } else {
-            ellipse(painter, at(-0.2, 2.3), r * 1.3, r, lean, col(basket, 1.0));
-            ellipse(painter, at(0.9, 2.6), r * 1.3, r, lean, col(basket, 0.65));
-        }
+            ((-0.2, 2.3), (0.9, 2.6))
+        };
+        let shade = if top { 0.8 } else { 0.65 };
+        oval(
+            mesh,
+            at(a.0, a.1),
+            load * 1.3,
+            load,
+            lean,
+            segs.min(8),
+            col(basket, 1.0),
+        );
+        oval(
+            mesh,
+            at(b.0, b.1),
+            load * 1.3,
+            load,
+            lean,
+            segs.min(8),
+            col(basket, shade),
+        );
     }
 }
 
@@ -840,17 +1108,113 @@ fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
 }
 
-/// An axis-aligned ellipse turned by `angle`, as a filled polygon.
-fn ellipse(painter: &Painter, c: Pos2, rx: f32, ry: f32, angle: f32, fill: Color32) {
+/// Unit-circle points at 24 even steps, so that taking every second, third or
+/// fourth of them gives the 12-, 8- or 6-sided ring the three tiers ask for
+/// without a trig call per vertex. (P2 builds shared trig tables for the hex
+/// grid; fold this into them when it lands.)
+const RING_STEPS: usize = 24;
+static RING: std::sync::LazyLock<[(f32, f32); RING_STEPS]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let (sin, cos) = (i as f32 / RING_STEPS as f32 * TAU).sin_cos();
+        (cos, sin)
+    })
+});
+
+/// The ring the thoracic pile is laid out on: 30 points, offset by the 0.2 rad
+/// the drawing has always started it at so the bristles do not line up with the
+/// body's axis.
+const PILE_STEPS: usize = 30;
+/// How many bristles are actually drawn, coarsest last. Each has to divide
+/// [`PILE_STEPS`] so it can be taken as a stride through the one table.
+const PILE_COUNTS: [usize; 4] = [30, 15, 10, 6];
+static PILE: std::sync::LazyLock<[(f32, f32); PILE_STEPS]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let (sin, cos) = (i as f32 * TAU / PILE_STEPS as f32 + 0.2).sin_cos();
+        (cos, sin)
+    })
+});
+
+/// Add one vertex, and hand back its index.
+fn vert(mesh: &mut Mesh, p: Pos2, color: Color32) -> u32 {
+    let i = mesh.vertices.len() as u32;
+    mesh.vertices.push(Vertex {
+        pos: p,
+        uv: WHITE_UV,
+        color,
+    });
+    i
+}
+
+/// A convex outline, filled as a triangle fan off its first point.
+fn fan(mesh: &mut Mesh, pts: &[Pos2], fill: Color32) {
+    if pts.len() < 3 || fill.a() == 0 {
+        return;
+    }
+    let base = mesh.vertices.len() as u32;
+    for &p in pts {
+        vert(mesh, p, fill);
+    }
+    for k in 1..pts.len() as u32 - 1 {
+        mesh.add_triangle(base, base + k, base + k + 1);
+    }
+}
+
+/// An ellipse of radii `rx` by `ry` turned by `angle`, cut into `segs`
+/// segments: a fan of `segs + 1` vertices.
+fn oval(mesh: &mut Mesh, c: Pos2, rx: f32, ry: f32, angle: f32, segs: usize, fill: Color32) {
+    debug_assert!(
+        segs > 0 && RING_STEPS.is_multiple_of(segs),
+        "{segs} is not a ring"
+    );
+    if fill.a() == 0 {
+        return;
+    }
+    let stride = RING_STEPS / segs;
     let (sin, cos) = angle.sin_cos();
-    let pts: Vec<Pos2> = (0..20)
-        .map(|i| {
-            let t = i as f32 / 20.0 * std::f32::consts::TAU;
-            let (x, y) = (rx * t.cos(), ry * t.sin());
-            pos2(c.x + x * cos - y * sin, c.y + x * sin + y * cos)
-        })
-        .collect();
-    painter.add(Shape::convex_polygon(pts, fill, Stroke::NONE));
+    let centre = vert(mesh, c, fill);
+    for i in 0..segs {
+        let (ct, st) = RING[i * stride];
+        let (x, y) = (rx * ct, ry * st);
+        vert(
+            mesh,
+            pos2(c.x + x * cos - y * sin, c.y + x * sin + y * cos),
+            fill,
+        );
+    }
+    let n = segs as u32;
+    for i in 0..n {
+        mesh.add_triangle(centre, centre + 1 + i, centre + 1 + (i + 1) % n);
+    }
+}
+
+/// A straight line from `a` to `b`, `w` wide, as a quad.
+fn bar(mesh: &mut Mesh, a: Pos2, b: Pos2, w: f32, color: Color32) {
+    if color.a() == 0 {
+        return;
+    }
+    let d = b - a;
+    let len = d.length();
+    if len < 1e-6 {
+        return;
+    }
+    let off = vec2(-d.y, d.x) / len * (w * 0.5);
+    let base = mesh.vertices.len() as u32;
+    vert(mesh, a + off, color);
+    vert(mesh, a - off, color);
+    vert(mesh, b - off, color);
+    vert(mesh, b + off, color);
+    mesh.add_triangle(base, base + 1, base + 2);
+    mesh.add_triangle(base, base + 2, base + 3);
+}
+
+/// A polyline `w` wide, one quad a segment. The corners are left unmitred: at
+/// the widths anything here is drawn — legs, antennae and the abdominal bands,
+/// none of them much over a point — the notch a mitre would fill is well under
+/// a pixel.
+fn path(mesh: &mut Mesh, pts: &[Pos2], w: f32, color: Color32) {
+    for pair in pts.windows(2) {
+        bar(mesh, pair[0], pair[1], w, color);
+    }
 }
 
 #[cfg(test)]
@@ -1028,6 +1392,23 @@ mod tests {
         })
     }
 
+    /// One bee's geometry, at the scale that puts her radius at `r` points.
+    fn bee_mesh(r: f32, caste: Caste, wing: f32, pollen_color: Color32) -> Mesh {
+        let mut mesh = Mesh::default();
+        add(
+            &mut mesh,
+            pos2(200.0, 150.0),
+            scale_for(r),
+            &sample(caste, wing, pollen_color),
+        );
+        mesh
+    }
+
+    /// What a bee costs, in the unit a frame is actually billed in.
+    fn verts(r: f32, caste: Caste, wing: f32) -> usize {
+        bee_mesh(r, caste, wing, POLLEN_UNKNOWN).vertices.len()
+    }
+
     fn spread(shapes: &[Shape]) -> Rect {
         let mut r = Rect::NOTHING;
         for s in shapes {
@@ -1044,14 +1425,14 @@ mod tests {
     /// shapes, so a settled bee is also the cheaper one.
     #[test]
     fn a_settled_bee_folds_her_wings() {
-        let folded = drawn(Caste::Worker, 0.0, POLLEN_UNKNOWN);
-        let beating = drawn(Caste::Worker, 1.0, POLLEN_UNKNOWN);
-        assert!(
-            folded.len() < beating.len(),
-            "folded wings drew {} shapes against a beat's {}",
-            folded.len(),
-            beating.len()
-        );
+        for r in [3.0, 7.0, 28.8] {
+            let folded = verts(r, Caste::Worker, 0.0);
+            let beating = verts(r, Caste::Worker, 1.0);
+            assert!(
+                folded < beating,
+                "at radius {r} folded wings drew {folded} vertices against a beat's {beating}"
+            );
+        }
     }
 
     /// The baskets are painted in whatever colour the drawing is handed, so a
@@ -1059,20 +1440,25 @@ mod tests {
     #[test]
     fn the_baskets_take_the_colour_they_are_given() {
         let odd = Color32::from_rgb(3, 251, 7);
-        let shown = drawn(Caste::Worker, 0.0, odd);
-        let plain = drawn(Caste::Worker, 0.0, POLLEN_UNKNOWN);
-        let has = |shapes: &[Shape], want: Color32| {
-            shapes.iter().any(|s| match s {
-                Shape::Circle(c) => near(c.fill, want),
-                Shape::Path(path) => near(path.fill, want),
-                _ => false,
-            })
-        };
-        assert!(
-            has(&shown, odd),
-            "the load should be drawn in its own colour"
-        );
-        assert!(!has(&plain, odd), "and not in it when it wasn't asked for");
+        // At every tier, including the blob, where the load is the only thing
+        // left of her job and so has the most work to do.
+        for r in [3.0, 7.0, 28.8] {
+            let shown = bee_mesh(r, Caste::Worker, 0.0, odd);
+            let plain = bee_mesh(r, Caste::Worker, 0.0, POLLEN_UNKNOWN);
+            assert!(
+                has_colour(&shown, odd),
+                "at radius {r} the load should be drawn in its own colour"
+            );
+            assert!(
+                !has_colour(&plain, odd),
+                "at radius {r} it shouldn't be, when it wasn't asked for"
+            );
+        }
+    }
+
+    /// Whether any vertex of the mesh is painted (near enough) this colour.
+    fn has_colour(mesh: &Mesh, want: Color32) -> bool {
+        mesh.vertices.iter().any(|v| near(v.color, want))
     }
 
     /// Two colours the same bar the shading the drawing puts on them.
@@ -1113,33 +1499,152 @@ mod tests {
         );
     }
 
-    /// A later pass batches every bee into one mesh, so the per-bee shape count
-    /// is a budget. Reshaping the castes must not spend more of it.
+    /// Every bee in a view goes into one mesh, so the per-bee vertex count is a
+    /// budget a few hundred bees will multiply. Reshaping the castes must not
+    /// spend more of it.
     #[test]
-    fn a_caste_costs_no_more_shapes_to_draw_than_a_worker() {
-        let worker = drawn(Caste::Worker, 1.0, POLLEN_UNKNOWN).len();
+    fn a_caste_costs_no_more_to_draw_than_a_worker() {
+        let worker = verts(28.8, Caste::Worker, 1.0);
         for caste in [Caste::Drone, Caste::Queen] {
-            let n = drawn(caste, 1.0, POLLEN_UNKNOWN).len();
+            let n = verts(28.8, caste, 1.0);
             assert!(
                 n as f32 <= worker as f32 * 1.1,
-                "a {caste:?} cost {n} shapes against a worker's {worker}"
+                "a {caste:?} cost {n} vertices against a worker's {worker}"
             );
         }
     }
 
-    /// Prints the per-bee shape count, which is the budget a later batching
-    /// pass has to work to. Run with `--ignored --nocapture` to read it off.
+    /// Prints the per-bee vertex count at each tier, which is what a frame is
+    /// billed. Run with `--ignored --nocapture` to read it off.
     #[test]
     #[ignore = "a measurement, not a check"]
-    fn shape_counts() {
+    fn vertex_counts() {
+        for r in [3.0_f32, 7.0, 15.0, 28.8, 40.0] {
+            for caste in [Caste::Worker, Caste::Drone, Caste::Queen] {
+                for wing in [0.0, 1.0] {
+                    println!(
+                        "r {r:>5} {:?} {caste:?} wing {wing}: {} vertices",
+                        lod_for(r),
+                        verts(r, caste, wing)
+                    );
+                }
+            }
+        }
+    }
+
+    /// Every tier draws the *same animal*, smaller — so each one has to fit the
+    /// room `scale_for` promised the caller — give or take the fifth of it that
+    /// a beating wing has always reached past the body — and shrink with it.
+    ///
+    /// This is not a theoretical worry: the blob's abdomen was first written
+    /// with its radii in body units rather than screen points, which left it
+    /// the same size whatever room it was given and swelling out past the rest
+    /// of her at the small end. Nothing else noticed.
+    #[test]
+    fn a_bee_of_every_tier_fits_the_room_she_is_given() {
+        let extent = |r: f32| {
+            let mesh = bee_mesh(r, Caste::Worker, 1.0, POLLEN_UNKNOWN);
+            let b = Shape::mesh(mesh).visual_bounding_rect();
+            (b.width().max(b.height()) / 2.0, b.center())
+        };
+        let mut last = 0.0;
+        for r in [3.0_f32, 7.0, 15.0, 28.8] {
+            let (half, centre) = extent(r);
+            assert!(
+                half <= r * 1.2,
+                "{:?} at radius {r} reached {half} points",
+                lod_for(r)
+            );
+            assert!(
+                half >= r * 0.5,
+                "{:?} at radius {r} only reached {half} points",
+                lod_for(r)
+            );
+            assert!(half > last, "a bee of radius {r} should outgrow the last");
+            last = half;
+            assert!(
+                (centre - pos2(200.0, 150.0)).length() < r,
+                "{:?} at radius {r} is drawn off its own centre",
+                lod_for(r)
+            );
+        }
+    }
+
+    /// The ladder is a promise to the call sites, so its boundaries are pinned
+    /// rather than left to drift with whatever the drawing happens to need.
+    #[test]
+    fn the_ladder_steps_where_it_says_it_does() {
+        assert_eq!(lod_for(0.0), Lod::Blob);
+        assert_eq!(lod_for(BLOB_UNDER - 0.01), Lod::Blob);
+        assert_eq!(lod_for(BLOB_UNDER), Lod::Simple);
+        assert_eq!(lod_for(FULL_FROM - 0.01), Lod::Simple);
+        assert_eq!(lod_for(FULL_FROM), Lod::Full);
+        assert_eq!(lod_for(1000.0), Lod::Full);
+        // And the comb's own bees, which is the case the thresholds were set
+        // for: a frame on an ordinary window gives each bee about 15 points of
+        // room, and must not be quietly demoted.
+        assert_eq!(lod_for(15.0), Lod::Full);
+        assert_eq!(lod_for(10.6), Lod::Full, "nor on a 1280-wide window");
+    }
+
+    /// The point of the ladder: less room buys less drawing, every step of the
+    /// way and for every caste.
+    #[test]
+    fn a_smaller_bee_never_costs_more_than_a_larger_one() {
         for caste in [Caste::Worker, Caste::Drone, Caste::Queen] {
             for wing in [0.0, 1.0] {
-                println!(
-                    "{caste:?} wing {wing}: {}",
-                    drawn(caste, wing, POLLEN_UNKNOWN).len()
+                let blob = verts(3.0, caste, wing);
+                let simple = verts(7.0, caste, wing);
+                let full = verts(15.0, caste, wing);
+                assert!(
+                    blob < simple && simple < full,
+                    "{caste:?} wing {wing} cost {blob}/{simple}/{full}                      vertices at blob/simple/full"
                 );
             }
         }
+    }
+
+    /// The budget each tier was built to. A busy comb draws a few hundred bees
+    /// and a browser frame has about 150k vertices in it to spend on the lot.
+    #[test]
+    fn each_tier_stays_inside_its_budget() {
+        let full = verts(15.0, Caste::Worker, 1.0);
+        assert!(full <= 330, "a full bee cost {full} vertices");
+        let simple = verts(7.0, Caste::Worker, 1.0);
+        assert!(
+            (simple as f32) < full as f32 * 0.5,
+            "a simple bee cost {simple} against a full one's {full}"
+        );
+        let blob = verts(3.0, Caste::Worker, 1.0);
+        assert!(blob <= 48, "a blob cost {blob} vertices");
+    }
+
+    /// The whole reason `add` exists: a crowd is one buffer, and it costs what
+    /// its bees cost and not a vertex more.
+    #[test]
+    fn a_crowd_goes_into_one_mesh() {
+        let shapes = frame(|pt| {
+            let mut mesh = Mesh::default();
+            for i in 0..100 {
+                add(
+                    &mut mesh,
+                    pos2(10.0 + (i % 10) as f32 * 30.0, 10.0 + (i / 10) as f32 * 28.0),
+                    scale_for(12.0),
+                    &sample(Caste::Worker, 1.0, POLLEN_UNKNOWN),
+                );
+            }
+            pt.add(Shape::mesh(mesh));
+        });
+        assert_eq!(shapes.len(), 1, "a hundred bees should be one shape");
+        let Shape::Mesh(mesh) = &shapes[0] else {
+            panic!("a crowd should be a mesh")
+        };
+        let one = verts(12.0, Caste::Worker, 1.0);
+        assert_eq!(
+            mesh.vertices.len(),
+            one * 100,
+            "a hundred bees should cost a hundred bees"
+        );
     }
 
     #[test]

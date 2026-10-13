@@ -2169,6 +2169,12 @@ fn draw_bees(painter: &Painter, stage: &Stage, flights: &Flights) {
     /// How far along the flight to look to see which way a bee is going.
     const LOOK: f32 = 0.02;
     let now = stage.time as f64;
+    // Every bee in the scene goes into one mesh. They are drawn in a single
+    // run, between the pollinators and the foreground, with nothing of anyone
+    // else's in among them — so gathering them up puts not one shape in a
+    // different order than it was in before, and costs one buffer where a busy
+    // tile used to cost a few thousand.
+    let mut mesh = egui::Mesh::default();
     for (&bseed, v) in flights.visits.iter().filter(|(_, v)| v.shown) {
         for seed in crowd(bseed) {
             // Each member sets off at its own moment within the spread.
@@ -2211,7 +2217,7 @@ fn draw_bees(painter: &Painter, stage: &Stage, flights: &Flights) {
                 None => (spot.pos, spot.scale, facing(0.0, seed), spot.flying),
             };
             draw_bee(
-                painter,
+                &mut mesh,
                 stage,
                 p,
                 scale,
@@ -2224,6 +2230,9 @@ fn draw_bees(painter: &Painter, stage: &Stage, flights: &Flights) {
                 wing,
             );
         }
+    }
+    if !mesh.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
     }
 }
 
@@ -2260,7 +2269,7 @@ fn crowd(bseed: u64) -> impl Iterator<Item = u64> {
 /// circles, which is what read as a bee-shaped button before.
 #[allow(clippy::too_many_arguments)]
 fn draw_bee(
-    painter: &Painter,
+    mesh: &mut egui::Mesh,
     stage: &Stage,
     p: Pos2,
     scale: f32,
@@ -2274,8 +2283,8 @@ fn draw_bee(
     // here "how far away" is simply how small it is drawn.
     let far = (1.0 - scale).clamp(0.0, 1.0) * 0.4;
     let lit = |c: Color32, n: f32| air.far(air.lit(c, n), far);
-    bee::draw(
-        painter,
+    bee::add(
+        mesh,
         p,
         scale,
         &bee::Bee {
