@@ -4358,3 +4358,156 @@ fn units_readout_report() {
         }
     }
 }
+
+/// What the graphical front-end actually hands the GPU, view by view.
+///
+/// The browser build (egui_glow) re-uploads every mesh every frame and shares
+/// one thread with the simulation, so the figure that decides whether the game
+/// runs in a tab is *vertices per frame*. The working budget is about 150k.
+///
+/// The baseline this replaces is the table in the code review's performance
+/// section, taken with an out-of-tree `egui_kittest` probe that no longer
+/// exists: comb (busy) ~11.6k shapes / ~206k vertices / 1.8 + 2.2 ms, and the
+/// forage scene up to ~12.7k shapes / ~213k vertices / 2.1 + 3.0 ms, both
+/// native, release, at 1600×1000. Figures from this diagnostic are measured on
+/// whatever machine runs it, so compare runs rather than quoting one.
+///
+/// Run with `cargo test --release --features gui --lib gui_geometry_report --
+/// --ignored --nocapture`.
+#[test]
+#[cfg(feature = "gui")]
+#[ignore = "GUI geometry report; run with --release --ignored --nocapture"]
+fn gui_geometry_report() {
+    use crate::sim::{MapKind, TICKS_PER_DAY};
+
+    // 1600×1000, the size the review measured at.
+    let size = egui::vec2(1600.0, 1000.0);
+    // A procedural map rather than Tasmania: the island costs ~330 ms to
+    // generate and nothing here looks at its shape.
+    let new = || App::with_seed_map(7, MapKind::Procedural { w: 60, h: 40 });
+
+    println!("size={}x{}", size.x, size.y);
+
+    // The overworld and the yard, which draw few bees or none, for context.
+    for view in ["overworld", "yard"] {
+        let g = crate::gui::geometry(new(), view, size, 4);
+        println!(
+            "view={view} bees={} shapes={} vertices={} bee_vertices={} scene_vertices={} build_ms={:.2} tess_ms={:.2}",
+            g.bees,
+            g.shapes,
+            g.vertices,
+            g.bee_vertices,
+            g.vertices - g.bee_vertices.min(g.vertices),
+            g.build_ms,
+            g.tess_ms
+        );
+    }
+
+    // A busy comb: a colony run into high summer with the hive open, so the
+    // interior animation has stocked the hall with its full crowd and the
+    // drones are at their seasonal peak.
+    let mut app = new();
+    app.view = crate::app::ViewMode::Hive;
+    for _ in 0..(120 * TICKS_PER_DAY) {
+        app.tick();
+    }
+    println!(
+        "comb state: day={} population={} hall_bees={}",
+        app.clock.tick / TICKS_PER_DAY,
+        app.current_hive().population(),
+        app.current_hive().hall_bees.len()
+    );
+    let g = crate::gui::geometry(app, "comb", size, 4);
+    println!(
+        "view=comb bees={} shapes={} vertices={} bee_vertices={} scene_vertices={} build_ms={:.2} tess_ms={:.2}",
+        g.bees,
+        g.shapes,
+        g.vertices,
+        g.bee_vertices,
+        g.vertices - g.bee_vertices.min(g.vertices),
+        g.build_ms,
+        g.tess_ms
+    );
+
+    // The forage scene of whichever tile the colony is working hardest, which
+    // is where its crowd of drawn bees is.
+    let grown = || {
+        let mut app = new();
+        for _ in 0..(120 * TICKS_PER_DAY) {
+            app.tick();
+        }
+        app
+    };
+    let app = grown();
+    // The scene only works a tile that is actually in bloom (or is water), so
+    // the busiest *blooming* tile is the one with a crowd on it to draw.
+    let month = app.clock.month();
+    let crowd = |t: (i32, i32)| -> usize {
+        app.apiaries
+            .iter()
+            .flat_map(|a| a.hives.iter())
+            .map(|h| h.bees_on_tile(t))
+            .sum()
+    };
+    let tiles: Vec<(i32, i32)> = (0..app.world.h)
+        .flat_map(|y| (0..app.world.w).map(move |x| (x, y)))
+        .filter(|&(x, y)| app.world.get(x, y).is_some_and(|t| t.explored))
+        .collect();
+    // Two scenes, because they cost very differently and the difference is
+    // not the bees. A tile in flower carries a meadow of blossoms under its
+    // crowd; open water carries nothing but the crowd, so it is the cleaner
+    // look at what the bees themselves cost.
+    let in_bloom = tiles
+        .iter()
+        .copied()
+        .filter(|&(x, y)| app.world.flowers(x, y).is_some_and(|f| f.in_bloom(month)))
+        .max_by_key(|&t| crowd(t))
+        .filter(|&t| crowd(t) > 0);
+    let water = tiles
+        .iter()
+        .copied()
+        .filter(|&(x, y)| {
+            app.world.get(x, y).map(|t| t.terrain) == Some(crate::sim::world::Terrain::Water)
+        })
+        .max_by_key(|&t| crowd(t));
+    for (label, tile) in [("flowers", in_bloom), ("water", water)] {
+        let Some(tile) = tile else { continue };
+        println!(
+            "forage({label}) state: tile={tile:?} bees_on_tile={} flowers={:?}",
+            crowd(tile),
+            app.world.flowers(tile.0, tile.1).map(|p| p.species.name())
+        );
+        let mut scene = grown();
+        scene.cursor = tile;
+        scene.resource_tile = Some(tile);
+        scene.view = crate::app::ViewMode::Resource;
+        // The flight animation fills over a few seconds of wall clock, so the
+        // scene is given a run of frames to put its crowd in the air.
+        let g = crate::gui::geometry(scene, "forage", size, 240);
+        println!(
+            "view=forage({label}) bees={} shapes={} vertices={} bee_vertices={} scene_vertices={} build_ms={:.2} tess_ms={:.2}",
+            g.bees,
+            g.shapes,
+            g.vertices,
+            g.bee_vertices,
+            g.vertices - g.bee_vertices.min(g.vertices),
+            g.build_ms,
+            g.tess_ms
+        );
+    }
+
+    // One bee at each tier of the detail ladder, which is the per-bee budget
+    // the views are spending.
+    for (tier, r, verts) in crate::gui::bee_tier_costs() {
+        println!("bee tier={tier} radius_px={r:.1} vertices={verts}");
+    }
+
+    // And the crowd the review measured: five hundred of them at once.
+    for r in [15.0_f32, 7.0, 3.0] {
+        let (tier, verts, build, tess) = crate::gui::bee_crowd_cost(500, r);
+        println!(
+            "crowd=500 tier={tier} radius_px={r:.1} vertices={verts} \
+             build_ms={build:.2} tess_ms={tess:.2}"
+        );
+    }
+}

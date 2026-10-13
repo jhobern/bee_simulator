@@ -3391,6 +3391,227 @@ pub fn run_web() {
     });
 }
 
+/// What one headless frame of a view costs the renderer.
+///
+/// The browser build re-uploads every mesh to the GPU every frame, so the
+/// number that decides whether the game runs in a tab is *vertices per frame*
+/// rather than anything about the simulation. [`crate::tests`] turns this into
+/// the standing `gui_geometry_report` diagnostic; it lives here because the
+/// views themselves are private to this module.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Geometry {
+    /// How many bees the frame asked [`bee::add`] for.
+    pub bees: usize,
+    /// Of `vertices`, how many the bees and their shadows accounted for. The
+    /// rest is the scene they stand on, which this drawing cannot move.
+    pub bee_vertices: usize,
+    /// Leaf shapes handed to the tessellator, counting into nested `Shape::Vec`
+    /// rather than calling each of those one shape.
+    pub shapes: usize,
+    pub vertices: usize,
+    pub build_ms: f32,
+    pub tess_ms: f32,
+}
+
+/// Measure one frame of `view` (`"overworld"`, `"yard"`, `"comb"` or
+/// `"forage"`) drawn at `size` into a headless context.
+///
+/// `app` arrives already in whatever state the view is to be measured in —
+/// which day it is, which hive is open, which tile the forage scene is of —
+/// because that state belongs to the caller's question, not to the drawing.
+/// Several frames are run and the last is the one measured: egui settles fonts
+/// and panel widths over its first couple of frames, and the forage scene's
+/// flight animation only has bees in the air once its clock has run on a
+/// little.
+#[cfg(test)]
+pub(crate) fn geometry(app: App, view: &str, size: egui::Vec2, frames: usize) -> Geometry {
+    fn leaves(shape: &egui::Shape, out: &mut usize) {
+        match shape {
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    leaves(s, out);
+                }
+            }
+            _ => *out += 1,
+        }
+    }
+
+    let mut gui = GuiApp::with_app(app);
+    gui.view = match view {
+        "yard" => GuiView::Yard,
+        "comb" => GuiView::Comb,
+        "forage" => GuiView::Forage,
+        _ => GuiView::Overworld,
+    };
+    // The status panel is a chunk of a small window and nothing to do with the
+    // view being measured; fold it away so the figures are the view's own.
+    gui.status_open = false;
+    let ctx = egui::Context::default();
+    let mut out = Geometry::default();
+    for f in 0..frames.max(1) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            // A wall clock for the animations that run off one. A sixtieth of a
+            // second a frame is what a browser tab would be giving them.
+            time: Some(f as f64 / 60.0),
+            ..Default::default()
+        };
+        bee::drawn_reset();
+        let start = std::time::Instant::now();
+        let frame = ctx.run_ui(input, |ui| {
+            let _ = gui.draw(ui);
+        });
+        out.build_ms = start.elapsed().as_secs_f32() * 1000.0;
+        out.bees = bee::drawn_count();
+        out.bee_vertices = bee::drawn_vertices();
+        let ppp = frame.pixels_per_point;
+        let shapes = frame.shapes;
+        let start = std::time::Instant::now();
+        let prims = ctx.tessellate(shapes.clone(), ppp);
+        out.tess_ms = start.elapsed().as_secs_f32() * 1000.0;
+        out.shapes = 0;
+        for cs in &shapes {
+            leaves(&cs.shape, &mut out.shapes);
+        }
+        // Text and anything else that only becomes geometry in the tessellator
+        // is counted there, so the vertex figure is what the GPU is really
+        // handed rather than what the drawing happened to name.
+        out.vertices = prims
+            .iter()
+            .map(|p| match &p.primitive {
+                egui::epaint::Primitive::Mesh(m) => m.vertices.len(),
+                egui::epaint::Primitive::Callback(_) => 0,
+            })
+            .sum();
+    }
+    out
+}
+
+/// What one bee costs at each rung of the detail ladder: the tier's name, the
+/// on-screen radius measured at, and the vertices she tessellates to. The
+/// per-bee budget the views are spending, for `gui_geometry_report`.
+#[cfg(test)]
+pub(crate) fn bee_tier_costs() -> Vec<(String, f32, usize)> {
+    let ctx = egui::Context::default();
+    let mut out = Vec::new();
+    // 14.6 is the comb's own bee on a 1600-wide window, which is the figure
+    // the budget is argued over.
+    for r in [3.0f32, 7.0, 14.6, 15.0, 40.0] {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(400.0, 300.0),
+            )),
+            ..Default::default()
+        };
+        let frame = ctx.run_ui(input, |ui| {
+            let lit = |c: egui::Color32, _: f32| c;
+            bee::draw(
+                ui.painter(),
+                egui::pos2(200.0, 150.0),
+                bee::scale_for(r),
+                &bee::Bee {
+                    lit: &lit,
+                    light: 0.8,
+                    key_side: 0.0,
+                    pose: bee::Pose::Top { heading: 0.0 },
+                    beat: 0.0,
+                    pollen: 1.0,
+                    pollen_color: bee::POLLEN_UNKNOWN,
+                    wing: 0.0,
+                    walk: 1.0,
+                    gait: 0.0,
+                    tongue: 0.0,
+                    coat: bee::Coat::WORKER,
+                    caste: bee::Caste::Worker,
+                },
+            );
+        });
+        // Everything egui itself drew (the panel background) comes first; the
+        // bee is what the closure added on top, so measure the frame against an
+        // empty one of the same size.
+        let empty = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(400.0, 300.0),
+                )),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        let count = |shapes: Vec<egui::epaint::ClippedShape>| -> usize {
+            ctx.tessellate(shapes, 1.0)
+                .iter()
+                .map(|p| match &p.primitive {
+                    egui::epaint::Primitive::Mesh(m) => m.vertices.len(),
+                    egui::epaint::Primitive::Callback(_) => 0,
+                })
+                .sum()
+        };
+        let verts = count(frame.shapes).saturating_sub(count(empty.shapes));
+        out.push((format!("{:?}", bee::lod_for(r)), r, verts));
+    }
+    out
+}
+
+/// What a crowd of `n` bees of radius `r` costs: vertices, milliseconds to
+/// build the mesh, milliseconds to tessellate it.
+///
+/// The review's figure for the old drawing was five hundred bees at about 292k
+/// vertices and 7 ms, so this measures the same crowd rather than arguing from
+/// a per-bee figure.
+#[cfg(test)]
+pub(crate) fn bee_crowd_cost(n: usize, r: f32) -> (String, usize, f32, f32) {
+    let lit = |c: egui::Color32, _: f32| c;
+    let bee = bee::Bee {
+        lit: &lit,
+        light: 0.8,
+        key_side: 0.0,
+        pose: bee::Pose::Top { heading: 0.7 },
+        beat: 0.0,
+        pollen: 1.0,
+        pollen_color: bee::POLLEN_UNKNOWN,
+        wing: 1.0,
+        walk: 1.0,
+        gait: 0.0,
+        tongue: 0.0,
+        coat: bee::Coat::WORKER,
+        caste: bee::Caste::Worker,
+    };
+    let start = std::time::Instant::now();
+    let mut mesh = egui::Mesh::default();
+    for i in 0..n {
+        let x = 20.0 + (i % 40) as f32 * 2.5 * r;
+        let y = 20.0 + (i / 40) as f32 * 2.5 * r;
+        bee::add(&mut mesh, egui::pos2(x, y), bee::scale_for(r), &bee);
+    }
+    let build_ms = start.elapsed().as_secs_f32() * 1000.0;
+    let verts = mesh.vertices.len();
+    let ctx = egui::Context::default();
+    // The tessellator wants fonts loaded even for a mesh that has no text in
+    // it, and they only arrive on the first pass through the context.
+    let _ = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(400.0, 300.0),
+            )),
+            ..Default::default()
+        },
+        |_| {},
+    );
+    let shapes = vec![egui::epaint::ClippedShape {
+        clip_rect: egui::Rect::EVERYTHING,
+        shape: egui::Shape::mesh(mesh),
+    }];
+    let start = std::time::Instant::now();
+    let _ = ctx.tessellate(shapes, 1.0);
+    let tess_ms = start.elapsed().as_secs_f32() * 1000.0;
+    (format!("{:?}", bee::lod_for(r)), verts, build_ms, tess_ms)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
