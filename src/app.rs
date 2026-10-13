@@ -1060,6 +1060,9 @@ impl App {
         // Restored levels are wherever the bees left them, so every patch may
         // have regrowth owing; rebuild the queue rather than trusting it.
         self.world.wake_all_flora(day_coord(day));
+        // Fog and forage have both been put back behind the mutators that
+        // normally stamp a row, so the whole map is news to any view cache.
+        self.world.touch_all_rows();
         self.apiaries = save.apiaries;
         self.sel_apiary = save.sel_apiary.min(self.apiaries.len().saturating_sub(1));
         let hive_count = self

@@ -501,8 +501,7 @@ pub fn draw_overworld(
         // larger than Tasmania, gets here. The texture is laid out on the hex
         // grid's own world space, one texel per hex, so `[0, span]` maps
         // corner-to-corner onto exactly the ground the hexes would cover.
-        let (tex, (span_w, span_h)) =
-            overview.texture(ui.ctx(), world, app.clock.tick, app.clock.month());
+        let (tex, (span_w, span_h)) = overview.texture(ui.ctx(), world, app.clock.month());
         // The raster's first texel is hex (0, 0), whose *centre* sits at world
         // origin, so the quad starts half a cell up and to the left of it.
         let o = vec2(hex::COL_STEP * 0.5, 0.5);
@@ -524,7 +523,7 @@ pub fn draw_overworld(
         if lod > 1 {
             // Coarse cells read the cached pyramid rather than the tiles under
             // them, so bring it up to date first — a band at a time, on a timer.
-            summary.refresh(world, app.clock.tick, month);
+            summary.refresh(world, month);
         }
         // Outlined hexes are inset slightly so the dark edges read as separate
         // cells. Without outlines that inset would instead open hairline seams
@@ -917,6 +916,7 @@ mod tests {
             flora_day: None,
             flora_plan: Vec::new(),
             active: Vec::new(),
+            rows: Default::default(),
         };
         let mut put = |x: i32, y: i32| {
             world.tiles[(y * w + x) as usize].terrain = Terrain::Water;
@@ -947,7 +947,7 @@ mod tests {
         // average of the tiles it stands for.
         let world = coastal_world();
         let mut summary = MapSummary::new();
-        summary.refresh(&world, 0, Month::January);
+        summary.refresh(&world, Month::January);
         let (mut worst, mut total, mut n) = (0.0f32, 0.0f32, 0.0f32);
         for cy in 1..31 {
             for cx in 1..31 {
@@ -1009,6 +1009,7 @@ mod tests {
             flora_day: None,
             flora_plan: Vec::new(),
             active: Vec::new(),
+            rows: Default::default(),
         };
         let summary = super::super::summary::MapSummary::new();
         let at = |x| sample_patch(&world, &summary, x, 0, 1, Month::January).map(|p| p.fill);
@@ -1079,6 +1080,7 @@ mod tests {
             flora_day: None,
             flora_plan: Vec::new(),
             active: Vec::new(),
+            rows: Default::default(),
         };
         let summary = super::super::summary::MapSummary::new();
         let at = |x, y| {
