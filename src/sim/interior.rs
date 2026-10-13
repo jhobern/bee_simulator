@@ -475,6 +475,28 @@ pub struct CellOrder {
     pub min_row_term: f32,
 }
 
+impl CellOrder {
+    /// How many cells this ranking covers.
+    pub fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    /// The cell index ranked at `pos`.
+    pub fn cell_at(&self, pos: usize) -> usize {
+        self.cells[pos] as usize
+    }
+
+    /// Where cell `ci` sits in the ranking.
+    pub fn rank_of(&self, ci: usize) -> usize {
+        self.rank[ci] as usize
+    }
+
+    /// The squared in-frame distance of the cell ranked at `pos`.
+    pub fn dist2_at(&self, pos: usize) -> f32 {
+        self.dist2[pos]
+    }
+}
+
 fn build_order(n: usize) -> CellOrder {
     let rows = n / FRAME_COLS;
     let cx = FRAME_COLS as f32 / 2.0;
@@ -566,6 +588,18 @@ pub struct FrameBits {
 const RANK_BASE: usize = PLANES;
 
 impl FrameBits {
+    /// Has nothing been built yet? True of a frame that has just come off the
+    /// wire, since the planes are `#[serde(skip)]`.
+    pub fn is_empty(&self) -> bool {
+        self.bits.is_empty()
+    }
+
+    /// Do two frames' planes hold exactly the same bits? Used by the tests to
+    /// check the incrementally maintained planes against a fresh rebuild.
+    pub fn same_bits(&self, other: &FrameBits) -> bool {
+        self.len == other.len && self.bits == other.bits
+    }
+
     fn build(cells: &[Cell]) -> FrameBits {
         let len = cells.len();
         let words = len.div_ceil(64);
