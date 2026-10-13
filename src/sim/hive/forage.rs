@@ -376,7 +376,14 @@ impl Hive {
         let mut placed = 0u32;
         for (kind, n, from) in deposits {
             requested += n;
-            placed += self.store(kind, n, from);
+            let got = self.store(kind, n, from);
+            // Measurement only: what the colony actually got into comb, which
+            // is not what the foragers carried home once the comb is full.
+            match kind {
+                Resource::Pollen => self.day.pollen_in += got as f32,
+                _ => self.day.nectar_in += got as f32,
+            }
+            placed += got;
         }
         if placed < requested {
             self.note(

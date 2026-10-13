@@ -1,5 +1,6 @@
 use super::*;
 use crate::geometry::Vec2;
+use crate::sim::stats::DeathCause;
 use crate::sim::time::{Clock, Season, TICKS_PER_DAY};
 use rand::Rng;
 
@@ -11,8 +12,18 @@ impl Hive {
     pub fn economy_step(&mut self, clock: &Clock, temp: f32, rng: &mut impl Rng) {
         let tick = clock.tick;
         self.now = tick;
-        // Bees die of old age.
-        self.bees.retain(|b| tick < b.dies);
+        // Bees die of old age. Each one is logged to the day's counters
+        // (measurement only; see `crate::sim::stats`) before she is dropped, so
+        // lifespans can be checked against the literature.
+        let day = &mut self.day;
+        self.bees.retain(|b| {
+            if tick < b.dies {
+                true
+            } else {
+                day.record_death(b.born, tick, DeathCause::OldAge);
+                false
+            }
+        });
 
         if !tick.is_multiple_of(ECON_INTERVAL) {
             return;
@@ -66,11 +77,13 @@ impl Hive {
         self.recount();
 
         // New adult bees.
+        self.day.brood_emerged += emerged;
         let center: Vec2 = self.pos.into();
         for _ in 0..emerged {
             if self.bees.len() >= MAX_POP {
                 break;
             }
+            self.day.bees_emerged += 1;
             let lifespan = birth_lifespan(clock.season(), rng);
             self.bees.push(Bee {
                 pos: center,
@@ -201,6 +214,7 @@ impl Hive {
                     self.build_debt = 0.0;
                     break;
                 }
+                self.day.honey_wax += 1.0;
                 self.build_food -= 1.0;
             }
         }
@@ -233,6 +247,12 @@ impl Hive {
                 self.take_food()
             };
             if ate {
+                // Split the unit between the bees' own ration and the extra
+                // the cold made them burn, in the same proportion the feed
+                // factor added it. Measurement only.
+                let ration = 1.0 / heat_factor;
+                self.day.honey_adults += ration;
+                self.day.honey_heating += 1.0 - ration;
                 self.feed_debt -= 1.0;
             } else {
                 fed_fully = false;
@@ -270,6 +290,7 @@ impl Hive {
         self.nurse_food_debt += larvae * NURSE_HONEY_PER_LARVA_DAY * dt_days;
         while self.nurse_food_debt >= 1.0 {
             if self.take_food() {
+                self.day.honey_brood += 1.0;
                 self.nurse_food_debt -= 1.0;
             } else {
                 break;
@@ -279,6 +300,7 @@ impl Hive {
         let mut pollen_short = false;
         while self.nurse_pollen_debt >= 1.0 {
             if self.take_pollen() {
+                self.day.pollen_brood += 1.0;
                 self.nurse_pollen_debt -= 1.0;
             } else {
                 pollen_short = true;
@@ -293,7 +315,9 @@ impl Hive {
             let starved = self.brood_starve_debt.floor() as u32;
             if starved > 0 {
                 self.brood_starve_debt -= starved as f32;
-                if self.kill_larvae(starved) > 0 {
+                let lost = self.kill_larvae(starved);
+                self.day.larvae_starved += lost;
+                if lost > 0 {
                     self.note(
                         MsgLevel::Alert,
                         "No pollen \u{2014} nurse bees can't feed the brood",
@@ -312,6 +336,7 @@ impl Hive {
         self.adult_pollen_debt += pop * ADULT_POLLEN_PER_BEE_DAY * dt_days;
         while self.adult_pollen_debt >= 1.0 {
             if self.take_pollen() {
+                self.day.pollen_adults += 1.0;
                 self.adult_pollen_debt -= 1.0;
             } else {
                 self.adult_pollen_debt = 0.0;
@@ -416,6 +441,12 @@ impl Hive {
             (self.hive_temp + (BROOD_IDEAL - self.hive_temp) * strength).min(BROOD_IDEAL)
         };
 
+        // Measurement only: one sample of the weather and the nest's answer to
+        // it per economy step, so the day's row can report the range a colony
+        // actually sat through rather than a single instant.
+        self.day
+            .sample_temps(ambient, self.hive_temp, self.brood_temp);
+
         // Brood health: developing brood is lost when the core strays out of the
         // safe band — cooked when the whole box overheats, or chilled when the
         // cluster can no longer hold the core warm — the loss growing with how
@@ -432,7 +463,13 @@ impl Hive {
             let n = self.brood_loss_debt.floor() as u32;
             if n > 0 {
                 self.brood_loss_debt -= n as f32;
-                if self.kill_brood(n) > 0 {
+                let lost = self.kill_brood(n);
+                if self.hive_temp > BROOD_MAX {
+                    self.day.brood_overheated += lost;
+                } else {
+                    self.day.brood_chilled += lost;
+                }
+                if lost > 0 {
                     self.note(
                         MsgLevel::Alert,
                         if self.hive_temp > BROOD_MAX {
@@ -455,6 +492,12 @@ impl Hive {
             let leaving = (self.bees.len() as f32 * SWARM_LEAVE_FRAC) as usize;
             if leaving > 0 {
                 let keep = self.bees.len() - leaving;
+                let day = &mut self.day;
+                for bee in &self.bees[keep..] {
+                    day.record_death(bee.born, tick, DeathCause::Swarmed);
+                }
+                day.swarms += 1;
+                day.swarm_bees += leaving as u32;
                 self.bees.truncate(keep);
                 self.last_swarm = tick;
                 self.swarms_issued += 1;
