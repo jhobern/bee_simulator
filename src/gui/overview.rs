@@ -110,7 +110,7 @@ impl MapOverview {
                             terrain::ground(t.terrain, t.elevation, terrain::jitter(x, y, 0x5EED));
                         if !t.explored {
                             shadowed(base)
-                        } else if let Some(f) = t.flowers.as_ref().filter(|f| f.in_bloom(month)) {
+                        } else if let Some(f) = world.flowers(x, y).filter(|f| f.in_bloom(month)) {
                             let (r, g, b) = f.species.color();
                             lerp(base, egui::Color32::from_rgb(r, g, b), 0.32)
                         } else {

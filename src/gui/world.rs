@@ -347,9 +347,8 @@ fn sample_patch(
     let fill = if tile.explored { base } else { shadowed(base) };
     // Only tiles whose flowers are actually in blossom this month carry the
     // bloom cue; off-season sites read bare.
-    let bloom = tile
-        .flowers
-        .as_ref()
+    let bloom = world
+        .flowers(cx, cy)
         .filter(|f| tile.explored && f.in_bloom(month))
         .map(|f| {
             let (r, g, b) = f.species.color();
@@ -824,7 +823,7 @@ fn tile_info(app: &App, x: i32, y: i32) -> Vec<String> {
         Some(t) if !t.explored => out.push("Unexplored".into()),
         Some(t) => {
             out.push(t.terrain.name().to_string());
-            if let Some(f) = &t.flowers {
+            if let Some(f) = app.world.flowers(x, y) {
                 let month = app.clock.month();
                 out.push(format!(
                     "{} · {:.0}% cover",
@@ -867,7 +866,6 @@ mod tests {
                     terrain: Terrain::Grass,
                     elevation: 0.5,
                     explored: true,
-                    flowers: None
                 };
                 (w * h) as usize
             ],
@@ -875,6 +873,8 @@ mod tests {
             seed: 1,
             on_tasmania: false,
             flora_sites: Vec::new(),
+            flora: Vec::new(),
+            flora_at: Default::default(),
             flora_month: None,
             active: Vec::new(),
         };
@@ -955,7 +955,6 @@ mod tests {
             terrain: Terrain::Forest,
             elevation: 0.5,
             explored,
-            flowers: None,
         };
         let world = World {
             w: 2,
@@ -965,6 +964,8 @@ mod tests {
             seed: 1,
             on_tasmania: false,
             flora_sites: Vec::new(),
+            flora: Vec::new(),
+            flora_at: Default::default(),
             flora_month: None,
             active: Vec::new(),
         };
@@ -1003,7 +1004,6 @@ mod tests {
                 terrain: Terrain::Grass,
                 elevation: 0.4,
                 explored: true,
-                flowers: None,
             };
             n * n
         ];
@@ -1033,6 +1033,8 @@ mod tests {
             seed: 1,
             on_tasmania: false,
             flora_sites: Vec::new(),
+            flora: Vec::new(),
+            flora_at: Default::default(),
             flora_month: None,
             active: Vec::new(),
         };
