@@ -7,6 +7,12 @@
 //! `src/bin/gui.rs` both build on top of it.
 
 pub mod app;
+/// Colour-difference maths (CIE L\*a\*b\*, ΔE2000 and dichromat simulation)
+/// used to hold the comb palette to a measured standard rather than to taste.
+/// Tests only — none of it is compiled into the game.
+#[cfg(test)]
+mod cielab;
+pub mod comb_palette;
 pub mod geometry;
 pub mod keys;
 pub mod pollen;
