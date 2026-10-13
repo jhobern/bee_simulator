@@ -581,6 +581,7 @@ fn advertised_patches_recruit_more_foragers() {
         flora_day: None,
         flora_plan: Vec::new(),
         active: Vec::new(),
+        rows: Default::default(),
     };
     let advertised = (1, 5);
     let plain = (9, 5);
@@ -1271,6 +1272,7 @@ fn heavy_rain_recalls_foragers_but_light_rain_lets_them_shelter() {
             flora_day: None,
             flora_plan: Vec::new(),
             active: Vec::new(),
+            rows: Default::default(),
         }
     };
     // Midday, so daylight-gated shelter behaviour is in effect (a bee
@@ -1394,6 +1396,7 @@ fn a_forager_hops_to_a_nearby_patch_when_its_blossom_runs_dry() {
         flora_day: None,
         flora_plan: Vec::new(),
         active: Vec::new(),
+        rows: Default::default(),
     };
     for (x, y, f) in patches {
         world.set_flowers(x, y, f);
@@ -1485,6 +1488,7 @@ fn a_forager_heads_home_when_no_nearby_patch_has_forage() {
         flora_day: None,
         flora_plan: Vec::new(),
         active: Vec::new(),
+        rows: Default::default(),
     };
     for (x, y, f) in patches {
         world.set_flowers(x, y, f);
@@ -2453,6 +2457,7 @@ fn bare_world(n: i32) -> crate::sim::world::World {
         flora_day: None,
         flora_plan: Vec::new(),
         active: Vec::new(),
+        rows: Default::default(),
     }
 }
 
@@ -2625,6 +2630,7 @@ fn one_patch_world(patch: (i32, i32), nectar: f32) -> crate::sim::world::World {
         flora_day: None,
         flora_plan: Vec::new(),
         active: Vec::new(),
+        rows: Default::default(),
     };
     for (x, y, f) in patches {
         world.set_flowers(x, y, f);
@@ -2851,6 +2857,7 @@ fn landing_on_a_flower_opens_up_the_ground_around_it() {
         flora_day: None,
         flora_plan: Vec::new(),
         active: Vec::new(),
+        rows: Default::default(),
     };
     for i in 0..(11 * 11) {
         world.set_flowers(

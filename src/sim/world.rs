@@ -77,6 +77,14 @@ impl FlowerPatch {
         self.species.bloom(month) > 0.0 || self.has_nectar() || self.has_pollen()
     }
 
+    /// Everything about a patch the map draws it by: which blossom it shows,
+    /// and whether it has forage enough to read as in flower out of season
+    /// (see [`FlowerPatch::in_bloom`]). Levels move constantly; this changes
+    /// hardly ever, and it is this that a row is stamped for.
+    fn look(&self) -> (Species, bool, bool) {
+        (self.species, self.has_nectar(), self.has_pollen())
+    }
+
     /// This patch's seasonal ceilings at calendar position `t` — what regrowth
     /// climbs toward, and decays back to once the species is out of bloom. See
     /// [`crate::sim::flora::day_coord`]: `t` moves every game-day, so a flow
@@ -181,6 +189,96 @@ pub struct World {
     /// worked every step can't be queued twice.
     #[serde(skip)]
     pub active: Vec<u32>,
+    /// Which rows of the map have changed in a way the view can see, and when.
+    ///
+    /// Derived state: never saved, and reconstructed on load (see
+    /// [`RowEpochs`]) so every row reads as changed to any cache that outlives
+    /// the world it was built from.
+    #[serde(skip)]
+    pub(crate) rows: RowEpochs,
+}
+
+/// A stamp per world row saying when its *appearance* last changed, so the
+/// view's caches can re-derive the handful of rows that have moved instead of
+/// the whole island on a timer.
+///
+/// The stamps come from one process-wide counter rather than a per-world one.
+/// That is what makes a cache safe across a load: a restored `World` gets a
+/// value no cache can already be holding, so everything it holds reads stale.
+/// A per-world counter starting from zero would hand a fresh world the very
+/// numbers a cache had recorded against the old one, and the map would quietly
+/// stop updating until something else invalidated it.
+#[derive(Clone, Debug)]
+pub struct RowEpochs {
+    /// The last stamp issued to this world. Also the stamp every row reads as
+    /// while `rows` is still empty, so a world that has never been touched
+    /// answers consistently.
+    epoch: u64,
+    /// One stamp per row, or empty before the first touch.
+    rows: Vec<u64>,
+}
+
+impl Default for RowEpochs {
+    fn default() -> Self {
+        Self {
+            epoch: next_epoch(),
+            rows: Vec::new(),
+        }
+    }
+}
+
+/// Hand out the next never-before-used row stamp.
+fn next_epoch() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A borrowed flower patch a forager is taking from, from
+/// [`World::forage_mut`]. Behaves as a `&mut FlowerPatch`; on release it
+/// compares what the patch now looks like against what it looked like when it
+/// was borrowed, and stamps the row if the map's picture of it has changed.
+pub struct ForageMut<'a> {
+    world: &'a mut World,
+    /// Position of the patch in [`World::flora`], resolved once so release
+    /// costs no lookup.
+    n: usize,
+    y: i32,
+    was: (Species, bool, bool),
+}
+
+impl ForageMut<'_> {
+    fn patch(&self) -> &FlowerPatch {
+        // The slot was checked to hold a patch before the guard was made, and
+        // nothing but this guard can reach `flora` while it lives.
+        self.world.flora[self.n]
+            .as_ref()
+            .expect("patch outlived guard")
+    }
+}
+
+impl std::ops::Deref for ForageMut<'_> {
+    type Target = FlowerPatch;
+    fn deref(&self) -> &FlowerPatch {
+        self.patch()
+    }
+}
+
+impl std::ops::DerefMut for ForageMut<'_> {
+    fn deref_mut(&mut self) -> &mut FlowerPatch {
+        self.world.flora[self.n]
+            .as_mut()
+            .expect("patch outlived guard")
+    }
+}
+
+impl Drop for ForageMut<'_> {
+    fn drop(&mut self) {
+        if self.patch().look() != self.was {
+            let y = self.y;
+            self.world.touch_row(y);
+        }
+    }
 }
 /// Which map a game is playing, and everything world-gen needs to rebuild it
 /// from a seed. Saves store this (plus the seed and the fog-of-war overlay)
@@ -230,6 +328,46 @@ const REST_TOLERANCE: f32 = 0.005;
 const WATER_REACH: i32 = 50;
 
 impl World {
+    /// When row `y` last changed in a way the map can see — fog lifting, a
+    /// patch coming into or going out of blossom, the ground itself changing.
+    /// A view cache keeps the stamp it last read per row and re-derives only
+    /// the rows whose stamp has moved; the value itself means nothing beyond
+    /// "different from before".
+    pub fn row_epoch(&self, y: i32) -> u64 {
+        match self.rows.rows.get(y.max(0) as usize) {
+            Some(&e) => e,
+            // Before the first touch every row is at the world's own stamp,
+            // which is already unlike anything an older cache holds.
+            None => self.rows.epoch,
+        }
+    }
+
+    /// Record that row `y` now looks different. Cheap enough to call on any
+    /// suspicion, but callers should only call it when the map's *appearance*
+    /// has really changed: a patch's nectar moving without crossing the
+    /// threshold that makes it read as in blossom changes nothing on screen,
+    /// and stamping it would put the old whole-map rebuild back by another
+    /// route.
+    pub fn touch_row(&mut self, y: i32) {
+        if y < 0 || y >= self.h {
+            return;
+        }
+        if self.rows.rows.len() != self.h.max(0) as usize {
+            // Materialise at the stamp readers have already been told, so
+            // filling the table in is not itself a change.
+            self.rows.rows = vec![self.rows.epoch; self.h.max(0) as usize];
+        }
+        self.rows.epoch = next_epoch();
+        self.rows.rows[y as usize] = self.rows.epoch;
+    }
+
+    /// Mark the whole map as changed, for the wholesale moves no single row
+    /// owns.
+    pub fn touch_all_rows(&mut self) {
+        self.rows.epoch = next_epoch();
+        self.rows.rows = vec![self.rows.epoch; self.h.max(0) as usize];
+    }
+
     pub fn idx(&self, x: i32, y: i32) -> Option<usize> {
         if x < 0 || y < 0 || x >= self.w || y >= self.h {
             None
@@ -278,10 +416,24 @@ impl World {
 
     /// As [`World::flowers`], mutably. Note this does *not* put the patch on
     /// the regrowth queue: taking forage from a patch goes through
-    /// [`World::forage_mut`], which does.
-    pub fn flowers_mut(&mut self, x: i32, y: i32) -> Option<&mut FlowerPatch> {
-        let i = self.idx(x, y)?;
-        self.flowers_at_mut(i as u32)
+    /// [`World::forage_mut`], which does. It does stamp the row if the change
+    /// is one the map can see — see [`ForageMut`].
+    pub fn flowers_mut(&mut self, x: i32, y: i32) -> Option<ForageMut<'_>> {
+        let i = self.idx(x, y)? as u32;
+        self.watched(i, y)
+    }
+
+    /// Borrow the patch on tile index `i`, on row `y`, under the watch that
+    /// stamps the row if the patch ends up looking different.
+    fn watched(&mut self, i: u32, y: i32) -> Option<ForageMut<'_>> {
+        let n = *self.flora_at.get(&i)? as usize;
+        let was = self.flora.get(n)?.as_ref()?.look();
+        Some(ForageMut {
+            world: self,
+            n,
+            y,
+            was,
+        })
     }
 
     /// The patch on tile index `i`. The flora passes already hold tile indices
@@ -291,7 +443,12 @@ impl World {
         self.flora.get(n as usize)?.as_ref()
     }
 
-    pub fn flowers_at_mut(&mut self, i: u32) -> Option<&mut FlowerPatch> {
+    /// The patch on tile index `i`, mutably and *unwatched*: a change made
+    /// through this one does not stamp the tile's row, so it is for the flora
+    /// passes in this module, which compare each patch themselves and stamp in
+    /// a batch. Everything else should go through [`World::flowers_mut`] or
+    /// [`World::forage_mut`].
+    pub(crate) fn flowers_at_mut(&mut self, i: u32) -> Option<&mut FlowerPatch> {
         let n = *self.flora_at.get(&i)?;
         self.flora.get_mut(n as usize)?.as_mut()
     }
@@ -331,6 +488,7 @@ impl World {
                 self.reindex_flora();
             }
         }
+        self.touch_row(y);
     }
 
     /// Take the flowers off tile `(x, y)`, dropping it from the flowering-site
@@ -344,6 +502,7 @@ impl World {
             self.flora_sites.remove(n);
             self.flora.remove(n);
             self.reindex_flora();
+            self.touch_row(y);
         }
     }
 
@@ -354,6 +513,7 @@ impl World {
         self.flora.clear();
         self.flora_at.clear();
         self.active.clear();
+        self.touch_all_rows();
     }
 
     /// Reveal a tile. Returns Some((x,y)) if this call *newly* explored a tile
@@ -364,6 +524,7 @@ impl World {
             && !self.tiles[i].explored
         {
             self.tiles[i].explored = true;
+            self.touch_row(y);
             if self.flowers_at(i as u32).is_some() {
                 return Some((x, y));
             }
@@ -398,10 +559,12 @@ impl World {
         // Compact in place: survivors are written back to the front of the
         // queue and the tail is dropped, so draining costs no allocation.
         let mut keep = 0;
+        let mut flipped: Vec<i32> = Vec::new();
         for slot in 0..self.active.len() {
             let i = self.active[slot];
             let still_regrowing = match self.flowers_at_mut(i) {
                 Some(f) => {
+                    let was = f.look();
                     let (want_n, want_p) = f.targets(t);
                     f.nectar = relax(f.nectar, want_n, step);
                     f.pollen = relax(f.pollen, want_p, step);
@@ -413,6 +576,12 @@ impl World {
                         f.pollen = want_p;
                     }
                     f.regrowing = !resting;
+                    // Regrowth crossing the threshold where a worked-out patch
+                    // starts offering forage again is one of the few ways the
+                    // map's look changes between seasons.
+                    if f.look() != was {
+                        flipped.push(i as i32 / self.w);
+                    }
                     !resting
                 }
                 None => false,
@@ -423,6 +592,9 @@ impl World {
             }
         }
         self.active.truncate(keep);
+        for y in flipped {
+            self.touch_row(y);
+        }
     }
 
     /// Queue every flowering patch unconditionally, for callers with no month in
@@ -492,7 +664,13 @@ impl World {
     /// Hand back a mutable handle on this tile's flowers, queueing the patch for
     /// regrowth. This is the route by which forage *leaves* a tile, so taking
     /// from a patch is exactly what wakes it up.
-    pub fn forage_mut(&mut self, x: i32, y: i32) -> Option<&mut FlowerPatch> {
+    ///
+    /// The handle is a guard rather than a plain reference so that a draw-down
+    /// which strips the patch below the level at which it reads as in blossom
+    /// stamps the row on the way out — whatever the caller did with it. Every
+    /// forager's take goes through here, so there is no second place to
+    /// remember.
+    pub fn forage_mut(&mut self, x: i32, y: i32) -> Option<ForageMut<'_>> {
         let idx = self.idx(x, y)? as u32;
         let fresh = self.flowers_at(idx).is_some_and(|f| !f.regrowing);
         if fresh {
@@ -501,7 +679,7 @@ impl World {
                 f.regrowing = true;
             }
         }
-        self.flowers_at_mut(idx)
+        self.watched(idx, y)
     }
 
     /// Rebuild the tile-index → site-position map from [`World::flora_sites`],
@@ -608,6 +786,8 @@ impl World {
         self.plan_flora();
 
         let seed = self.seed;
+        let w = self.w;
+        let mut flipped: Vec<i32> = Vec::new();
         let (sites, flora, plan, active) = (
             &self.flora_sites,
             &mut self.flora,
@@ -619,6 +799,7 @@ impl World {
             let Some(f) = flora[n].as_mut() else {
                 continue;
             };
+            let was = f.look();
             // Carry the draw-down onto the new ceiling before anything else,
             // so only genuinely-foraged patches need regrowing.
             if let Some(from) = from {
@@ -632,6 +813,15 @@ impl World {
             if f.regrowing {
                 active.push(i);
             }
+            // A change of crop repaints the tile, and the day's move of the
+            // ceilings can carry a patch over (or under) the level at which it
+            // reads as having forage on offer.
+            if f.look() != was {
+                flipped.push(i as i32 / w);
+            }
+        }
+        for y in flipped {
+            self.touch_row(y);
         }
     }
 
@@ -858,6 +1048,7 @@ impl World {
             flora_day: None,
             flora_plan: Vec::new(),
             active: Vec::new(),
+            rows: Default::default(),
         };
         world.place_hive(start);
         // Patches are laid down part-stocked, so they all start with regrowth
@@ -1301,6 +1492,7 @@ mod tests {
                 flora_day: None,
                 flora_plan: Vec::new(),
                 active: Vec::new(),
+                rows: Default::default(),
             };
             w.set_flowers(0, 0, patch);
             w
@@ -1364,6 +1556,7 @@ mod tests {
                 flora_day: None,
                 flora_plan: Vec::new(),
                 active: Vec::new(),
+                rows: Default::default(),
             }
         };
         // Day 16 ≈ January (midsummer), day 40 ≈ July (midwinter).
@@ -1422,6 +1615,7 @@ mod tests {
             flora_day: None,
             flora_plan: Vec::new(),
             active: Vec::new(),
+            rows: Default::default(),
         };
         world.regenerate(&Clock {
             tick: 40 * TICKS_PER_DAY,
@@ -1450,9 +1644,132 @@ mod tests {
             flora_day: None,
             flora_plan: Vec::new(),
             active: Vec::new(),
+            rows: Default::default(),
         };
         w.set_flowers(0, 0, patch);
         w
+    }
+
+    #[test]
+    fn a_row_is_stamped_when_the_fog_lifts_on_it_and_not_otherwise() {
+        let mut w = World::from_seed(12, MapKind::Procedural { w: 60, h: 40 });
+        let before: Vec<u64> = (0..w.h).map(|y| w.row_epoch(y)).collect();
+        // Revealing ground already seen is not a change.
+        w.reveal(4, 9);
+        let after_first = w.row_epoch(9);
+        assert_ne!(after_first, before[9], "the fog lifting left no mark");
+        w.reveal(4, 9);
+        assert_eq!(w.row_epoch(9), after_first, "revealing twice counted twice");
+        for y in 0..w.h {
+            if y != 9 {
+                assert_eq!(
+                    w.row_epoch(y),
+                    before[y as usize],
+                    "row {y} was stamped too"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn forage_stamps_a_row_only_when_the_patch_changes_how_it_looks() {
+        // The whole point of stamping rows rather than rebuilding on a timer:
+        // nectar moves constantly and almost never changes what the map draws.
+        // If every sip stamped a row the old whole-island rebuild would be
+        // back, just spelled differently.
+        let mut w = one_patch_world(Species::AppleBlossom);
+        let settled = Clock {
+            tick: 8 * TICKS_PER_DAY + 1000,
+        };
+        w.settle_flora(settled.total_days());
+        {
+            let mut f = w.forage_mut(0, 0).unwrap();
+            f.nectar = 20.0;
+            f.pollen = 20.0;
+        }
+        let quiet = w.row_epoch(0);
+        {
+            // A forager's load off a well-stocked patch: nothing to see.
+            let mut f = w.forage_mut(0, 0).unwrap();
+            f.nectar -= 1.0;
+        }
+        assert_eq!(w.row_epoch(0), quiet, "an ordinary sip stamped the row");
+        {
+            // Taking the last of the nectar changes what the tile offers.
+            let mut f = w.forage_mut(0, 0).unwrap();
+            f.nectar = 0.0;
+        }
+        assert_ne!(
+            w.row_epoch(0),
+            quiet,
+            "a patch worked out left the map none the wiser"
+        );
+    }
+
+    #[test]
+    fn regrowth_back_over_the_threshold_stamps_the_row() {
+        // The other direction: a stripped patch coming back into offer.
+        let mut w = one_patch_world(Species::AppleBlossom);
+        let noon = Clock {
+            tick: 8 * TICKS_PER_DAY + 1000,
+        };
+        w.settle_flora(noon.total_days());
+        {
+            let mut f = w.forage_mut(0, 0).unwrap();
+            f.nectar = 0.0;
+            f.pollen = 0.0;
+        }
+        let stripped = w.row_epoch(0);
+        let mut steps = 0;
+        while w.flowers(0, 0).is_some_and(|f| !f.has_nectar()) && steps < 500 {
+            w.regenerate(&Clock {
+                tick: noon.tick + steps * 25,
+            });
+            steps += 1;
+        }
+        assert!(
+            w.flowers(0, 0).unwrap().has_nectar(),
+            "the patch never grew back"
+        );
+        assert_ne!(
+            w.row_epoch(0),
+            stripped,
+            "the blossom came back without the map hearing of it"
+        );
+    }
+
+    #[test]
+    fn a_change_of_crop_stamps_the_row_it_happened_on() {
+        // A seasonal reseat repaints the tile in a different species' colour,
+        // which is as visible a change as any.
+        let mut w = World::from_seed(12, MapKind::Procedural { w: 60, h: 40 });
+        w.settle_flora(0);
+        let mut swaps = 0;
+        for day in 1..200 {
+            let before: Vec<Species> = w
+                .flora_slots()
+                .iter()
+                .map(|f| f.as_ref().unwrap().species)
+                .collect();
+            let stamps: Vec<u64> = (0..w.h).map(|y| w.row_epoch(y)).collect();
+            w.settle_flora(day);
+            for (n, &was) in before.iter().enumerate() {
+                if w.flora_slots()[n].as_ref().unwrap().species == was {
+                    continue;
+                }
+                swaps += 1;
+                let y = w.flora_sites[n] as i32 / w.w;
+                assert_ne!(
+                    w.row_epoch(y),
+                    stamps[y as usize],
+                    "day {day}: site {n} changed crop with no mark on its row"
+                );
+            }
+        }
+        assert!(
+            swaps > 0,
+            "no site ever changed crop, so this proves nothing"
+        );
     }
 
     #[test]
@@ -1475,7 +1792,7 @@ mod tests {
         };
         world.regenerate(&noon);
         let cap = {
-            let f = world.forage_mut(0, 0).unwrap();
+            let mut f = world.forage_mut(0, 0).unwrap();
             f.nectar = 0.0;
             f.max_nectar * f.species.bloom_at(day_coord(noon.total_days()))
         };
@@ -1511,7 +1828,7 @@ mod tests {
             let draw = ceiling * draw_frac;
             for _ in 0..600 {
                 w.regenerate(&noon);
-                let f = w.forage_mut(0, 0).unwrap();
+                let mut f = w.forage_mut(0, 0).unwrap();
                 f.nectar = (f.nectar - draw).max(0.0);
             }
             w.flowers_at(0).unwrap().nectar / ceiling
@@ -1564,8 +1881,10 @@ mod tests {
         );
 
         // A forager takes a load.
-        let f = w.forage_mut(0, 0).expect("the tile has flowers");
-        f.nectar -= 5.0;
+        {
+            let mut f = w.forage_mut(0, 0).expect("the tile has flowers");
+            f.nectar -= 5.0;
+        }
         assert_eq!(w.active, vec![0], "taking forage should queue the patch");
 
         // It stays queued while it climbs back, then leaves of its own accord.
@@ -1591,7 +1910,7 @@ mod tests {
         let mut w = one_patch_world(Species::AppleBlossom);
         for _ in 0..100 {
             w.regenerate(&noon);
-            let f = w.forage_mut(0, 0).unwrap();
+            let mut f = w.forage_mut(0, 0).unwrap();
             f.nectar = (f.nectar - 0.1).max(0.0);
         }
         assert_eq!(w.active.len(), 1, "queued once, however often it is worked");
@@ -1662,9 +1981,11 @@ mod tests {
         }
 
         // Work it down to a quarter of what it was offering.
-        let f = w.forage_mut(0, 0).unwrap();
-        f.nectar *= 0.25;
-        let species = f.species;
+        let species = {
+            let mut f = w.forage_mut(0, 0).unwrap();
+            f.nectar *= 0.25;
+            f.species
+        };
 
         let october = Clock {
             tick: september.tick + TICKS_PER_DAY * DAYS_PER_MONTH,
