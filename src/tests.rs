@@ -4511,3 +4511,108 @@ fn gui_geometry_report() {
         );
     }
 }
+
+/// How much CPU a game-day of simulation costs, and how that scales with the
+/// amount of comb and the number of colonies.
+///
+/// The sim's per-unit store and take operations used to scan every cell of
+/// every frame to place or draw one unit, which made the cost of a game-day
+/// grow with the square of the comb: more cells to scan, and more stores
+/// moving through them. This is the measurement that says whether it still
+/// does. Frame *size* is fixed until the frames themselves are re-scaled, so
+/// the comb is varied by frame count (boxes) instead, which exercises the
+/// same thing: more cells behind each search.
+///
+/// Each configuration is warmed for a season first, because an empty hive is
+/// cheap to simulate no matter how it is indexed — the cost only appears once
+/// there are stores moving in and out of a well-filled comb.
+#[test]
+#[ignore = "simulation cost report; run with --release --ignored --nocapture"]
+fn sim_cost_report() {
+    use crate::sim::TICKS_PER_DAY;
+    use crate::sim::hive::Hive;
+    use rand::SeedableRng;
+    use std::time::Instant;
+
+    const WARM_DAYS: u64 = 120;
+    const MEASURE_DAYS: u64 = 20;
+
+    // A hive stocked and grown the way a real one would be by late spring,
+    // with `boxes` boxes of eight frames each on it.
+    let build = |boxes: usize, hives: usize| -> App {
+        let mut app = App::with_seed(42);
+        let pos = app.apiaries[0].pos;
+        while app.apiaries[0].hives.len() < hives {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(app.apiaries[0].hives.len() as u64);
+            let mut hive = Hive::new(pos, app.clock.tick, &mut rng);
+            hive.water_source = app.world.nearest_water(pos);
+            app.apiaries[0].hives.push(hive);
+        }
+        for h in &mut app.apiaries[0].hives {
+            while h.boxes() < boxes && h.add_box() {}
+        }
+        for _ in 0..WARM_DAYS * TICKS_PER_DAY {
+            app.tick();
+        }
+        app
+    };
+
+    for &hives in &[1usize, 4] {
+        for &boxes in &[1usize, 2, 3, 4] {
+            let mut app = build(boxes, hives);
+            let frames: usize = app.apiaries[0].hives.iter().map(|h| h.frames.len()).sum();
+            let cells_per_frame = app.apiaries[0].hives[0].frames[0].cells.len();
+            let t = Instant::now();
+            for _ in 0..MEASURE_DAYS * TICKS_PER_DAY {
+                app.tick();
+            }
+            let per_day_per_hive = t.elapsed().as_secs_f64() / MEASURE_DAYS as f64 / hives as f64;
+            println!(
+                "cells_per_frame={cells_per_frame} frames={} hives={hives} days={MEASURE_DAYS} \
+                 seconds_per_game_day_per_hive={per_day_per_hive:.4}",
+                frames / hives
+            );
+        }
+    }
+
+    // The shape of a day. Foraging is a daylight activity, so the stores only
+    // move — and the searches only run — while the sun is up; the cost of a
+    // tick should rise and fall with it, and spike once at the day rollover
+    // when the colony's books are closed. Measured on one four-box hive, the
+    // configuration a developed colony actually reaches.
+    let mut app = build(4, 1);
+    // Line the clock up with the start of a day so the samples are comparable.
+    while app.clock.tick % TICKS_PER_DAY != 0 {
+        app.tick();
+    }
+    let mut worst = (0.0f64, 0u64);
+    let mut night = (0.0f64, 0u32);
+    let mut afternoon = (0.0f64, 0u32);
+    for _ in 0..TICKS_PER_DAY {
+        let hhmm = app.clock.hhmm();
+        let t = Instant::now();
+        app.tick();
+        let us = t.elapsed().as_secs_f64() * 1e6;
+        if us > worst.0 {
+            worst = (us, app.clock.tick % TICKS_PER_DAY);
+        }
+        match hhmm.0 {
+            0..=3 => {
+                night.0 += us;
+                night.1 += 1;
+            }
+            14..=16 => {
+                afternoon.0 += us;
+                afternoon.1 += 1;
+            }
+            _ => {}
+        }
+    }
+    println!(
+        "tick_cost_us night={:.1} mid_afternoon={:.1} worst={:.1} at_tick_of_day={}",
+        night.0 / night.1.max(1) as f64,
+        afternoon.0 / afternoon.1.max(1) as f64,
+        worst.0,
+        worst.1,
+    );
+}
