@@ -2235,6 +2235,194 @@ fn a_held_cell_reveals_itself_once_its_reveal_tick_passes() {
     );
 }
 
+/// Skipping rows that cannot hold a nearer cell must not change which cell the
+/// search picks — the queen hops onto it and the drones loaf on it.
+#[test]
+fn the_nearest_drawn_search_picks_what_a_whole_frame_scan_would() {
+    let mut rng = StdRng::seed_from_u64(91);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    let sel = hive.selected_frame;
+    let rows = hive.frames[sel].rows;
+    // A ragged sheet of comb: a drawn frame, a half-drawn one and a bare one
+    // are all frames a view can be sitting on.
+    for (n, i) in (0..hive.frames[sel].cells.len()).enumerate() {
+        if n % 7 == 0 || (n % 97) < 9 {
+            hive.frames[sel].cells[i] = Cell::Bare;
+        }
+    }
+    // The old search: every cell, in row-major order, first of two equally
+    // near cells winning.
+    let by_scan = |hive: &Hive, near: (f32, f32)| {
+        let mut best: Option<((usize, usize), f32)> = None;
+        for y in 0..rows {
+            for x in 0..FRAME_COLS {
+                if !hive.frames[sel].get(x, y).is_bare() {
+                    let dx = x as f32 - near.0;
+                    let dy = (y as f32 - near.1) * 2.0;
+                    let d = dx * dx + dy * dy;
+                    if best.is_none_or(|(_, bd)| d < bd) {
+                        best = Some(((x, y), d));
+                    }
+                }
+            }
+        }
+        best.map(|(c, _)| c)
+    };
+    for n in 0..400 {
+        let near = (
+            rng.random_range(-4.0..FRAME_COLS as f32 + 4.0),
+            rng.random_range(-4.0..rows as f32 + 4.0),
+        );
+        assert_eq!(
+            hive.nearest_drawn(sel, near),
+            by_scan(&hive, near),
+            "probe {n} at {near:?}"
+        );
+    }
+    // And a frame with nothing drawn on it has nothing to find.
+    for c in hive.frames[sel].cells.iter_mut() {
+        *c = Cell::Bare;
+    }
+    assert_eq!(hive.nearest_drawn(sel, (3.0, 3.0)), None);
+}
+
+/// The one ask the comb view makes for a drone must answer exactly what the
+/// three it used to make did: he is a cosmetic, but he is the same cosmetic.
+#[test]
+fn one_ask_for_a_drones_motion_answers_what_three_asks_did() {
+    let mut rng = StdRng::seed_from_u64(92);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    // Half the comb torn out, so the spots he snaps to are a real search.
+    let sel = hive.selected_frame;
+    for (n, i) in (0..hive.frames[sel].cells.len()).enumerate() {
+        if n % 3 == 0 {
+            hive.frames[sel].cells[i] = Cell::Bare;
+        }
+    }
+    let ahead = 0.3;
+    let mut moving = 0;
+    for i in 0..12 {
+        for step in 0..600 {
+            let time = step as f64 * 0.37;
+            let m = hive.drone_motion(sel, i, time, ahead).unwrap();
+            let at = hive.drone_pos(sel, i, time).unwrap();
+            let next = hive.drone_pos(sel, i, time + ahead).unwrap();
+            assert_eq!(m.at, at, "drone {i} at {time}");
+            assert_eq!(m.next, next, "drone {i} ahead of {time}");
+            let was = (next.0 - at.0).hypot(next.1 - at.1) / ahead as f32;
+            assert_eq!(m.speed(), was, "drone {i} speed at {time}");
+            if m.speed() > 0.05 {
+                moving += 1;
+            }
+        }
+    }
+    assert!(moving > 100, "the sweep should catch drones on the move");
+
+    // A frame with no drawn comb has nowhere for him to sit, by either ask.
+    for c in hive.frames[sel].cells.iter_mut() {
+        *c = Cell::Bare;
+    }
+    assert!(hive.drone_motion(sel, 0, 10.0, ahead).is_none());
+    assert!(hive.drone_pos(sel, 0, 10.0).is_none());
+}
+
+/// The whole-frame read the renderers use must show exactly what asking cell by
+/// cell would, holds and all — it is the same picture, built once instead of
+/// per cell.
+#[test]
+fn the_frames_shown_cells_match_asking_for_them_one_at_a_time() {
+    let (mut hive, mut rng) = laying_colony(7);
+    let sel = hive.selected_frame;
+    let mut clock = Clock::new();
+    let compare = |hive: &Hive, tick: u64| {
+        let shown = hive.shown_frame(sel, tick);
+        for y in 0..hive.frames[sel].rows {
+            for x in 0..FRAME_COLS {
+                assert_eq!(
+                    shown.get(x, y),
+                    hive.shown_cell(sel, x, y, tick),
+                    "cell ({x},{y}) at tick {tick}"
+                );
+            }
+        }
+    };
+    // Run the colony on so the frame fills with brood and stores, and compare
+    // the whole picture on every tick a cell is held back.
+    let mut held_ticks = 0;
+    for _ in 0..600 {
+        clock.tick += 1;
+        hive.economy_step(&clock, 20.0, &mut rng);
+        hive.interior_step(&clock, 1.0, &mut rng);
+        if hive
+            .work_spots
+            .iter()
+            .any(|w| w.frame == sel && clock.tick < w.reveal_at)
+        {
+            held_ticks += 1;
+            compare(&hive, clock.tick);
+        }
+    }
+    assert!(held_ticks > 20, "cells held back on {held_ticks} ticks");
+
+    // And once every hold has expired, so the frame's own contents show
+    // through (G2: the hold ends at `reveal_at` whether or not anything has
+    // pruned the spot, which nothing here has).
+    let last = hive
+        .work_spots
+        .iter()
+        .map(|w| w.reveal_at)
+        .max()
+        .unwrap_or(0);
+    compare(&hive, last.max(clock.tick));
+}
+
+/// The frame read borrows the hive for one draw, so a work spot added, moved or
+/// dropped since the last one is in the very next picture.
+#[test]
+fn a_work_spot_added_or_moved_shows_up_in_the_next_frame_read() {
+    let mut rng = StdRng::seed_from_u64(71);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    let sel = hive.selected_frame;
+    hive.work_spots.clear();
+    hive.frames[sel].set(1, 1, Cell::Honey(CELL_UNITS));
+    hive.frames[sel].set(2, 1, Cell::Honey(CELL_UNITS));
+    let tick = 100;
+    assert_eq!(
+        hive.shown_frame(sel, tick).get(1, 1),
+        Cell::Honey(CELL_UNITS)
+    );
+
+    hive.work_spots.push(WorkSpot {
+        frame: sel,
+        idx: Frame::idx(1, 1),
+        display: Cell::Comb,
+        reveal_at: tick + 10,
+    });
+    assert_eq!(hive.shown_frame(sel, tick).get(1, 1), Cell::Comb);
+
+    // Moved to the cell next door.
+    hive.work_spots[0].idx = Frame::idx(2, 1);
+    let shown = hive.shown_frame(sel, tick);
+    assert_eq!(shown.get(1, 1), Cell::Honey(CELL_UNITS));
+    assert_eq!(shown.get(2, 1), Cell::Comb);
+
+    // A spot on another frame holds nothing on this one.
+    hive.work_spots[0].frame = sel + 1;
+    assert_eq!(
+        hive.shown_frame(sel, tick).get(2, 1),
+        Cell::Honey(CELL_UNITS)
+    );
+
+    hive.work_spots.clear();
+    assert_eq!(
+        hive.shown_frame(sel, tick).get(2, 1),
+        Cell::Honey(CELL_UNITS)
+    );
+}
+
 /// Opening a hive starts its interior from a clean baseline. The GUI used to
 /// skip this, so a colony you came back to after a season judged every egg
 /// laid while you were away against a season-old snapshot.

@@ -3422,6 +3422,13 @@ pub(crate) struct Geometry {
     /// rather than calling each of those one shape.
     pub shapes: usize,
     pub vertices: usize,
+    /// Searches of the open frame for the cell nearest a point, and the cells
+    /// those searches read. The comb's loafing drones are what asks for them.
+    pub frame_scans: usize,
+    pub scanned_cells: usize,
+    /// Walks of the hive's work-spot list: the held cells a frame is still
+    /// showing the old look of.
+    pub work_spot_reads: usize,
     pub build_ms: f32,
     pub tess_ms: f32,
 }
@@ -3470,6 +3477,7 @@ pub(crate) fn geometry(app: App, view: &str, size: egui::Vec2, frames: usize) ->
             ..Default::default()
         };
         bee::drawn_reset();
+        crate::sim::hive::interior_anim::scans::reset();
         let start = std::time::Instant::now();
         let frame = ctx.run_ui(input, |ui| {
             let _ = gui.draw(ui);
@@ -3477,6 +3485,11 @@ pub(crate) fn geometry(app: App, view: &str, size: egui::Vec2, frames: usize) ->
         out.build_ms = start.elapsed().as_secs_f32() * 1000.0;
         out.bees = bee::drawn_count();
         out.bee_vertices = bee::drawn_vertices();
+        let (frame_scans, scanned_cells, work_spot_reads) =
+            crate::sim::hive::interior_anim::scans::counts();
+        out.frame_scans = frame_scans;
+        out.scanned_cells = scanned_cells;
+        out.work_spot_reads = work_spot_reads;
         let ppp = frame.pixels_per_point;
         let shapes = frame.shapes;
         let start = std::time::Instant::now();

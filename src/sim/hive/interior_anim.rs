@@ -552,15 +552,29 @@ impl Hive {
     }
 
     /// The drawn (non-bare) cell on frame `fi` nearest `near`, if any.
-    fn nearest_drawn(&self, fi: usize, near: (f32, f32)) -> Option<(usize, usize)> {
+    ///
+    /// Rows are read in order and the first of two equally near cells wins, so
+    /// this is a plain row-major search — but a row no cell of which can beat
+    /// the best found so far is skipped whole. The vertical term alone is a
+    /// lower bound on a row's distance, and the comparison below is strict, so
+    /// nothing a skipped row holds could have won.
+    pub(super) fn nearest_drawn(&self, fi: usize, near: (f32, f32)) -> Option<(usize, usize)> {
+        #[cfg(test)]
+        scans::charge_frame_scan();
         let rows = self.frames[fi].rows;
         let mut best: Option<((usize, usize), f32)> = None;
         for y in 0..rows {
+            let dy = (y as f32 - near.1) * 2.0;
+            let floor = dy * dy;
+            if best.is_some_and(|(_, bd)| floor >= bd) {
+                continue;
+            }
+            #[cfg(test)]
+            scans::charge_scanned_cells(FRAME_COLS);
             for x in 0..FRAME_COLS {
                 if !self.frames[fi].get(x, y).is_bare() {
                     let dx = x as f32 - near.0;
-                    let dy = (y as f32 - near.1) * 2.0;
-                    let d = dx * dx + dy * dy;
+                    let d = dx * dx + floor;
                     if best.is_none_or(|(_, bd)| d < bd) {
                         best = Some(((x, y), d));
                     }
@@ -740,12 +754,50 @@ impl Hive {
     /// comb without being "inside" the hive — the frame bench, which runs as
     /// an apiary view — would otherwise go on showing a cell's old contents
     /// for as long as it was left open.
+    ///
+    /// This searches the whole work-spot list, which is the right shape for the
+    /// one cell under the pointer. A renderer drawing the frame wants
+    /// [`Hive::shown_frame`] instead.
     pub fn shown_cell(&self, fi: usize, x: usize, y: usize, tick: u64) -> Cell {
+        #[cfg(test)]
+        scans::charge_work_spot_read();
         let idx = y * FRAME_COLS + x;
         self.work_spots
             .iter()
             .find(|w| w.frame == fi && w.idx == idx && tick < w.reveal_at)
             .map_or_else(|| self.frames[fi].get(x, y), |w| w.display)
+    }
+
+    /// Frame `fi` as the interior view shows it at `tick`, with the pending
+    /// [`WorkSpot`] holds resolved once for the whole frame.
+    ///
+    /// Both front-ends draw every cell of the open frame, and asking
+    /// [`Hive::shown_cell`] for each of them walks the work-spot list again
+    /// each time — a frame's worth of cells times every spot in the hive,
+    /// every drawn frame, for a handful of held cells. Reading the list once
+    /// into the frame's own shape costs a pass over the spots and nothing per
+    /// cell. The same first-spot-wins rule applies, so a cell held by two
+    /// spots shows what `shown_cell` would have shown.
+    pub fn shown_frame(&self, fi: usize, tick: u64) -> ShownFrame<'_> {
+        #[cfg(test)]
+        scans::charge_work_spot_read();
+        let frame = &self.frames[fi];
+        let mut held: Vec<Option<Cell>> = Vec::new();
+        for w in self
+            .work_spots
+            .iter()
+            .filter(|w| w.frame == fi && tick < w.reveal_at && w.idx < frame.cells.len())
+        {
+            // Nothing held on this frame is the common case, so the overlay is
+            // only allocated once there is something to put in it.
+            if held.is_empty() {
+                held = vec![None; frame.cells.len()];
+            }
+            if held[w.idx].is_none() {
+                held[w.idx] = Some(w.display);
+            }
+        }
+        ShownFrame { frame, held }
     }
 
     /// Whether a cell change is one a worker bee visibly works at (building
@@ -1588,13 +1640,36 @@ impl Hive {
     /// spell, then lumbers a few cells to the next, drifting slowly between
     /// haunts. Shared by the GUI and terminal views so both agree.
     pub fn drone_pos(&self, fi: usize, i: usize, time: f64) -> Option<(f32, f32)> {
+        self.drone_at(fi, i, time, &mut SpotMemo::default())
+    }
+
+    /// Where loafing drone `i` is on frame `fi` at `time` and where he will be
+    /// `ahead` ticks later — which is what it takes to draw him, since his
+    /// heading and his gait are both read off the ground he is covering.
+    ///
+    /// Asking [`Hive::drone_pos`] three times (once for the position, twice for
+    /// the step ahead) worked the same two loafing spots out three times over,
+    /// and each spot is a search of the frame for the drawn cell nearest a
+    /// point. Both times are answered here instead, from the two or three spots
+    /// they share between them. Either both positions exist or neither does:
+    /// they fail only on a frame with no drawn comb at all.
+    pub fn drone_motion(&self, fi: usize, i: usize, time: f64, ahead: f64) -> Option<DroneMotion> {
+        let mut spots = SpotMemo::default();
+        let at = self.drone_at(fi, i, time, &mut spots)?;
+        let next = self.drone_at(fi, i, time + ahead, &mut spots)?;
+        Some(DroneMotion { at, next, ahead })
+    }
+
+    /// The body of [`Hive::drone_pos`], against a memo of the loafing spots so
+    /// two times a fraction of a tick apart pay for them once.
+    fn drone_at(&self, fi: usize, i: usize, time: f64, spots: &mut SpotMemo) -> Option<(f32, f32)> {
         let seed = mix(((fi as u64) << 32) ^ (i as u64) ^ 0xD20E_0000);
         let period =
             (DRONE_PERIOD.0 + unit(mix(seed ^ 1)) * (DRONE_PERIOD.1 - DRONE_PERIOD.0)) as f64;
         let t = time.max(0.0) / period + unit(mix(seed ^ 2)) as f64 * DRONE_ROAM_STEPS as f64;
         let k = t.floor() as u64;
-        let a = self.drone_spot(fi, seed, k)?;
-        let b = self.drone_spot(fi, seed, k + 1)?;
+        let a = spots.get(self, fi, seed, k)?;
+        let b = spots.get(self, fi, seed, k + 1)?;
         let d = (b.0 - a.0).hypot((b.1 - a.1) * 2.0) as f64;
         // Smoothstep peaks at 1.5x its average, so pace the walk on that — but
         // never let it shrink to a twitch at the end of a long wait.
@@ -1644,6 +1719,73 @@ impl Hive {
         );
         self.nearest_drawn(fi, near)
             .map(|(x, y)| (x as f32, y as f32))
+    }
+}
+
+/// Where a loafing drone is and where he is heading, from
+/// [`Hive::drone_motion`]: his place on the comb now and the one he will have
+/// `ahead` ticks from now.
+#[derive(Clone, Copy, Debug)]
+pub struct DroneMotion {
+    /// Frame-space (column, row) now.
+    pub at: (f32, f32),
+    /// Frame-space (column, row) `ahead` ticks later, which is what gives both
+    /// his heading and his pace.
+    pub next: (f32, f32),
+    ahead: f64,
+}
+
+impl DroneMotion {
+    /// How fast he is lumbering, in cells per tick. A drone spends most of his
+    /// day sitting still, so this is usually zero.
+    pub fn speed(&self) -> f32 {
+        (self.next.0 - self.at.0).hypot(self.next.1 - self.at.1) / self.ahead as f32
+    }
+}
+
+/// The two or three loafing spots one drone's motion needs, each worked out
+/// once. A spot costs a search of the frame (see `Hive::nearest_drawn`), and
+/// two times a fraction of a tick apart nearly always want the same ones.
+#[derive(Default)]
+struct SpotMemo {
+    keys: [u64; 4],
+    spots: [(f32, f32); 4],
+    len: usize,
+}
+
+impl SpotMemo {
+    fn get(&mut self, hive: &Hive, fi: usize, seed: u64, k: u64) -> Option<(f32, f32)> {
+        if let Some(n) = (0..self.len).find(|&n| self.keys[n] == k) {
+            return Some(self.spots[n]);
+        }
+        let spot = hive.drone_spot(fi, seed, k)?;
+        if self.len < self.keys.len() {
+            self.keys[self.len] = k;
+            self.spots[self.len] = spot;
+            self.len += 1;
+        }
+        Some(spot)
+    }
+}
+
+/// One frame of comb as the interior view should draw it, built by/// [`Hive::shown_frame`]: the frame itself, plus the looks any pending
+/// [`WorkSpot`] is still holding over it.
+///
+/// It borrows the hive, so it lives for one draw and cannot go stale.
+pub struct ShownFrame<'a> {
+    frame: &'a Frame,
+    /// Held look per cell index, or empty when this frame holds nothing back.
+    held: Vec<Option<Cell>>,
+}
+
+impl ShownFrame<'_> {
+    /// What cell `(x, y)` shows: the held look if one is pending there, else
+    /// the cell's own contents. Matches [`Hive::shown_cell`] exactly.
+    pub fn get(&self, x: usize, y: usize) -> Cell {
+        match self.held.get(y * FRAME_COLS + x) {
+            Some(Some(c)) => *c,
+            _ => self.frame.get(x, y),
+        }
     }
 }
 
@@ -1730,5 +1872,49 @@ fn leave_court(b: &mut HallBee) {
     if b.chore == Chore::Attend {
         b.chore = Chore::Mill;
         b.pace /= COURT_PACE;
+    }
+}
+
+/// Counters for the work the interior view's searches do, for the geometry
+/// diagnostic. Only the test build keeps them; the views themselves work out
+/// how much searching a frame needs, so counting it anywhere else counts
+/// something else.
+#[cfg(test)]
+pub(crate) mod scans {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static FRAME_SCANS: AtomicUsize = AtomicUsize::new(0);
+    static SCANNED_CELLS: AtomicUsize = AtomicUsize::new(0);
+    static WORK_SPOT_READS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) fn reset() {
+        FRAME_SCANS.store(0, Ordering::Relaxed);
+        SCANNED_CELLS.store(0, Ordering::Relaxed);
+        WORK_SPOT_READS.store(0, Ordering::Relaxed);
+    }
+
+    /// One search of a frame for the drawn cell nearest a point.
+    pub(super) fn charge_frame_scan() {
+        FRAME_SCANS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Cells that search actually looked at, rows it could skip aside.
+    pub(super) fn charge_scanned_cells(n: usize) {
+        SCANNED_CELLS.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// One walk of the work-spot list.
+    pub(super) fn charge_work_spot_read() {
+        WORK_SPOT_READS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `(frame searches, cells read by them, work-spot list walks)` since
+    /// [`reset`].
+    pub(crate) fn counts() -> (usize, usize, usize) {
+        (
+            FRAME_SCANS.load(Ordering::Relaxed),
+            SCANNED_CELLS.load(Ordering::Relaxed),
+            WORK_SPOT_READS.load(Ordering::Relaxed),
+        )
     }
 }
