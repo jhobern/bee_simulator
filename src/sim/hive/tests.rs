@@ -821,6 +821,7 @@ fn opening_a_populous_hive_fills_the_comb_in_one_tick() {
         born: 0,
         dies: 1_000_000,
         news: None,
+        winter: false,
     };
     hive.bees.clear();
     for _ in 0..1500 {
@@ -1260,6 +1261,7 @@ fn heavy_rain_recalls_foragers_but_light_rain_lets_them_shelter() {
         born: 0,
         dies: 100_000,
         news: None,
+        winter: false,
     });
     let mut world = bare_world();
     hive.forage_step(&clock, &mut world, 1.0, 1.0, 1.0, RainKind::Heavy, &mut rng);
@@ -1292,6 +1294,7 @@ fn heavy_rain_recalls_foragers_but_light_rain_lets_them_shelter() {
         born: 0,
         dies: 100_000,
         news: None,
+        winter: false,
     });
     let mut world = bare_world();
     hive.forage_step(&clock, &mut world, 1.0, 1.0, 1.0, RainKind::Light, &mut rng);
@@ -1361,6 +1364,7 @@ fn a_forager_hops_to_a_nearby_patch_when_its_blossom_runs_dry() {
         born: 0,
         dies: 100_000,
         news: None,
+        winter: false,
     });
 
     let clock = Clock {
@@ -1436,6 +1440,7 @@ fn a_forager_heads_home_when_no_nearby_patch_has_forage() {
         born: 0,
         dies: 100_000,
         news: None,
+        winter: false,
     });
 
     let clock = Clock {
@@ -1482,6 +1487,7 @@ fn foragers_animate_into_and_out_of_the_resource_scene() {
         born: 1,
         dies: 20_000,
         news: None,
+        winter: false,
     });
     // A departing forager 20 ticks after lift-off from the same flower.
     hive.bees.push(Bee {
@@ -1498,6 +1504,7 @@ fn foragers_animate_into_and_out_of_the_resource_scene() {
         born: 2,
         dies: 20_000,
         news: None,
+        winter: false,
     });
     // A forager bound for the tile but still far off — outside the window.
     hive.bees.push(Bee {
@@ -1517,6 +1524,7 @@ fn foragers_animate_into_and_out_of_the_resource_scene() {
         born: 3,
         dies: 20_000,
         news: None,
+        winter: false,
     });
 
     let arriving = hive.bees_arriving(tile, now as f64);
@@ -1558,6 +1566,7 @@ fn a_forager_hopping_to_the_next_patch_still_flies_out_of_the_scene() {
         born: 7,
         dies: 20_000,
         news: None,
+        winter: false,
     });
 
     let departing = hive.bees_departing(tile, now as f64);
@@ -1902,10 +1911,13 @@ fn nurse_bees_starve_larvae_when_the_pollen_runs_out() {
             Season::Autumn,
             Season::Winter,
         ] {
-            let cfg = hive.settings.get_mut(s);
-            cfg.egg_rate = 0.0;
-            cfg.target_empty = 0.0;
+            hive.settings.get_mut(s).target_empty = 0.0;
         }
+        // Since S2 the queen's rate is biological, not a setting, and these
+        // frames of pollen and honey would have her laying flat out. Take her
+        // out so the larvae counted at the end are exactly the larvae placed
+        // at the start.
+        hive.queenless_until = Some(u64::MAX);
         let before = hive.counts.larvae;
         // Under 1600 ticks so no larva matures to capped and confounds the
         // count; long enough for the pollen debt to bite.
@@ -2008,14 +2020,6 @@ fn laying_colony(seed: u64) -> (Hive, StdRng) {
         hive.frames[hf].cells.fill(Cell::CappedHoney(CELL_UNITS));
     }
     hive.recount();
-    for s in [
-        Season::Spring,
-        Season::Summer,
-        Season::Autumn,
-        Season::Winter,
-    ] {
-        hive.settings.get_mut(s).egg_rate = 1.0;
-    }
     hive.selected_frame = hive.queen_frame;
     hive.reset_interior_anim();
     (hive, rng)
@@ -2756,6 +2760,7 @@ fn a_colony_learns_only_when_the_bee_gets_home() {
         born: 0,
         dies: 100_000,
         news: None,
+        winter: false,
     });
 
     // She lands and sees the truth...
@@ -2829,6 +2834,7 @@ fn regrowth_goes_unnoticed_until_a_bee_looks_again() {
         born: 0,
         dies: 100_000,
         news: None,
+        winter: false,
     });
     let mut told = false;
     for i in 0..600u64 {
@@ -2881,6 +2887,7 @@ fn scouting_still_teaches_the_colony_on_ground_it_has_already_mapped() {
         born: 0,
         dies: 100_000,
         news: None,
+        winter: false,
     });
     let mut told = false;
     for i in 0..600u64 {
@@ -2954,6 +2961,7 @@ fn landing_on_a_flower_opens_up_the_ground_around_it() {
         born: 0,
         dies: 100_000,
         news: None,
+        winter: false,
     });
     let clock = Clock {
         tick: TICKS_PER_DAY / 2,
@@ -3003,14 +3011,7 @@ fn an_empty_larder_costs_the_colony_bees() {
     assert!(before > 0);
 
     // Keep the queen from laying so the population can only fall.
-    for s in [
-        Season::Spring,
-        Season::Summer,
-        Season::Autumn,
-        Season::Winter,
-    ] {
-        hive.settings.get_mut(s).egg_rate = 0.0;
-    }
+    hive.queenless_until = Some(u64::MAX);
 
     let mut clock = Clock {
         tick: TICKS_PER_DAY * 2,
@@ -3127,9 +3128,7 @@ fn the_queen_holds_back_when_the_brood_would_go_short() {
             Season::Autumn,
             Season::Winter,
         ] {
-            let cfg = hive.settings.get_mut(s);
-            cfg.egg_rate = 1.0;
-            cfg.target_empty = 0.0;
+            hive.settings.get_mut(s).target_empty = 0.0;
         }
         let mut clock = Clock::new();
         for _ in 0..200 {
@@ -4167,4 +4166,283 @@ fn draining_a_cell_in_one_visit_matches_draining_it_a_unit_at_a_time() {
         }
     }
     assert_same_comb(&batched, &one_at_a_time, "batched cell drain");
+}
+
+// --- S2: one time scale for the colony's life cycle ------------------------
+
+/// Every brood stage is the real figure from Winston 1987 ch. 4 converted
+/// through [`crate::sim::scale`], not a round number of ticks. If these ever
+/// drift apart, a "21-day" worker is no longer 21 days.
+#[test]
+fn brood_development_runs_to_the_real_twenty_one_days() {
+    use crate::sim::interior::{
+        CAPPED_TICKS, EGG_TICKS, LARVA_TICKS, WORKER_BROOD_DAYS, WORKER_CAPPED_DAYS,
+        WORKER_EGG_DAYS, WORKER_LARVA_DAYS,
+    };
+    use crate::sim::scale::{real_days, ticks_to_real_days};
+
+    assert_eq!(EGG_TICKS as u64, real_days(WORKER_EGG_DAYS));
+    assert_eq!(LARVA_TICKS as u64, real_days(WORKER_LARVA_DAYS));
+    assert_eq!(CAPPED_TICKS as u64, real_days(WORKER_CAPPED_DAYS));
+    let total = ticks_to_real_days((EGG_TICKS + LARVA_TICKS + CAPPED_TICKS) as u64);
+    assert!(
+        (total - WORKER_BROOD_DAYS).abs() < 0.05,
+        "egg to emergence should be {WORKER_BROOD_DAYS} real days, got {total:.2}"
+    );
+}
+
+/// A summer bee's few weeks and a winter bee's several months, both in real
+/// days (Winston 1987 ch. 12; Fluri 1982).
+#[test]
+fn the_two_castes_live_the_lives_the_literature_gives_them() {
+    use crate::sim::scale::ticks_to_real_days;
+    let mut rng = StdRng::seed_from_u64(5);
+    for _ in 0..200 {
+        let summer = ticks_to_real_days(birth_lifespan(false, &mut rng));
+        assert!(
+            (SUMMER_LIFE_MIN_DAYS..=SUMMER_LIFE_MAX_DAYS).contains(&summer),
+            "{summer} real days"
+        );
+        let winter = ticks_to_real_days(birth_lifespan(true, &mut rng));
+        assert!(
+            (WINTER_LIFE_MIN_DAYS..=WINTER_LIFE_MAX_DAYS).contains(&winter),
+            "{winter} real days"
+        );
+    }
+}
+
+/// **D in isolation.** The queen's drive follows the sun: highest around the
+/// December solstice, near nothing at the June one, and already climbing in
+/// late winter while the days are still short — the asymmetry that makes a
+/// colony build up before the flow rather than after it.
+#[test]
+fn the_laying_drive_follows_the_sun_not_the_calendar_name() {
+    let at = |day: u64| {
+        laying_drive(&Clock {
+            tick: day * TICKS_PER_DAY,
+        })
+    };
+    let (june, august, november, april) = (at(38), at(45), at(10), at(30));
+    assert!(june < 0.15, "midwinter should be all but shut down: {june}");
+    assert!(
+        november > 0.9,
+        "the December solstice should be flat out: {november}"
+    );
+    assert!(
+        august > june + 0.2,
+        "the build-up must start on lengthening days ({august} vs {june})"
+    );
+    assert!(
+        april < november - 0.5,
+        "autumn must not mirror spring ({april} vs {november})"
+    );
+}
+
+/// **P in isolation.** No pollen coming in and none in the comb, and the queen
+/// stops: brood food is made from pollen and a colony will not rear what it
+/// cannot feed.
+#[test]
+fn laying_stops_when_the_pollen_does() {
+    let mut rng = StdRng::seed_from_u64(11);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    for &hf in &HONEY_FRAMES {
+        hive.frames[hf].cells.fill(Cell::CappedHoney(CELL_UNITS));
+    }
+    hive.recount();
+    let fed = {
+        let mut h = hive.clone();
+        for &pf in &POLLEN_FRAMES {
+            h.frames[pf].cells.fill(Cell::Pollen(CELL_UNITS));
+        }
+        h.recount();
+        h.pollen_drive()
+    };
+    let starved = hive.pollen_drive();
+    assert!(fed > 0.9, "a packed pollen frame should not hold her back");
+    assert!(
+        starved < 0.1,
+        "with no pollen at all she should all but stop: {starved}"
+    );
+}
+
+/// **N in isolation.** However willing the queen, a colony only carries so
+/// much open brood per bee at home to feed it — which is why a nucleus builds
+/// up at the pace it does instead of exploding.
+#[test]
+fn the_nurses_cap_what_the_queen_can_fill() {
+    let mut rng = StdRng::seed_from_u64(13);
+    let hive = Hive::new((5, 5), 0, &mut rng);
+    let open = hive.open_brood() as f32;
+    // The number of bees at home that exactly covers the brood on hand.
+    let covering = open * REAL_CELLS_PER_SIM_CELL / (OPEN_BROOD_PER_NURSE * REAL_BEES_PER_AGENT);
+    assert!(
+        hive.nurse_drive(covering * 4.0) > 0.99,
+        "plenty of nurses should not throttle her"
+    );
+    assert_eq!(
+        hive.nurse_drive(covering),
+        0.0,
+        "at the cap she should stop adding to the nest"
+    );
+    assert_eq!(hive.nurse_drive(0.0), 0.0, "no bees at home, no brood");
+}
+
+/// One emerging sim cell is 12.5 real bees, which is 1.25 agents — and the
+/// quarter-bee is carried between steps rather than rounded away, so a cell is
+/// worth its full value however slowly the brood trickles out.
+#[test]
+fn emergence_pays_a_cell_out_as_a_bee_and_a_quarter() {
+    use crate::sim::hive::economy::{debt_units, pay_debt};
+    let mut acc = 0.0f32;
+    let mut bees = 0u32;
+    let cells = 4_000;
+    for _ in 0..cells {
+        acc += AGENTS_PER_BROOD_CELL;
+        let n = debt_units(acc);
+        pay_debt(&mut acc, n);
+        bees += n;
+    }
+    let per_cell = bees as f32 / cells as f32;
+    assert!(
+        (per_cell - AGENTS_PER_BROOD_CELL).abs() < 0.01,
+        "{per_cell} agents per cell"
+    );
+}
+
+/// An overwintered bee's long life is conditional: once there is brood to
+/// nurse again on a lengthening day, her vitellogenin goes into brood food and
+/// what is left of her span is cut (Amdam & Omholt 2002).
+#[test]
+fn an_overwintered_bee_is_used_up_once_brood_resumes() {
+    let mut rng = StdRng::seed_from_u64(17);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    for &pf in &POLLEN_FRAMES {
+        hive.frames[pf].cells.fill(Cell::Pollen(CELL_UNITS));
+    }
+    for &hf in &HONEY_FRAMES {
+        hive.frames[hf].cells.fill(Cell::CappedHoney(CELL_UNITS));
+    }
+    hive.recount();
+
+    // Late winter: days lengthening, and a nest full of brood to feed.
+    let clock = Clock {
+        tick: 44 * TICKS_PER_DAY,
+    };
+    assert!(!season_closing(&clock), "August days are lengthening");
+    // A nest full of open brood for them to feed.
+    let bf = hive.queen_frame;
+    for i in 0..hive.frames[bf].cells.len() {
+        hive.frames[bf].set_at(i, Cell::Larva { age: 0 });
+    }
+    hive.recount();
+    let life = real_days(WINTER_LIFE_MAX_DAYS);
+    for b in &mut hive.bees {
+        b.born = clock.tick;
+        b.dies = clock.tick + life;
+        b.winter = true;
+    }
+    assert!(
+        hive.open_brood_per_bee() > BROOD_WORKING_PER_BEE,
+        "the starter colony should already have brood to nurse"
+    );
+    hive.economy_step(&clock, 15.0, &mut rng);
+    let worn = hive.bees[0];
+    assert!(!worn.winter, "she is a working bee again, not a winter one");
+    let left = worn.dies.saturating_sub(clock.tick) as f32;
+    let had = life as f32;
+    assert!(
+        (left / had - WINTER_BEE_SPRING_WEAR).abs() < 0.01,
+        "she should keep {WINTER_BEE_SPRING_WEAR} of what was left ({left} of {had})"
+    );
+    // Idempotent: a second step must not keep cutting her down.
+    hive.economy_step(
+        &Clock {
+            tick: clock.tick + ECON_INTERVAL,
+        },
+        15.0,
+        &mut rng,
+    );
+    assert_eq!(hive.bees[0].dies, worn.dies, "cut once, not every step");
+}
+
+/// A save written before S2 is full of the old scale: 1,800/3,200/5,000-tick
+/// brood stages and 22,000–40,000-tick lives. Loading one must leave the
+/// colony where the player left it — brood at the same point in its stage, and
+/// a spread of adult ages rather than a mass die-off.
+#[test]
+fn a_legacy_colony_lands_on_the_new_time_scale() {
+    use crate::sim::scale::ticks_to_real_days;
+    const OLD_EGG: u32 = 1_800;
+    const OLD_LARVA: u32 = 3_200;
+    const OLD_CAPPED: u32 = 5_000;
+
+    let mut rng = StdRng::seed_from_u64(19);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    // A brood frame written at the old scale: each stage a quarter, a half and
+    // three-quarters of the way through.
+    let bf = hive.queen_frame;
+    let olds = [
+        (Cell::Egg { age: OLD_EGG / 4 }, 0.25),
+        (Cell::Larva { age: OLD_LARVA / 2 }, 0.5),
+        (
+            Cell::Capped {
+                age: OLD_CAPPED * 3 / 4,
+            },
+            0.75,
+        ),
+    ];
+    for (i, (cell, _)) in olds.iter().enumerate() {
+        hive.frames[bf].cells[i] = *cell;
+    }
+    // Adults written at the old scale: a fresh one, a middle-aged one, and an
+    // autumn bee carrying the old 3.5x winter multiplier.
+    let now = 10 * TICKS_PER_DAY;
+    hive.bees.truncate(3);
+    hive.bees[0].born = now;
+    hive.bees[0].dies = now + 22_000;
+    hive.bees[1].born = now - 20_000;
+    hive.bees[1].dies = now + 20_000;
+    hive.bees[2].born = now - 10_000;
+    hive.bees[2].dies = now + 110_000;
+
+    hive.migrate_life_cycle(now);
+    hive.recount();
+
+    let stage_frac = |cell: Cell| -> f32 {
+        match cell {
+            Cell::Egg { age } => age as f32 / EGG_TICKS as f32,
+            Cell::Larva { age } => age as f32 / LARVA_TICKS as f32,
+            Cell::Capped { age } => age as f32 / CAPPED_TICKS as f32,
+            other => panic!("brood should still be brood: {other:?}"),
+        }
+    };
+    for (i, (_, want)) in olds.iter().enumerate() {
+        let got = stage_frac(hive.frames[bf].cells[i]);
+        assert!(
+            (got - want).abs() < 0.01,
+            "cell {i} should still be {want} through its stage, got {got:.3}"
+        );
+    }
+
+    // Nobody dies on the spot, and nobody is left with a pre-S2 lifetime.
+    for b in &hive.bees {
+        assert!(b.dies > now, "a legacy bee must not expire on load");
+        let life = ticks_to_real_days(b.dies - b.born);
+        assert!(
+            (SUMMER_LIFE_MIN_DAYS..=WINTER_LIFE_MAX_DAYS).contains(&life),
+            "{life} real days is not a life this simulation gives"
+        );
+    }
+    // The old 3.5x bee is recognised as the winter bee she was.
+    assert!(hive.bees[2].winter, "an old autumn bee stays an autumn bee");
+    assert!(!hive.bees[0].winter && !hive.bees[1].winter);
+    // Ages keep their order and their spread: the colony is not reset to one
+    // cohort born this instant.
+    assert!(
+        hive.bees[1].born < hive.bees[0].born,
+        "the older bee must still be the older bee"
+    );
 }
