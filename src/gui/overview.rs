@@ -234,7 +234,7 @@ fn texel(world: &World, month: Month, x: i32, y: i32) -> egui::Color32 {
         .get(x, y)
         .map(|t| {
             let base = terrain::ground(t.terrain, t.elevation, terrain::jitter(x, y, 0x5EED));
-            if !t.explored {
+            if !world.explored(x, y) {
                 shadowed(base)
             } else if let Some(f) = world.flowers(x, y).filter(|f| f.in_bloom(month)) {
                 let (r, g, b) = f.species.color();

@@ -94,11 +94,11 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
             let idx = cy * cols + cx;
             let x0 = ox + cx as f32 * ux;
             let y0 = oy + cy as f32 * uy;
-            let Some(tile) = cell_tile(world, x0, y0, ux, uy) else {
+            let Some((tile, seen)) = cell_tile(world, x0, y0, ux, uy) else {
                 continue; // off the map edge: leave as fog
             };
             bg[idx] = terrain_color(tile.terrain);
-            explored[idx] = tile.explored;
+            explored[idx] = seen;
 
             for subrow in 0..4 {
                 for subcol in 0..2 {
@@ -107,10 +107,10 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
                         y0 + (subrow as f32 + 0.5) * uy * 0.25,
                     );
                     let (tx, ty) = hex::hex_at(p);
-                    let Some(dt) = world.get(tx, ty) else {
+                    if world.get(tx, ty).is_none() {
                         continue;
-                    };
-                    if !dt.explored {
+                    }
+                    if !world.explored(tx, ty) {
                         continue; // terrain shows, but forage detail stays hidden
                     }
                     // Index the dot by where it falls *within its hex*, so the
@@ -118,6 +118,9 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
                     // screen: a hex keeps its own pattern at every zoom.
                     let dindex = dot_index(p, tx, ty);
                     let bit = braille_bit(subcol, subrow);
+                    let Some(dt) = world.get(tx, ty) else {
+                        continue;
+                    };
                     match dt.terrain {
                         Terrain::Forest => {
                             if let Some(f) = world.flowers(tx, ty)
@@ -318,11 +321,11 @@ fn world_to_cell(
 /// centre. Once a cell swallows several hexes it samples across them, preferring
 /// land so the coastline and thin peninsulas survive, marking the cell explored
 /// if any land hex in it was scouted.
-fn cell_tile(world: &World, x0: f32, y0: f32, ux: f32, uy: f32) -> Option<Tile> {
+fn cell_tile(world: &World, x0: f32, y0: f32, ux: f32, uy: f32) -> Option<(Tile, bool)> {
     let mid = Vec2::new(x0 + ux * 0.5, y0 + uy * 0.5);
     if ux <= hex::COL_STEP && uy <= 1.0 {
         let (x, y) = hex::hex_at(mid);
-        return world.get(x, y).cloned();
+        return world.get(x, y).map(|t| (*t, world.explored(x, y)));
     }
     // Sampling every hex in a cell gets expensive once the island is huge and
     // you zoom right out, so take a bounded grid of samples (never more than
@@ -343,25 +346,22 @@ fn cell_tile(world: &World, x0: f32, y0: f32, ux: f32, uy: f32) -> Option<Tile> 
                 None => {}
                 Some(t) if t.terrain == Terrain::Water => {
                     if water.is_none() {
-                        water = Some(t.clone());
+                        water = Some(*t);
                     }
                 }
                 Some(t) => {
-                    if t.explored {
+                    if world.explored(hx, hy) {
                         explored = true;
                     }
                     if land.is_none() {
-                        land = Some(t.clone());
+                        land = Some(*t);
                     }
                 }
             }
         }
     }
-    land.map(|mut t| {
-        t.explored = explored;
-        t
-    })
-    .or(water)
+    land.map(|t| (t, explored))
+        .or_else(|| water.map(|t| (t, false)))
 }
 
 /// Clamp a viewport start so the visible window stays over the map (or is

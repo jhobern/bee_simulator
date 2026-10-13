@@ -542,7 +542,7 @@ fn forage_split_steers_toward_whichever_store_is_short() {
 
 #[test]
 fn advertised_patches_recruit_more_foragers() {
-    use crate::sim::world::{FlowerPatch, Terrain, Tile, World};
+    use crate::sim::world::{FlowerPatch, Terrain, World};
     let mut rng = StdRng::seed_from_u64(77);
     let mut hive = Hive::new((11, 11), 0, &mut rng);
 
@@ -560,29 +560,10 @@ fn advertised_patches_recruit_more_foragers() {
         color: (240, 220, 90),
         regrowing: true,
     };
-    let mut tiles = Vec::with_capacity(11 * 11);
-    for _ in 0..(11 * 11) {
-        tiles.push(Tile {
-            terrain: Terrain::Grass,
-            elevation: 0.5,
-            explored: true,
-        });
-    }
-    let mut world = World {
-        w: 11,
-        h: 11,
-        tiles,
-        hive_pos: (5, 5),
-        seed: 0,
-        on_tasmania: false,
-        flora_sites: Vec::new(),
-        flora: Vec::new(),
-        flora_at: Default::default(),
-        flora_day: None,
-        flora_plan: Vec::new(),
-        active: Vec::new(),
-        rows: Default::default(),
-    };
+    let mut world = World::flat(11, 11, Terrain::Grass, 0.5);
+    world.hive_pos = (5, 5);
+    world.seed = 0;
+    world.set_all_explored(true);
     let advertised = (1, 5);
     let plain = (9, 5);
     world.set_flowers(advertised.0, advertised.1, nectar_patch());
@@ -1246,34 +1227,16 @@ fn colony_messages_log_events_and_banner_prioritises_alerts() {
 #[test]
 fn heavy_rain_recalls_foragers_but_light_rain_lets_them_shelter() {
     use crate::sim::RainKind;
-    use crate::sim::world::{Terrain, Tile, World};
+    use crate::sim::world::{Terrain, World};
 
     // A bare grass world — these paths never touch a flower, so no blossoms
     // are needed.
     let bare_world = || {
-        let mut tiles = Vec::with_capacity(11 * 11);
-        for _ in 0..(11 * 11) {
-            tiles.push(Tile {
-                terrain: Terrain::Grass,
-                elevation: 0.5,
-                explored: true,
-            });
-        }
-        World {
-            w: 11,
-            h: 11,
-            tiles,
-            hive_pos: (5, 5),
-            seed: 0,
-            on_tasmania: false,
-            flora_sites: Vec::new(),
-            flora: Vec::new(),
-            flora_at: Default::default(),
-            flora_day: None,
-            flora_plan: Vec::new(),
-            active: Vec::new(),
-            rows: Default::default(),
-        }
+        let mut world = World::flat(11, 11, Terrain::Grass, 0.5);
+        world.hive_pos = (5, 5);
+        world.seed = 0;
+        world.set_all_explored(true);
+        world
     };
     // Midday, so daylight-gated shelter behaviour is in effect (a bee
     // shelters through light rain by day; only at dusk would it head home).
@@ -1344,7 +1307,7 @@ fn heavy_rain_recalls_foragers_but_light_rain_lets_them_shelter() {
 
 #[test]
 fn a_forager_hops_to_a_nearby_patch_when_its_blossom_runs_dry() {
-    use crate::sim::world::{FlowerPatch, Terrain, Tile, World};
+    use crate::sim::world::{FlowerPatch, Terrain, World};
     let mut rng = StdRng::seed_from_u64(7);
     let mut hive = Hive::new((5, 5), 0, &mut rng);
     hive.bees.clear();
@@ -1353,7 +1316,6 @@ fn a_forager_hops_to_a_nearby_patch_when_its_blossom_runs_dry() {
     // neighbour still has nectar. Home is close enough that a hop is safe.
     let empty = (2, 5);
     let full = (3, 5);
-    let mut tiles = Vec::with_capacity(11 * 11);
     let mut patches: Vec<(i32, i32, FlowerPatch)> = Vec::new();
     for i in 0..(11 * 11) {
         let x = i % 11;
@@ -1377,27 +1339,11 @@ fn a_forager_hops_to_a_nearby_patch_when_its_blossom_runs_dry() {
         if let Some(f) = flowers {
             patches.push((x, y, f));
         }
-        tiles.push(Tile {
-            terrain: Terrain::Grass,
-            elevation: 0.5,
-            explored: true,
-        });
     }
-    let mut world = World {
-        w: 11,
-        h: 11,
-        tiles,
-        hive_pos: (5, 5),
-        seed: 0,
-        on_tasmania: false,
-        flora_sites: Vec::new(),
-        flora: Vec::new(),
-        flora_at: Default::default(),
-        flora_day: None,
-        flora_plan: Vec::new(),
-        active: Vec::new(),
-        rows: Default::default(),
-    };
+    let mut world = World::flat(11, 11, Terrain::Grass, 0.5);
+    world.hive_pos = (5, 5);
+    world.seed = 0;
+    world.set_all_explored(true);
     for (x, y, f) in patches {
         world.set_flowers(x, y, f);
     }
@@ -1438,7 +1384,7 @@ fn a_forager_hops_to_a_nearby_patch_when_its_blossom_runs_dry() {
 
 #[test]
 fn a_forager_heads_home_when_no_nearby_patch_has_forage() {
-    use crate::sim::world::{FlowerPatch, Terrain, Tile, World};
+    use crate::sim::world::{FlowerPatch, Terrain, World};
     let mut rng = StdRng::seed_from_u64(7);
     let mut hive = Hive::new((5, 5), 0, &mut rng);
     hive.bees.clear();
@@ -1446,7 +1392,6 @@ fn a_forager_heads_home_when_no_nearby_patch_has_forage() {
     // The only patch the bee knows of is the empty one it is standing on:
     // nothing to hop to, so it flies home with its partial load.
     let empty = (2, 5);
-    let mut tiles = Vec::with_capacity(11 * 11);
     let mut patches: Vec<(i32, i32, FlowerPatch)> = Vec::new();
     for i in 0..(11 * 11) {
         let x = i % 11;
@@ -1469,27 +1414,11 @@ fn a_forager_heads_home_when_no_nearby_patch_has_forage() {
         if let Some(f) = flowers {
             patches.push((x, y, f));
         }
-        tiles.push(Tile {
-            terrain: Terrain::Grass,
-            elevation: 0.5,
-            explored: true,
-        });
     }
-    let mut world = World {
-        w: 11,
-        h: 11,
-        tiles,
-        hive_pos: (5, 5),
-        seed: 0,
-        on_tasmania: false,
-        flora_sites: Vec::new(),
-        flora: Vec::new(),
-        flora_at: Default::default(),
-        flora_day: None,
-        flora_plan: Vec::new(),
-        active: Vec::new(),
-        rows: Default::default(),
-    };
+    let mut world = World::flat(11, 11, Terrain::Grass, 0.5);
+    world.hive_pos = (5, 5);
+    world.seed = 0;
+    world.set_all_explored(true);
     for (x, y, f) in patches {
         world.set_flowers(x, y, f);
     }
@@ -2624,29 +2553,12 @@ fn clover_with(nectar: f32) -> crate::sim::world::FlowerPatch {
 /// A bare grass world of `n × n` tiles with the hive at its centre.
 #[cfg(test)]
 fn bare_world(n: i32) -> crate::sim::world::World {
-    use crate::sim::world::{Terrain, Tile, World};
-    let tiles = (0..n * n)
-        .map(|_| Tile {
-            terrain: Terrain::Grass,
-            elevation: 0.5,
-            explored: true,
-        })
-        .collect();
-    World {
-        w: n,
-        h: n,
-        tiles,
-        hive_pos: (n / 2, n / 2),
-        seed: 0,
-        on_tasmania: false,
-        flora_sites: Vec::new(),
-        flora: Vec::new(),
-        flora_at: Default::default(),
-        flora_day: None,
-        flora_plan: Vec::new(),
-        active: Vec::new(),
-        rows: Default::default(),
-    }
+    use crate::sim::world::{Terrain, World};
+    let mut world = World::flat(n, n, Terrain::Grass, 0.5);
+    world.hive_pos = (n / 2, n / 2);
+    world.seed = 0;
+    world.set_all_explored(true);
+    world
 }
 
 #[test]
@@ -2722,9 +2634,7 @@ fn scouts_stay_within_the_colonys_scout_range() {
     let mut hive = Hive::new((20, 20), 0, &mut rng);
     let mut world = bare_world(41);
     // Nothing but fog to find, so every scout pushes for the frontier.
-    for t in &mut world.tiles {
-        t.explored = false;
-    }
+    world.set_all_explored(false);
 
     // All bees scout, with a deliberately short range.
     let range = 8.0;
@@ -2776,8 +2686,7 @@ fn scouts_stay_within_the_colonys_scout_range() {
 
 /// A small world with one flowering tile at `patch`, holding `nectar` units.
 fn one_patch_world(patch: (i32, i32), nectar: f32) -> crate::sim::world::World {
-    use crate::sim::world::{FlowerPatch, Terrain, Tile, World};
-    let mut tiles = Vec::with_capacity(11 * 11);
+    use crate::sim::world::{FlowerPatch, Terrain, World};
     let mut patches: Vec<(i32, i32, FlowerPatch)> = Vec::new();
     for i in 0..(11 * 11) {
         let (x, y) = (i % 11, i / 11);
@@ -2799,27 +2708,11 @@ fn one_patch_world(patch: (i32, i32), nectar: f32) -> crate::sim::world::World {
         if let Some(f) = flowers {
             patches.push((x, y, f));
         }
-        tiles.push(Tile {
-            terrain: Terrain::Grass,
-            elevation: 0.5,
-            explored: true,
-        });
     }
-    let mut world = World {
-        w: 11,
-        h: 11,
-        tiles,
-        hive_pos: (5, 5),
-        seed: 0,
-        on_tasmania: false,
-        flora_sites: Vec::new(),
-        flora: Vec::new(),
-        flora_at: Default::default(),
-        flora_day: None,
-        flora_plan: Vec::new(),
-        active: Vec::new(),
-        rows: Default::default(),
-    };
+    let mut world = World::flat(11, 11, Terrain::Grass, 0.5);
+    world.hive_pos = (5, 5);
+    world.seed = 0;
+    world.set_all_explored(true);
     for (x, y, f) in patches {
         world.set_flowers(x, y, f);
     }
@@ -2968,9 +2861,7 @@ fn scouting_still_teaches_the_colony_on_ground_it_has_already_mapped() {
     hive.bees.clear();
     let patch = (3, 5);
     let mut world = one_patch_world(patch, 20.0);
-    for t in &mut world.tiles {
-        t.explored = true;
-    }
+    world.set_all_explored(true);
     assert!(
         hive.known_flowers.is_empty(),
         "the colony starts knowing nothing"
@@ -3017,36 +2908,17 @@ fn landing_on_a_flower_opens_up_the_ground_around_it() {
     // A scout's flight line cuts a single-tile corridor through a field of
     // bloom. If that were all a colony ever saw of it, foragers would shuttle
     // up and down the corridor and never work the flow either side of it.
-    use crate::sim::world::{FlowerPatch, Terrain, Tile, World};
+    use crate::sim::world::{FlowerPatch, Terrain, World};
     let mut rng = StdRng::seed_from_u64(14);
     let mut hive = Hive::new((5, 5), 0, &mut rng);
     hive.bees.clear();
     let patch = (3, 5);
 
     // A whole field in bloom, all of it still fogged.
-    let mut tiles = Vec::with_capacity(11 * 11);
-    for _ in 0..(11 * 11) {
-        tiles.push(Tile {
-            terrain: Terrain::Grass,
-            elevation: 0.5,
-            explored: false,
-        });
-    }
-    let mut world = World {
-        w: 11,
-        h: 11,
-        tiles,
-        hive_pos: (5, 5),
-        seed: 0,
-        on_tasmania: false,
-        flora_sites: Vec::new(),
-        flora: Vec::new(),
-        flora_at: Default::default(),
-        flora_day: None,
-        flora_plan: Vec::new(),
-        active: Vec::new(),
-        rows: Default::default(),
-    };
+    let mut world = World::flat(11, 11, Terrain::Grass, 0.5);
+    world.hive_pos = (5, 5);
+    world.seed = 0;
+
     for i in 0..(11 * 11) {
         world.set_flowers(
             i % 11,
@@ -3091,7 +2963,7 @@ fn landing_on_a_flower_opens_up_the_ground_around_it() {
     let neighbours = crate::sim::hex::disc(patch.0, patch.1, 1);
     let opened = neighbours
         .iter()
-        .filter(|&&(x, y)| world.get(x, y).is_some_and(|t| t.explored))
+        .filter(|&&(x, y)| world.explored(x, y))
         .count();
     assert!(
         opened >= neighbours.len(),
