@@ -431,9 +431,6 @@ const INTERIOR_SPEED: f32 = 0.2;
 /// Range of per-bee pace multipliers on [`INTERIOR_SPEED`], so no two house
 /// bees cross the comb at quite the same speed.
 const INTERIOR_PACE: (f32, f32) = (0.55, 1.6);
-/// Most resting bees added to the interior view per tick, so a full hive eases
-/// in over a second or so rather than popping into existence.
-const RESIDENT_SPAWN_PER_TICK: usize = 240;
 /// How many residents may join or leave the hall in one tick once it is
 /// stocked.
 ///

@@ -812,6 +812,67 @@ fn opening_the_hive_does_not_set_the_whole_crowd_walking_at_once() {
     );
 }
 
+/// The same promise, on a colony big enough for the opening fill to have been
+/// rationed.
+///
+/// The hall used to be stocked at a fixed number of bees per tick. A new hive
+/// has fewer residents than that cap, so the test above never reached it and
+/// the fill looked atomic. A real colony has thousands: only the first batch
+/// settled straight onto its spot and every batch after it took the
+/// walk-on-from-the-edge path, so opening a populous hive showed a nearly
+/// empty comb that then filled from all four sides over a second or two.
+#[test]
+fn opening_a_populous_hive_fills_the_comb_in_one_tick() {
+    let mut rng = StdRng::seed_from_u64(11);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    draw_all_comb(&mut hive);
+
+    // A strong colony, all of it at home, so the hall wants far more bees than
+    // the old per-tick ration allowed.
+    let resting = Bee {
+        pos: Vec2::from((5, 5)),
+        state: BeeState::InHive { until: 1_000_000 },
+        carry: 0.0,
+        carry_kind: Resource::Nectar,
+        born: 0,
+        dies: 1_000_000,
+        news: None,
+    };
+    hive.bees.clear();
+    for _ in 0..1500 {
+        hive.bees.push(resting);
+    }
+    assert_eq!(
+        hive.bees_foraging(),
+        0,
+        "the whole colony should be at home"
+    );
+
+    let clock = Clock {
+        tick: TICKS_PER_DAY / 2,
+    };
+    hive.reset_interior_anim();
+    hive.interior_step(&clock, 1.0, &mut rng);
+
+    let residents: Vec<_> = hive
+        .hall_bees
+        .iter()
+        .filter(|b| b.job == HallJob::Resident && b.chore != Chore::Attend)
+        .collect();
+    assert!(
+        residents.len() > 1_000,
+        "the hall should be stocked on the opening tick, got {}",
+        residents.len()
+    );
+    let walking = residents.iter().filter(|b| b.arrive > clock.tick).count();
+    assert_eq!(
+        walking,
+        0,
+        "{walking} of {} bees walked in from the edges when the view opened",
+        residents.len()
+    );
+}
+
 /// A bee walks the way she is pointing. The sim works in plain comb cells and
 /// each view applies its own aspect; when the sim baked one view's aspect into
 /// the heading instead, bees crossed the honeycomb visibly askew to the way

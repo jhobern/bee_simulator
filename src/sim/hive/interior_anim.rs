@@ -1163,11 +1163,18 @@ impl Hive {
             .filter(|b| b.job == HallJob::Resident)
             .count();
         if have < want {
-            // The very first fill stocks the whole hall at once, because that
-            // is the player lifting the lid on a colony that has been going for
-            // weeks. After that the hall is topped up a few bees at a time.
+            // The very first fill stocks the whole hall in this one tick,
+            // because that is the player lifting the lid on a colony that has
+            // been going for weeks: the crowd should already be on the comb
+            // when the view opens, not assemble while she watches. Capping it
+            // meant only the first batch settled in place and every later one
+            // took the walk-on-from-the-edge path below, so opening a hive
+            // showed a sparse comb that then filled from all four sides.
+            // Bounded by `want`, which is already clamped to `MAX_POP`.
+            //
+            // After that the hall is topped up a few bees at a time.
             let cap = if have == 0 {
-                RESIDENT_SPAWN_PER_TICK
+                want
             } else {
                 RESIDENT_CHURN_PER_TICK
             };
