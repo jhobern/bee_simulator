@@ -151,6 +151,12 @@ const WAGGLE_RUN: (f32, f32) = (0.6, 2.2);
 const WAGGLE_SHAKE: f32 = 0.12;
 const WAGGLE_SHAKE_RATE: f32 = 4.0;
 
+/// How tall a drawn comb row is against how wide a column is. `Dance::offset`
+/// is isotropic in cell widths, so a view has to stretch its `y` by this — and
+/// the sim has to allow for the stretch when it reserves room for a dance.
+/// The graphical view's own figure is checked against this one by a test.
+pub const COMB_ROW_ASPECT: f32 = 1.154_700_5;
+
 impl Dance {
     /// Work out the dance a bee would perform at `hive` for flowers at `tile`,
     /// with the sun standing at `sun` radians clockwise from north.
@@ -205,6 +211,26 @@ impl Dance {
             run_dir.0 * d + perp.0 * across,
             run_dir.1 * d + perp.1 * across,
         )
+    }
+
+    /// How far from her dance-floor cell the figure-eight ever carries her, in
+    /// cell widths. The run reaches `reach()`; the return loop bulges out to
+    /// the side as it goes, so the far corner of the loop is the extreme.
+    pub fn extent(&self) -> f32 {
+        let r = self.reach();
+        r.hypot(r * 0.55 + 0.5).max(r + WAGGLE_SHAKE)
+    }
+
+    /// The widest any dance can be, whatever is being advertised. The sim
+    /// reserves this much room round a dance floor, because the sun swings a
+    /// dancer's run round through the dance and the distance she is
+    /// advertising is not known when her spot is picked.
+    pub fn max_extent() -> f32 {
+        Self {
+            angle: 0.0,
+            run: f32::MAX,
+        }
+        .extent()
     }
 
     /// Which way the dancer is pointing `t` ticks in, in radians clockwise from

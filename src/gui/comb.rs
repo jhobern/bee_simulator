@@ -389,7 +389,18 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
         // them walking a clear half-cell out past the edge of the comb, over
         // bare hive, before blinking out — they fade as they reach the edge,
         // the same way the queen does when she slips round a bar.
-        let vis = edge_fade(bx, by, cols, rows);
+        //
+        // A dancer is judged on her dance floor rather than on where her run
+        // has carried her: she is not leaving the comb, she is working a spot
+        // on it. The sim keeps her anchor clear of the edges so the dance fits,
+        // but a frame with comb only along its bottom can still snap her low,
+        // and a dancer who dims out mid-waggle and returns on the loop looks
+        // far worse than one whose run overhangs the bar a little.
+        let vis = if dance.is_some() {
+            edge_fade(bx0, by0, cols, rows)
+        } else {
+            edge_fade(bx, by, cols, rows)
+        };
         if vis <= 0.0 {
             continue;
         }
@@ -1331,6 +1342,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The sim reserves room round a dance floor in cell widths; this view
+    /// stretches a dance's `y` by the row aspect. The two have to be the same
+    /// number or the reserved room is the wrong size.
+    #[test]
+    fn the_drawn_row_aspect_is_the_one_the_sim_reserves_room_for() {
+        assert!(
+            (ROW_ASPECT - crate::sim::COMB_ROW_ASPECT).abs() < 1e-6,
+            "{ROW_ASPECT} vs {}",
+            crate::sim::COMB_ROW_ASPECT
+        );
+    }
+
+    /// A dancer anchored as near the comb's edge as the sim will put her still
+    /// keeps her whole figure-eight on the wax, so she never dims mid-dance.
+    ///
+    /// Drawn position, not sim position: the dance is isotropic in cell widths
+    /// and this view stretches it vertically, which is what made the bottom
+    /// edge the one that bit. The sun swings the run round through the dance,
+    /// so every angle has to hold, and the run reaches furthest for the most
+    /// distant patch anyone can advertise.
+    #[test]
+    fn a_dancer_on_the_edge_of_the_floor_never_fades() {
+        use crate::sim::Dance;
+
+        let (cols, rows) = (crate::sim::interior::FRAME_COLS, 20usize);
+        let margin = Dance::max_extent();
+        let worst = [
+            (margin, margin * ROW_ASPECT),
+            (
+                cols as f32 - 1.0 - margin,
+                rows as f32 - 1.0 - margin * ROW_ASPECT,
+            ),
+        ];
+        let mut least = 1.0_f32;
+        for (ax, ay) in worst {
+            for k in 0..360 {
+                let angle = k as f32 * std::f32::consts::TAU / 360.0;
+                // A run long enough to be clamped to its longest, which is the
+                // widest figure-eight the dance floor ever has to hold.
+                let d = Dance { angle, run: 1e6 };
+                for step in 0..400 {
+                    let t = step as f32 * 0.05;
+                    let (dx, dy) = d.offset(t);
+                    least = least.min(edge_fade(ax + dx, ay + dy * ROW_ASPECT, cols, rows));
+                }
+            }
+        }
+        assert!(
+            least >= 1.0,
+            "a dancer on the edge of the floor dims to {least}"
+        );
     }
 
     /// The gait angle folds into one turn without losing the sub-tick either.

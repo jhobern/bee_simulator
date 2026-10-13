@@ -189,15 +189,45 @@ impl Hive {
                 // dancer at the one point in the middle of it resolved to the
                 // same cell every time, so the dancers piled up on top of each
                 // other in a heap instead of taking the floor.
-                let anchor_guess = (
+                //
+                // She needs room for the whole figure-eight, too. The floor
+                // sits low on the frame, which is right — dancing happens by
+                // the entrance — but a dancer anchored on the bottom row ran
+                // her waggle straight off the bottom of the comb, where the
+                // views fade a bee out as she leaves the frame. She dimmed
+                // away on the run and came back on the return loop, over and
+                // over. Keep the anchor far enough in that the dance stays on
+                // the wax whichever way the sun points it — both before the
+                // snap, so she looks for comb in the right part of the frame,
+                // and after it, because a colony whose comb is only a band
+                // across the middle of a tall frame would otherwise be snapped
+                // straight back out to the edge again.
+                let margin = Dance::max_extent();
+                let fit = |v: f32, span: f32, m: f32| {
+                    let (lo, hi) = (m, span - 1.0 - m);
+                    if lo < hi {
+                        v.clamp(lo, hi)
+                    } else {
+                        // A frame too short to hold a whole dance: centre her
+                        // and let the edges take what they must.
+                        (span - 1.0) * 0.5
+                    }
+                };
+                let fit_both = |(x, y): (f32, f32)| {
+                    (
+                        fit(x, FRAME_COLS as f32, margin),
+                        fit(y, sel_rows, margin * COMB_ROW_ASPECT),
+                    )
+                };
+                let anchor_guess = fit_both((
                     FRAME_COLS as f32 * rng.random_range(DANCE_FLOOR_X.0..DANCE_FLOOR_X.1),
                     sel_rows * rng.random_range(DANCE_FLOOR_Y.0..DANCE_FLOOR_Y.1),
-                );
+                ));
                 if let (Some((cx, cy)), Some(tile)) = (
                     self.nearest_comb(sel, anchor_guess),
                     self.advertised_patch(rng),
                 ) {
-                    let anchor = (cx as f32, cy as f32);
+                    let anchor = fit_both((cx as f32, cy as f32));
                     // A dancer needs room to run her figure-eight, and her
                     // followers need room to stand round her.
                     let crowded = self.hall_bees.iter().any(|b| {
