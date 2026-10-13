@@ -4,6 +4,30 @@ use crate::sim::stats::DeathCause;
 use crate::sim::time::{Clock, Season, TICKS_PER_DAY};
 use rand::Rng;
 
+/// How many whole units a `while debt >= 1.0 { … debt -= 1.0 }` loop would
+/// spend before the debt ran out.
+///
+/// Pair it with [`pay_debt`], which settles the debt by the same repeated
+/// subtraction rather than one `debt - n`: in `f32` those two differ by an ulp
+/// for most values, and the remainder is carried into the next step. Batching
+/// the *work* must not quietly change the *arithmetic*.
+fn debt_units(debt: f32) -> u32 {
+    let mut left = debt;
+    let mut n = 0;
+    while left >= 1.0 {
+        left -= 1.0;
+        n += 1;
+    }
+    n
+}
+
+/// Settle `n` units of a debt one at a time — see [`debt_units`].
+fn pay_debt(debt: &mut f32, n: u32) {
+    for _ in 0..n {
+        *debt -= 1.0;
+    }
+}
+
 impl Hive {
     /// The colony's internal economy: brood, laying, building, ripening and
     /// feeding. Runs every tick (cheap; heavy work is on a coarse schedule) so
@@ -32,26 +56,36 @@ impl Hive {
         // Colony behaviour follows the settings the player chose for the season.
         let cfg = *self.settings.get(clock.season());
 
-        // Advance brood; emerge adults.
+        // Advance brood; emerge adults. The brood planes are kept in step as
+        // cells change, so this touches only occupied brood cells — on a mostly
+        // honey-filled stack that is a small fraction of the comb. Indices are
+        // gathered first so a cell promoted into a later stage this pass is not
+        // seen twice; `for_each_cell` yields them in the same row-major order
+        // the full-comb scan used.
         let mut emerged = 0u32;
+        let mut brood: Vec<usize> = Vec::new();
         for fi in 0..self.frames.len() {
-            for ci in 0..self.frames[fi].cells.len() {
+            brood.clear();
+            self.frames[fi]
+                .bits
+                .for_each_cell(&BROOD_PLANES, |ci| brood.push(ci));
+            for &ci in &brood {
                 let cell = self.frames[fi].cells[ci];
                 let new = match cell {
                     Cell::Egg { age } => {
                         let a = age + ECON_INTERVAL as u32;
                         if a >= EGG_TICKS {
-                            Some(Cell::Larva { age: 0 })
+                            Cell::Larva { age: 0 }
                         } else {
-                            Some(Cell::Egg { age: a })
+                            Cell::Egg { age: a }
                         }
                     }
                     Cell::Larva { age } => {
                         let a = age + ECON_INTERVAL as u32;
                         if a >= LARVA_TICKS {
-                            Some(Cell::Capped { age: 0 })
+                            Cell::Capped { age: 0 }
                         } else {
-                            Some(Cell::Larva { age: a })
+                            Cell::Larva { age: a }
                         }
                     }
                     Cell::Capped { age } => {
@@ -62,19 +96,20 @@ impl Hive {
                             // inside the cell; that lining is what darkens
                             // brood comb over the seasons.
                             self.frames[fi].add_cocoon(ci);
-                            Some(Cell::Comb)
+                            Cell::Comb
                         } else {
-                            Some(Cell::Capped { age: a })
+                            Cell::Capped { age: a }
                         }
                     }
-                    _ => None,
+                    _ => continue,
                 };
-                if let Some(n) = new {
-                    self.frames[fi].cells[ci] = n;
-                }
+                self.set_cell(fi, ci, new);
             }
         }
-        self.recount();
+        debug_assert!(
+            self.counts_exact(),
+            "brood advance left the comb tallies out of step"
+        );
 
         // New adult bees.
         self.day.brood_emerged += emerged;
@@ -113,12 +148,12 @@ impl Hive {
         if self.queenless_until.is_none() {
             let appetite = pollen_ok.min(food_ok);
             self.lay_debt += MAX_EGGS_DAY * cfg.egg_rate.clamp(0.0, 1.0) * appetite * dt_days;
-            while self.lay_debt >= 1.0 {
-                if self.lay_egg() {
-                    self.lay_debt -= 1.0;
-                } else {
+            let want = debt_units(self.lay_debt);
+            if want > 0 {
+                let laid = self.lay_eggs(want);
+                pay_debt(&mut self.lay_debt, laid);
+                if laid < want {
                     self.lay_debt = 0.0;
-                    break;
                 }
             }
         } else {
@@ -239,31 +274,43 @@ impl Hive {
         // hole opens in the middle of the comb for the queen to lay into come
         // spring; the rest of the year food is drawn nectar-first as usual.
         let winter = clock.season() == Season::Winter;
-        let mut fed_fully = true;
-        while self.feed_debt >= 1.0 {
-            let ate = if winter {
-                self.take_food_centre()
+        // The cluster's ration is the heaviest per-unit draw in the sim, so it
+        // is taken a cellful at a time: each search picks exactly the cell the
+        // one-unit-at-a-time loop would have picked, and empties it before
+        // searching again. The per-unit bookkeeping below is still done one
+        // unit at a time, because it is float accumulation and batching it
+        // would shift the daily figures by an ulp.
+        let want = debt_units(self.feed_debt);
+        let mut ate = 0;
+        while ate < want {
+            let got = if winter {
+                self.take_food_centre_units(want - ate)
             } else {
-                self.take_food()
+                self.take_food_units(want - ate)
             };
-            if ate {
-                // Split the unit between the bees' own ration and the extra
-                // the cold made them burn, in the same proportion the feed
-                // factor added it. Measurement only.
-                let ration = 1.0 / heat_factor;
-                self.day.honey_adults += ration;
-                self.day.honey_heating += 1.0 - ration;
-                self.feed_debt -= 1.0;
-            } else {
-                fed_fully = false;
-                // Nothing left in the comb. The demand does not go away: it is
-                // carried as a debt against the bees themselves, and paid in
-                // bees if fresh stores don't arrive.
-                self.note(MsgLevel::Alert, "Starving! Stores empty");
-                self.starve_debt += self.feed_debt;
-                self.feed_debt = 0.0;
+            if got == 0 {
                 break;
             }
+            ate += got;
+        }
+        // Split each unit between the bees' own ration and the extra the cold
+        // made them burn, in the same proportion the feed factor added it.
+        // Measurement only.
+        let ration = 1.0 / heat_factor;
+        for _ in 0..ate {
+            self.day.honey_adults += ration;
+            self.day.honey_heating += 1.0 - ration;
+        }
+        pay_debt(&mut self.feed_debt, ate);
+        let mut fed_fully = true;
+        if ate < want {
+            fed_fully = false;
+            // Nothing left in the comb. The demand does not go away: it is
+            // carried as a debt against the bees themselves, and paid in
+            // bees if fresh stores don't arrive.
+            self.note(MsgLevel::Alert, "Starving! Stores empty");
+            self.starve_debt += self.feed_debt;
+            self.feed_debt = 0.0;
         }
         if self.starve_debt > 0.0 {
             if fed_fully {
@@ -288,14 +335,19 @@ impl Hive {
         // the nurses can't provision with pollen starve and are pulled out.
         let larvae = self.counts.larvae as f32;
         self.nurse_food_debt += larvae * NURSE_HONEY_PER_LARVA_DAY * dt_days;
-        while self.nurse_food_debt >= 1.0 {
-            if self.take_food() {
-                self.day.honey_brood += 1.0;
-                self.nurse_food_debt -= 1.0;
-            } else {
+        let want = debt_units(self.nurse_food_debt);
+        let mut fed = 0;
+        while fed < want {
+            let got = self.take_food_units(want - fed);
+            if got == 0 {
                 break;
             }
+            fed += got;
         }
+        for _ in 0..fed {
+            self.day.honey_brood += 1.0;
+        }
+        pay_debt(&mut self.nurse_food_debt, fed);
         self.nurse_pollen_debt += larvae * NURSE_POLLEN_PER_LARVA_DAY * dt_days;
         let mut pollen_short = false;
         while self.nurse_pollen_debt >= 1.0 {
