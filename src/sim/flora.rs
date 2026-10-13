@@ -148,23 +148,25 @@ impl Species {
             Species::AppleBlossom => (250, 220, 228), // blush pink-white
             Species::CherryBlossom => (250, 200, 214), // pink
             Species::Lavender => (150, 110, 210),     // purple
-            // Tasmanian opium-poppy crops are grown for alkaloid yield, not
-            // for the garden, and the commercial varieties are overwhelmingly
-            // white to pale lilac rather than the red of an ornamental poppy.
-            // Medium confidence: this is the review report's observation of
-            // the real crop; I could not reach a cultivar list to confirm it.
-            Species::Poppy => (240, 234, 246), // white, faintly lilac
-            Species::Tulip => (230, 90, 140),  // bright pink-red
+            // Tasmanian alkaloid-poppy crops are *Papaver somniferum*, grown
+            // for yield rather than for the garden. The Tasmanian Department
+            // of Natural Resources and Environment's own identification sheet,
+            // "Know Your Poppies", describes the flower as "4 petals, pale pink
+            // to purple with darker basal blotch". This was previously white
+            // with a faint lilac cast, on a review-report observation of the
+            // crop that the government's own sheet contradicts.
+            Species::Poppy => (228, 176, 208),   // pale pink-mauve
+            Species::Tulip => (230, 90, 140),    // bright pink-red
             Species::TeaTree => (250, 248, 242), // white
             Species::WhiteGum => (236, 240, 220), // cream
             Species::BlackGum => (230, 238, 214), // cream
             Species::Stringybark => (226, 232, 208), // cream
             Species::Bursaria => (242, 240, 226), // creamy white
             Species::Banksia => (226, 206, 118), // pale yellow brush
-            Species::Gorse => (240, 196, 40),  // deep golden yellow
+            Species::Gorse => (240, 196, 40),    // deep golden yellow
             Species::Flatweed => (246, 214, 70), // dandelion yellow
-            Species::Canola => (244, 222, 70), // bright crop yellow
-            Species::Ivy => (190, 198, 130),   // greenish-yellow umbels
+            Species::Canola => (244, 222, 70),   // bright crop yellow
+            Species::Ivy => (190, 198, 130),     // greenish-yellow umbels
         }
     }
 
@@ -352,11 +354,26 @@ impl Species {
             Species::Bursaria => W::new(10.8, 11.5, 13.5, 14.5),
             // "Late summer to early winter" (herbarium record): Feb–Jun.
             Species::Banksia => W::new(1.0, 1.8, 4.5, 5.8),
-            // Mid-May into November. Unverified for Tasmania: the records I
-            // could reach describe the European native range, where it flowers
-            // mainly in spring. The Tasmanian account has it as the winter
-            // pollen plant, which is what it is here.
-            Species::Gorse => W::new(4.2, 6.0, 9.0, 10.5),
+            // Spring, with a second flowering in autumn — see
+            // [`Species::second_window`], which carries the autumn half. The
+            // Tasmanian Department of Natural Resources and Environment's weed
+            // index says the buds "develop during February and March, although
+            // flowering tends to occur in spring and autumn", and Weeds
+            // Australia says flower "can be produced at almost all times of the
+            // year but usually appear in two distinct periods — spring and
+            // autumn". This window used to be a single trapezoid peaking
+            // through the winter, taken from accounts of the European native
+            // range, where gorse does flower mainly in one spring block. The
+            // naturalised Australian population does not behave that way.
+            //
+            // The two windows are deliberately given long tails that overlap
+            // across the winter rather than closing cleanly, so the trough
+            // between the peaks bottoms out around half strength instead of
+            // nothing. That is what both sources describe — two distinct
+            // peaks, but flower available at almost any time — and it keeps
+            // gorse in its real role for a Tasmanian beekeeper, which is the
+            // pollen that carries a colony through the cold.
+            Species::Gorse => W::new(4.5, 8.0, 10.5, 11.5),
             // Spring right through autumn — the weed that is always open.
             // Deliberately given a low ceiling rather than a narrow window,
             // because that is what it is really like to work.
@@ -371,12 +388,34 @@ impl Species {
         }
     }
 
+    /// A second flowering, for the few plants that have one.
+    ///
+    /// Most species are one trapezoid on the calendar and nothing more, which
+    /// is why [`Window`] is shaped the way it is. Gorse is not: the naturalised
+    /// Australian population flowers in two distinct periods, spring and
+    /// autumn, and no single trapezoid can say that. Rather than complicate
+    /// every species' window to suit one weed, a species may name a second
+    /// window and [`Species::bloom_at`] takes whichever is stronger.
+    fn second_window(self) -> Option<Window> {
+        match self {
+            // The autumn half of gorse's year: buds from mid-February, full
+            // flower from mid-March to mid-May, tailing away across the winter
+            // into the spring window's own rising tail (see `window`).
+            Species::Gorse => Some(Window::new(1.5, 2.5, 4.5, 7.5)),
+            _ => None,
+        }
+    }
+
     /// How strongly this species is in bloom at calendar position `t` — a
     /// continuous month coordinate where `0.0` is 1 January, `0.5` is the
     /// middle of January and `12.0` wraps back to 1 January (see
     /// [`day_coord`]). `0` = dormant, `1` = full flower.
     pub fn bloom_at(self, t: f32) -> f32 {
-        self.window().at(t)
+        let first = self.window().at(t);
+        match self.second_window() {
+            Some(w) => first.max(w.at(t)),
+            None => first,
+        }
     }
 
     /// How strongly this species is in bloom in the middle of `month`.
@@ -1079,6 +1118,43 @@ mod tests {
         assert!(Species::BlackGum.bloom(Month::July) > 0.5);
         assert!(Species::Gorse.bloom(Month::July) > 0.5);
         assert!(Species::Banksia.bloom(Month::April) > 0.5);
+    }
+
+    /// Gorse flowers twice, and the trough between does not close.
+    ///
+    /// The Tasmanian weed index has the buds developing in February and March
+    /// "although flowering tends to occur in spring and autumn", and Weeds
+    /// Australia has flower "at almost all times of the year but usually ...
+    /// two distinct periods — spring and autumn". The window used to be a
+    /// single block peaking through the winter, taken from the European native
+    /// range; the naturalised population here does not do that.
+    #[test]
+    fn gorse_flowers_in_both_spring_and_autumn() {
+        let at = |m| Species::Gorse.bloom(m);
+        // Two peaks, both genuinely full.
+        assert!(at(Month::April) > 0.9, "autumn peak: {}", at(Month::April));
+        assert!(
+            at(Month::October) > 0.9,
+            "spring peak: {}",
+            at(Month::October)
+        );
+        // A real trough between them — otherwise this is just one long window
+        // wearing a disguise.
+        let trough = at(Month::July);
+        assert!(
+            trough < 0.8,
+            "the winter trough between the two flowerings is {trough:.2}, \
+             which is not a trough"
+        );
+        // ...that nonetheless never closes. Gorse is what carries a Tasmanian
+        // colony's pollen through the cold.
+        assert!(
+            trough > 0.5,
+            "gorse has all but stopped in midwinter ({trough:.2}), which is \
+             the one thing a Tasmanian beekeeper relies on it not to do"
+        );
+        // And it is not simply open all year: midsummer is bare.
+        assert_eq!(at(Month::January), 0.0);
     }
 
     #[test]
