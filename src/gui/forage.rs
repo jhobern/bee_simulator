@@ -2197,6 +2197,12 @@ fn draw_bees(painter: &Painter, stage: &Stage, flights: &Flights) {
     /// How far along the flight to look to see which way a bee is going.
     const LOOK: f32 = 0.02;
     let now = stage.time as f64;
+    // Every bee in the scene goes into one mesh. They are drawn in a single
+    // run, between the pollinators and the foreground, with nothing of anyone
+    // else's in among them — so gathering them up puts not one shape in a
+    // different order than it was in before, and costs one buffer where a
+    // crowded patch used to cost hundreds.
+    let mut mesh = egui::Mesh::default();
     for (&seed, v) in flights.visits.iter().filter(|(_, v)| v.shown) {
         let progress = |start: f64| ((now - start) as f32 / FLIGHT_SECS).clamp(0.0, 1.0);
         let arrived = v.arrive_at.map_or(1.0, progress);
@@ -2235,7 +2241,7 @@ fn draw_bees(painter: &Painter, stage: &Stage, flights: &Flights) {
             None => (spot.pos, spot.scale, facing(0.0, seed), spot.flying),
         };
         draw_bee(
-            painter,
+            &mut mesh,
             stage,
             p,
             scale,
@@ -2248,6 +2254,9 @@ fn draw_bees(painter: &Painter, stage: &Stage, flights: &Flights) {
             wing,
         );
     }
+    if !mesh.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
+    }
 }
 
 /// A single honeybee seen side-on: a furry thorax, a banded abdomen tapering to
@@ -2257,7 +2266,7 @@ fn draw_bees(painter: &Painter, stage: &Stage, flights: &Flights) {
 /// circles, which is what read as a bee-shaped button before.
 #[allow(clippy::too_many_arguments)]
 fn draw_bee(
-    painter: &Painter,
+    mesh: &mut egui::Mesh,
     stage: &Stage,
     p: Pos2,
     scale: f32,
@@ -2271,8 +2280,8 @@ fn draw_bee(
     // here "how far away" is simply how small it is drawn.
     let far = (1.0 - scale).clamp(0.0, 1.0) * 0.4;
     let lit = |c: Color32, n: f32| air.far(air.lit(c, n), far);
-    bee::draw(
-        painter,
+    bee::add(
+        mesh,
         p,
         scale,
         &bee::Bee {

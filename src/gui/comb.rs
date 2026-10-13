@@ -234,6 +234,10 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
     // one, kept in `f64`. See [`beat_phase`] for why it cannot be `f32`.
     let time = tick as f64 + sub_tick as f64;
 
+    // The whole crowd goes into one pair of meshes, emitted together once the
+    // last of them has been placed. See [`Swarm`].
+    let mut swarm = Swarm::default();
+
     // Drones: the fat, dark males loaf on drawn comb through the warm months,
     // most numerous in high summer and gone by winter. Each sits on a cell for
     // a spell, then lumbers a few cells to the next (see `Hive::drone_pos`).
@@ -271,7 +275,7 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
             // blunt-ended and big-eyed. He used to be drawn *smaller* than a
             // worker, which is the one thing he never is.
             creature(
-                &painter,
+                &mut swarm,
                 c,
                 size * 0.95,
                 heading,
@@ -415,7 +419,7 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
         };
         let c = comb_creature_point(origin, size, bx, by);
         creature(
-            &painter,
+            &mut swarm,
             c,
             size * 0.95,
             dance_face.unwrap_or_else(|| {
@@ -506,7 +510,7 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
                 .map(|(_, (nx, ny))| (nx - qx).hypot(ny - qy) / 0.3)
                 .unwrap_or(0.0);
             creature(
-                &painter,
+                &mut swarm,
                 c,
                 // The same room as her daughters: her thorax is a worker's and
                 // so are her wings, and every bit of her extra size is abdomen,
@@ -528,6 +532,10 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
             );
         }
     }
+
+    // The crowd, over the comb and under everything written on top of it, which
+    // is where its shapes stood before they were gathered up.
+    swarm.emit(&painter);
 
     // Title / frame indicator.
     let title = format!(
@@ -763,6 +771,37 @@ impl Look {
     }
 }
 
+/// Every bee on the frame, gathered into two meshes rather than drawn one at a
+/// time.
+///
+/// A busy frame carries a few hundred of them, and each used to be about fifty
+/// separate shapes — several thousand buffers to build, tessellate and (in the
+/// browser, every frame) upload. Accumulated instead, the whole crowd is two.
+///
+/// Two and not one because of what a shadow is *on*. Every bee casts hers on
+/// the wax, so all the shadows go down first and the bees stand on top of the
+/// lot of them. Drawn bee by bee the crowd came out with each bee's shadow over
+/// the back of whichever sister she happened to overlap, which is a shadow
+/// falling on a bee rather than on comb — invisible on an uncrowded frame and
+/// a mess of dark smears on a brood nest in June, which is exactly the frame
+/// the player spends time looking at.
+#[derive(Default)]
+struct Swarm {
+    shadows: egui::Mesh,
+    bees: egui::Mesh,
+}
+
+impl Swarm {
+    /// Put the crowd on the comb: shadows, then the bees that cast them.
+    fn emit(self, painter: &egui::Painter) {
+        for mesh in [self.shadows, self.bees] {
+            if !mesh.is_empty() {
+                painter.add(egui::Shape::mesh(mesh));
+            }
+        }
+    }
+}
+
 /// Draw a bee, drone or queen on the comb: the same insect the forage scene and
 /// the yard draw, wearing this view's job colour on its bands.
 ///
@@ -771,15 +810,7 @@ impl Look {
 /// it is now worn by an animal rather than by a dot. `r` is the radius of room
 /// the creature has, and `vis` fades it out as it walks off the frame's edge.
 #[allow(clippy::too_many_arguments)]
-fn creature(
-    painter: &egui::Painter,
-    c: Pos2,
-    r: f32,
-    heading: f32,
-    beat: f32,
-    vis: f32,
-    look: Look,
-) {
+fn creature(swarm: &mut Swarm, c: Pos2, r: f32, heading: f32, beat: f32, vis: f32, look: Look) {
     let Look {
         body,
         pollen,
@@ -795,9 +826,7 @@ fn creature(
     // that the shaded comb would otherwise make worse: the better the surface
     // underneath looks, the more obviously anything not touching it is pasted
     // on. The light is the comb's own, so the shadow falls the same way.
-    let mut shadow = Vec::new();
-    super::wax::bee_shadow(&mut shadow, c, r * 0.58, vis);
-    painter.extend(shadow);
+    super::wax::bee_shadow(&mut swarm.shadows, c, r * 0.58, vis);
     // Inside the hive there is no sun to model by, so a surface is simply
     // darkened by how far it is turned away from the viewer.
     // There is barely any shading to do: these bees are a few pixels across and
@@ -805,8 +834,8 @@ fn creature(
     let lit = |col: Color32, n: f32| {
         super::palette::lerp(RING, col, 0.74 + 0.26 * n.clamp(0.0, 1.0)).gamma_multiply(vis)
     };
-    bee::draw(
-        painter,
+    bee::add(
+        &mut swarm.bees,
         c,
         bee::scale_for(r.max(2.6)),
         &bee::Bee {
@@ -1150,6 +1179,52 @@ fn brood_line(label: &str, age: u32, stage_ticks: u32, next: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The crowd on a frame is two shapes however many bees are on it, and the
+    /// shadows go down before the bees so that no bee's shadow lands on her
+    /// sister's back.
+    #[test]
+    fn the_crowd_is_two_meshes_shadows_first() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                egui::vec2(400.0, 300.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| {
+            let mut swarm = Swarm::default();
+            for i in 0..60 {
+                creature(
+                    &mut swarm,
+                    pos2(20.0 + (i % 10) as f32 * 30.0, 20.0 + (i / 10) as f32 * 40.0),
+                    9.0,
+                    0.3,
+                    0.0,
+                    1.0,
+                    Look::worker(Color32::from_rgb(200, 170, 60)),
+                );
+            }
+            let shadows = swarm.shadows.vertices.len();
+            let bees = swarm.bees.vertices.len();
+            assert!(
+                shadows > 0 && bees > shadows,
+                "{shadows} shadows, {bees} bees"
+            );
+            swarm.emit(ui.painter());
+        });
+        let shapes: Vec<egui::Shape> = out.shapes.into_iter().map(|c| c.shape).collect();
+        assert_eq!(shapes.len(), 2, "sixty bees should be two shapes");
+        let n = |s: &egui::Shape| match s {
+            egui::Shape::Mesh(m) => m.vertices.len(),
+            _ => panic!("the crowd should be meshes"),
+        };
+        assert!(
+            n(&shapes[0]) < n(&shapes[1]),
+            "the shadows are the smaller mesh and must be laid down first"
+        );
+    }
 
     /// A cheap deterministic stream, so the sampling below doesn't need an RNG
     /// dependency and every run tests the same points.
