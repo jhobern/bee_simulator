@@ -1125,6 +1125,30 @@ const MAX_EGGS_DAY: f32 = 500.0;
 /// that a strong nest bulges across four or more frames, large enough that she
 /// still fills the central frames' cores before the flanking ones.
 const FRAME_GAP: f32 = 5.0;
+
+/// Which kind of open (uncapped) food a storing pass is carrying.
+///
+/// It names the one candidate plane a part-filled cell of that kind lives in,
+/// so a top-up search can ask the bitmap directly instead of testing cells. A
+/// new open-store kind needs a variant here, a `P_PARTIAL_…` plane, and a line
+/// in `interior::plane_mask`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OpenStore {
+    Nectar,
+    Syrup,
+}
+
+impl OpenStore {
+    /// The plane holding part-filled cells of this kind — the cells a storing
+    /// bee may top up.
+    fn partial_plane(self) -> usize {
+        match self {
+            OpenStore::Nectar => P_PARTIAL_NECTAR,
+            OpenStore::Syrup => P_PARTIAL_SYRUP,
+        }
+    }
+}
+
 /// How strongly the queen prefers to lay near where she already stands on her
 /// current face, as nest-distance per cell of walk (carved out of the
 /// `FRAME_GAP` stay bonus). Small enough that the brood still grows as a
@@ -1749,40 +1773,113 @@ impl Hive {
 
     pub fn recount(&mut self) {
         let mut c = CombCounts::default();
-        for frame in &self.frames {
+        for frame in &mut self.frames {
+            // The frames' search index is derived from the same cells, so the
+            // one function that re-reads every cell rebuilds both. This is
+            // what makes `recount` the recovery point after a save is loaded
+            // or a test writes `cells` directly.
+            frame.rebuild_bits();
             for cell in &frame.cells {
-                match cell {
-                    Cell::Bare => c.bare += 1,
-                    Cell::Comb => c.comb += 1,
-                    Cell::Honey(a) | Cell::CappedHoney(a) => {
-                        c.honey += a.round() as u32;
-                        c.store_cells += 1;
-                    }
-                    Cell::Nectar(a) => {
-                        c.nectar += a.round() as u32;
-                        c.store_cells += 1;
-                    }
-                    Cell::Pollen(a) => {
-                        c.pollen += a.round() as u32;
-                        c.store_cells += 1;
-                    }
-                    Cell::BeeBread(a) => {
-                        let u = a.round() as u32;
-                        c.pollen += u;
-                        c.bread += u;
-                        c.store_cells += 1;
-                    }
-                    Cell::Syrup(a) => {
-                        c.syrup += a.round() as u32;
-                        c.store_cells += 1;
-                    }
-                    Cell::Egg { .. } => c.eggs += 1,
-                    Cell::Larva { .. } => c.larvae += 1,
-                    Cell::Capped { .. } => c.capped += 1,
-                }
+                Self::tally(&mut c, *cell, true);
             }
         }
         self.counts = c;
+    }
+
+    /// Add or remove one cell's contribution to the running tallies.
+    ///
+    /// `recount` sums this over every cell; [`Hive::set_cell`] applies it twice
+    /// (off for the old contents, on for the new) so the tallies stay exact
+    /// without anything rescanning the comb. **A new cell kind needs an arm
+    /// here**, or it will be counted as nothing at all.
+    fn tally(c: &mut CombCounts, cell: Cell, add: bool) {
+        // Subtraction saturates because a save written before a count existed
+        // can start the hive off with a zero that a withdrawal would underflow.
+        let bump = |n: &mut u32, by: u32| {
+            *n = if add {
+                n.saturating_add(by)
+            } else {
+                n.saturating_sub(by)
+            };
+        };
+        match cell {
+            Cell::Bare => bump(&mut c.bare, 1),
+            Cell::Comb => bump(&mut c.comb, 1),
+            Cell::Honey(a) | Cell::CappedHoney(a) => {
+                bump(&mut c.honey, a.round() as u32);
+                bump(&mut c.store_cells, 1);
+            }
+            Cell::Nectar(a) => {
+                bump(&mut c.nectar, a.round() as u32);
+                bump(&mut c.store_cells, 1);
+            }
+            Cell::Pollen(a) => {
+                bump(&mut c.pollen, a.round() as u32);
+                bump(&mut c.store_cells, 1);
+            }
+            Cell::BeeBread(a) => {
+                let u = a.round() as u32;
+                bump(&mut c.pollen, u);
+                bump(&mut c.bread, u);
+                bump(&mut c.store_cells, 1);
+            }
+            Cell::Syrup(a) => {
+                bump(&mut c.syrup, a.round() as u32);
+                bump(&mut c.store_cells, 1);
+            }
+            Cell::Egg { .. } => bump(&mut c.eggs, 1),
+            Cell::Larva { .. } => bump(&mut c.larvae, 1),
+            Cell::Capped { .. } => bump(&mut c.capped, 1),
+        }
+    }
+
+    /// Put `cell` into cell `ci` of frame `fi`.
+    ///
+    /// **The single choke point for a colony changing its comb.** It keeps the
+    /// frame's bit planes and the hive's [`CombCounts`] in step, which is what
+    /// lets the economy skip a whole-comb `recount` every step. Anything that
+    /// writes `frames[fi].cells[ci]` instead has to call [`Hive::recount`]
+    /// afterwards or both will drift.
+    fn set_cell(&mut self, fi: usize, ci: usize, cell: Cell) {
+        let old = self.frames[fi].cells[ci];
+        Self::tally(&mut self.counts, old, false);
+        Self::tally(&mut self.counts, cell, true);
+        self.frames[fi].set_at(ci, cell);
+    }
+
+    /// [`Hive::set_cell`] by `(x, y)`.
+    fn set_cell_xy(&mut self, fi: usize, x: usize, y: usize, cell: Cell) {
+        self.set_cell(fi, Frame::idx(x, y), cell);
+    }
+
+    /// The tallies a fresh scan of the comb would produce.
+    ///
+    /// `recount` is kept as a **verifier** for the maintained counts (and as
+    /// the rebuild point after a load), not as something the economy runs. The
+    /// colony tests assert this matches `counts` after long runs of mutation.
+    pub fn recounted(&self) -> CombCounts {
+        let mut c = CombCounts::default();
+        for frame in &self.frames {
+            for cell in &frame.cells {
+                Self::tally(&mut c, *cell, true);
+            }
+        }
+        c
+    }
+
+    /// Do the maintained tallies still agree with the comb?
+    pub fn counts_exact(&self) -> bool {
+        let fresh = self.recounted();
+        let c = self.counts;
+        (
+            fresh.bare,
+            fresh.comb,
+            fresh.honey,
+            fresh.nectar,
+            fresh.pollen,
+        ) == (c.bare, c.comb, c.honey, c.nectar, c.pollen)
+            && (fresh.bread, fresh.syrup, fresh.store_cells) == (c.bread, c.syrup, c.store_cells)
+            && (fresh.eggs, fresh.larvae, fresh.capped) == (c.eggs, c.larvae, c.capped)
     }
 
     /// Capped honey on frame `fi`, in **units** — the sellable honey that frame
@@ -2527,19 +2624,24 @@ impl Hive {
         (df * df + dx * dx + dy * dy).sqrt()
     }
 
+    /// [`Hive::nest_dist`] by cell index.
+    fn nest_dist_ci(&self, fi: usize, ci: usize) -> f32 {
+        self.nest_dist(fi, ci % FRAME_COLS, ci / FRAME_COLS)
+    }
+
     /// The brood ball's outer radius: the greatest `nest_dist` of any brood
     /// cell. Pollen is stored just beyond this so it wraps the ball as a band
     /// rather than invading the central cells the queen needs to lay in.
     fn brood_radius(&self) -> f32 {
         let mut r = 0.0f32;
         for fi in 0..self.frames.len() {
-            let rows = self.frames[fi].rows;
-            for y in 0..rows {
-                for x in 0..FRAME_COLS {
-                    if self.frames[fi].get(x, y).is_brood() {
-                        r = r.max(self.nest_dist(fi, x, y));
-                    }
-                }
+            // `nest_dist` rises with a frame's centre-outward ranking, so the
+            // furthest brood cell on a frame is the last one in that ranking —
+            // one backward word scan per frame instead of every cell.
+            let bits = &self.frames[fi].bits;
+            let Some(order) = bits.order() else { continue };
+            if let Some(p) = bits.last_rank(&BROOD_PLANES) {
+                r = r.max(self.nest_dist_ci(fi, order.cells[p] as usize));
             }
         }
         r
@@ -2576,6 +2678,9 @@ impl Hive {
 
     /// Store one unit of a resource using the colony's frame preferences.
     /// Returns whether a cell was available.
+    /// Kept as the one-unit reference form the batched version must match,
+    /// and exercised as such by the equivalence tests.
+    #[cfg(test)]
     fn store_unit(&mut self, kind: Resource, from: Option<pollen::Source>) -> bool {
         match kind {
             Resource::Pollen => self.store_pollen_unit(self.brood_radius(), from),
@@ -2587,6 +2692,9 @@ impl Hive {
     /// must be empty comb or a not-yet-full store cell of that same kind: tops
     /// the cell up toward `CELL_UNITS`, opening fresh comb into a one-unit cell
     /// when it started empty. Keeps the tallies in step.
+    /// Kept as the one-unit reference form the batched version must match,
+    /// and exercised as such by the equivalence tests.
+    #[cfg(test)]
     fn deposit_cell(
         &mut self,
         fi: usize,
@@ -2595,18 +2703,42 @@ impl Hive {
         kind: Resource,
         from: Option<pollen::Source>,
     ) {
-        let c = self.frames[fi].get(x, y);
-        if c.is_comb() {
-            self.counts.store_cells += 1;
-            self.counts.comb = self.counts.comb.saturating_sub(1);
-        }
+        self.fill_cell(fi, Frame::idx(x, y), kind, from, 1);
+    }
+
+    /// As [`Hive::deposit_cell`], but putting up to `want` units in at once,
+    /// returning how many fitted.
+    ///
+    /// Identical to calling `deposit_cell` `want` times: the cell fills one
+    /// unit at a time up to its cap either way, and the cap, the pollen
+    /// colouring rule (fresh comb takes the load's colour, a part-full cell
+    /// keeps what it had) and the tallies all land in the same place. Doing it
+    /// in one visit is what stops a whole delivery of nectar re-searching the
+    /// comb once per unit.
+    fn fill_cell(
+        &mut self,
+        fi: usize,
+        ci: usize,
+        kind: Resource,
+        from: Option<pollen::Source>,
+        want: u32,
+    ) -> u32 {
+        let c = self.frames[fi].cells[ci];
         // Pollen packs denser than an open store, so its cells hold more units
         // before they are full — a load tops one up, it does not finish it.
         let cap = match kind {
             Resource::Pollen => POLLEN_CELL_UNITS,
             _ => CELL_UNITS,
         };
-        let amt = (c.amount() + 1.0).min(cap);
+        // How many single-unit deposits the cell has room for. Each adds one
+        // unit, clamped at the cap, so a cell holding 5.5 of 6 takes exactly
+        // one more — the top-up is a whole bee-load either way.
+        let room = (cap - c.amount()).max(0.0).ceil() as u32;
+        let placed = want.min(room);
+        if placed == 0 {
+            return 0;
+        }
+        let amt = (c.amount() + placed as f32).min(cap);
         match kind {
             Resource::Pollen => {
                 // Fresh comb takes the colour of whatever is being packed into
@@ -2614,45 +2746,53 @@ impl Hive {
                 // load is rammed down on top of what is in there and the cell
                 // reads as whatever most of it is.
                 if c.is_comb() && from.is_some() {
-                    self.frames[fi].set_pollen(Frame::idx(x, y), from);
+                    self.frames[fi].set_pollen(ci, from);
                 }
                 if from.is_some() {
                     self.last_pollen = from;
                 }
-                self.frames[fi].set(x, y, Cell::Pollen(amt));
-                self.counts.pollen += 1;
+                self.set_cell(fi, ci, Cell::Pollen(amt));
             }
-            _ => {
-                self.frames[fi].set(x, y, Cell::Nectar(amt));
-                self.counts.nectar += 1;
-            }
+            _ => self.set_cell(fi, ci, Cell::Nectar(amt)),
         }
+        placed
     }
 
     /// Draw one unit out of the store cell `(fi, x, y)`, emptying it back to
     /// drawn comb when the last unit leaves. Keeps the tallies in step.
+    /// Kept as the one-unit reference form the batched version must match,
+    /// and exercised as such by the equivalence tests.
+    #[cfg(test)]
     fn withdraw_cell(&mut self, fi: usize, x: usize, y: usize) {
-        let c = self.frames[fi].get(x, y);
-        match c {
-            Cell::Honey(_) | Cell::CappedHoney(_) => {
-                self.counts.honey = self.counts.honey.saturating_sub(1)
-            }
-            Cell::Nectar(_) => self.counts.nectar = self.counts.nectar.saturating_sub(1),
-            Cell::Pollen(_) => self.counts.pollen = self.counts.pollen.saturating_sub(1),
-            Cell::BeeBread(_) => {
-                self.counts.pollen = self.counts.pollen.saturating_sub(1);
-                self.counts.bread = self.counts.bread.saturating_sub(1);
-            }
-            Cell::Syrup(_) => self.counts.syrup = self.counts.syrup.saturating_sub(1),
-            _ => return,
+        self.drain_cell(fi, Frame::idx(x, y), 1);
+    }
+
+    /// As [`Hive::withdraw_cell`], but drawing up to `want` units out at once,
+    /// returning how many came out.
+    ///
+    /// Identical to calling `withdraw_cell` `want` times: a sealed cell opens
+    /// on the first unit and stays open, a cell that runs dry goes back to
+    /// drawn comb and loses its pollen colour, and the tallies move by the
+    /// units actually taken.
+    fn drain_cell(&mut self, fi: usize, ci: usize, want: u32) -> u32 {
+        let c = self.frames[fi].cells[ci];
+        if !c.is_store() {
+            return 0;
         }
-        let amt = c.amount() - 1.0;
+        // How many single-unit withdrawals this cell has in it. Each takes one
+        // unit off and empties the cell the moment half a unit or less would
+        // be left, so a cell holding 5.5 units yields five, not six — the
+        // last half unit is lost with the cell, exactly as it was before.
+        let avail = ((c.amount() - 0.5).ceil() as u32).max(1);
+        let taken = want.min(avail);
+        if taken == 0 {
+            return 0;
+        }
+        let amt = c.amount() - taken as f32;
         if amt <= 0.5 {
-            self.frames[fi].set(x, y, Cell::Comb);
+            self.set_cell(fi, ci, Cell::Comb);
             // Nothing left in it to have a colour.
-            self.frames[fi].set_pollen(Frame::idx(x, y), None);
-            self.counts.store_cells = self.counts.store_cells.saturating_sub(1);
-            self.counts.comb += 1;
+            self.frames[fi].set_pollen(ci, None);
         } else {
             let cell = match c {
                 // Breaking into a sealed cell leaves it open again.
@@ -2662,8 +2802,9 @@ impl Hive {
                 Cell::BeeBread(_) => Cell::BeeBread(amt),
                 _ => Cell::Pollen(amt),
             };
-            self.frames[fi].set(x, y, cell);
+            self.set_cell(fi, ci, cell);
         }
+        taken
     }
 
     /// Store one unit of pollen as a band wrapping the brood ball. A part-full
@@ -2672,41 +2813,96 @@ impl Hive {
     /// smallest `nest_dist` at or beyond the brood radius `r` is opened, hugging
     /// the outside of the nest without claiming the central cells the queen lays
     /// in. If the whole ball is packed it falls back to the innermost spare cell.
+    /// Kept as the one-unit reference form the batched version must match,
+    /// and exercised as such by the equivalence tests.
+    #[cfg(test)]
     fn store_pollen_unit(&mut self, r: f32, from: Option<pollen::Source>) -> bool {
-        let mut band_partial: Option<(usize, usize, usize, f32)> = None;
-        let mut any_partial: Option<(usize, usize, usize, f32)> = None;
-        let mut band_comb: Option<(usize, usize, usize, f32)> = None;
-        let mut any_comb: Option<(usize, usize, usize, f32)> = None;
+        self.store_pollen_units(r, from, 1) > 0
+    }
+
+    /// Store up to `want` units of pollen in one cell, returning how many went
+    /// in. The cell is chosen exactly as [`Hive::store_pollen_unit`] chooses
+    /// it, and filling it several units at a time is identical to calling that
+    /// repeatedly: the cell it picks stays the cell it would pick until the
+    /// cell is full, because topping a cell up changes neither its
+    /// `nest_dist` nor, while it has room, its category (a band cell that was
+    /// empty comb becomes the band's part-full cell, which outranks comb).
+    fn store_pollen_units(&mut self, r: f32, from: Option<pollen::Source>, want: u32) -> u32 {
+        let Some((fi, ci)) = self.pollen_spot(r) else {
+            return 0;
+        };
+        self.fill_cell(fi, ci, Resource::Pollen, from, want)
+    }
+
+    /// Keep `cand` if it beats `slot`, ties going to whatever got there first.
+    ///
+    /// Frames are always offered in ascending index and a frame's own
+    /// candidate is already its lowest-`(y, x)` best, so "first there wins"
+    /// reproduces the `(d, fi, y, x)` ordering of the whole-comb scans these
+    /// searches replaced.
+    fn keep_nearest(slot: &mut Option<(usize, usize, f32)>, cand: (usize, usize, f32)) {
+        if slot.map(|(_, _, bd)| cand.2 < bd).unwrap_or(true) {
+            *slot = Some(cand);
+        }
+    }
+
+    /// The first position in frame `fi`'s centre-outward ranking that lies at
+    /// or beyond the brood radius `r` — where the pollen band starts.
+    ///
+    /// `nest_dist` rises with the ranking's `dist2` (it is `sqrt(df² + dist2)`
+    /// for a fixed frame), so the band is a contiguous tail of the ranking and
+    /// a binary search finds its first cell.
+    fn band_start(&self, fi: usize, r: f32) -> usize {
+        let Some(order) = self.frames[fi].bits.order() else {
+            return 0;
+        };
+        order
+            .cells
+            .partition_point(|&ci| self.nest_dist_ci(fi, ci as usize) + 1e-3 < r)
+    }
+
+    /// The cell `store_pollen_unit` would drop its next load into.
+    fn pollen_spot(&self, r: f32) -> Option<(usize, usize)> {
+        let mut band_partial: Option<(usize, usize, f32)> = None;
+        let mut any_partial: Option<(usize, usize, f32)> = None;
+        let mut band_comb: Option<(usize, usize, f32)> = None;
+        let mut any_comb: Option<(usize, usize, f32)> = None;
         for fi in 0..self.frames.len() {
-            let rows = self.frames[fi].rows;
-            for y in 0..rows {
-                for x in 0..FRAME_COLS {
-                    let c = self.frames[fi].get(x, y);
-                    let d = self.nest_dist(fi, x, y);
-                    if c.is_pollen() && c.amount() < POLLEN_CELL_UNITS {
-                        if any_partial.map(|(_, _, _, bd)| d < bd).unwrap_or(true) {
-                            any_partial = Some((fi, x, y, d));
-                        }
-                        if d + 1e-3 >= r && band_partial.map(|(_, _, _, bd)| d < bd).unwrap_or(true)
-                        {
-                            band_partial = Some((fi, x, y, d));
-                        }
-                    } else if c.is_comb() {
-                        if any_comb.map(|(_, _, _, bd)| d < bd).unwrap_or(true) {
-                            any_comb = Some((fi, x, y, d));
-                        }
-                        if d + 1e-3 >= r && band_comb.map(|(_, _, _, bd)| d < bd).unwrap_or(true) {
-                            band_comb = Some((fi, x, y, d));
-                        }
-                    }
+            let bits = &self.frames[fi].bits;
+            let Some(order) = bits.order() else { continue };
+            // Nothing to offer from this frame at all: skip the band search.
+            let has_partial = bits.any(&[P_PARTIAL_POLLEN]);
+            let has_comb = bits.any(&[P_COMB]);
+            if !has_partial && !has_comb {
+                continue;
+            }
+            let start = self.band_start(fi, r);
+            if has_partial {
+                if let Some(p) = bits.first_rank_from(&[P_PARTIAL_POLLEN], 0) {
+                    let ci = order.cells[p] as usize;
+                    Self::keep_nearest(&mut any_partial, (fi, ci, self.nest_dist_ci(fi, ci)));
+                }
+                if let Some(p) = bits.first_rank_from(&[P_PARTIAL_POLLEN], start) {
+                    let ci = order.cells[p] as usize;
+                    Self::keep_nearest(&mut band_partial, (fi, ci, self.nest_dist_ci(fi, ci)));
+                }
+            }
+            if has_comb {
+                if let Some(p) = bits.first_rank_from(&[P_COMB], 0) {
+                    let ci = order.cells[p] as usize;
+                    Self::keep_nearest(&mut any_comb, (fi, ci, self.nest_dist_ci(fi, ci)));
+                }
+                if let Some(p) = bits.first_rank_from(&[P_COMB], start) {
+                    let ci = order.cells[p] as usize;
+                    Self::keep_nearest(&mut band_comb, (fi, ci, self.nest_dist_ci(fi, ci)));
                 }
             }
         }
-        if let Some((fi, x, y, _)) = band_partial.or(band_comb).or(any_partial).or(any_comb) {
-            self.deposit_cell(fi, x, y, Resource::Pollen, from);
-            return true;
-        }
-        false
+        band_partial
+            .or(band_comb)
+            .or(any_partial)
+            .or(any_comb)
+            .map(|(fi, ci, _)| (fi, ci))
     }
 
     /// The cell in frame `fi` to drop the next nectar unit into: the part-full
@@ -2714,84 +2910,109 @@ impl Hive {
     /// else the outermost empty comb.
     #[cfg(test)]
     fn fillable_nectar_cell(&self, fi: usize) -> Option<(usize, usize)> {
-        self.fillable_cell(fi, Cell::is_nectar)
+        self.fillable_cell(fi, OpenStore::Nectar)
+            .map(|ci| (ci % FRAME_COLS, ci / FRAME_COLS))
     }
 
     /// As [`Hive::fillable_nectar_cell`], topping up part-full cells of
-    /// whichever store `same` picks out.
-    fn fillable_cell(&self, fi: usize, same: fn(Cell) -> bool) -> Option<(usize, usize)> {
-        let rows = self.frames[fi].rows;
-        let (cx, cy) = self.frame_center(fi);
-        let mut best_partial: Option<((usize, usize), f32)> = None;
-        let mut best_comb: Option<((usize, usize), f32)> = None;
-        for y in 0..rows {
-            for x in 0..FRAME_COLS {
-                let c = self.frames[fi].get(x, y);
-                let dx = x as f32 - cx;
-                let dy = (y as f32 - cy) * 2.0;
-                let d = dx * dx + dy * dy;
-                if same(c) && c.amount() < CELL_UNITS {
-                    if best_partial.map(|(_, bd)| d > bd).unwrap_or(true) {
-                        best_partial = Some(((x, y), d));
-                    }
-                } else if c.is_comb() && best_comb.map(|(_, bd)| d > bd).unwrap_or(true) {
-                    best_comb = Some(((x, y), d));
-                }
-            }
-        }
-        best_partial.or(best_comb).map(|(p, _)| p)
+    /// whichever store `same` picks out. Returns a cell index.
+    fn fillable_cell(&self, fi: usize, same: OpenStore) -> Option<usize> {
+        let bits = &self.frames[fi].bits;
+        let order = bits.order()?;
+        Self::outermost(bits, order, &[same.partial_plane()])
+            .or_else(|| Self::outermost(bits, order, &[P_COMB]))
+    }
+
+    /// The cell of `planes` furthest from the middle of the frame, ties going
+    /// to the lowest cell index.
+    ///
+    /// The scan this replaces walked the frame row by row keeping a cell only
+    /// if it was *strictly* further out, so among equally distant cells it
+    /// kept the first in `(y, x)` order. The ranking sorts by distance and
+    /// then by cell index, so the answer is the first set bit of the last
+    /// occupied distance ring — not simply the last set bit.
+    fn outermost(bits: &FrameBits, order: &CellOrder, planes: &[usize]) -> Option<usize> {
+        let last = bits.last_rank(planes)?;
+        let ring = order.group_start[last] as usize;
+        let p = bits.first_rank_from(planes, ring)?;
+        Some(order.cells[p] as usize)
     }
 
     /// Store one unit of nectar, packing the honey frames from the outside in
     /// and only spilling into any spare comb once they are full.
+    /// Kept as the one-unit reference form the batched version must match,
+    /// and exercised as such by the equivalence tests.
+    #[cfg(test)]
     fn store_food_unit(&mut self) -> bool {
         self.store_open_food(false)
     }
 
     /// Store one unit of nectar, or of fed syrup when `syrup` is set. Both pack
     /// the same way; syrup just goes into cells of its own.
+    /// Kept as the one-unit reference form the batched version must match,
+    /// and exercised as such by the equivalence tests.
+    #[cfg(test)]
     fn store_open_food(&mut self, syrup: bool) -> bool {
-        let same: fn(Cell) -> bool = if syrup {
-            Cell::is_syrup
+        self.store_open_food_units(syrup, 1) > 0
+    }
+
+    /// Store up to `want` units of nectar (or syrup) in one cell, returning how
+    /// many went in.
+    ///
+    /// Identical to repeating [`Hive::store_open_food`]: the frame order does
+    /// not depend on how full a cell is, and the chosen cell stays the
+    /// outermost part-full cell of its frame — becoming one if it started as
+    /// comb — until it is full.
+    fn store_open_food_units(&mut self, syrup: bool, want: u32) -> u32 {
+        let same = if syrup {
+            OpenStore::Syrup
         } else {
-            Cell::is_nectar
+            OpenStore::Nectar
         };
+        let Some((fi, ci)) = self.open_food_spot(same) else {
+            return 0;
+        };
+        if syrup {
+            let c = self.frames[fi].cells[ci];
+            let room = (CELL_UNITS - c.amount()).max(0.0).round() as u32;
+            let placed = want.min(room);
+            if placed == 0 {
+                return 0;
+            }
+            self.set_cell(
+                fi,
+                ci,
+                Cell::Syrup((c.amount() + placed as f32).min(CELL_UNITS)),
+            );
+            placed
+        } else {
+            self.fill_cell(fi, ci, Resource::Nectar, None, want)
+        }
+    }
+
+    /// Where the next unit of an open store goes.
+    fn open_food_spot(&self, same: OpenStore) -> Option<(usize, usize)> {
         // Overflow: the honey frames are full, so spill into any spare drawn
         // comb elsewhere, filling from the outside in — the pollen frames
         // first and the brood frames (backfilling the queen's nest) only as a
         // last resort. Only empty comb / part-full cells of the same store are
         // used, so brood and existing stores are never disturbed.
-        let spot = self.honey_store_spot(same).or_else(|| {
+        self.honey_store_spot(same).or_else(|| {
             let (brood, other): (Vec<usize>, Vec<usize>) =
                 (0..self.frames.len()).partition(|&fi| is_brood_frame(fi));
             other
                 .into_iter()
                 .chain(brood)
-                .find_map(|fi| self.fillable_cell(fi, same).map(|(x, y)| (fi, x, y)))
-        });
-        let Some((fi, x, y)) = spot else {
-            return false;
-        };
-        if syrup {
-            let c = self.frames[fi].get(x, y);
-            if c.is_comb() {
-                self.counts.store_cells += 1;
-                self.counts.comb = self.counts.comb.saturating_sub(1);
-            }
-            self.frames[fi].set(x, y, Cell::Syrup((c.amount() + 1.0).min(CELL_UNITS)));
-            self.counts.syrup += 1;
-        } else {
-            self.deposit_cell(fi, x, y, Resource::Nectar, None);
-        }
-        true
+                .find_map(|fi| self.fillable_cell(fi, same).map(|ci| (fi, ci)))
+        })
     }
 
     /// The cell on the honey frames to drop the next unit of a store into,
     /// packing them in `honey_store_order`.
-    fn honey_store_spot(&self, same: fn(Cell) -> bool) -> Option<(usize, usize, usize)> {
+    fn honey_store_spot(&self, same: OpenStore) -> Option<(usize, usize)> {
         self.honey_store_order()
             .into_iter()
-            .find_map(|fi| self.fillable_cell(fi, same).map(|(x, y)| (fi, x, y)))
+            .find_map(|fi| self.fillable_cell(fi, same).map(|ci| (fi, ci)))
     }
 
     /// House bees carry up to `budget` units of nectar that overflowed onto
@@ -2801,33 +3022,34 @@ impl Hive {
     pub(super) fn clear_brood_nectar(&mut self, budget: u32) -> u32 {
         let mut moved = 0;
         while moved < budget {
-            let mut src: Option<(usize, usize, usize, f32)> = None;
-            for fi in (0..self.frames.len()).filter(|&fi| is_brood_frame(fi)) {
-                for y in 0..self.frames[fi].rows {
-                    for x in 0..FRAME_COLS {
-                        if self.frames[fi].get(x, y).is_nectar() {
-                            let d = self.nest_dist(fi, x, y);
-                            if src.is_none_or(|(_, _, _, bd)| d < bd) {
-                                src = Some((fi, x, y, d));
-                            }
-                        }
-                    }
-                }
-            }
-            let Some((fi, x, y, _)) = src else {
+            let Some((fi, ci)) = self.innermost_brood_nectar() else {
                 break;
             };
             // Empty the whole cell before looking for the next one.
-            while moved < budget && self.frames[fi].get(x, y).is_nectar() {
-                let Some((dfi, dx, dy)) = self.honey_store_spot(Cell::is_nectar) else {
+            while moved < budget && self.frames[fi].cells[ci].is_nectar() {
+                let Some((dfi, dci)) = self.honey_store_spot(OpenStore::Nectar) else {
                     return moved;
                 };
-                self.withdraw_cell(fi, x, y);
-                self.deposit_cell(dfi, dx, dy, Resource::Nectar, None);
+                self.drain_cell(fi, ci, 1);
+                self.fill_cell(dfi, dci, Resource::Nectar, None, 1);
                 moved += 1;
             }
         }
         moved
+    }
+
+    /// The nectar cell nearest the middle of the brood nest, if any.
+    fn innermost_brood_nectar(&self) -> Option<(usize, usize)> {
+        let mut src: Option<(usize, usize, f32)> = None;
+        for fi in (0..self.frames.len()).filter(|&fi| is_brood_frame(fi)) {
+            let bits = &self.frames[fi].bits;
+            let Some(order) = bits.order() else { continue };
+            if let Some(p) = bits.first_rank_from(&[P_NECTAR], 0) {
+                let ci = order.cells[p] as usize;
+                Self::keep_nearest(&mut src, (fi, ci, self.nest_dist_ci(fi, ci)));
+            }
+        }
+        src.map(|(fi, ci, _)| (fi, ci))
     }
 
     /// Feed the colony `n` units of sugar syrup, returning how many fitted.
@@ -2837,8 +3059,12 @@ impl Hive {
     /// comb, so what the beekeeper feeds can't be sold back as crop.
     pub fn feed_syrup(&mut self, n: u32) -> u32 {
         let mut placed = 0;
-        while placed < n && self.store_open_food(true) {
-            placed += 1;
+        while placed < n {
+            let got = self.store_open_food_units(true, n - placed);
+            if got == 0 {
+                break;
+            }
+            placed += got;
         }
         placed
     }
@@ -2856,16 +3082,15 @@ impl Hive {
         } else {
             0.0
         };
-        for _ in 0..n {
-            let ok = match kind {
-                Resource::Pollen => self.store_pollen_unit(pollen_r, from),
-                _ => self.store_unit(kind, from),
+        while placed < n {
+            let got = match kind {
+                Resource::Pollen => self.store_pollen_units(pollen_r, from, n - placed),
+                _ => self.store_open_food_units(false, n - placed),
             };
-            if ok {
-                placed += 1;
-            } else {
+            if got == 0 {
                 break;
             }
+            placed += got;
         }
         placed
     }
@@ -2873,32 +3098,38 @@ impl Hive {
     /// Consume one unit of food (open nectar or fed syrup first, then honey).
     /// Returns success.
     fn take_food(&mut self) -> bool {
-        let order = self.frame_order(FrameRole::Honey);
-        for &fi in &order {
-            let rows = self.frames[fi].rows;
-            for y in 0..rows {
-                for x in 0..FRAME_COLS {
-                    let c = self.frames[fi].get(x, y);
-                    if c.is_nectar() || c.is_syrup() {
-                        self.withdraw_cell(fi, x, y);
-                        return true;
-                    }
-                }
+        self.take_food_units(1) > 0
+    }
+
+    /// Take up to `want` units of food out of a single cell, returning how many
+    /// came out.
+    ///
+    /// Identical to repeating [`Hive::take_food`]: the cell it picks is the
+    /// first of its kind in the scan order and stays so while it still holds
+    /// anything (a capped cell opens on the first unit but is still honey), so
+    /// draining it in one visit puts the comb in the same state.
+    fn take_food_units(&mut self, want: u32) -> u32 {
+        let Some((fi, ci)) = self.food_spot() else {
+            return 0;
+        };
+        self.drain_cell(fi, ci, want)
+    }
+
+    /// The cell the colony eats from next: open nectar or fed syrup on the
+    /// honey frames first, then capped honey anywhere.
+    fn food_spot(&self) -> Option<(usize, usize)> {
+        for &fi in &self.frame_order(FrameRole::Honey) {
+            if let Some(ci) = self.frames[fi].bits.first_cell(&[P_NECTAR, P_SYRUP]) {
+                return Some((fi, ci));
             }
         }
         // No fresh nectar: fall back to capped honey.
-        for fi in 0..self.frames.len() {
-            let rows = self.frames[fi].rows;
-            for y in 0..rows {
-                for x in 0..FRAME_COLS {
-                    if self.frames[fi].get(x, y).is_honey() {
-                        self.withdraw_cell(fi, x, y);
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+        (0..self.frames.len()).find_map(|fi| {
+            self.frames[fi]
+                .bits
+                .first_cell(&[P_HONEY])
+                .map(|ci| (fi, ci))
+        })
     }
 
     /// Consume one unit of food from the centre of the nest outward — the
@@ -2906,37 +3137,97 @@ impl Hive {
     /// eats the stores nearest it first, so a cavity opens in the middle of the
     /// comb ready for the queen to lay into come spring (mirroring `lay_egg`'s
     /// centre-out order). Fresh nectar is nudged ahead of capped honey.
+    /// Kept as the one-unit reference form the batched version must match,
+    /// and exercised as such by the equivalence tests.
+    #[cfg(test)]
     fn take_food_centre(&mut self) -> bool {
+        self.take_food_centre_units(1) > 0
+    }
+
+    /// As [`Hive::take_food_centre`], emptying up to `want` units out of the
+    /// one cell. Identical to repeating it: the cell's distance from the
+    /// cluster does not change as it empties, and nectar stays nectar, syrup
+    /// syrup and honey honey (capped or not) until the cell is bare.
+    fn take_food_centre_units(&mut self, want: u32) -> u32 {
+        let Some((fi, ci)) = self.centre_food_spot() else {
+            return 0;
+        };
+        self.drain_cell(fi, ci, want)
+    }
+
+    /// The store cell nearest the winter cluster, honey penalised so fresh
+    /// nectar and syrup go first.
+    fn centre_food_spot(&self) -> Option<(usize, usize)> {
         let qf = self.queen_frame as f32;
-        let mut best: Option<(usize, usize, usize, bool, f32)> = None;
+        let mut best: Option<(usize, usize, f32)> = None;
         for fi in 0..self.frames.len() {
+            let bits = &self.frames[fi].bits;
+            let Some(order) = bits.order() else { continue };
             let (cx, cy) = self.frame_center(fi);
             // Frames sit a comb-width apart, so weight cross-frame distance:
             // the cluster empties the frame it is on before reaching sideways.
             let fdx = (fi as f32 - qf) * FRAME_COLS as f32 * 0.5;
-            let rows = self.frames[fi].rows;
-            for y in 0..rows {
-                for x in 0..FRAME_COLS {
-                    let c = self.frames[fi].get(x, y);
-                    let is_honey = c.is_honey();
-                    if !c.is_nectar() && !c.is_syrup() && !is_honey {
-                        continue;
-                    }
-                    let dx = (x as f32 - cx) + fdx;
-                    let dy = (y as f32 - cy) * 2.0;
-                    let bias = if is_honey { 16.0 } else { 0.0 };
-                    let d = dx * dx + dy * dy + bias;
-                    if best.map(|(_, _, _, _, bd)| d < bd).unwrap_or(true) {
-                        best = Some((fi, x, y, is_honey, d));
-                    }
+            // Nothing on this frame can beat the best so far if even its
+            // closest cell is further away. The floor is exact (the closest
+            // column to the shifted centre, the closest row, and no honey
+            // penalty), so a frame is only ever skipped when every cell on it
+            // would have lost the `d < best` test anyway — and a tie would
+            // have gone to the lower frame index we already hold.
+            let near_x = (cx - fdx).clamp(0.0, (FRAME_COLS - 1) as f32);
+            let floor_x = [near_x.floor(), near_x.ceil()]
+                .into_iter()
+                .map(|x| {
+                    let dx = (x - cx) + fdx;
+                    dx * dx
+                })
+                .fold(f32::INFINITY, f32::min);
+            if best.is_some_and(|(_, _, bd)| floor_x + order.min_row_term >= bd) {
+                continue;
+            }
+            let mut frame_best: Option<(usize, usize, f32)> = None;
+            if fdx == 0.0 {
+                // The queen's own frame: the distance is exactly the ranking's
+                // `dist2`, so the nearest cell of each class is the first set
+                // bit of its plane and no cell has to be looked at. The honey
+                // penalty is the same for every honey cell, so it does not
+                // disturb the ordering within either class.
+                if let Some(p) = bits.first_rank_from(&[P_NECTAR, P_SYRUP], 0) {
+                    let ci = order.cells[p] as usize;
+                    Self::keep_nearer_cell(&mut frame_best, (fi, ci, order.dist2[p]));
                 }
+                if let Some(p) = bits.first_rank_from(&[P_HONEY], 0) {
+                    let ci = order.cells[p] as usize;
+                    Self::keep_nearer_cell(&mut frame_best, (fi, ci, order.dist2[p] + 16.0));
+                }
+            } else {
+                bits.for_each_cell(&[P_NECTAR, P_SYRUP, P_HONEY], |ci| {
+                    let dx = ((ci % FRAME_COLS) as f32 - cx) + fdx;
+                    let dy = ((ci / FRAME_COLS) as f32 - cy) * 2.0;
+                    let bias = if self.frames[fi].cells[ci].is_honey() {
+                        16.0
+                    } else {
+                        0.0
+                    };
+                    Self::keep_nearer_cell(&mut frame_best, (fi, ci, dx * dx + dy * dy + bias));
+                });
+            }
+            if let Some(cand) = frame_best {
+                Self::keep_nearest(&mut best, cand);
             }
         }
-        if let Some((fi, x, y, _, _)) = best {
-            self.withdraw_cell(fi, x, y);
-            return true;
+        best.map(|(fi, ci, _)| (fi, ci))
+    }
+
+    /// Keep `cand` if it is nearer than `slot`, or equally near but in a lower
+    /// cell — the tie-break a row-major scan gave for free.
+    fn keep_nearer_cell(slot: &mut Option<(usize, usize, f32)>, cand: (usize, usize, f32)) {
+        let better = match slot {
+            None => true,
+            Some((_, bci, bd)) => cand.2 < *bd || (cand.2 == *bd && cand.1 < *bci),
+        };
+        if better {
+            *slot = Some(cand);
         }
-        false
     }
 
     /// Take one unit of pollen for the nurses. Cured bee bread goes first —
@@ -2945,17 +3236,11 @@ impl Hive {
     /// to be worked.
     fn take_pollen(&mut self) -> bool {
         let order = self.frame_order(FrameRole::Pollen);
-        for cured in [true, false] {
+        for planes in [[P_BREAD], [P_POLLEN_RAW]] {
             for &fi in &order {
-                let rows = self.frames[fi].rows;
-                for y in 0..rows {
-                    for x in 0..FRAME_COLS {
-                        let c = self.frames[fi].get(x, y);
-                        if c.is_bee_bread() == cured && c.is_pollen_store() {
-                            self.withdraw_cell(fi, x, y);
-                            return true;
-                        }
-                    }
+                if let Some(ci) = self.frames[fi].bits.first_cell(&planes) {
+                    self.drain_cell(fi, ci, 1);
+                    return true;
                 }
             }
         }
@@ -2975,30 +3260,24 @@ impl Hive {
     fn cure_bee_bread(&mut self, budget: f32) -> f32 {
         let mut left = budget;
         for fi in 0..self.frames.len() {
+            // Curing a cell clears its `P_CURE_READY` bit and paying for it
+            // only ever empties *food* cells, so asking for the frame's first
+            // candidate again walks the frame in the same row-major order the
+            // scan did, without revisiting anything.
+            while left >= POLLEN_CELL_UNITS - 0.5 {
+                let Some(ci) = self.frames[fi].bits.first_cell(&[P_CURE_READY]) else {
+                    break;
+                };
+                if self.counts.food() == 0 || !self.take_food() {
+                    return budget - left;
+                }
+                self.day.honey_curing += 1.0;
+                let amt = self.frames[fi].cells[ci].amount();
+                self.set_cell(fi, ci, Cell::BeeBread(amt));
+                left -= amt;
+            }
             if left < POLLEN_CELL_UNITS - 0.5 {
                 break;
-            }
-            let rows = self.frames[fi].rows;
-            for y in 0..rows {
-                for x in 0..FRAME_COLS {
-                    if left < POLLEN_CELL_UNITS - 0.5 {
-                        break;
-                    }
-                    let c = self.frames[fi].get(x, y);
-                    if c.is_pollen() && c.amount() >= POLLEN_CELL_UNITS - 0.5 {
-                        if self.counts.food() == 0 || !self.take_food() {
-                            return budget - left;
-                        }
-                        self.day.honey_curing += 1.0;
-                        let amt = c.amount();
-                        self.frames[fi].set(x, y, Cell::BeeBread(amt));
-                        // Still the same pollen, only cured, so the pollen
-                        // tally is untouched; what changes is how much of it
-                        // is brood-ready.
-                        self.counts.bread += amt.round() as u32;
-                        left -= amt;
-                    }
-                }
             }
         }
         budget - left
@@ -3018,46 +3297,74 @@ impl Hive {
     /// scan reaches first. If the centre is packed she keeps moving out until
     /// she finds room, so she is never truly space-bound while any comb is
     /// free. Needs pollen on hand to feed the coming larva.
+    /// Kept as the one-unit reference form the batched version must match,
+    /// and exercised as such by the equivalence tests.
+    #[cfg(test)]
     fn lay_egg(&mut self) -> bool {
+        self.lay_eggs(1) > 0
+    }
+
+    /// Lay up to `n` eggs, returning how many were laid.
+    ///
+    /// Each egg is placed by a fresh search, because laying one changes where
+    /// the next goes: the cell just used stops being comb, the queen moves,
+    /// and feeding the coming larva empties a pollen cell back to comb that
+    /// may now be the most central spare cell there is.
+    fn lay_eggs(&mut self, n: u32) -> u32 {
+        let mut laid = 0;
+        while laid < n {
+            let Some((fi, ci)) = self.lay_spot() else {
+                break;
+            };
+            if self.counts.pollen == 0 || !self.take_pollen() {
+                break; // no nurse food
+            }
+            self.set_cell(fi, ci, Cell::Egg { age: 0 });
+            self.queen_frame = fi;
+            self.queen_cell = (ci % FRAME_COLS, ci / FRAME_COLS);
+            laid += 1;
+        }
+        laid
+    }
+
+    /// The cell the queen lays in next.
+    fn lay_spot(&self) -> Option<(usize, usize)> {
         let hi = self.queen_frame_limit();
         let (qx, qy) = (self.queen_cell.0 as f32, self.queen_cell.1 as f32);
-        let mut best: Option<(usize, usize, usize, f32)> = None;
+        let mut best: Option<(usize, usize, f32)> = None;
         for fi in 0..hi {
-            let rows = self.frames[fi].rows;
+            let bits = &self.frames[fi].bits;
+            let Some(order) = bits.order() else { continue };
             // Cells on her current frame are favoured by up to a frame's worth
             // of reach, so she only crosses to another face once this one has
             // no comparably central comb left. The bonus is fullest right beside
             // her and tapers with distance, so she lays in a contiguous spiral
             // rather than zig-zagging to whichever rim cell the scan reaches
             // first, without lingering on a face longer than before.
-            let here = fi == self.queen_frame;
-            for y in 0..rows {
-                for x in 0..FRAME_COLS {
-                    if self.frames[fi].get(x, y).is_comb() {
-                        let mut d = self.nest_dist(fi, x, y);
-                        if here {
-                            let reach = (x as f32 - qx).hypot((y as f32 - qy) * 2.0);
-                            d -= FRAME_GAP - LAY_REACH * reach.min(LAY_REACH_MAX);
-                        }
-                        if best.map(|(_, _, _, bd)| d < bd).unwrap_or(true) {
-                            best = Some((fi, x, y, d));
-                        }
-                    }
+            if fi == self.queen_frame {
+                // Her bonus depends on where she is standing, so this one face
+                // has to be measured cell by cell — but only its empty comb,
+                // and the rest of the stack is untouched.
+                let mut frame_best: Option<(usize, usize, f32)> = None;
+                bits.for_each_cell(&[P_COMB], |ci| {
+                    let (x, y) = ((ci % FRAME_COLS) as f32, (ci / FRAME_COLS) as f32);
+                    let reach = (x - qx).hypot((y - qy) * 2.0);
+                    let d = self.nest_dist_ci(fi, ci)
+                        - (FRAME_GAP - LAY_REACH * reach.min(LAY_REACH_MAX));
+                    Self::keep_nearer_cell(&mut frame_best, (fi, ci, d));
+                });
+                if let Some(cand) = frame_best {
+                    Self::keep_nearest(&mut best, cand);
                 }
+            } else if let Some(p) = bits.first_rank_from(&[P_COMB], 0) {
+                // Everywhere else the score is just `nest_dist`, which rises
+                // with the ranking, so the frame's best cell is the first set
+                // bit of its empty-comb plane.
+                let ci = order.cells[p] as usize;
+                Self::keep_nearest(&mut best, (fi, ci, self.nest_dist_ci(fi, ci)));
             }
         }
-        if let Some((fi, x, y, _)) = best {
-            if self.counts.pollen == 0 || !self.take_pollen() {
-                return false; // no nurse food
-            }
-            self.frames[fi].set(x, y, Cell::Egg { age: 0 });
-            self.counts.comb = self.counts.comb.saturating_sub(1);
-            self.counts.eggs += 1;
-            self.queen_frame = fi;
-            self.queen_cell = (x, y);
-            return true;
-        }
-        false
+        best.map(|(fi, ci, _)| (fi, ci))
     }
 
     /// Cap full nectar cells into honey, spending a unit `budget`. A cell is
@@ -3068,27 +3375,29 @@ impl Hive {
     /// per-step budget smaller than a full cell would be silently thrown away
     /// and nectar would never cap.
     fn ripen(&mut self, budget: f32) -> f32 {
+        self.convert_ready(budget, P_RIPE_NECTAR, Cell::Honey)
+    }
+
+    /// Walk the cells a pass has marked as ready — the candidate plane is kept
+    /// in step at mutation time, so this touches only the cells that qualify —
+    /// and convert each until `budget` runs out.
+    ///
+    /// Frames are taken in order and each frame row by row, exactly as the
+    /// whole-comb scan did, and converting a cell clears its candidate bit, so
+    /// asking repeatedly for the frame's first candidate walks each frame once.
+    fn convert_ready(&mut self, budget: f32, plane: usize, to: fn(f32) -> Cell) -> f32 {
         let mut left = budget;
         for fi in 0..self.frames.len() {
             if left < CELL_UNITS - 0.5 {
                 break;
             }
-            let rows = self.frames[fi].rows;
-            for y in 0..rows {
-                for x in 0..FRAME_COLS {
-                    if left < CELL_UNITS - 0.5 {
-                        break;
-                    }
-                    let c = self.frames[fi].get(x, y);
-                    if c.is_nectar() && c.amount() >= CELL_UNITS - 0.5 {
-                        let amt = c.amount();
-                        self.frames[fi].set(x, y, Cell::Honey(amt));
-                        let u = amt.round() as u32;
-                        self.counts.nectar = self.counts.nectar.saturating_sub(u);
-                        self.counts.honey += u;
-                        left -= amt;
-                    }
-                }
+            while left >= CELL_UNITS - 0.5 {
+                let Some(ci) = self.frames[fi].bits.first_cell(&[plane]) else {
+                    break;
+                };
+                let amt = self.frames[fi].cells[ci].amount();
+                self.set_cell(fi, ci, to(amt));
+                left -= amt;
             }
         }
         budget - left
@@ -3101,29 +3410,7 @@ impl Hive {
     /// before it whitens over. Only full cells are worth sealing; a part-filled
     /// one is still being topped up. Returns the budget actually spent.
     fn cap_honey(&mut self, budget: f32) -> f32 {
-        let mut left = budget;
-        for fi in 0..self.frames.len() {
-            if left < CELL_UNITS - 0.5 {
-                break;
-            }
-            let rows = self.frames[fi].rows;
-            for y in 0..rows {
-                for x in 0..FRAME_COLS {
-                    if left < CELL_UNITS - 0.5 {
-                        break;
-                    }
-                    let c = self.frames[fi].get(x, y);
-                    if matches!(c, Cell::Honey(_)) && c.amount() >= CELL_UNITS - 0.5 {
-                        let amt = c.amount();
-                        self.frames[fi].set(x, y, Cell::CappedHoney(amt));
-                        // Both states already count as honey, so the tallies
-                        // are untouched — this is a change of appearance only.
-                        left -= amt;
-                    }
-                }
-            }
-        }
-        budget - left
+        self.convert_ready(budget, P_CAP_READY, Cell::CappedHoney)
     }
 
     /// Fraction of box `box_i`'s cells that have comb drawn (empty or filled).
@@ -3233,9 +3520,7 @@ impl Hive {
         let Some((fi, (x, y), _)) = best else {
             return false;
         };
-        self.frames[fi].set(x, y, Cell::Comb);
-        self.counts.bare = self.counts.bare.saturating_sub(1);
-        self.counts.comb += 1;
+        self.set_cell_xy(fi, x, y, Cell::Comb);
         plan.targets[fi] = None;
         true
     }
@@ -3249,28 +3534,22 @@ impl Hive {
         }
         let mut left = n;
         let mut lost = 0;
-        for stage in 0u8..3 {
+        for plane in BROOD_PLANES {
             for fi in 0..self.frames.len() {
-                let len = self.frames[fi].cells.len();
-                for i in 0..len {
-                    if left == 0 {
-                        return lost;
-                    }
-                    let hit = matches!(
-                        (stage, self.frames[fi].cells[i]),
-                        (0, Cell::Egg { .. }) | (1, Cell::Larva { .. }) | (2, Cell::Capped { .. })
-                    );
-                    if hit {
-                        self.frames[fi].cells[i] = Cell::Comb;
-                        match stage {
-                            0 => self.counts.eggs = self.counts.eggs.saturating_sub(1),
-                            1 => self.counts.larvae = self.counts.larvae.saturating_sub(1),
-                            _ => self.counts.capped = self.counts.capped.saturating_sub(1),
-                        }
-                        self.counts.comb += 1;
-                        left -= 1;
-                        lost += 1;
-                    }
+                // The brood planes are kept in step as cells change, so this
+                // walks only the cells of that stage, in the same row-major
+                // order the full scan did. Clearing one drops it out of the
+                // plane, so asking for the first again never repeats a cell.
+                while left > 0 {
+                    let Some(ci) = self.frames[fi].bits.first_cell(&[plane]) else {
+                        break;
+                    };
+                    self.set_cell(fi, ci, Cell::Comb);
+                    left -= 1;
+                    lost += 1;
+                }
+                if left == 0 {
+                    return lost;
                 }
             }
         }
@@ -3305,18 +3584,16 @@ impl Hive {
         let mut left = n;
         let mut lost = 0;
         for fi in 0..self.frames.len() {
-            let len = self.frames[fi].cells.len();
-            for i in 0..len {
-                if left == 0 {
-                    return lost;
-                }
-                if matches!(self.frames[fi].cells[i], Cell::Larva { .. }) {
-                    self.frames[fi].cells[i] = Cell::Comb;
-                    self.counts.larvae = self.counts.larvae.saturating_sub(1);
-                    self.counts.comb += 1;
-                    left -= 1;
-                    lost += 1;
-                }
+            while left > 0 {
+                let Some(ci) = self.frames[fi].bits.first_cell(&[P_LARVA]) else {
+                    break;
+                };
+                self.set_cell(fi, ci, Cell::Comb);
+                left -= 1;
+                lost += 1;
+            }
+            if left == 0 {
+                return lost;
             }
         }
         lost

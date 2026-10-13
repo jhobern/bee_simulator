@@ -1,4 +1,6 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 /// Cell grid dimensions for a single frame.
 pub const FRAME_COLS: usize = 40;
@@ -329,6 +331,383 @@ impl Cell {
     }
 }
 
+// --- derived comb index -------------------------------------------------
+//
+// Everything from here to the end of [`FrameBits`] is **derived state**: a
+// mirror of `Frame::cells` that lets the colony find the cell it wants without
+// reading every cell of every frame. None of it is saved; it is rebuilt from
+// the cells by [`Frame::rebuild_bits`] (which `Hive::recount` calls for every
+// frame, including straight after a save is loaded).
+//
+// **If you add a cell kind or a new "find me a cell like this" search, read
+// this first.** The rules are:
+//
+// 1. Every predicate a search needs gets a *bit plane* here, a constant
+//    `P_…` below, and a line in [`plane_mask`]. `plane_mask` is the single
+//    place that decides which planes a cell belongs to, so a new variant that
+//    is forgotten there simply never turns up in any search — silently.
+// 2. Bits only ever change in [`Frame::set_at`]. Writing `frame.cells[i]`
+//    directly leaves the planes stale; if you must (tests and save fix-ups
+//    do), call [`Frame::rebuild_bits`] or `Hive::recount` afterwards.
+// 3. A plane whose membership depends on a *fill level* (the `PARTIAL_`,
+//    `RIPE_`, `CAP_READY`, `CURE_READY` planes) must enter and leave at
+//    exactly the threshold the consuming pass uses. The thresholds live in
+//    `plane_mask` and nowhere else.
+
+/// Bare foundation: no comb drawn yet.
+pub const P_BARE: usize = 0;
+/// Drawn but empty comb — what a store or an egg can be put into.
+pub const P_COMB: usize = 1;
+pub const P_EGG: usize = 2;
+pub const P_LARVA: usize = 3;
+pub const P_CAPPED: usize = 4;
+/// Ripe honey, open or capped.
+pub const P_HONEY: usize = 5;
+pub const P_NECTAR: usize = 6;
+pub const P_SYRUP: usize = 7;
+/// Raw (uncured) stored pollen.
+pub const P_POLLEN_RAW: usize = 8;
+pub const P_BREAD: usize = 9;
+/// Raw pollen with room for another load (`amount < POLLEN_CELL_UNITS`).
+pub const P_PARTIAL_POLLEN: usize = 10;
+/// Nectar with room for another unit (`amount < CELL_UNITS`).
+pub const P_PARTIAL_NECTAR: usize = 11;
+/// Syrup with room for another unit (`amount < CELL_UNITS`).
+pub const P_PARTIAL_SYRUP: usize = 12;
+/// Nectar filled to within half a unit of full — `Hive::ripen`'s candidates.
+pub const P_RIPE_NECTAR: usize = 13;
+/// Open honey filled to within half a unit of full — `Hive::cap_honey`'s.
+pub const P_CAP_READY: usize = 14;
+/// Raw pollen rammed to within half a unit of full — `Hive::cure_bee_bread`'s.
+pub const P_CURE_READY: usize = 15;
+/// How many planes [`FrameBits`] carries.
+pub const PLANES: usize = 16;
+
+/// The three brood planes, for searches that want developing brood of any age.
+/// **A new brood kind (drone brood, queen cells) belongs in this list.**
+pub const BROOD_PLANES: [usize; 3] = [P_EGG, P_LARVA, P_CAPPED];
+
+/// Which bit planes `c` belongs to, as a bitmask over the `P_…` constants.
+///
+/// The one place cell contents are translated into search predicates. A cell
+/// kind that is missing here is invisible to every search in `hive.rs`.
+pub fn plane_mask(c: Cell) -> u32 {
+    match c {
+        Cell::Bare => 1 << P_BARE,
+        Cell::Comb => 1 << P_COMB,
+        Cell::Egg { .. } => 1 << P_EGG,
+        Cell::Larva { .. } => 1 << P_LARVA,
+        Cell::Capped { .. } => 1 << P_CAPPED,
+        Cell::Honey(a) => {
+            let mut m = 1 << P_HONEY;
+            if a >= CELL_UNITS - 0.5 {
+                m |= 1 << P_CAP_READY;
+            }
+            m
+        }
+        // Already sealed, so never a capping candidate.
+        Cell::CappedHoney(_) => 1 << P_HONEY,
+        Cell::Nectar(a) => {
+            let mut m = 1 << P_NECTAR;
+            if a < CELL_UNITS {
+                m |= 1 << P_PARTIAL_NECTAR;
+            }
+            if a >= CELL_UNITS - 0.5 {
+                m |= 1 << P_RIPE_NECTAR;
+            }
+            m
+        }
+        Cell::Syrup(a) => {
+            let mut m = 1 << P_SYRUP;
+            if a < CELL_UNITS {
+                m |= 1 << P_PARTIAL_SYRUP;
+            }
+            m
+        }
+        Cell::Pollen(a) => {
+            let mut m = 1 << P_POLLEN_RAW;
+            if a < POLLEN_CELL_UNITS {
+                m |= 1 << P_PARTIAL_POLLEN;
+            }
+            if a >= POLLEN_CELL_UNITS - 0.5 {
+                m |= 1 << P_CURE_READY;
+            }
+            m
+        }
+        // Cured: nothing tops it up and nothing cures it again.
+        Cell::BeeBread(_) => 1 << P_BREAD,
+    }
+}
+
+/// A frame's cells listed centre-outward, precomputed once per frame shape.
+///
+/// Several of the colony's searches want "the cell nearest (or furthest from)
+/// the middle of the frame that is X". The distance they measure is a pure
+/// function of the frame's geometry, so the ranking can be computed once and
+/// shared by every frame of that shape rather than recomputed per cell per
+/// unit stored.
+///
+/// `dist2` is `dx² + dy²` with `dx = x - cols/2` and `dy = (y - rows/2) * 2`,
+/// matching `Hive::frame_center` and the vertical doubling used everywhere
+/// else (comb cells are about twice as tall as they are wide). All of those
+/// terms are exact in `f32` at this scale — `dx`, `dy` and the cross-frame
+/// offset are all multiples of ½ and the sums stay well under 2²⁴ — so a
+/// ranking by `dist2` orders cells identically to a ranking by the full
+/// `Hive::nest_dist`, with no rounding to disagree about.
+///
+/// Ties are broken by cell index, i.e. row-major `(y, x)` order, because that
+/// is the order the scans this replaces visited cells in and they kept the
+/// *first* cell of an equal-distance group.
+#[derive(Debug)]
+pub struct CellOrder {
+    /// Position in the ranking → cell index.
+    pub cells: Vec<u16>,
+    /// Cell index → position in the ranking.
+    pub rank: Vec<u16>,
+    /// Position → that cell's `dx² + dy²`, non-decreasing.
+    pub dist2: Vec<f32>,
+    /// Position → the first position of its run of equal `dist2`. Lets a
+    /// furthest-first search find the *first* cell (in `(y, x)` order) of the
+    /// outermost occupied ring, which is what a reverse scan would have found.
+    pub group_start: Vec<u16>,
+    /// The smallest `dy²` any row of this shape can have — a floor used to
+    /// skip whole frames in `Hive::take_food_centre`.
+    pub min_row_term: f32,
+}
+
+fn build_order(n: usize) -> CellOrder {
+    let rows = n / FRAME_COLS;
+    let cx = FRAME_COLS as f32 / 2.0;
+    let cy = rows as f32 / 2.0;
+    let d2 = |ci: usize| {
+        let dx = (ci % FRAME_COLS) as f32 - cx;
+        let dy = ((ci / FRAME_COLS) as f32 - cy) * 2.0;
+        dx * dx + dy * dy
+    };
+    let mut cells: Vec<u16> = (0..n as u16).collect();
+    cells.sort_by(|&a, &b| d2(a as usize).total_cmp(&d2(b as usize)).then(a.cmp(&b)));
+    let dist2: Vec<f32> = cells.iter().map(|&ci| d2(ci as usize)).collect();
+    let mut rank = vec![0u16; n];
+    for (pos, &ci) in cells.iter().enumerate() {
+        rank[ci as usize] = pos as u16;
+    }
+    let mut group_start = vec![0u16; n];
+    let mut start = 0usize;
+    for pos in 0..n {
+        if dist2[pos] != dist2[start] {
+            start = pos;
+        }
+        group_start[pos] = start as u16;
+    }
+    let min_row_term = (0..rows)
+        .map(|y| {
+            let dy = (y as f32 - cy) * 2.0;
+            dy * dy
+        })
+        .fold(f32::INFINITY, f32::min);
+    CellOrder {
+        cells,
+        rank,
+        dist2,
+        group_start,
+        min_row_term: if min_row_term.is_finite() {
+            min_row_term
+        } else {
+            0.0
+        },
+    }
+}
+
+static DEEP_ORDER: OnceLock<CellOrder> = OnceLock::new();
+static SHALLOW_ORDER: OnceLock<CellOrder> = OnceLock::new();
+#[allow(clippy::type_complexity)]
+static ODD_ORDERS: OnceLock<Mutex<HashMap<usize, &'static CellOrder>>> = OnceLock::new();
+
+/// The centre-outward ranking for a frame of `n` cells, built once and shared.
+///
+/// The two shapes the game actually stacks (deep and shallow) get a lock-free
+/// `OnceLock` each; anything else — only reachable from tests and from a save
+/// whose frames have yet to be normalised — falls back to a small map.
+pub fn cell_order(n: usize) -> &'static CellOrder {
+    if n == FRAME_ROWS * FRAME_COLS {
+        return DEEP_ORDER.get_or_init(|| build_order(n));
+    }
+    if n == FRAME_ROWS_SHALLOW * FRAME_COLS {
+        return SHALLOW_ORDER.get_or_init(|| build_order(n));
+    }
+    let map = ODD_ORDERS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().expect("cell order cache poisoned");
+    guard
+        .entry(n)
+        .or_insert_with(|| Box::leak(Box::new(build_order(n))))
+}
+
+/// Bit planes mirroring one frame's cells, in two orderings.
+///
+/// Each plane appears twice: once indexed by cell index (row-major `(y, x)`,
+/// the order the old whole-frame scans walked in) and once indexed by position
+/// in the frame's [`CellOrder`] (centre-outward). A search walks whichever
+/// space matches the order it has to preserve, and skips 64 cells at a time
+/// wherever the plane's word is zero.
+///
+/// **Derived state — never saved.** See the invariants at the top of this
+/// section before adding a plane.
+#[derive(Clone, Debug, Default)]
+pub struct FrameBits {
+    len: usize,
+    words: usize,
+    /// `PLANES` cell-indexed planes followed by `PLANES` rank-indexed ones,
+    /// each `words` long.
+    bits: Vec<u64>,
+    order: Option<&'static CellOrder>,
+}
+
+/// Offset of the rank-indexed half of `bits`, in planes.
+const RANK_BASE: usize = PLANES;
+
+impl FrameBits {
+    /// Has nothing been built yet? True of a frame that has just come off the
+    /// wire, since the planes are `#[serde(skip)]`.
+    pub fn is_empty(&self) -> bool {
+        self.bits.is_empty()
+    }
+
+    /// Do two frames' planes hold exactly the same bits? Used by the tests to
+    /// check the incrementally maintained planes against a fresh rebuild.
+    pub fn same_bits(&self, other: &FrameBits) -> bool {
+        self.len == other.len && self.bits == other.bits
+    }
+
+    fn build(cells: &[Cell]) -> FrameBits {
+        let len = cells.len();
+        let words = len.div_ceil(64);
+        let order = cell_order(len);
+        let mut b = FrameBits {
+            len,
+            words,
+            bits: vec![0; 2 * PLANES * words],
+            order: Some(order),
+        };
+        for (ci, &c) in cells.iter().enumerate() {
+            b.add(ci, order.rank[ci] as usize, plane_mask(c));
+        }
+        b
+    }
+
+    #[inline]
+    fn add(&mut self, ci: usize, rank: usize, mask: u32) {
+        let mut m = mask;
+        while m != 0 {
+            let p = m.trailing_zeros() as usize;
+            m &= m - 1;
+            self.bits[p * self.words + ci / 64] |= 1 << (ci % 64);
+            self.bits[(RANK_BASE + p) * self.words + rank / 64] |= 1 << (rank % 64);
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, ci: usize, rank: usize, mask: u32) {
+        let mut m = mask;
+        while m != 0 {
+            let p = m.trailing_zeros() as usize;
+            m &= m - 1;
+            self.bits[p * self.words + ci / 64] &= !(1 << (ci % 64));
+            self.bits[(RANK_BASE + p) * self.words + rank / 64] &= !(1 << (rank % 64));
+        }
+    }
+
+    /// Move cell `ci` from `old` to `new`, touching only the planes that differ.
+    #[inline]
+    fn update(&mut self, ci: usize, old: Cell, new: Cell) {
+        let Some(order) = self.order else { return };
+        let rank = order.rank[ci] as usize;
+        let (a, b) = (plane_mask(old), plane_mask(new));
+        self.remove(ci, rank, a & !b);
+        self.add(ci, rank, b & !a);
+    }
+
+    /// The ranking this frame's planes are indexed by, if it has been built.
+    pub fn order(&self) -> Option<&'static CellOrder> {
+        self.order
+    }
+
+    #[inline]
+    fn word(&self, planes: &[usize], base: usize, w: usize) -> u64 {
+        let mut v = 0u64;
+        for &p in planes {
+            v |= self.bits[(base + p) * self.words + w];
+        }
+        v
+    }
+
+    /// Is any cell of this frame in any of `planes`?
+    pub fn any(&self, planes: &[usize]) -> bool {
+        (0..self.words).any(|w| self.word(planes, 0, w) != 0)
+    }
+
+    /// The lowest cell index in any of `planes` — i.e. what a row-major scan
+    /// would have found first.
+    pub fn first_cell(&self, planes: &[usize]) -> Option<usize> {
+        for w in 0..self.words {
+            let v = self.word(planes, 0, w);
+            if v != 0 {
+                return Some(w * 64 + v.trailing_zeros() as usize);
+            }
+        }
+        None
+    }
+
+    /// Every cell index in any of `planes`, in row-major order.
+    pub fn for_each_cell(&self, planes: &[usize], mut f: impl FnMut(usize)) {
+        for w in 0..self.words {
+            let mut v = self.word(planes, 0, w);
+            while v != 0 {
+                f(w * 64 + v.trailing_zeros() as usize);
+                v &= v - 1;
+            }
+        }
+    }
+
+    /// How many cells are in any of `planes`.
+    pub fn count(&self, planes: &[usize]) -> usize {
+        (0..self.words)
+            .map(|w| self.word(planes, 0, w).count_ones() as usize)
+            .sum()
+    }
+
+    /// The first position at or after `from`, in centre-outward order, whose
+    /// cell is in any of `planes`.
+    pub fn first_rank_from(&self, planes: &[usize], from: usize) -> Option<usize> {
+        if from >= self.len {
+            return None;
+        }
+        let mut w = from / 64;
+        let mut v = self.word(planes, RANK_BASE, w) & (!0u64 << (from % 64));
+        loop {
+            if v != 0 {
+                return Some(w * 64 + v.trailing_zeros() as usize);
+            }
+            w += 1;
+            if w >= self.words {
+                return None;
+            }
+            v = self.word(planes, RANK_BASE, w);
+        }
+    }
+
+    /// The last position, in centre-outward order, whose cell is in any of
+    /// `planes` — the cell *furthest* from the frame's middle.
+    pub fn last_rank(&self, planes: &[usize]) -> Option<usize> {
+        for w in (0..self.words).rev() {
+            let v = self.word(planes, RANK_BASE, w);
+            if v != 0 {
+                return Some(w * 64 + 63 - v.leading_zeros() as usize);
+            }
+        }
+        None
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Frame {
     pub cells: Vec<Cell>,
@@ -371,6 +750,12 @@ pub struct Frame {
     /// comb loses only the memory of which flower its stores came from.
     #[serde(default)]
     pub pollen: Vec<u8>,
+    /// Derived search index over `cells`, never saved and rebuilt on load.
+    ///
+    /// Maintained by [`Frame::set_at`]. Writing `cells` directly leaves it
+    /// stale until [`Frame::rebuild_bits`] (or `Hive::recount`) is called.
+    #[serde(skip)]
+    pub bits: FrameBits,
 }
 
 fn default_frame_rows() -> usize {
@@ -390,12 +775,23 @@ impl Frame {
 
     /// A frame with `rows` cell rows (all bare comb to start).
     pub fn with_rows(rows: usize) -> Self {
+        let cells = vec![Cell::Bare; rows * FRAME_COLS];
+        let bits = FrameBits::build(&cells);
         Frame {
-            cells: vec![Cell::Bare; rows * FRAME_COLS],
+            cells,
             rows,
             cocoons: Vec::new(),
             pollen: Vec::new(),
+            bits,
         }
+    }
+
+    /// Rebuild the derived search index from `cells`.
+    ///
+    /// Call this after any write that went round [`Frame::set_at`] — a save
+    /// being loaded, a frame being resized, a test poking `cells` directly.
+    pub fn rebuild_bits(&mut self) {
+        self.bits = FrameBits::build(&self.cells);
     }
 
     pub fn idx(x: usize, y: usize) -> usize {
@@ -407,7 +803,18 @@ impl Frame {
     }
 
     pub fn set(&mut self, x: usize, y: usize, c: Cell) {
-        self.cells[Self::idx(x, y)] = c;
+        self.set_at(Self::idx(x, y), c);
+    }
+
+    /// Put `c` in cell `ci`, keeping the derived search index in step.
+    ///
+    /// **The only place a cell's contents change.** Everything in `hive.rs`
+    /// that moves stores or brood around goes through here (via
+    /// `Hive::set_cell`, which also keeps `CombCounts` in step).
+    pub fn set_at(&mut self, ci: usize, c: Cell) {
+        let old = self.cells[ci];
+        self.cells[ci] = c;
+        self.bits.update(ci, old, c);
     }
 
     /// Total comb cells this frame can hold.
