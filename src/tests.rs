@@ -2010,6 +2010,35 @@ fn water_reachability_report() {
     println!("  <=125 : {:7} ({:4.1}%)", buckets[3], pct(buckets[3]));
     println!("  <=150 : {:7} ({:4.1}%)", buckets[4], pct(buckets[4]));
     println!("  > 150 : {:7} ({:4.1}%)", buckets[5], pct(buckets[5]));
+
+    // What a hive placement actually pays to find its water. `nearest_water`
+    // runs when a hive is sited or moved, not per frame, but on the real
+    // island a naive answer means looking at all 7.26M tiles; time it from the
+    // coast, from inland, and from the most landlocked tile on the map.
+    use std::time::Instant;
+    let mut sites: Vec<(&str, (i32, i32))> = vec![("most landlocked", worst_at)];
+    // A tile beside water and a tile a long way from it, picked off the
+    // distance transform so the sample is the same every run.
+    for (label, want) in [("on the shore", 1.0f32), ("inland", 60.0f32)] {
+        if let Some(i) = (0..dist.len())
+            .find(|&i| world.tiles[i].terrain != Terrain::Water && (dist[i] - want).abs() < 1.0)
+        {
+            sites.push((label, ((i % wu) as i32, (i / wu) as i32)));
+        }
+    }
+    println!("nearest_water:");
+    for (label, at) in sites {
+        let t0 = Instant::now();
+        let mut found = None;
+        for _ in 0..5 {
+            found = world.nearest_water(at);
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0 / 5.0;
+        println!(
+            "  {label:>15} from ({:4},{:4}) -> {found:?} in {ms:8.3} ms",
+            at.0, at.1
+        );
+    }
 }
 
 #[test]

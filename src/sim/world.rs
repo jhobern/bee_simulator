@@ -380,25 +380,64 @@ impl World {
         self.idx(x, y).map(|i| &self.tiles[i])
     }
 
-    /// Nearest water tile to `from` (used to route the hive's water crew). Scans
-    /// the whole map once; water sources are static so callers cache the result.
-    /// Distance is measured in world space — what a bee actually flies over the
-    /// hex grid — rather than in raw storage coordinates.
+    /// Nearest water tile to `from` (used to route the hive's water crew).
+    /// Water sources are static, and callers — hive placement and relocation —
+    /// cache the result. Distance is measured in world space — what a bee
+    /// actually flies over the hex grid — rather than in raw storage
+    /// coordinates.
+    ///
+    /// The search walks square rings outward from `from` rather than the whole
+    /// grid, and stops as soon as the ring it is about to read cannot hold
+    /// anything closer than the best tile already found. Water is never far on
+    /// this island (99.8% of Tasmanian land is within 50 tiles of it, the worst
+    /// tile 77), so that reads a few thousand tiles instead of all 7.26M. With
+    /// no water on the map at all the rings grow to cover it and the cost falls
+    /// back to the old full scan, which is the only case that needs one.
     pub fn nearest_water(&self, from: (i32, i32)) -> Option<(i32, i32)> {
         let origin = hex::center(from.0, from.1);
         let mut best: Option<((i32, i32), f32)> = None;
-        for y in 0..self.h {
-            for x in 0..self.w {
-                if self
-                    .get(x, y)
-                    .map(|t| t.terrain == Terrain::Water)
-                    .unwrap_or(false)
-                {
-                    let d = origin.dist(hex::center(x, y));
-                    if best.map(|(_, bd)| d < bd).unwrap_or(true) {
-                        best = Some(((x, y), d));
-                    }
+        // Rings are read nearest-first, not in row-major order, so the
+        // row-major tie-break the old whole-grid scan got for free — first
+        // tile wins — is spelled out: on an exact tie keep the lower index.
+        let key = |p: (i32, i32)| p.1 as i64 * self.w as i64 + p.0 as i64;
+        let consider = |x: i32, y: i32, best: &mut Option<((i32, i32), f32)>| {
+            if self
+                .get(x, y)
+                .map(|t| t.terrain == Terrain::Water)
+                .unwrap_or(false)
+            {
+                let d = origin.dist(hex::center(x, y));
+                if best.is_none_or(|(bp, bd)| d < bd || (d == bd && key((x, y)) < key(bp))) {
+                    *best = Some(((x, y), d));
                 }
+            }
+        };
+        let far = (from.0.max(self.w - 1 - from.0)).max(from.1.max(self.h - 1 - from.1));
+        for r in 0..=far.max(0) {
+            // A tile on ring `r` is at least `r` columns or `r` rows away.
+            // Columns step `COL_STEP` apart; rows step a full 1.0, less the
+            // half-row the odd-column stagger can give back. The ring is read
+            // when it could still *tie* the best, so the tie-break above is the
+            // only thing deciding between equals.
+            if let Some((_, bd)) = best {
+                let bound = (r as f32 * hex::COL_STEP).min((r as f32 - 0.5).max(0.0));
+                if bound > bd {
+                    break;
+                }
+            }
+            let (x0, x1) = (from.0 - r, from.0 + r);
+            let (y0, y1) = (from.1 - r, from.1 + r);
+            if r == 0 {
+                consider(from.0, from.1, &mut best);
+                continue;
+            }
+            for x in x0..=x1 {
+                consider(x, y0, &mut best);
+                consider(x, y1, &mut best);
+            }
+            for y in (y0 + 1)..y1 {
+                consider(x0, y, &mut best);
+                consider(x1, y, &mut best);
             }
         }
         best.map(|(p, _)| p)
@@ -2266,5 +2305,101 @@ mod tests {
         assert!(w.flowers(5, 2).is_none());
         assert_eq!(w.flora_sites.len(), 2);
         assert!(w.flowers(20, 10).is_some() && w.flowers(31, 7).is_some());
+    }
+
+    /// The old whole-grid scan `nearest_water` replaced: row-major over every
+    /// tile, first tile winning an exact tie. The fast ring search must agree
+    /// with this everywhere, so it is kept here as the reference.
+    fn nearest_water_by_scan(world: &World, from: (i32, i32)) -> Option<(i32, i32)> {
+        let origin = hex::center(from.0, from.1);
+        let mut best: Option<((i32, i32), f32)> = None;
+        for y in 0..world.h {
+            for x in 0..world.w {
+                if world
+                    .get(x, y)
+                    .map(|t| t.terrain == Terrain::Water)
+                    .unwrap_or(false)
+                {
+                    let d = origin.dist(hex::center(x, y));
+                    if best.map(|(_, bd)| d < bd).unwrap_or(true) {
+                        best = Some(((x, y), d));
+                    }
+                }
+            }
+        }
+        best.map(|(p, _)| p)
+    }
+
+    #[test]
+    fn the_nearest_water_search_answers_exactly_as_a_whole_map_scan_does() {
+        // Hive placement and relocation both site the water crew off this, so
+        // the ring search has to pick the same tile as the scan it replaced —
+        // not merely one the same distance away.
+        let world = World::from_seed(12, MapKind::Procedural { w: 60, h: 40 });
+        for y in -2..world.h + 2 {
+            for x in -2..world.w + 2 {
+                assert_eq!(
+                    world.nearest_water((x, y)),
+                    nearest_water_by_scan(&world, (x, y)),
+                    "from ({x},{y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_tie_for_nearest_water_goes_to_the_tile_the_old_scan_met_first() {
+        // Two water tiles exactly as far from the hive: the whole-map scan took
+        // whichever came first in row-major order, and so must the rings, which
+        // reach both on the same step.
+        let mut world = World::from_seed(12, MapKind::Procedural { w: 21, h: 21 });
+        for t in world.tiles.iter_mut() {
+            t.terrain = Terrain::Grass;
+        }
+        // Same column, one row above and one below: the stagger is identical in
+        // both, so the two distances are bit-for-bit equal.
+        world.get_mut(10, 8).unwrap().terrain = Terrain::Water;
+        world.get_mut(10, 12).unwrap().terrain = Terrain::Water;
+        assert_eq!(
+            hex::center(10, 10).dist(hex::center(10, 8)),
+            hex::center(10, 10).dist(hex::center(10, 12)),
+        );
+        assert_eq!(world.nearest_water((10, 10)), Some((10, 8)));
+        assert_eq!(
+            world.nearest_water((10, 10)),
+            nearest_water_by_scan(&world, (10, 10))
+        );
+    }
+
+    #[test]
+    fn a_map_without_water_has_no_nearest_water() {
+        // The rings grow to cover the whole grid rather than running forever.
+        let mut world = World::from_seed(12, MapKind::Procedural { w: 30, h: 20 });
+        for t in world.tiles.iter_mut() {
+            t.terrain = Terrain::Grass;
+        }
+        assert_eq!(world.nearest_water((5, 5)), None);
+    }
+
+    #[test]
+    #[ignore = "builds the whole island and scans it per sample; run with --release --ignored"]
+    fn the_nearest_water_search_agrees_with_a_whole_map_scan_on_tasmania() {
+        // The real map is where the shortcut matters and where it could go
+        // wrong: 7.26M tiles, an open sea all round and inland lakes. One whole
+        // scan per sample is ~10 ms, so this is sampled and kept out of the
+        // default run.
+        let mut rng = StdRng::seed_from_u64(42);
+        let world = World::tasmania(42, &mut rng);
+        for n in 0..120u32 {
+            let from = (
+                (n.wrapping_mul(2_654_435_761) % world.w as u32) as i32,
+                (n.wrapping_mul(40_503).wrapping_add(7) % world.h as u32) as i32,
+            );
+            assert_eq!(
+                world.nearest_water(from),
+                nearest_water_by_scan(&world, from),
+                "from {from:?}"
+            );
+        }
     }
 }
