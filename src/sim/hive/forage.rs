@@ -776,7 +776,7 @@ fn scout_target(hive: (i32, i32), range: f32, world: &World, rng: &mut impl Rng)
         if tile.terrain == Terrain::Water {
             continue;
         }
-        if !tile.explored {
+        if !world.explored(x, y) {
             unexplored = Some((x, y));
             break;
         }
@@ -837,7 +837,7 @@ fn frontier_target(hive: (i32, i32), reach: f32, world: &World, rng: &mut impl R
         if !tile.map(|t| t.terrain != Terrain::Water).unwrap_or(false) {
             continue;
         }
-        if tile.map(|t| !t.explored).unwrap_or(false) {
+        if !world.explored(x, y) {
             let (dx, dy) = ((x - hive.0) as i64, (y - hive.1) as i64);
             let d2 = dx * dx + dy * dy;
             if best.is_none_or(|(_, bd)| d2 < bd) {
@@ -893,39 +893,18 @@ fn best_flower_near(
 #[cfg(test)]
 mod reveal_tests {
     use super::*;
-    use crate::sim::world::Tile;
 
     fn blank_world(n: i32) -> World {
-        let mut tiles = Vec::with_capacity((n * n) as usize);
-        for _ in 0..(n * n) {
-            tiles.push(Tile {
-                terrain: Terrain::Grass,
-                elevation: 0.5,
-                explored: false,
-            });
-        }
-        World {
-            w: n,
-            h: n,
-            tiles,
-            hive_pos: (0, 0),
-            seed: 0,
-            on_tasmania: false,
-            flora_sites: Vec::new(),
-            flora: Vec::new(),
-            flora_at: Default::default(),
-            flora_day: None,
-            flora_plan: Vec::new(),
-            active: Vec::new(),
-            rows: Default::default(),
-        }
+        let mut world = World::flat(n, n, Terrain::Grass, 0.5);
+        world.seed = 0;
+        world
     }
 
     fn explored(world: &World) -> Vec<(i32, i32)> {
         let mut v = Vec::new();
         for y in 0..world.h {
             for x in 0..world.w {
-                if world.get(x, y).map(|t| t.explored).unwrap_or(false) {
+                if world.explored(x, y) {
                     v.push((x, y));
                 }
             }

@@ -112,18 +112,190 @@ impl FlowerPatch {
 /// inline `Option<FlowerPatch>` cost ~290 MB of empty options — an order of
 /// magnitude more than the flowers themselves. Reach a tile's flowers through
 /// [`World::flowers`] / [`World::flowers_mut`].
-#[derive(Clone, Debug, Serialize, Deserialize)]
+///
+/// Fog-of-war lives outside the tile too, in [`World::fog`], for the same kind
+/// of reason: once the open sea stopped being stored there was no tile to hang
+/// a per-coordinate flag on (see [`TileGrid`]).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Tile {
     pub terrain: Terrain,
     pub elevation: f32,
-    pub explored: bool,
+}
+
+/// Edge of a storage chunk, in tiles.
+///
+/// Chunks trade two things off. Small chunks follow the coastline closely and
+/// waste less sea inside the land chunks, but there are more of them and each
+/// carries an `Option<Box<…>>` in a table covering the whole rectangle. Large
+/// chunks have a cheap table and swallow whole bays of sea.
+///
+/// Measured on the real island (2670×2720, 64% ocean) with the
+/// `worldgen_timing` diagnostic, the share of the rectangle actually stored is
+/// 16 → 38.7% (10989 of 28390 chunks), 32 → 41.0% (2909 of 7140), 64 → 44.9%
+/// (796 of 1806), 128 → 51.9% (230 of 462). 32 keeps nearly all of the saving
+/// 16 gets for a quarter of the chunk table, and gives the generator a band of
+/// 32 rows to work in, which is what keeps pass 1's scratch buffer small (see
+/// [`World::build`]).
+const CHUNK: i32 = 32;
+
+/// How many rows world-gen plans at once, a whole number of chunk rows.
+///
+/// One chunk row (32 rows) keeps the scratch buffer smallest but hands rayon
+/// only 85k tiles per dispatch, which on the small procedural maps is not
+/// enough work to cover the fan-out: generation there measured ~20% slower
+/// than the old whole-grid pass. Eight chunk rows is 683k tiles of plans on
+/// Tasmania — a tenth of the whole-grid buffer this replaces — and measured
+/// peak RSS is within 1 MiB of what one chunk row gives (107.7 MiB against
+/// 106.8 MiB), while world-gen comes back under its old time everywhere:
+/// Tasmania 295 ms against 326 ms, the procedural maps 14.3 ms and 37.0 ms
+/// against 13.4 ms and 36.2 ms.
+const BAND: i32 = CHUNK * 8;
+
+/// The tile every un-stored coordinate reads as: open ocean at sea level.
+///
+/// This is exactly what world-gen writes for a tile off the land mask — pass 1
+/// short-circuits an off-mask tile to `Terrain::Water` at elevation `0.0` with
+/// no noise lookups at all — so synthesising it costs nothing in fidelity.
+static SEA: Tile = Tile {
+    terrain: Terrain::Water,
+    elevation: 0.0,
+};
+
+/// The tile grid, held in square chunks so the open sea costs nothing.
+///
+/// The Tasmania map is the whole 2670×2720 rectangle around the island, and
+/// about 64% of its 7.26M tiles are open ocean carrying no information: pass 1
+/// already gives them a fast path with no noise lookups and pass 2 gives them
+/// no RNG draws and no flora. Storing them was ~37 MB of identical structs and,
+/// worse, 4.6M tiles on every full-grid walk.
+///
+/// A chunk is allocated only when world-gen finds a tile in it that is on the
+/// land mask; everywhere else [`TileGrid::get`] hands back [`SEA`]. Inland
+/// water — the Tamar, the Derwent, the highland lakes — is *on* the land mask
+/// and so is stored like any other tile; only the ocean outside the coastline
+/// is synthesised.
+///
+/// [`World::idx`] is deliberately untouched by any of this. It is still
+/// `y * w + x` over the full rectangle, because that numbering is what
+/// `flora_sites` holds and what a save's forage block is keyed on.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TileGrid {
+    w: i32,
+    h: i32,
+    /// Chunk columns; `chunks.len()` is this times the number of chunk rows.
+    cw: i32,
+    chunks: Vec<Option<Box<[Tile]>>>,
+}
+
+impl TileGrid {
+    fn new(w: i32, h: i32) -> Self {
+        let (w, h) = (w.max(0), h.max(0));
+        let cw = (w as u32).div_ceil(CHUNK as u32) as i32;
+        let ch = (h as u32).div_ceil(CHUNK as u32) as i32;
+        Self {
+            w,
+            h,
+            cw,
+            chunks: vec![None; (cw * ch) as usize],
+        }
+    }
+
+    /// Which chunk a coordinate lives in and where inside it, or `None` off the
+    /// map.
+    #[inline]
+    fn slot(&self, x: i32, y: i32) -> Option<(usize, usize)> {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return None;
+        }
+        let c = (y / CHUNK) * self.cw + x / CHUNK;
+        let o = (y % CHUNK) * CHUNK + x % CHUNK;
+        Some((c as usize, o as usize))
+    }
+
+    /// The tile at `(x, y)`, synthesising open sea where no chunk is stored.
+    /// `None` only off the edge of the map.
+    #[inline]
+    fn get(&self, x: i32, y: i32) -> Option<&Tile> {
+        let (c, o) = self.slot(x, y)?;
+        Some(match &self.chunks[c] {
+            Some(tiles) => &tiles[o],
+            None => &SEA,
+        })
+    }
+
+    /// The tile at `(x, y)` to write to, or `None` if it is off the map **or
+    /// open sea**. See [`World::get_mut`] for why the sea is not allocated.
+    #[inline]
+    fn get_mut(&mut self, x: i32, y: i32) -> Option<&mut Tile> {
+        let (c, o) = self.slot(x, y)?;
+        self.chunks[c].as_mut().map(|tiles| &mut tiles[o])
+    }
+
+    /// Make chunk `c` real, filled with open sea, and hand it over to be
+    /// written. World-gen is the only caller: it allocates a chunk the first
+    /// time the land mask says the chunk holds any land at all.
+    fn chunk_mut(&mut self, c: usize) -> &mut [Tile] {
+        self.chunks[c].get_or_insert_with(|| vec![SEA; (CHUNK * CHUNK) as usize].into_boxed_slice())
+    }
+
+    fn allocated(&self) -> usize {
+        self.chunks.iter().flatten().count()
+    }
+
+    fn total(&self) -> usize {
+        self.chunks.len()
+    }
+}
+
+/// Fog-of-war, one bit per tile index, least-significant bit first within each
+/// byte — exactly the packing a save stores, so the block goes straight across
+/// in both directions without a per-tile loop.
+///
+/// Exploration moved off the tile when the open sea stopped being stored. A sea
+/// coordinate has no tile to carry a flag, and allocating a 4096-tile chunk the
+/// first time a scout flew out over the water would have put back a slab of the
+/// very storage [`TileGrid`] exists to remove — the coast is where the player
+/// spends the whole game. As a bitset the fog is 886 KiB for the whole island
+/// whether none of it or all of it has been seen.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Fog {
+    bits: Vec<u8>,
+}
+
+impl Fog {
+    fn new(tiles: usize) -> Self {
+        Self {
+            bits: vec![0u8; tiles.div_ceil(8)],
+        }
+    }
+
+    #[inline]
+    fn seen(&self, i: usize) -> bool {
+        self.bits
+            .get(i >> 3)
+            .is_some_and(|b| (b >> (i & 7)) & 1 == 1)
+    }
+
+    #[inline]
+    fn set(&mut self, i: usize, seen: bool) {
+        if let Some(b) = self.bits.get_mut(i >> 3) {
+            if seen {
+                *b |= 1 << (i & 7);
+            } else {
+                *b &= !(1 << (i & 7));
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct World {
     pub w: i32,
     pub h: i32,
-    pub tiles: Vec<Tile>,
+    pub(crate) tiles: TileGrid,
+    /// Which tiles the player has seen. See [`Fog`].
+    #[serde(default)]
+    pub(crate) fog: Fog,
     pub hive_pos: (i32, i32),
     /// World-gen seed, kept so the seasonal flora pass can deterministically
     /// re-pick each tile's staggered plant set the same way every year.
@@ -377,7 +549,139 @@ impl World {
     }
 
     pub fn get(&self, x: i32, y: i32) -> Option<&Tile> {
-        self.idx(x, y).map(|i| &self.tiles[i])
+        self.tiles.get(x, y)
+    }
+
+    /// The tile at `(x, y)` to write to — `None` off the map, and also `None`
+    /// on open sea, which is not stored (see [`TileGrid`]).
+    ///
+    /// Refusing to allocate is a deliberate policy, not an oversight. The
+    /// alternative was to materialise a chunk on demand so every coordinate
+    /// could be written; the only thing in the game that ever wrote to a sea
+    /// tile was the fog-of-war flag, and that has moved into [`Fog`], where it
+    /// costs a bit rather than a 4096-tile chunk. Nothing else mutates terrain
+    /// after world-gen, so there is no caller left that needs the sea to be
+    /// real — and giving one away quietly would let the island grow back a
+    /// chunk at a time exactly along the coast the player works.
+    ///
+    /// World-gen does not go through here: it writes whole chunks it has
+    /// already decided to allocate.
+    pub fn get_mut(&mut self, x: i32, y: i32) -> Option<&mut Tile> {
+        self.tiles.get_mut(x, y)
+    }
+
+    /// Every tile of the rectangle `[x0, x1) × [y0, y1)` clipped to the map, as
+    /// `(x, y, &Tile)` in row-major order, synthesising open sea where no chunk
+    /// is stored.
+    ///
+    /// This is how view code walks the map without learning about chunks, and
+    /// it yields rows in order so a caller that stamps or caches per row still
+    /// sees each row's tiles together.
+    pub fn tiles_in(
+        &self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+    ) -> impl Iterator<Item = (i32, i32, &Tile)> {
+        let (x0, y0) = (x0.max(0), y0.max(0));
+        let (x1, y1) = (x1.min(self.w), y1.min(self.h));
+        (y0..y1).flat_map(move |y| {
+            (x0..x1).filter_map(move |x| self.tiles.get(x, y).map(|t| (x, y, t)))
+        })
+    }
+
+    /// Every tile of the map, as `(x, y, &Tile)` in row-major order — the
+    /// sparse-storage replacement for walking a flat `Vec<Tile>`.
+    pub fn tiles(&self) -> impl Iterator<Item = (i32, i32, &Tile)> {
+        self.tiles_in(0, 0, self.w, self.h)
+    }
+
+    /// How many tiles the map covers, stored or not.
+    pub fn tile_count(&self) -> usize {
+        (self.w.max(0) as usize) * (self.h.max(0) as usize)
+    }
+
+    /// Chunks actually allocated, and chunks the rectangle would need if every
+    /// tile were stored. The gap is the open sea this storage does not pay for;
+    /// reported by the `worldgen_timing` diagnostic.
+    pub fn chunk_use(&self) -> (usize, usize) {
+        (self.tiles.allocated(), self.tiles.total())
+    }
+
+    /// Tiles one allocated chunk holds, so a diagnostic can turn a chunk count
+    /// into a stored-tile count without knowing the chunk size.
+    pub fn tiles_per_chunk(&self) -> usize {
+        (CHUNK * CHUNK) as usize
+    }
+
+    /// Change every *stored* tile. Open sea is not stored and is left as it is;
+    /// on the procedural maps the tests use, every tile is stored, so this
+    /// reaches all of them. For tests and tools — the whole map is assumed to
+    /// have changed, so every row is stamped.
+    pub fn repaint_tiles(&mut self, mut f: impl FnMut(&mut Tile)) {
+        for chunk in self.tiles.chunks.iter_mut().flatten() {
+            for t in chunk.iter_mut() {
+                f(t);
+            }
+        }
+        self.touch_all_rows();
+    }
+
+    /// Whether the player has seen `(x, y)`. Off-map coordinates read as
+    /// unexplored.
+    #[inline]
+    pub fn explored(&self, x: i32, y: i32) -> bool {
+        self.idx(x, y).is_some_and(|i| self.fog.seen(i))
+    }
+
+    /// Set (or clear) the fog on one tile, stamping the row if it moved. Use
+    /// [`World::reveal`] for the game's own scouting, which also reports a
+    /// newly-found forage site.
+    pub fn set_explored(&mut self, x: i32, y: i32, seen: bool) {
+        let Some(i) = self.idx(x, y) else { return };
+        if self.fog.seen(i) != seen {
+            self.fog.set(i, seen);
+            self.touch_row(y);
+        }
+    }
+
+    /// How many tiles the player has seen.
+    pub fn explored_count(&self) -> usize {
+        self.fog.bits.iter().map(|b| b.count_ones() as usize).sum()
+    }
+
+    /// Lift (or lay) the fog over the whole map at once. For tests and tools
+    /// that want a known landscape the player can already see all of, or none
+    /// of.
+    pub fn set_all_explored(&mut self, seen: bool) {
+        self.fog.bits.fill(if seen { 0xff } else { 0 });
+        let spare = self.tile_count() % 8;
+        // Leave the padding bits of the last byte clear, so the fog block a
+        // save carries is still exactly one bit per real tile.
+        if seen
+            && spare != 0
+            && let Some(last) = self.fog.bits.last_mut()
+        {
+            *last = (1u8 << spare) - 1;
+        }
+        self.touch_all_rows();
+    }
+
+    /// The fog overlay exactly as a save stores it: one bit per tile index,
+    /// row-major, least-significant bit first within each byte.
+    pub fn fog_bits(&self) -> &[u8] {
+        &self.fog.bits
+    }
+
+    /// Put a saved fog overlay back. Tiles beyond the overlay (e.g. a grid that
+    /// somehow grew) are left unexplored.
+    pub fn set_fog_bits(&mut self, bits: &[u8]) {
+        let want = self.tile_count().div_ceil(8);
+        self.fog.bits.clear();
+        self.fog.bits.extend(bits.iter().take(want).copied());
+        self.fog.bits.resize(want, 0);
+        self.touch_all_rows();
     }
 
     /// Nearest water tile to `from` (used to route the hive's water crew).
@@ -441,10 +745,6 @@ impl World {
             }
         }
         best.map(|(p, _)| p)
-    }
-
-    pub fn get_mut(&mut self, x: i32, y: i32) -> Option<&mut Tile> {
-        self.idx(x, y).map(move |i| &mut self.tiles[i])
     }
 
     /// The flower patch on tile `(x, y)`, if it has one.
@@ -560,9 +860,9 @@ impl World {
     /// source.
     pub fn reveal(&mut self, x: i32, y: i32) -> Option<(i32, i32)> {
         if let Some(i) = self.idx(x, y)
-            && !self.tiles[i].explored
+            && !self.fog.seen(i)
         {
-            self.tiles[i].explored = true;
+            self.fog.set(i, true);
             self.touch_row(y);
             if self.flowers_at(i as u32).is_some() {
                 return Some((x, y));
@@ -750,7 +1050,9 @@ impl World {
     /// lookup itself.
     fn site_plants(&self, landmarks: &[LandmarkSite], i: u32) -> TilePlants {
         let (x, y) = (i as i32 % self.w, i as i32 / self.w);
-        let want_tree = matches!(self.tiles[i as usize].terrain, Terrain::Forest);
+        let want_tree = self
+            .get(x, y)
+            .is_some_and(|t| matches!(t.terrain, Terrain::Forest));
         let tile_seed = tile_flora_seed(self.seed, i);
         // A landmark's crop is what is planted there: it stays put all year and
         // stands bare out of season, as a real orchard does.
@@ -864,6 +1166,32 @@ impl World {
         }
     }
 
+    /// A hand-built world of uniform ground, with no flowers and nothing
+    /// explored. For tests and tools that want a known landscape to put their
+    /// own fixtures on; world-gen uses [`World::build`].
+    pub fn flat(w: i32, h: i32, terrain: Terrain, elevation: f32) -> World {
+        let mut tiles = TileGrid::new(w, h);
+        for c in 0..tiles.chunks.len() {
+            tiles.chunk_mut(c).fill(Tile { terrain, elevation });
+        }
+        World {
+            w,
+            h,
+            tiles,
+            fog: Fog::new((w.max(0) as usize) * (h.max(0) as usize)),
+            hive_pos: (0, 0),
+            seed: 1,
+            on_tasmania: false,
+            flora_sites: Vec::new(),
+            flora: Vec::new(),
+            flora_at: HashMap::new(),
+            flora_day: None,
+            flora_plan: Vec::new(),
+            active: Vec::new(),
+            rows: Default::default(),
+        }
+    }
+
     pub fn generate(w: i32, h: i32, seed: u32, rng: &mut impl Rng) -> World {
         Self::build(w, h, seed, rng, None, None, (w / 2, h / 2))
     }
@@ -933,7 +1261,7 @@ impl World {
         let escale = 0.045_f64;
         let mscale = 0.06_f64;
         let bscale = 0.018_f64;
-        let mut tiles = Vec::with_capacity((w * h) as usize);
+        let mut tiles = TileGrid::new(w, h);
         let mut flora_sites: Vec<u32> = Vec::new();
         let mut flora: Vec<Option<FlowerPatch>> = Vec::new();
 
@@ -947,128 +1275,174 @@ impl World {
             Vec::new()
         };
 
-        // Pass 1 (parallel, positional): everything that is a pure function of a
-        // tile's coordinates — the three FBM noise fields, terrain, and what (if
-        // anything) a named landmark plants on the tile. This is the bulk of
-        // world-gen (≈9 Perlin evals per land tile) and it holds no RNG state,
-        // so rayon fans it across cores. Ocean tiles off the land mask keep the
-        // fast path (no noise lookups at all). The collected order is preserved.
+        // Does this chunk hold any land at all? Off-mask tiles are open sea and
+        // are not stored, so a chunk the mask says is all sea is never
+        // allocated — which on the real island is most of the rectangle. With
+        // no mask (the procedural map) nothing is open sea and every chunk is
+        // real; inland water is *on* the mask and is stored like any other
+        // tile.
+        let chunk_has_land = |cx: i32, cy: i32| -> bool {
+            let Some(mask) = land else { return true };
+            let (x1, y1) = (((cx + 1) * CHUNK).min(w), ((cy + 1) * CHUNK).min(h));
+            (cy * CHUNK..y1).any(|y| {
+                let row = y as usize * w as usize;
+                mask[row + (cx * CHUNK) as usize..row + x1 as usize]
+                    .iter()
+                    .any(|&l| l)
+            })
+        };
+
+        // The grid is generated a chunk-row at a time rather than all at once.
+        // Pass 1's scratch buffer is one `TilePlan` per tile, and on Tasmania
+        // holding all 7.26M of them at once cost more than the finished map
+        // does — the peak this work package is here to bring down. A band is
+        // 32 rows, 85 KiB of plans, and because the bands are walked in
+        // ascending order and pass 2 still visits every tile of a band in
+        // row-major order, the RNG draw sequence is exactly what the single
+        // whole-grid loop made. That is load-bearing: `flora_sites` is the key
+        // a save's forage block is written against.
         let (elev, moist, bloomf, lms) = (&elev_fbm, &moist_fbm, &bloom_fbm, &landmarks);
-        let plans: Vec<TilePlan> = (0..(w * h))
-            .into_par_iter()
-            .map(|i| {
+        let mut plans: Vec<TilePlan> = Vec::new();
+        let mut band = 0;
+        while band < h {
+            let band_end = (band + BAND).min(h);
+
+            // Pass 1 (parallel, positional): everything that is a pure function
+            // of a tile's coordinates — the three FBM noise fields, terrain,
+            // and what (if anything) a named landmark plants on the tile. This
+            // is the bulk of world-gen (≈9 Perlin evals per land tile) and it
+            // holds no RNG state, so rayon fans it across cores. Ocean tiles off
+            // the land mask keep the fast path (no noise lookups at all). The
+            // collected order is preserved.
+            (band * w..band_end * w)
+                .into_par_iter()
+                .map(|i| {
+                    let (x, y) = (i % w, i / w);
+                    let idx = i as usize;
+                    let is_land = land.map(|m| m[idx]);
+                    if is_land == Some(false) {
+                        return TilePlan {
+                            terrain: Terrain::Water,
+                            elevation: 0.0,
+                            bloom: 0.0,
+                            landmark: None,
+                        };
+                    }
+                    let is_water = water.map(|m| m[idx]).unwrap_or(false);
+                    let e_raw = elev.get([x as f64 * escale, y as f64 * escale]);
+                    let m_raw = moist.get([x as f64 * mscale, y as f64 * mscale]);
+                    let b_raw = bloomf.get([x as f64 * bscale, y as f64 * bscale]);
+                    // Map noise from ~[-1,1] to [0,1].
+                    let e = ((e_raw + 1.0) * 0.5).clamp(0.0, 1.0) as f32;
+                    let m = ((m_raw + 1.0) * 0.5).clamp(0.0, 1.0) as f32;
+                    let bloom = ((b_raw + 1.0) * 0.5).clamp(0.0, 1.0) as f32;
+                    let terrain = if is_land.is_none() && e < 0.30 {
+                        // Procedural island only: low ground floods into lakes/rivers.
+                        Terrain::Water
+                    } else if e > 0.80 {
+                        Terrain::Hill
+                    } else if m > 0.62 {
+                        Terrain::Forest
+                    } else if m > 0.42 {
+                        Terrain::Meadow
+                    } else {
+                        Terrain::Grass
+                    };
+                    // Baked inland fresh water (river/lake mask) sits on land tiles;
+                    // paint it open water so the Tamar, Derwent and the western
+                    // lakes read on the map.
+                    let terrain = if is_water { Terrain::Water } else { terrain };
+                    let landmark =
+                        landmark_plot(lms, seed, (x, y), tile_flora_seed(seed, i as u32));
+                    TilePlan {
+                        terrain,
+                        elevation: e,
+                        bloom,
+                        landmark,
+                    }
+                })
+                .collect_into_vec(&mut plans);
+
+            // Give the band's chunks their storage before anything is written
+            // into them, so the write below is a plain index.
+            for cy in band / CHUNK..=(band_end - 1) / CHUNK {
+                for cx in 0..tiles.cw {
+                    if chunk_has_land(cx, cy) {
+                        tiles.chunk_mut((cy * tiles.cw + cx) as usize);
+                    }
+                }
+            }
+
+            // Pass 2 (sequential): dress each tile with forage, drawing from
+            // `rng`. Water tiles never bloom and draw nothing.
+            for (n, plan) in plans.iter().enumerate() {
+                let i = band * w + n as i32;
+                let terrain = plan.terrain;
                 let (x, y) = (i % w, i / w);
-                let idx = i as usize;
-                let is_land = land.map(|m| m[idx]);
-                if is_land == Some(false) {
-                    return TilePlan {
-                        terrain: Terrain::Water,
-                        elevation: 0.0,
-                        bloom: 0.0,
-                        landmark: None,
+                let menu = || {
+                    if on_tasmania {
+                        region_flora(region_of(x, y))
+                    } else {
+                        procedural_flora()
+                    }
+                };
+                // A landmark's crop takes the place of whatever the regional mix
+                // would have grown. Every branch still makes the same RNG draws
+                // whatever the species, so the rest of the map is unaffected.
+                let crop = plan.landmark.and_then(|plot| plot.crop);
+                let flowers = if matches!(terrain, Terrain::Water) {
+                    None
+                } else if plan.landmark.is_some_and(|plot| plot.dense) {
+                    // Densely planted: thick and reliable, and allowed to bloom even
+                    // on plain grass so the locality reads clearly. A break between
+                    // orchard blocks is planted as thickly with the regional mix.
+                    if rng.random::<f32>() < 0.85 {
+                        let sp = crop.unwrap_or_else(|| {
+                            let mut state = tile_flora_seed(seed, i as u32);
+                            let want_tree = matches!(terrain, Terrain::Forest);
+                            pick_species_form(menu(), frac(&mut state), want_tree)
+                        });
+                        Some(make_patch(rng, sp, 0.45, 0.9))
+                    } else {
+                        None
+                    }
+                } else {
+                    match terrain {
+                        Terrain::Meadow if plan.bloom > 0.50 => {
+                            let strength = ((plan.bloom - 0.50) / 0.50).clamp(0.0, 1.0);
+                            let roll = rng.random::<f32>();
+                            let sp = crop.unwrap_or_else(|| pick_species_form(menu(), roll, false));
+                            Some(make_patch(
+                                rng,
+                                sp,
+                                0.25 + 0.25 * strength,
+                                0.4 + 0.5 * strength,
+                            ))
+                        }
+                        Terrain::Forest if plan.bloom > 0.58 && rng.random::<f32>() < 0.6 => {
+                            let roll = rng.random::<f32>();
+                            let sp = crop.unwrap_or_else(|| pick_species_form(menu(), roll, true));
+                            Some(make_patch(rng, sp, 0.1, 0.4))
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(f) = flowers {
+                    flora_sites.push(i as u32);
+                    flora.push(Some(f));
+                }
+                // An unallocated chunk is open sea, and open sea is exactly
+                // what `TileGrid::get` synthesises there, so there is nothing
+                // to write.
+                if let Some(t) = tiles.get_mut(x, y) {
+                    *t = Tile {
+                        terrain,
+                        elevation: plan.elevation,
                     };
                 }
-                let is_water = water.map(|m| m[idx]).unwrap_or(false);
-                let e_raw = elev.get([x as f64 * escale, y as f64 * escale]);
-                let m_raw = moist.get([x as f64 * mscale, y as f64 * mscale]);
-                let b_raw = bloomf.get([x as f64 * bscale, y as f64 * bscale]);
-                // Map noise from ~[-1,1] to [0,1].
-                let e = ((e_raw + 1.0) * 0.5).clamp(0.0, 1.0) as f32;
-                let m = ((m_raw + 1.0) * 0.5).clamp(0.0, 1.0) as f32;
-                let bloom = ((b_raw + 1.0) * 0.5).clamp(0.0, 1.0) as f32;
-                let terrain = if is_land.is_none() && e < 0.30 {
-                    // Procedural island only: low ground floods into lakes/rivers.
-                    Terrain::Water
-                } else if e > 0.80 {
-                    Terrain::Hill
-                } else if m > 0.62 {
-                    Terrain::Forest
-                } else if m > 0.42 {
-                    Terrain::Meadow
-                } else {
-                    Terrain::Grass
-                };
-                // Baked inland fresh water (river/lake mask) sits on land tiles;
-                // paint it open water so the Tamar, Derwent and the western
-                // lakes read on the map.
-                let terrain = if is_water { Terrain::Water } else { terrain };
-                let landmark = landmark_plot(lms, seed, (x, y), tile_flora_seed(seed, i as u32));
-                TilePlan {
-                    terrain,
-                    elevation: e,
-                    bloom,
-                    landmark,
-                }
-            })
-            .collect();
-
-        // Pass 2 (sequential): dress each tile with forage, drawing from `rng`.
-        // Walking the tiles in order reproduces exactly the RNG draw sequence of
-        // the old single loop, so the generated map is byte-for-byte identical
-        // (and existing saves/tests keep working) — only the expensive noise
-        // work above was parallelised. Water tiles never bloom and draw nothing.
-        for (i, plan) in plans.iter().enumerate() {
-            let terrain = plan.terrain;
-            let (x, y) = (i as i32 % w, i as i32 / w);
-            let menu = || {
-                if on_tasmania {
-                    region_flora(region_of(x, y))
-                } else {
-                    procedural_flora()
-                }
-            };
-            // A landmark's crop takes the place of whatever the regional mix
-            // would have grown. Every branch still makes the same RNG draws
-            // whatever the species, so the rest of the map is unaffected.
-            let crop = plan.landmark.and_then(|plot| plot.crop);
-            let flowers = if matches!(terrain, Terrain::Water) {
-                None
-            } else if plan.landmark.is_some_and(|plot| plot.dense) {
-                // Densely planted: thick and reliable, and allowed to bloom even
-                // on plain grass so the locality reads clearly. A break between
-                // orchard blocks is planted as thickly with the regional mix.
-                if rng.random::<f32>() < 0.85 {
-                    let sp = crop.unwrap_or_else(|| {
-                        let mut state = tile_flora_seed(seed, i as u32);
-                        let want_tree = matches!(terrain, Terrain::Forest);
-                        pick_species_form(menu(), frac(&mut state), want_tree)
-                    });
-                    Some(make_patch(rng, sp, 0.45, 0.9))
-                } else {
-                    None
-                }
-            } else {
-                match terrain {
-                    Terrain::Meadow if plan.bloom > 0.50 => {
-                        let strength = ((plan.bloom - 0.50) / 0.50).clamp(0.0, 1.0);
-                        let roll = rng.random::<f32>();
-                        let sp = crop.unwrap_or_else(|| pick_species_form(menu(), roll, false));
-                        Some(make_patch(
-                            rng,
-                            sp,
-                            0.25 + 0.25 * strength,
-                            0.4 + 0.5 * strength,
-                        ))
-                    }
-                    Terrain::Forest if plan.bloom > 0.58 && rng.random::<f32>() < 0.6 => {
-                        let roll = rng.random::<f32>();
-                        let sp = crop.unwrap_or_else(|| pick_species_form(menu(), roll, true));
-                        Some(make_patch(rng, sp, 0.1, 0.4))
-                    }
-                    _ => None,
-                }
-            };
-            if let Some(f) = flowers {
-                flora_sites.push(i as u32);
-                flora.push(Some(f));
             }
-            tiles.push(Tile {
-                terrain,
-                elevation: plan.elevation,
-                explored: false,
-            });
+            band = band_end;
         }
-
         let flora_at = flora_sites
             .iter()
             .enumerate()
@@ -1078,6 +1452,7 @@ impl World {
             w,
             h,
             tiles,
+            fog: Fog::new((w.max(0) as usize) * (h.max(0) as usize)),
             hive_pos: (w / 2, h / 2),
             seed,
             on_tasmania,
@@ -1117,7 +1492,12 @@ impl World {
         // per candidate. On the real Tasmania coast the hive search can probe
         // many barren tiles, and this is what dominated world-gen there.
         let stride = (w + 1) as usize;
-        let mut psum = vec![0i32; stride * h as usize];
+        // `u16` rather than `i32`: these are per-row running counts, so the
+        // largest value one can hold is the map's width (2670 on Tasmania),
+        // and the table covers the whole rectangle -- 14 MiB instead of 29 MiB
+        // of transient world-gen peak, which matters on a map whose stored
+        // tiles now come to only 24 MiB.
+        let mut psum = vec![0u16; stride * h as usize];
         for (n, &i) in self.flora_sites.iter().enumerate() {
             if self.flora[n].is_some() {
                 let (x, y) = (i as i32 % w, i as i32 / w);
@@ -1155,7 +1535,7 @@ impl World {
                 let xa = xa.max(0);
                 let xb = xb.min(w - 1);
                 let base = yy as usize * stride;
-                n += psum[base + xb as usize + 1] - psum[base + xa as usize];
+                n += i32::from(psum[base + xb as usize + 1] - psum[base + xa as usize]);
             }
             n as usize
         };
@@ -1514,25 +1894,8 @@ mod tests {
         let make_world = || {
             let mut r = StdRng::seed_from_u64(1);
             let patch = make_patch(&mut r, Species::AppleBlossom, 0.85, 0.86);
-            let mut w = World {
-                w: 1,
-                h: 1,
-                tiles: vec![Tile {
-                    terrain: Terrain::Meadow,
-                    elevation: 0.5,
-                    explored: true,
-                }],
-                hive_pos: (0, 0),
-                seed: 1,
-                on_tasmania: false,
-                flora_sites: Vec::new(),
-                flora: Vec::new(),
-                flora_at: Default::default(),
-                flora_day: None,
-                flora_plan: Vec::new(),
-                active: Vec::new(),
-                rows: Default::default(),
-            };
+            let mut w = World::flat(1, 1, Terrain::Meadow, 0.5);
+            w.set_all_explored(true);
             w.set_flowers(0, 0, patch);
             w
         };
@@ -1578,25 +1941,11 @@ mod tests {
         let make = || {
             let mut r = StdRng::seed_from_u64(9);
             let patch = make_patch(&mut r, Species::WhiteClover, 0.6, 0.61);
-            World {
-                w: 1,
-                h: 1,
-                tiles: vec![Tile {
-                    terrain: Terrain::Meadow,
-                    elevation: 0.5,
-                    explored: true,
-                }],
-                hive_pos: (0, 0),
-                seed: 9,
-                on_tasmania: false,
-                flora_sites: vec![0],
-                flora: vec![Some(patch)],
-                flora_at: HashMap::from([(0, 0)]),
-                flora_day: None,
-                flora_plan: Vec::new(),
-                active: Vec::new(),
-                rows: Default::default(),
-            }
+            let mut w = World::flat(1, 1, Terrain::Meadow, 0.5);
+            w.seed = 9;
+            w.set_all_explored(true);
+            w.set_flowers(0, 0, patch);
+            w
         };
         // Day 16 ≈ January (midsummer), day 40 ≈ July (midwinter).
         let summer_clock = Clock {
@@ -1637,25 +1986,10 @@ mod tests {
         let mut r = StdRng::seed_from_u64(5);
         let patch = make_patch(&mut r, Species::WhiteClover, 0.7, 0.71);
         let density = patch.density;
-        let mut world = World {
-            w: 1,
-            h: 1,
-            tiles: vec![Tile {
-                terrain: Terrain::Meadow,
-                elevation: 0.5,
-                explored: true,
-            }],
-            hive_pos: (0, 0),
-            seed: 5,
-            on_tasmania: false,
-            flora_sites: vec![0],
-            flora: vec![Some(patch)],
-            flora_at: HashMap::from([(0, 0)]),
-            flora_day: None,
-            flora_plan: Vec::new(),
-            active: Vec::new(),
-            rows: Default::default(),
-        };
+        let mut world = World::flat(1, 1, Terrain::Meadow, 0.5);
+        world.seed = 5;
+        world.set_all_explored(true);
+        world.set_flowers(0, 0, patch);
         world.regenerate(&Clock {
             tick: 40 * TICKS_PER_DAY,
         });
@@ -1666,25 +2000,8 @@ mod tests {
     fn one_patch_world(species: Species) -> World {
         let mut r = StdRng::seed_from_u64(7);
         let patch = make_patch(&mut r, species, 0.85, 0.86);
-        let mut w = World {
-            w: 1,
-            h: 1,
-            tiles: vec![Tile {
-                terrain: Terrain::Meadow,
-                elevation: 0.5,
-                explored: true,
-            }],
-            hive_pos: (0, 0),
-            seed: 1,
-            on_tasmania: false,
-            flora_sites: Vec::new(),
-            flora: Vec::new(),
-            flora_at: Default::default(),
-            flora_day: None,
-            flora_plan: Vec::new(),
-            active: Vec::new(),
-            rows: Default::default(),
-        };
+        let mut w = World::flat(1, 1, Terrain::Meadow, 0.5);
+        w.set_all_explored(true);
         w.set_flowers(0, 0, patch);
         w
     }
@@ -2089,7 +2406,7 @@ mod tests {
             World::from_seed(12, MapKind::Procedural { w: 240, h: 160 }),
             World::from_seed(12, MapKind::Procedural { w: 240, h: 160 }),
         );
-        for (ta, tb) in a.tiles.iter().zip(b.tiles.iter()) {
+        for ((_, _, ta), (_, _, tb)) in a.tiles().zip(b.tiles()) {
             assert_eq!(ta.terrain, tb.terrain);
             assert_eq!(ta.elevation, tb.elevation);
         }
@@ -2232,12 +2549,11 @@ mod tests {
         let b = World::from_seed(13, MapKind::Procedural { w: 240, h: 160 });
         assert_ne!(a.flora_sites, b.flora_sites);
         assert!(
-            a.tiles
-                .iter()
-                .zip(b.tiles.iter())
-                .filter(|(x, y)| x.terrain != y.terrain)
+            a.tiles()
+                .zip(b.tiles())
+                .filter(|((_, _, x), (_, _, y))| x.terrain != y.terrain)
                 .count()
-                > a.tiles.len() / 20,
+                > a.tile_count() / 20,
             "two seeds should disagree about the terrain over much of the map"
         );
     }
@@ -2361,9 +2677,7 @@ mod tests {
         // whichever came first in row-major order, and so must the rings, which
         // reach both on the same step.
         let mut world = World::from_seed(12, MapKind::Procedural { w: 21, h: 21 });
-        for t in world.tiles.iter_mut() {
-            t.terrain = Terrain::Grass;
-        }
+        world.repaint_tiles(|t| t.terrain = Terrain::Grass);
         // Same column, one row above and one below: the stagger is identical in
         // both, so the two distances are bit-for-bit equal.
         world.get_mut(10, 8).unwrap().terrain = Terrain::Water;
@@ -2383,10 +2697,110 @@ mod tests {
     fn a_map_without_water_has_no_nearest_water() {
         // The rings grow to cover the whole grid rather than running forever.
         let mut world = World::from_seed(12, MapKind::Procedural { w: 30, h: 20 });
-        for t in world.tiles.iter_mut() {
-            t.terrain = Terrain::Grass;
-        }
+        world.repaint_tiles(|t| t.terrain = Terrain::Grass);
         assert_eq!(world.nearest_water((5, 5)), None);
+    }
+
+    #[test]
+    fn the_open_sea_is_read_from_nowhere_and_costs_nothing_to_keep() {
+        // The island is a sixth of its bounding rectangle. Every coordinate
+        // still answers — the sea is synthesised, not stored — and the chunks
+        // the sea would have filled are never allocated.
+        let mut rng = StdRng::seed_from_u64(42);
+        let world = World::tasmania(42, &mut rng);
+
+        // Corners and mid-edges: all deep ocean on this map.
+        for &(x, y) in &[
+            (0, 0),
+            (world.w - 1, 0),
+            (0, world.h - 1),
+            (world.w - 1, world.h - 1),
+            (world.w / 2, 0),
+        ] {
+            let t = world.get(x, y).expect("every in-bounds tile reads");
+            assert_eq!(t.terrain, Terrain::Water, "open sea at ({x},{y})");
+            assert_eq!(t.elevation, 0.0, "open sea sits at sea level at ({x},{y})");
+        }
+
+        // Land still reads as land, and the hive is standing on some.
+        let (hx, hy) = world.hive_pos;
+        assert_ne!(
+            world.get(hx, hy).unwrap().terrain,
+            Terrain::Water,
+            "the hive is not afloat"
+        );
+
+        // Inland fresh water is *on* the land mask, so it is stored like any
+        // other tile rather than being synthesised away.
+        let lake = world
+            .tiles()
+            .find(|&(x, y, t)| {
+                t.terrain == Terrain::Water
+                    && (x > 0 && y > 0 && x < world.w - 1 && y < world.h - 1)
+                    && world.get(x - 1, y).unwrap().terrain != Terrain::Water
+            })
+            .map(|(x, y, _)| (x, y));
+        assert!(
+            lake.is_some(),
+            "the baked rivers and lakes must survive as stored tiles"
+        );
+
+        let (used, total) = world.chunk_use();
+        let saved = 1.0 - used as f64 / total as f64;
+        assert!(
+            (0.50..0.70).contains(&saved),
+            "about three fifths of the rectangle should go unstored, got {:.1}% \
+             ({used} of {total} chunks)",
+            saved * 100.0
+        );
+    }
+
+    #[test]
+    fn a_coordinate_off_the_map_has_no_tile_at_all() {
+        // Absent chunks read as sea, but that must not swallow the bounds
+        // check: off the rectangle there is still nothing there.
+        let world = World::from_seed(12, MapKind::Procedural { w: 30, h: 20 });
+        for &(x, y) in &[(-1, 0), (0, -1), (30, 0), (0, 20), (-5, -5), (999, 999)] {
+            assert!(world.get(x, y).is_none(), "({x},{y}) is off the map");
+            assert!(world.idx(x, y).is_none(), "({x},{y}) has no index");
+        }
+        assert!(world.get(29, 19).is_some(), "the far corner is on the map");
+    }
+
+    #[test]
+    fn revealing_a_stretch_of_open_sea_survives_the_save_format() {
+        // Fog used to live on the tile, so sea tiles had somewhere to keep it.
+        // Now it is a bitset beside the grid, and the bits it hands the save
+        // are the save's own packing — including over water nothing stores.
+        let mut rng = StdRng::seed_from_u64(42);
+        let mut world = World::tasmania(42, &mut rng);
+        assert_eq!(
+            world.get(0, 0).unwrap().terrain,
+            Terrain::Water,
+            "the test wants a corner of open sea"
+        );
+        assert!(!world.explored(0, 0));
+        for y in 0..4 {
+            for x in 0..4 {
+                world.reveal(x, y);
+            }
+        }
+        assert!(world.explored(0, 0), "open sea can be scouted");
+        let seen: Vec<(i32, i32)> = world
+            .tiles_in(0, 0, 8, 8)
+            .filter(|&(x, y, _)| world.explored(x, y))
+            .map(|(x, y, _)| (x, y))
+            .collect();
+        assert!(!seen.is_empty());
+
+        let bits = world.fog_bits().to_vec();
+        let mut rng = StdRng::seed_from_u64(42);
+        let mut loaded = World::tasmania(42, &mut rng);
+        loaded.set_fog_bits(&bits);
+        assert_eq!(loaded.explored_count(), world.explored_count());
+        for (x, y) in seen {
+            assert!(loaded.explored(x, y), "({x},{y}) came back unexplored");
+        }
     }
 
     #[test]

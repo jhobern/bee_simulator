@@ -133,7 +133,7 @@ fn selected_tile_section(lines: &mut Vec<Line>, app: &App) {
                         .add_modifier(Modifier::BOLD),
                 ),
             ]));
-            if !t.explored {
+            if !app.world.explored(app.cursor.0, app.cursor.1) {
                 lines.push(Line::from(Span::styled(
                     "Forage unknown \u{2014} send bees to scout",
                     Style::default().fg(Color::Rgb(120, 120, 130)),
