@@ -82,7 +82,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     let tile = match tile {
-        Some(t) if t.explored => t,
+        Some(t) if app.world.explored(tx, ty) => t,
         _ => return,
     };
     let light = app.clock.light();

@@ -360,15 +360,15 @@ fn sample_patch(
             slope: summary.slope(cx, cy, lod),
         });
     }
-    let tile = world.get(cx, cy)?;
     let (base, open) = ground_at(world, cx, cy)?;
     let wet = open.is_some();
-    let fill = if tile.explored { base } else { shadowed(base) };
+    let seen = world.explored(cx, cy);
+    let fill = if seen { base } else { shadowed(base) };
     // Only tiles whose flowers are actually in blossom this month carry the
     // bloom cue; off-season sites read bare.
     let bloom = world
         .flowers(cx, cy)
-        .filter(|f| tile.explored && f.in_bloom(month))
+        .filter(|f| seen && f.in_bloom(month))
         .map(|f| {
             let (r, g, b) = f.species.color();
             // What is actually left on the patch, as a share of what it holds
@@ -750,7 +750,7 @@ pub fn draw_overworld(
     let terr = world
         .get(app.cursor.0, app.cursor.1)
         .map(|t| {
-            if t.explored {
+            if world.explored(app.cursor.0, app.cursor.1) {
                 t.terrain.name()
             } else {
                 "unexplored"
@@ -847,7 +847,7 @@ fn tile_info(app: &App, x: i32, y: i32) -> Vec<String> {
     let mut out = vec![format!("Tile ({x}, {y})")];
     match app.world.get(x, y) {
         None => out.push("— off the map —".into()),
-        Some(t) if !t.explored => out.push("Unexplored".into()),
+        Some(_) if !app.world.explored(x, y) => out.push("Unexplored".into()),
         Some(t) => {
             out.push(t.terrain.name().to_string());
             if let Some(f) = app.world.flowers(x, y) {
@@ -890,37 +890,18 @@ fn tile_info(app: &App, x: i32, y: i32) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::sim::hex;
-    use crate::sim::world::{Terrain, Tile};
+    use crate::sim::world::Terrain;
 
     /// Grass with a round bay in one corner and a few creeks threading it —
     /// the mixture that showed the seam.
     fn coastal_world() -> World {
         let (w, h) = (64, 64);
-        let mut world = World {
-            w,
-            h,
-            tiles: vec![
-                Tile {
-                    terrain: Terrain::Grass,
-                    elevation: 0.5,
-                    explored: true,
-                };
-                (w * h) as usize
-            ],
-            hive_pos: (0, 0),
-            seed: 1,
-            on_tasmania: false,
-            flora_sites: Vec::new(),
-            flora: Vec::new(),
-            flora_at: Default::default(),
-            flora_day: None,
-            flora_plan: Vec::new(),
-            active: Vec::new(),
-            rows: Default::default(),
-        };
+        let mut world = World::flat(w, h, Terrain::Grass, 0.5);
+        world.set_all_explored(true);
         let mut put = |x: i32, y: i32| {
-            world.tiles[(y * w + x) as usize].terrain = Terrain::Water;
-            world.tiles[(y * w + x) as usize].elevation = 0.2;
+            let t = world.get_mut(x, y).unwrap();
+            t.terrain = Terrain::Water;
+            t.elevation = 0.2;
         };
         for y in 0..h {
             for x in 0..w {
@@ -991,26 +972,8 @@ mod tests {
     fn a_single_tile_is_drawn_as_itself() {
         // At full detail a cell *is* a tile, so it is read straight from the
         // world — no averaging, no pyramid, and fog still hides its blossom.
-        let tile = |explored| Tile {
-            terrain: Terrain::Forest,
-            elevation: 0.5,
-            explored,
-        };
-        let world = World {
-            w: 2,
-            h: 1,
-            tiles: vec![tile(true), tile(false)],
-            hive_pos: (0, 0),
-            seed: 1,
-            on_tasmania: false,
-            flora_sites: Vec::new(),
-            flora: Vec::new(),
-            flora_at: Default::default(),
-            flora_day: None,
-            flora_plan: Vec::new(),
-            active: Vec::new(),
-            rows: Default::default(),
-        };
+        let mut world = World::flat(2, 1, Terrain::Forest, 0.5);
+        world.set_explored(0, 0, true);
         let summary = super::super::summary::MapSummary::new();
         let at = |x| sample_patch(&world, &summary, x, 0, 1, Month::January).map(|p| p.fill);
         // The two tiles differ in their per-tile variation, so they are
@@ -1041,16 +1004,10 @@ mod tests {
         // river is bright; it computes what each tile should be with the depth
         // lift alone, and checks that nothing else was added on top.
         let n = 11usize;
-        let mut tiles = vec![
-            Tile {
-                terrain: Terrain::Grass,
-                elevation: 0.4,
-                explored: true,
-            };
-            n * n
-        ];
+        let mut world = World::flat(n as i32, n as i32, Terrain::Grass, 0.4);
+        world.set_all_explored(true);
         let mut wet = |x: usize, y: usize| {
-            tiles[y * n + x].terrain = Terrain::Water;
+            world.get_mut(x as i32, y as i32).unwrap().terrain = Terrain::Water;
         };
         // An L-shaped river: down column 2, then right along row 5. The corner
         // at (2, 5) is the bend under test.
@@ -1067,21 +1024,6 @@ mod tests {
                 wet(x, y);
             }
         }
-        let world = World {
-            w: n as i32,
-            h: n as i32,
-            tiles,
-            hive_pos: (0, 0),
-            seed: 1,
-            on_tasmania: false,
-            flora_sites: Vec::new(),
-            flora: Vec::new(),
-            flora_at: Default::default(),
-            flora_day: None,
-            flora_plan: Vec::new(),
-            active: Vec::new(),
-            rows: Default::default(),
-        };
         let summary = super::super::summary::MapSummary::new();
         let at = |x, y| {
             sample_patch(&world, &summary, x, y, 1, Month::January)

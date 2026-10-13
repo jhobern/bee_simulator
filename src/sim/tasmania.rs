@@ -684,11 +684,11 @@ mod tests {
         assert_ne!(home.terrain, Terrain::Water, "hive placed in the sea");
         // The island genuinely sits in water and carries forage.
         assert!(
-            world.tiles.iter().any(|t| t.terrain == Terrain::Water),
+            world.tiles().any(|(_, _, t)| t.terrain == Terrain::Water),
             "no sea"
         );
         assert!(
-            world.tiles.iter().any(|t| t.terrain != Terrain::Water),
+            world.tiles().any(|(_, _, t)| t.terrain != Terrain::Water),
             "no land"
         );
         assert!(!world.flora_sites.is_empty(), "no forage");

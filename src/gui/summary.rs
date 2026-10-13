@@ -417,13 +417,14 @@ fn summarise_tiles(world: &World, month: Month, x: i32, y: i32) -> Cell {
             let Some((base, _)) = super::world::ground_at(world, x + dx, y + dy) else {
                 continue;
             };
-            let col = if tile.explored { base } else { shadowed(base) };
+            let seen = world.explored(x + dx, y + dy);
+            let col = if seen { base } else { shadowed(base) };
             sum[0] += col.r() as u32;
             sum[1] += col.g() as u32;
             sum[2] += col.b() as u32;
             elev += (tile.elevation.clamp(0.0, 1.0) * 255.0) as u32;
             hits += 1;
-            if tile.explored {
+            if seen {
                 // Only tiles whose flowers are actually in blossom this month
                 // carry the bloom cue; off-season sites read bare.
                 if let Some(f) = world.flowers(x + dx, y + dy).filter(|f| f.in_bloom(month)) {
@@ -504,37 +505,15 @@ mod tests {
     use crate::App;
     use crate::gui::terrain;
     use crate::sim::MapKind;
-    use crate::sim::world::{Terrain, Tile};
+    use crate::sim::world::Terrain;
 
     fn world(w: i32, h: i32) -> World {
-        World {
-            w,
-            h,
-            tiles: vec![
-                Tile {
-                    terrain: Terrain::Grass,
-                    elevation: 0.5,
-                    explored: false,
-                };
-                (w * h) as usize
-            ],
-            hive_pos: (0, 0),
-            seed: 1,
-            on_tasmania: false,
-            flora_sites: Vec::new(),
-            flora: Vec::new(),
-            flora_at: Default::default(),
-            flora_day: None,
-            flora_plan: Vec::new(),
-            active: Vec::new(),
-            rows: Default::default(),
-        }
+        World::flat(w, h, Terrain::Grass, 0.5)
     }
 
     /// Set tile `(x, y)`'s terrain.
     fn put(w: &mut World, x: i32, y: i32, t: Terrain) {
-        let i = (y * w.w + x) as usize;
-        w.tiles[i].terrain = t;
+        w.get_mut(x, y).unwrap().terrain = t;
     }
 
     #[test]
@@ -545,9 +524,7 @@ mod tests {
         // on top of the shoal the tiles already carried — a double count that
         // made the map jump the moment tiles merged. Averaging alone gives it.
         let mut w = world(64, 64);
-        for t in w.tiles.iter_mut() {
-            t.explored = true;
-        }
+        w.set_all_explored(true);
         // The waterline falls halfway through the block at cx == 2.
         for y in 0..64 {
             for x in 40..64 {
@@ -581,9 +558,7 @@ mod tests {
         // tuned — the rivers could be fixed at tile scale and still swamp the
         // map one zoom step out.
         let mut w = world(32, 32);
-        for t in w.tiles.iter_mut() {
-            t.explored = true;
-        }
+        w.set_all_explored(true);
         for y in 0..32 {
             put(&mut w, 16, y, Terrain::Water);
         }
@@ -710,9 +685,7 @@ mod tests {
         // The other end of the scale: a block that is entirely explored must
         // come out at full terrain colour, not some blend with the fog.
         let mut w = world(64, 64);
-        for t in w.tiles.iter_mut() {
-            t.explored = true;
-        }
+        w.set_all_explored(true);
         let s = built(&w);
         let base = terrain::ground(Terrain::Grass, 0.5, 0.5);
         // The per-tile colour variation survives into a small block's average,
@@ -919,9 +892,7 @@ mod tests {
         use crate::sim::flora::Species;
         use crate::sim::world::FlowerPatch;
         let mut world = world(w, h);
-        for t in world.tiles.iter_mut() {
-            t.explored = true;
-        }
+        world.set_all_explored(true);
         for i in 0..blooms as i32 {
             world.set_flowers(
                 i % w,
@@ -982,7 +953,7 @@ mod tests {
         let mut app = App::with_seed_map(100, MapKind::Procedural { w: 60, h: 40 });
         let mut s = MapSummary::new();
         s.refresh(&app.world, app.clock.month());
-        let explored = |app: &App| app.world.tiles.iter().filter(|t| t.explored).count();
+        let explored = |app: &App| app.world.explored_count();
         let before = explored(&app);
         for _ in 0..6000 {
             app.tick();
@@ -1021,7 +992,7 @@ mod tests {
         settle(&mut s, &other.world, other.clock.month());
         assert_matches_a_full_rebuild(&s, &other.world, other.clock.month(), "after a load");
         assert!(
-            other.world.tiles.iter().filter(|t| t.explored).count() > 100,
+            other.world.explored_count() > 100,
             "the restored game should have real ground explored to show"
         );
     }
