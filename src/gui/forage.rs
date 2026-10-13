@@ -2430,10 +2430,10 @@ mod tests {
             // Where the tree's own wood and leaves actually are.
             let mut solid: Vec<Rect> = Vec::new();
             for sh in &bare {
-                if let egui::Shape::Path(p) = sh {
-                    if p.points.len() >= 3 {
-                        solid.push(Rect::from_points(&p.points));
-                    }
+                if let egui::Shape::Path(p) = sh
+                    && p.points.len() >= 3
+                {
+                    solid.push(Rect::from_points(&p.points));
                 }
             }
             assert!(!solid.is_empty(), "seed {seed}: the bare tree drew nothing");
