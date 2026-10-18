@@ -193,12 +193,34 @@ impl Hive {
         // available to raise what she lays, and the honey in the comb. Nothing
         // the player sets appears in it — `egg_rate` is kept only so old saves
         // load (G12 removes the setting).
+        //
+        // A warning for anyone tuning this rate. `lay_eggs` can only use cells
+        // the queen can actually reach and that are empty, so an established
+        // colony in a full box is limited by its comb, not by anything in the
+        // formula above. Measured on a two-year run: through one July the
+        // parent colony and a nucleus beside it were handed the *same* rate of
+        // 179–474 cells a game-day, and the parent realised 65–171 of it while
+        // the nucleus, on fresh drawn comb, realised 251–770 — the smaller
+        // colony out-brooding the larger one four to one. Anything that
+        // measures brood rate on an established colony in a honey-bound box is
+        // measuring the box. Test on bare comb, or on a nucleus, or both.
+        //
+        // How tight that gets: in the calibration suite's keeper-adds-boxes
+        // scenario, which never harvests and stops at four boxes, the hive
+        // reads `bare = 0` and `comb = 0` — not one empty cell anywhere —
+        // from game-day 40 of the first year onwards, on both sides of the
+        // S2 nurse-gate work. In that state the brood nest is a *rotation*:
+        // the queen gets only the cells emergence and consumption free up, so
+        // a colony that goes properly broodless in midwinter has nothing to
+        // restart into. That makes winter honey consumption load-bearing on
+        // spring build-up, which is why calibration target T4 is not merely
+        // an accounting debt — see the S6 brief.
         let (pollen_ok, food_ok) = self.brood_appetite();
         let drive = laying_drive(clock);
         let laying_season = drive > LAY_SEASON_DRIVE;
         self.pollen_short = laying_season && self.pollen_fill() < POLLEN_SHORT_FILL;
         if self.queenless_until.is_none() {
-            let nurses = self.nurse_drive(self.bees_at_home());
+            let nurses = self.nurse_drive(clock);
             let rate = MAX_EGGS_DAY * drive * pollen_ok * nurses * food_ok;
             self.lay_debt += rate * dt_days;
             let want = debt_units(self.lay_debt);

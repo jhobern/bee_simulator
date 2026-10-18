@@ -3096,6 +3096,7 @@ fn fed_syrup_is_eaten_but_never_ripens_or_comes_out_in_the_extractor() {
 
 #[test]
 fn the_queen_holds_back_when_the_brood_would_go_short() {
+    use crate::sim::scale::real_days;
     use crate::sim::{Clock, Season};
     // A nest with open larvae to feed, ample honey, and either a full pollen
     // frame or a scrap of pollen. Laying should follow the pollen.
@@ -3121,6 +3122,23 @@ fn the_queen_holds_back_when_the_brood_would_go_short() {
             }
         }
         hive.recount();
+        // The nurse gate is not what this test is about. Hand the colony
+        // enough bees of nursing age to carry the nest it has been given, so
+        // that what moves between the three cases is the pollen and only the
+        // pollen.
+        // Run from a month into the game year, so the colony can hold bees
+        // with a month of age behind them.
+        let start = real_days(30.0);
+        let mid = real_days((NURSE_AGE_FIRST_DAYS + NURSE_AGE_LAST_DAYS) / 2.0);
+        while hive.bees.len() < 300 {
+            let extra = hive.bees[0];
+            hive.bees.push(extra);
+        }
+        for b in &mut hive.bees {
+            b.winter = false;
+            b.born = start - mid;
+            b.dies = b.born + real_days(SUMMER_LIFE_MAX_DAYS);
+        }
         hive.store(Resource::Pollen, pollen_units, None);
         for s in [
             Season::Spring,
@@ -3130,7 +3148,7 @@ fn the_queen_holds_back_when_the_brood_would_go_short() {
         ] {
             hive.settings.get_mut(s).target_empty = 0.0;
         }
-        let mut clock = Clock::new();
+        let mut clock = Clock { tick: start };
         for _ in 0..200 {
             clock.tick += 1;
             hive.economy_step(&clock, 20.0, &mut rng);
@@ -4270,26 +4288,128 @@ fn laying_stops_when_the_pollen_does() {
     );
 }
 
-/// **N in isolation.** However willing the queen, a colony only carries so
-/// much open brood per bee at home to feed it — which is why a nucleus builds
-/// up at the pace it does instead of exploding.
+/// **N in isolation.** A colony only carries as much open brood as it has
+/// bees able to feed it, and that pool is a slice of the colony's ages, not a
+/// headcount of who happens to be indoors.
 #[test]
 fn the_nurses_cap_what_the_queen_can_fill() {
+    use crate::sim::scale::real_days;
     let mut rng = StdRng::seed_from_u64(13);
-    let hive = Hive::new((5, 5), 0, &mut rng);
-    let open = hive.open_brood() as f32;
-    // The number of bees at home that exactly covers the brood on hand.
-    let covering = open * REAL_CELLS_PER_SIM_CELL / (OPEN_BROOD_PER_NURSE * REAL_BEES_PER_AGENT);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    // November: days lengthening, nothing seasonal in the way.
+    let clock = Clock {
+        tick: 10 * TICKS_PER_DAY,
+    };
+    hive.now = clock.tick;
+    // Every bee squarely inside the nursing window.
+    let mid = real_days((NURSE_AGE_FIRST_DAYS + NURSE_AGE_LAST_DAYS) / 2.0);
+    for b in &mut hive.bees {
+        b.winter = false;
+        b.born = clock.tick - mid;
+        b.dies = b.born + real_days(SUMMER_LIFE_MAX_DAYS);
+    }
+    let nurses = hive.bees.len() as f32;
+    let cap = OPEN_BROOD_PER_NURSE * nurses * REAL_BEES_PER_AGENT / REAL_CELLS_PER_SIM_CELL;
+
+    hive.clear_brood_for_test();
     assert!(
-        hive.nurse_drive(covering * 4.0) > 0.99,
-        "plenty of nurses should not throttle her"
+        hive.counts_exact(),
+        "clearing the nest must leave the tallies exact"
+    );
+    assert!(
+        hive.nurse_drive(&clock) > 0.99,
+        "an empty nest and a colony of nurses should not throttle her"
+    );
+    hive.fill_open_brood_for_test(cap as u32);
+    assert!(
+        hive.counts_exact(),
+        "the test helpers must go through set_cell and leave the tallies exact"
     );
     assert_eq!(
-        hive.nurse_drive(covering),
+        hive.nurse_drive(&clock),
         0.0,
         "at the cap she should stop adding to the nest"
     );
-    assert_eq!(hive.nurse_drive(0.0), 0.0, "no bees at home, no brood");
+
+    // Age every bee out of the window and the cap goes with them.
+    hive.clear_brood_for_test();
+    for b in &mut hive.bees {
+        b.born = clock.tick - real_days(NURSE_AGE_LAST_DAYS + 1.0);
+    }
+    assert_eq!(
+        hive.nurse_drive(&clock),
+        0.0,
+        "a colony of foraging-age bees has no nurses"
+    );
+}
+
+/// The nurse pool is a population, not a roll-call of who is indoors: a queen
+/// does not stop laying because the foragers are out on a warm afternoon.
+#[test]
+fn the_nurse_pool_does_not_swing_with_the_foragers() {
+    use crate::sim::scale::real_days;
+    let mut rng = StdRng::seed_from_u64(29);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    let clock = Clock {
+        tick: 10 * TICKS_PER_DAY,
+    };
+    hive.now = clock.tick;
+    let mid = real_days((NURSE_AGE_FIRST_DAYS + NURSE_AGE_LAST_DAYS) / 2.0);
+    for b in &mut hive.bees {
+        b.winter = false;
+        b.born = clock.tick - mid;
+        b.dies = b.born + real_days(SUMMER_LIFE_MAX_DAYS);
+    }
+    hive.clear_brood_for_test();
+    let indoors = hive.nurse_drive(&clock);
+    // Send the whole colony out on the wing.
+    for b in &mut hive.bees {
+        b.state = BeeState::Gathering {
+            tile: (6, 6),
+            kind: Resource::Nectar,
+            ticks_since: 0,
+        };
+    }
+    assert_eq!(
+        hive.nurse_drive(&clock),
+        indoors,
+        "the nurse factor should not move when the colony takes to the air"
+    );
+}
+
+/// A *diutinus* bee is an arrested nurse: she holds the reserve to rear the
+/// first spring brood, and takes it up once the days are lengthening again.
+#[test]
+fn a_winter_bee_nurses_in_spring_but_not_in_autumn() {
+    use crate::sim::scale::real_days;
+    let mut rng = StdRng::seed_from_u64(31);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    hive.clear_brood_for_test();
+    for b in &mut hive.bees {
+        b.winter = true;
+        b.born = 0;
+        b.dies = real_days(WINTER_LIFE_MAX_DAYS);
+    }
+    // May: days still shortening, the cluster shut down.
+    let autumn = Clock {
+        tick: 33 * TICKS_PER_DAY,
+    };
+    // August: days lengthening, the glands back up.
+    let spring = Clock {
+        tick: 45 * TICKS_PER_DAY,
+    };
+    assert!(season_closing(&autumn) && !season_closing(&spring));
+    hive.now = autumn.tick;
+    assert_eq!(
+        hive.nurse_drive(&autumn),
+        0.0,
+        "a shut-down winter cluster has no nurses, whatever its headcount"
+    );
+    hive.now = spring.tick;
+    assert!(
+        hive.nurse_drive(&spring) > 0.99,
+        "come the turn of the year the same bees rear the first brood"
+    );
 }
 
 /// One emerging sim cell is 12.5 real bees, which is 1.25 agents — and the
