@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::keys::{KeyCode, KeyEvent, KeyEventKind};
 use crate::sim::flora::{Species, day_coord};
 use crate::sim::hex;
+use crate::sim::interior::{FRAME_COLS, FRAME_ROWS};
 use crate::sim::time::DAYS_PER_YEAR;
 use crate::sim::{
     APIARY_COST, Apiary, BOX_COST, BoxKind, Clock, EXTRACTOR_COST, FEED_COST, FEED_PACK,
@@ -700,10 +701,38 @@ pub struct SaveGame {
     /// which is the one outcome worse than a slightly stale colony.
     #[serde(default)]
     life_cycle: u8,
+    /// The comb grid this save's frames are on: cells across, and cell rows in
+    /// a full-depth frame.
+    ///
+    /// Absent from every save written before L1, which were all on the 40 × 14
+    /// grid the simulation started with — hence the defaults. When these
+    /// differ from this build's [`FRAME_COLS`] × [`FRAME_ROWS`],
+    /// [`Hive::migrate_comb_scale`] resamples every frame on the way in.
+    ///
+    /// A defaulted marker rather than a [`SAVE_VERSION`] bump, for the same
+    /// reason as [`SaveGame::life_cycle`]: bumping the version turns the
+    /// player's games away at the door. The comb scale is exactly the kind of
+    /// change that used to require it, which is why recording the grid — so
+    /// the file can say what it means rather than being assumed to mean
+    /// whatever this build does — is the whole point.
+    #[serde(default = "legacy_frame_cols")]
+    frame_cols: usize,
+    #[serde(default = "legacy_frame_rows")]
+    frame_rows: usize,
 }
 
 /// The life-cycle generation this build writes (see [`SaveGame::life_cycle`]).
 const LIFE_CYCLE: u8 = 1;
+
+/// The comb grid every save written before L1 is on (see
+/// [`SaveGame::frame_cols`]). A fixed historical pair, not a view of the
+/// current constants: it is what an *old file* means.
+fn legacy_frame_cols() -> usize {
+    40
+}
+fn legacy_frame_rows() -> usize {
+    14
+}
 
 fn default_edit_season() -> Season {
     Season::Spring
@@ -1120,6 +1149,8 @@ impl App {
             selected_setting: self.selected_setting,
             edit_season: self.edit_season,
             life_cycle: LIFE_CYCLE,
+            frame_cols: FRAME_COLS,
+            frame_rows: FRAME_ROWS,
         }
     }
 
@@ -1159,8 +1190,27 @@ impl App {
         self.arrears = save.arrears;
         self.retail = save.retail;
         self.market = save.market;
+        // The comb grid is converted *before* `normalize_frames` gets a look
+        // in: that one makes a wrongly-shaped frame safe by wiping it, so on
+        // this path it must find nothing left to do.
+        if (save.frame_cols, save.frame_rows) != (FRAME_COLS, FRAME_ROWS) {
+            let ratio = (FRAME_COLS * FRAME_ROWS) as f32
+                / (save.frame_cols * save.frame_rows).max(1) as f32;
+            for ap in &mut self.apiaries {
+                for hive in &mut ap.hives {
+                    hive.migrate_comb_scale(save.frame_cols, save.frame_rows);
+                }
+                // Honey in the shed is counted in store units like any other,
+                // so it is worth fewer grams a unit on a finer grid.
+                ap.stores.honey = (ap.stores.honey as f32 * ratio).round() as u32;
+            }
+        }
         for ap in &mut self.apiaries {
             for hive in &mut ap.hives {
+                debug_assert!(
+                    hive.frames_are_the_right_shape(),
+                    "the comb-scale conversion left a frame for normalize_frames to wipe"
+                );
                 hive.normalize_frames();
                 // A save from before S2 holds brood ages and bee lifespans on
                 // the old, inconsistent time scale; put them on this one before

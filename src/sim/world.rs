@@ -9,6 +9,8 @@ use super::flora::{
     pick_species_form, procedural_flora, region_flora, tile_plants,
 };
 use super::hex;
+use super::hive::GATHER_BITE;
+use super::scale::store_units;
 use super::tasmania::{TAS_SCALE, region_of};
 use super::time::{Clock, Month, Season};
 
@@ -79,11 +81,15 @@ pub struct FlowerPatch {
 }
 
 impl FlowerPatch {
+    /// Whether there is a forager's mouthful standing on this patch — see
+    /// [`crate::sim::hive::GATHER_BITE`]. The floor is a bee's bite rather
+    /// than a bare unit so that it goes on meaning the same quantity of nectar
+    /// when the comb scale changes what a unit is worth.
     pub fn has_nectar(&self) -> bool {
-        self.nectar >= 1.0
+        self.nectar >= GATHER_BITE
     }
     pub fn has_pollen(&self) -> bool {
-        self.pollen >= 1.0
+        self.pollen >= GATHER_BITE
     }
     /// Whether the patch should read as *in blossom* right now: either its
     /// species is in its bloom window this month, or it still has forage on
@@ -1909,13 +1915,26 @@ fn tile_flora_seed(seed: u32, i: u32) -> u64 {
     (seed as u64).wrapping_mul(0x9E3779B97F4A7C15) ^ (i as u64).wrapping_mul(0xD1B54A32D192ED03)
 }
 
+/// A patch's total floral yield, in store units, from the share of the tile
+/// its plants cover.
+///
+/// The 20..80 band is a tuning figure rather than a measured one — it is what
+/// makes a well-covered tile worth a few foragers' days — but it is a band of
+/// *units*, and a unit shrinks as the comb scale rises, so it is converted
+/// through [`store_units`] (L1). Without that a finer comb would quietly
+/// starve the island: the same tile would offer a quarter of the nectar while
+/// the bees went on eating the same honey.
+fn patch_cap(density: f32) -> f32 {
+    store_units(20.0 + density * 60.0)
+}
+
 /// Re-dress an existing patch as a different species for the new season,
 /// keeping its flower `density` (the tile's coverage) but recomputing its
 /// capacities, colour and stores for the new plant. Capacities are drawn from a
 /// per-(tile, species) seed so a given tile's leatherwood (say) is the same
 /// size every summer.
 fn reseat_patch(f: &mut FlowerPatch, seed: u32, i: u32, species: Species, t: f32) {
-    let cap = 20.0 + f.density * 60.0;
+    let cap = patch_cap(f.density);
     let (nectar_share, pollen_share) = species.yield_shares();
     let mut state = tile_flora_seed(seed, i) ^ (species as u64).wrapping_mul(0x85EBCA6B69B9773D);
     let n_jit = 0.85 + 0.30 * frac(&mut state);
@@ -1955,7 +1974,7 @@ fn reseat_patch(f: &mut FlowerPatch, seed: u32, i: u32, species: Species, t: f32
 fn make_patch(rng: &mut impl Rng, species: Species, min_d: f32, max_d: f32) -> FlowerPatch {
     let density = rng.random_range(min_d..max_d);
     // Overall floral yield of the patch, before the nectar/pollen split.
-    let cap = 20.0 + density * 60.0;
+    let cap = patch_cap(density);
     // The species decides how the patch's yield splits between nectar and
     // pollen, so leatherwood is a nectar flow, wattle is a pollen source, and so
     // on. A little jitter keeps individual patches from being identical.

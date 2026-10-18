@@ -121,8 +121,8 @@ impl Hive {
                                     pollen: seen.1,
                                 });
                                 let ok = match kind {
-                                    Resource::Pollen => seen.1 >= 1.0,
-                                    _ => seen.0 >= 1.0,
+                                    Resource::Pollen => seen.1 >= GATHER_BITE,
+                                    _ => seen.0 >= GATHER_BITE,
                                 };
                                 if ok {
                                     bee.state = BeeState::Gathering {
@@ -153,13 +153,13 @@ impl Hive {
                                 if let Some(news) = bee.news.take() {
                                     sightings.push(news);
                                 }
-                                if bee.carry_kind == Resource::Water && bee.carry >= 1.0 {
+                                if bee.carry_kind == Resource::Water && bee.carry >= GATHER_BITE {
                                     // Loiter at the hive holding water until the
                                     // colony needs it to cool the nest.
                                     bee.state = BeeState::HoldingWater;
                                     water_have += 1;
                                 } else {
-                                    if bee.carry >= 1.0 {
+                                    if bee.carry >= GATHER_BITE {
                                         let from = worked
                                             .and_then(|t| world.flowers(t.0, t.1))
                                             .map(|f| crate::pollen::Source::Flower(f.species));
@@ -263,12 +263,12 @@ impl Hive {
                             true // a river/lake is an effectively infinite source
                         } else if let Some(mut f) = world.forage_mut(tile.0, tile.1) {
                             match kind {
-                                Resource::Pollen if f.pollen >= 1.0 => {
-                                    f.pollen -= 1.0;
+                                Resource::Pollen if f.pollen >= GATHER_BITE => {
+                                    f.pollen -= GATHER_BITE;
                                     true
                                 }
-                                Resource::Nectar if f.nectar >= 1.0 => {
-                                    f.nectar -= 1.0;
+                                Resource::Nectar if f.nectar >= GATHER_BITE => {
+                                    f.nectar -= GATHER_BITE;
                                     true
                                 }
                                 _ => false,
@@ -288,7 +288,7 @@ impl Hive {
                             });
                         }
                         if took {
-                            bee.carry += 1.0;
+                            bee.carry += GATHER_BITE;
                             bee.carry_kind = kind;
                             if bee.carry >= CARRY_CAPACITY {
                                 done = true;
@@ -503,9 +503,8 @@ impl Hive {
             // remaining daylight — over a hundred tiles on a long summer day,
             // far past the slider's maximum — which read as bees streaming off
             // to the horizon with good forage untouched on the doorstep.
-            let daylight_reach = ((daylight_left - CARRY_CAPACITY * GATHER_TIME as f32).max(0.0))
-                * flight_speed
-                / 2.0;
+            let daylight_reach =
+                ((daylight_left - GATHER_TIME_PER_LOAD).max(0.0)) * flight_speed / 2.0;
             // How far it is worth going depends on how stuck the colony is. With
             // good forage in mind it works the near country and leaves the
             // horizon alone; as its known sites dry up it reaches out toward the
