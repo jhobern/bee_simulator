@@ -12,6 +12,34 @@
 //! toward the haze on the horizon. That single, shared light — rather than flat
 //! fills of each thing's own colour — is what keeps the scene from reading as a
 //! cartoon.
+//!
+//! # The unsourced list
+//!
+//! Plenty of this scene is sourced — the species' heights, habits and habits
+//! of growth are cited where they are used. These are the things that are
+//! *not*, and that are a drawing decision wearing a plant's clothes. They are
+//! collected here so that nobody has to guess which is which, and two older
+//! comments that say "see the unsourced list" now have one to see.
+//!
+//! * **Ivy's fruit months.** `fruit_of` slides ivy's berries 5.5 months after
+//!   its flowers, which lands them in late winter and spring. That ivy fruits
+//!   long after it flowers is real; the exact lag is chosen.
+//! * **Drupelet and berry counts.** How many drupelets are in a bramble and
+//!   how many berries in an ivy umbel are legibility numbers, not counts.
+//! * **[`IVY_LIGHT_M`], two metres.** *Hedera helix* flowers only in its adult
+//!   form, which it produces once it has climbed into the light — that much is
+//!   sourced. That the line falls at two metres is not; it is a round number
+//!   that puts the stump and the snag in flower and leaves the fallen log and
+//!   the fence posts out, which is the picture the botany asks for.
+//! * **The ivy corner's furniture.** That the dead wood is a broken stump, a
+//!   fallen log, a leaning snag and a four-post fence line, at those depths
+//!   and those sizes, is composition. Ivy on logs, stumps and fences is
+//!   ordinary and well attested; this particular arrangement of them is not
+//!   reported anywhere, it is a scene.
+//! * **Leaf size on the drawn plant.** Ivy's leaves are drawn at about 22 cm
+//!   where a real juvenile leaf is 3–10 cm, for the same reason the bees are
+//!   drawn far larger than life: at true scale they are two pixels. The
+//!   oversize is stated in metres so that perspective still shrinks them.
 
 mod pollinators;
 
@@ -1947,6 +1975,15 @@ fn fruiting_now(sp: Species, t: f32) -> bool {
 /// the taller species taller.
 const BUSH_BASE_U: f32 = 0.55;
 
+/// Where a bush stands across the frame.
+///
+/// Pulled out of [`draw_bush`] so a test can ask about the plant the scene
+/// actually drew rather than about its own copy of the formula, which is the
+/// kind of duplicate that silently stops agreeing.
+fn bush_centre(rect: Rect, seed: u32) -> f32 {
+    rect.center().x + (rnd(seed, 600) - 0.5) * rect.width() * 0.18
+}
+
 /// The form of each bush species.
 fn bush_form(sp: Species) -> BushForm {
     let tint = sp
@@ -1964,8 +2001,9 @@ fn bush_form(sp: Species) -> BushForm {
         Species::TeaTree => (3.0, Habit::Shrub { thorns: false }, 7),
         // PlantNET: a multi-stemmed shrub "usually less than 5 m high".
         Species::Bursaria => (3.6, Habit::Shrub { thorns: true }, 7),
-        // The support, not the plant: ivy itself climbs "20 m or more", which
-        // no frame of this scene can hold. It is drawn climbing a dead stump
+        // The tallest of its supports, not the plant: ivy itself climbs
+        // "20 m or more", which no frame of this scene can hold. It is drawn
+        // over a corner of dead wood whose biggest piece is a broken stump
         // about 3 m tall, which is a framing choice in the same way `EYE_M`
         // is — the sourced fact being used is that it climbs at all.
         Species::Ivy => (3.0, Habit::Climber, 5),
@@ -1993,6 +2031,12 @@ struct Node {
     pos: Pos2,
     /// How far a flower may sit from the node's centre.
     r: f32,
+    /// How big a flower on this node is, against one on the nearest foliage
+    /// of the same plant. A stand of ivy carries crowns at more than one
+    /// depth, and under the ground-plane law a crown further back is smaller;
+    /// without this its flowers would come out the size of the near plant's
+    /// and undo the perspective the supports are placed by.
+    scale: f32,
 }
 
 /// A single pointed leaf blade: a rounded base swelling to a point along
@@ -2078,11 +2122,15 @@ fn draw_bush(
     // Ivy's support is the one plant tall enough to run off the top of the
     // frame on a short window, so it is held inside it.
     let h = (form.height_m * pxm).min((base_y - rect.top()) * 0.92);
-    let cx = rect.center().x + (rnd(seed, 600) - 0.5) * rect.width() * 0.18;
+    let cx = bush_centre(rect, seed);
 
     // A few low thickets behind, washed back, so the plant is part of a run of
     // scrub rather than a single mound dropped on bare ground.
-    if drawing("thicket") {
+    //
+    // Not for a climber. These blobs are leafy mounds, and a leafy mound is
+    // precisely what the ivy scene must stop reading as; ivy brings its own
+    // backdrop of dead wood instead (see [`draw_climber`]).
+    if drawing("thicket") && !matches!(form.habit, Habit::Climber) {
         let far_leaf = desat(form.leaf, 0.25);
         for i in 0..7u32 {
             let x = rect.left() + rect.width() * rnd(seed, i + 610);
@@ -2106,7 +2154,17 @@ fn draw_bush(
         Habit::Bramble => draw_bramble(painter, cx, base_y, h, &form, seed, air),
         Habit::DenseMound => draw_dense_mound(painter, cx, base_y, h, &form, seed, air),
         Habit::Shrub { .. } => draw_upright_shrub(painter, cx, base_y, h, &form, seed, air),
-        Habit::Climber => draw_climber(painter, cx, base_y, h, &form, seed, air),
+        Habit::Climber => draw_climber(
+            painter,
+            cx,
+            base_y,
+            h,
+            &form,
+            seed,
+            air,
+            horizon,
+            rect.top(),
+        ),
     };
 
     hang_blossom(
@@ -2231,7 +2289,11 @@ fn draw_bramble(
         for k in 0..5u32 {
             let t = 0.20 + 0.17 * k as f32;
             let p = arc_at(root, ctrl, tip, t);
-            nodes.push(Node { pos: p, r: node_r });
+            nodes.push(Node {
+                pos: p,
+                r: node_r,
+                scale: 1.0,
+            });
             if !drawing("leaves") {
                 continue;
             }
@@ -2313,10 +2375,15 @@ fn draw_dense_mound(
         Node {
             pos: centre,
             r: 1.0,
+            scale: 1.0,
         },
     );
     for (n, c, r, i) in clumps {
-        nodes[i as usize] = Node { pos: c, r: r * 0.7 };
+        nodes[i as usize] = Node {
+            pos: c,
+            r: r * 0.7,
+            scale: 1.0,
+        };
         if !drawing("leaves") {
             continue;
         }
@@ -2400,7 +2467,11 @@ fn draw_upright_shrub(
         for k in 0..4u32 {
             let t = 0.52 + 0.16 * k as f32;
             let p = arc_at(root, ctrl, tip, t);
-            nodes.push(Node { pos: p, r: node_r });
+            nodes.push(Node {
+                pos: p,
+                r: node_r,
+                scale: 1.0,
+            });
             if !drawing("leaves") {
                 continue;
             }
@@ -2420,15 +2491,445 @@ fn draw_upright_shrub(
     nodes
 }
 
-/// Ivy, climbing.
+/// How high ivy has to have climbed before it flowers, in metres.
 ///
-/// A dead stump with ivy up it: woody stems clinging to the trunk, lobed
-/// juvenile leaves on the climbing stems and a sprawl of them across the
-/// ground, and an adult crown of unlobed leaves at the top where the light is.
-/// That vertical composition is the thing that tells ivy from a bramble at a
-/// glance, and it is also the botany — the crown is the only part that flowers
-/// (see [`Habit::Climber`]), so it is the only part that carries blossom,
-/// berries or a bee.
+/// *Hedera helix* "grows in two stages. The juvenile stage is the climbing,
+/// spreading stage, producing thick green, glossy leaves on non-flowering
+/// stems with adventitious roots. The adult stage is the shrubby non-climbing
+/// stage in which stems do not spread or climb, but do produce clusters of
+/// greenish-white flowers" (NC State Extension), and the adult form is carried
+/// on stems "exposed to full sun". So a flowering crown belongs on top of a
+/// support the ivy has actually got up and into the light, and ivy creeping
+/// over the ground or swarming a waist-high fence post bears nothing at all.
+///
+/// Two metres is the line drawn here. The sourced fact is that there *is* a
+/// line, not where it falls; see the unsourced list.
+const IVY_LIGHT_M: f32 = 2.0;
+
+/// A piece of dead wood in the ivy's corner.
+///
+/// Ivy drawn on bare ground reads as a bush, because a bush standing on a lawn
+/// is what it is. The plant is only recognisable *on* something — over a
+/// fallen log, up a broken stump, along an old fence line — so the scene is
+/// built out of wood first and clothed afterwards.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Wood {
+    /// A broken-off stump: the nearest and biggest piece, and the one the
+    /// ivy has mainly climbed.
+    Stump,
+    /// A log lying along the ground. The commonest picture of ivy there is,
+    /// and the one the owner named first.
+    Log,
+    /// A leaning dead snag, further back and smaller.
+    Snag,
+    /// An old fence post. Ivy swarming a fence line is as common as ivy on a
+    /// log, and a post costs two polygons.
+    Post,
+}
+
+/// One piece of dead wood, placed and sized by the ground-plane law.
+#[derive(Clone, Copy)]
+struct Support {
+    kind: Wood,
+    /// Where the wood meets the ground.
+    foot: Pos2,
+    /// How far back it stands: 0 at the ivy's own feet, 1 on the horizon.
+    /// Everything further back is drawn smaller — by [`px_per_metre`], not by
+    /// eye — and washed toward the haze by [`Air::far`], the same way the
+    /// thicket pass washes its blobs.
+    depth: f32,
+    /// Pixels per metre where it stands, so a leaf on a far post is the size
+    /// a leaf on a far post would be.
+    pxm: f32,
+    /// Its long dimension in pixels: height for anything standing, length for
+    /// a fallen log.
+    long_px: f32,
+    /// Its girth in pixels, across that dimension.
+    girth_px: f32,
+    /// How high above the ground the ivy on it gets, in metres. For a fallen
+    /// log that is one girth and no more, which is why nothing on a log
+    /// flowers however long the log is.
+    reach_m: f32,
+    /// Which way it lies, or leans: +1 right, -1 left.
+    dir: f32,
+    /// How far the far end is displaced across the axis, in pixels — sideways
+    /// for a standing stem, upward for a log whose far end is further off and
+    /// so higher up the frame.
+    lean: f32,
+}
+
+impl Support {
+    /// A point `t` of the way along the wood: 0 at the foot, 1 at the broken
+    /// top or the far end.
+    fn axis(&self, t: f32) -> Pos2 {
+        match self.kind {
+            Wood::Log => self.foot + vec2(self.dir * self.long_px * t, -self.lean * t),
+            _ => self.foot + vec2(self.lean * t, -self.long_px * t),
+        }
+    }
+
+    /// How much the wood narrows along its length. A stump and a snag taper
+    /// because wood does; a log tapers because its far end is further away; a
+    /// sawn post barely tapers at all.
+    fn taper(&self) -> f32 {
+        match self.kind {
+            Wood::Post => 0.1,
+            Wood::Log => 0.3,
+            _ => 0.45,
+        }
+    }
+
+    /// Half the wood's thickness at `t`, measured across the axis.
+    fn half(&self, t: f32) -> f32 {
+        (self.girth_px * 0.5 * (1.0 - self.taper() * t)).max(0.6)
+    }
+
+    /// The unit vector across the axis. Leaves are set on the wood and sent
+    /// out along this, which is what makes them break its edge.
+    fn across(&self) -> Vec2 {
+        let d = self.axis(1.0) - self.axis(0.0);
+        let d = if d.length() > 0.001 {
+            d.normalized()
+        } else {
+            vec2(0.0, -1.0)
+        };
+        vec2(-d.y, d.x)
+    }
+
+    /// Where this piece of wood meets the ground. For everything standing
+    /// that is its foot; a log's axis is a radius above the grass, so its
+    /// ground line is a radius below its axis.
+    fn ground_y(&self) -> f32 {
+        match self.kind {
+            Wood::Log => self.foot.y + self.girth_px * 0.5,
+            _ => self.foot.y,
+        }
+    }
+
+    /// Whether the ivy on this wood has reached the light, and so whether it
+    /// may carry an adult, flowering crown. See [`IVY_LIGHT_M`].
+    fn in_the_light(&self) -> bool {
+        self.reach_m >= IVY_LIGHT_M
+    }
+}
+
+/// The dead wood this ivy is growing over: a stump, a fallen log at its feet,
+/// a leaning snag behind it and a fence line running away.
+///
+/// Every piece is placed in metres — so far to one side, so far back — and
+/// turned into pixels by the one ground-plane law, so the whole corner agrees
+/// about a metre with itself, with the hedgerow next door and with the hive in
+/// the yard view. Nothing here is in front of the ivy's own feet: a support
+/// nearer the eye would stand lower in the frame and make the *plant* measure
+/// taller than its species is, which is the thing
+/// `a_bush_is_the_size_its_species_is` exists to stop.
+fn ivy_supports(
+    cx: f32,
+    base_y: f32,
+    horizon: f32,
+    top_y: f32,
+    form: &BushForm,
+    seed: u32,
+) -> Vec<Support> {
+    let band = (base_y - horizon).max(1.0);
+    // Which side the log lies on, so two neighbouring tiles are not the same
+    // picture mirrored or not at all.
+    let side = if rnd(seed, 501) < 0.5 { -1.0 } else { 1.0 };
+    let place = |kind: Wood,
+                 d: f32,
+                 x_m: f32,
+                 long_m: f32,
+                 girth_m: f32,
+                 reach_m: f32,
+                 dir: f32,
+                 lean_f: f32| {
+        let y = base_y - band * d;
+        let pxm = px_per_metre(y, horizon);
+        // The same clamp `draw_bush` puts on the plant's own height, so a
+        // support cannot run off the top of a short window.
+        let long_px = (long_m * pxm).min((y - top_y) * 0.92).max(2.0);
+        let girth_px = (girth_m * pxm).max(1.5);
+        // A standing stem meets the ground at its foot; a log lying in the
+        // grass rests *on* the ground, so its axis is one radius above it.
+        let axis_y = if kind == Wood::Log {
+            y - girth_px * 0.5
+        } else {
+            y
+        };
+        Support {
+            kind,
+            foot: pos2(cx + x_m * pxm, axis_y),
+            depth: d,
+            pxm,
+            long_px,
+            girth_px,
+            reach_m,
+            dir,
+            lean: lean_f * long_px,
+        }
+    };
+
+    let mut out = vec![
+        // The broken stump: nearest, biggest, and the only piece whose ivy is
+        // unarguably in the light.
+        place(
+            Wood::Stump,
+            0.0,
+            0.0,
+            form.height_m,
+            0.34,
+            form.height_m,
+            1.0,
+            (rnd(seed, 500) - 0.5) * 0.08,
+        ),
+        // The fallen log, butt beside the stump and running out across the
+        // ground, so the ivy visibly runs *from* one *onto* the other.
+        place(Wood::Log, 0.03, side * 0.6, 3.4, 0.46, 0.46, side, 0.07),
+        // A leaning snag back on the other side: a second thing in the light,
+        // at a different size and a different depth.
+        place(
+            Wood::Snag,
+            0.28,
+            -side * 2.4,
+            2.5,
+            0.26,
+            2.5,
+            -side,
+            -side * 0.26,
+        ),
+    ];
+    // The fence line: four posts marching away on the log's side. Their
+    // spacing in metres is even, so the law does the converging — which is
+    // what makes a row of posts read as going away rather than as getting
+    // arbitrarily smaller.
+    for k in 0..4u32 {
+        out.push(place(
+            Wood::Post,
+            0.40 + 0.11 * k as f32,
+            side * (3.4 + 0.4 * k as f32),
+            1.25,
+            0.13,
+            1.25,
+            1.0,
+            (rnd(seed, k + 520) - 0.5) * 0.12,
+        ));
+    }
+    out
+}
+
+/// Draw one piece of dead wood: a tapered body, a shaded face down the side
+/// turned away from the sun, and whatever end or stub the kind calls for.
+fn draw_wood(painter: &Painter, air: &Air, s: &Support, seed: u32) {
+    let bark = Color32::from_rgb(96, 84, 70);
+    let heart = Color32::from_rgb(142, 122, 98);
+    let wash = s.depth * 0.9;
+    let col = |c: Color32, n: f32| air.far(air.lit(c, n), wash);
+    let n = s.across();
+    let (a, b) = (s.axis(0.0), s.axis(1.0));
+    let (h0, h1) = (s.half(0.0), s.half(1.0));
+    painter.add(Shape::convex_polygon(
+        vec![a - n * h0, b - n * h1, b + n * h1, a + n * h0],
+        col(bark, 0.2),
+        Stroke::NONE,
+    ));
+    // One quad of shadow down the far side. A trunk lit flat is a cut-out,
+    // and a cut-out is exactly what makes a prop look like a prop.
+    let dark = if air.slant() >= 0.0 { 1.0 } else { -1.0 };
+    painter.add(Shape::convex_polygon(
+        vec![
+            a + n * h0 * dark * 0.3,
+            b + n * h1 * dark * 0.3,
+            b + n * h1 * dark,
+            a + n * h0 * dark,
+        ],
+        col(bark, 0.0),
+        Stroke::NONE,
+    ));
+    match s.kind {
+        Wood::Stump | Wood::Snag => {
+            // Broken off, showing pale heartwood, with a stub or two: dead
+            // wood rather than a planted pole.
+            fill_ellipse(painter, b, h1, h1 * 0.45, col(heart, 0.55));
+            for k in 0..2u32 {
+                let t = 0.5 + 0.26 * k as f32;
+                let from = s.axis(t);
+                let out = if k % 2 == 0 { -s.dir } else { s.dir };
+                painter.line_segment(
+                    [from, from + vec2(out * s.long_px * 0.2, -s.long_px * 0.14)],
+                    Stroke::new((h1 * 0.9).max(1.0), col(bark, 0.45)),
+                );
+            }
+        }
+        Wood::Log => {
+            // The snapped butt, facing the viewer.
+            fill_ellipse(painter, a, h0 * 0.45, h0, col(heart, 0.5));
+            let t = 0.4 + 0.25 * rnd(seed, 711);
+            let from = s.axis(t);
+            painter.line_segment(
+                [from, from + vec2(s.dir * s.long_px * 0.1, -s.half(t) * 2.6)],
+                Stroke::new((s.half(t) * 0.8).max(1.0), col(bark, 0.4)),
+            );
+        }
+        Wood::Post => {}
+    }
+}
+
+/// Run ivy over one piece of dead wood.
+///
+/// The stems are traced along the wood's *own* surface — `axis` and `half` are
+/// the same two functions [`draw_wood`] filled the body from — and every leaf
+/// is set on that surface and sent outward across it, so it hangs over the
+/// edge and breaks the silhouette. That is the whole difference between ivy on
+/// a log and a bush standing next to one, and it is what
+/// `ivy_clothes_the_wood_it_climbs` measures.
+#[allow(clippy::too_many_arguments)]
+fn clothe_wood(
+    painter: &Painter,
+    air: &Air,
+    s: &Support,
+    leaf: Color32,
+    stems: u32,
+    per_stem: u32,
+    span: (f32, f32),
+    seed: u32,
+) {
+    if stems == 0 {
+        return;
+    }
+    let stem_col = Color32::from_rgb(78, 66, 54);
+    let wash = s.depth * 0.9;
+    let n = s.across();
+    // A juvenile ivy leaf is 4-10 cm across (Weeds of Australia gives the
+    // leaves as "3-10 cm long"). Drawn at that against a 3 m stump it would be
+    // three pixels and invisible, so it is drawn at about 22 cm — the same
+    // deliberate oversize the module doc already admits for the bees, and the
+    // reason it is stated in metres is so a far post's leaves still shrink.
+    let leaf_len = (s.pxm * 0.22).max(2.0);
+    let along = |t: f32| span.0 + (span.1 - span.0) * t;
+    for i in 0..stems {
+        let phase = rnd(seed, i + 300) * TAU;
+        let bias = ((i as f32 + 0.5) / stems as f32 - 0.5) * 1.2;
+        // A stem on the wood, wandering across its face but never off it:
+        // `bias` and the wave together stay inside nine tenths of the
+        // half-width, so an aerial-rooted stem stays stuck to its support.
+        let on = |t: f32| s.axis(t) + n * s.half(t) * (bias + 0.3 * (phase + t * 5.2).sin());
+        if drawing("canes") {
+            let mut prev = on(along(0.0));
+            for k in 1..=9u32 {
+                let p = on(along(k as f32 / 9.0));
+                painter.line_segment(
+                    [prev, p],
+                    Stroke::new(
+                        (s.girth_px * 0.1).clamp(1.0, 2.2),
+                        air.far(air.lit(stem_col, 0.5), wash),
+                    ),
+                );
+                prev = p;
+            }
+        }
+        if !drawing("leaves") {
+            continue;
+        }
+        for k in 0..per_stem {
+            let t = along((k as f32 + 0.5) / per_stem as f32);
+            let out = if (i + k) % 2 == 0 { -1.0 } else { 1.0 };
+            let base = s.axis(t) + n * s.half(t) * out * 0.55;
+            let dir = n * out;
+            let turn = (rnd(seed, i * 8 + k + 330) - 0.5) * 1.2;
+            let len = leaf_len * (0.75 + 0.5 * rnd(seed, i * 8 + k + 350));
+            let tone = vary(leaf, (rnd(seed, i * 8 + k + 360) - 0.5) * 0.35);
+            ivy_leaf(
+                painter,
+                base,
+                dir.y.atan2(dir.x) + turn,
+                len,
+                air.far(air.lit(tone, 0.3 + 0.55 * rnd(seed, i * 8 + k + 380)), wash),
+            );
+        }
+    }
+}
+
+/// The adult crown on top of a support the ivy has climbed into the light:
+/// shrubby, unlobed, and the only part of a *Hedera helix* that flowers (see
+/// [`IVY_LIGHT_M`]). It is the only part that pushes nodes, so it is the only
+/// part that can carry blossom, a berry or a bee.
+fn adult_crown(
+    painter: &Painter,
+    air: &Air,
+    s: &Support,
+    leaf: Color32,
+    shoots: u32,
+    seed: u32,
+    nodes: &mut Vec<Node>,
+) {
+    let top = s.axis(1.0);
+    let wash = s.depth * 0.9;
+    let stem_col = Color32::from_rgb(78, 66, 54);
+    // Sized against the support, so a crown on the far snag is a far snag's
+    // crown rather than the near stump's crown moved back.
+    let unit = s.long_px;
+    for i in 0..shoots {
+        let a = -std::f32::consts::FRAC_PI_2 + (i as f32 / (shoots - 1).max(1) as f32 - 0.5) * 2.5;
+        let reach = unit * (0.20 + 0.10 * rnd(seed, i + 600));
+        let tip = top + vec2(a.cos() * reach, a.sin() * reach * 0.8 + unit * 0.06);
+        if drawing("canes") {
+            painter.line_segment(
+                [top + vec2(0.0, unit * 0.05), tip],
+                Stroke::new(1.8, air.far(air.lit(stem_col, 0.6), wash)),
+            );
+        }
+        let node_r = unit * 0.055;
+        nodes.push(Node {
+            pos: tip,
+            r: node_r,
+            scale: 1.0,
+        });
+        if !drawing("leaves") {
+            continue;
+        }
+        for k in 0..3u32 {
+            let ang = a + (k as f32 - 1.0) * 0.6;
+            let tone = vary(leaf, (rnd(seed, i * 8 + k + 660) - 0.5) * 0.3);
+            leaf_blade(
+                painter,
+                tip - vec2(a.cos(), a.sin()) * node_r * 0.5,
+                vec2(ang.cos(), ang.sin()),
+                node_r * 1.9,
+                node_r * 0.95,
+                air.far(air.lit(tone, 0.5 + 0.4 * rnd(seed, i * 8 + k + 680)), wash),
+            );
+        }
+    }
+}
+
+/// Ivy, climbing — over a corner of dead wood rather than up one post.
+///
+/// The previous drawing put a single clad stump on bare ground, and the owner
+/// read it, fairly, as a bush with a prop. Ivy is a plant one essentially
+/// always meets *on* something: Weeds of Australia has *Hedera helix*
+/// "scrambling over the ground and climbing up trees, walls and fences", held
+/// on by "short aerial roots that attach to supporting structures". So the
+/// scene is a scrubby corner of dead wood — a broken stump, a log down at its
+/// feet, a leaning snag behind and an old fence line running away — with the
+/// one plant running over all of it.
+///
+/// Three things make it read as ivy rather than as a shrub:
+///
+/// * the wood is laid out *first*, at four depths, and the foliage is traced
+///   onto each piece's own surface, so the leaves overlap and break the wood's
+///   edges instead of massing beside them;
+/// * the groundcover sprawl runs from the stump's foot along the log, because
+///   ivy is a creeper as well as a climber and the two halves of it are the
+///   same plant;
+/// * only the stump and the snag have got into the light, so only those two
+///   carry an adult crown, and the crowns are the only things that flower.
+///
+/// The generic seven-blob `"thicket"` pass is deliberately *not* drawn for a
+/// climber. Those blobs are leafy mounds along the horizon, and a leafy mound
+/// is the one thing this scene must stop looking like; the fence line does the
+/// job the thicket was there for — putting the plant in a run of scrub rather
+/// than on a bare stage — and does it with dead wood instead of more bushes.
+#[allow(clippy::too_many_arguments)]
 fn draw_climber(
     painter: &Painter,
     cx: f32,
@@ -2437,136 +2938,113 @@ fn draw_climber(
     form: &BushForm,
     seed: u32,
     air: &Air,
+    horizon: f32,
+    top_y: f32,
 ) -> Vec<Node> {
     let mut nodes = Vec::new();
-    let bark = Color32::from_rgb(96, 84, 70);
-    let lean = (rnd(seed, 500) - 0.5) * h * 0.08;
-    let top = pos2(cx + lean, base_y - h);
-    let bw = (h * 0.055).max(3.0);
+    let supports = ivy_supports(cx, base_y, horizon, top_y, form, seed);
+    let near_pxm = px_per_metre(base_y, horizon).max(0.001);
 
-    // The support: a dead stump, broken off, with a couple of stubs. Without
-    // something to climb there is nothing to tell the plant's story.
     if drawing("support") {
-        painter.add(Shape::convex_polygon(
-            vec![
-                pos2(cx - bw, base_y),
-                pos2(top.x - bw * 0.55, top.y),
-                pos2(top.x + bw * 0.55, top.y),
-                pos2(cx + bw, base_y),
-            ],
-            air.lit(bark, 0.18),
-            Stroke::NONE,
-        ));
-        for b in 0..2u32 {
-            let f = 0.55 + 0.22 * b as f32;
-            let from = pos2(cx + lean * f, base_y - h * f);
-            let dir = if b % 2 == 0 { -1.0 } else { 1.0 };
-            painter.line_segment(
-                [from, from + vec2(dir * h * 0.22, -h * 0.14)],
-                Stroke::new(bw * 0.7, air.lit(bark, 0.4)),
-            );
-        }
-    }
-
-    // The climbing stems, snaking up the trunk with their aerial rootlets.
-    let stem_col = Color32::from_rgb(78, 66, 54);
-    for i in 0..form.stems {
-        let phase = rnd(seed, i + 300) * TAU;
-        let side = (i as f32 / (form.stems as f32 - 1.0) - 0.5) * 2.0;
-        let at = |t: f32| {
-            pos2(
-                cx + lean * t + side * bw * 0.8 + (phase + t * 4.2).sin() * bw * 0.5,
-                base_y - h * t,
-            )
-        };
-        if drawing("canes") {
-            let mut prev = at(0.0);
-            for s in 1..=9 {
-                let t = s as f32 / 9.0 * 0.78;
-                let p = at(t);
-                painter.line_segment([prev, p], Stroke::new(1.6, air.lit(stem_col, 0.5)));
-                prev = p;
-            }
-        }
-        // Juvenile leaves: lobed, and on the climbing stems, which is exactly
-        // where a real ivy carries them.
-        if drawing("leaves") {
-            for k in 0..6u32 {
-                let t = 0.08 + 0.115 * k as f32;
-                let p = at(t);
-                let out = if (i + k) % 2 == 0 { -1.0 } else { 1.0 };
-                let len = h * 0.085 * (0.8 + 0.4 * rnd(seed, i * 8 + k + 330));
-                let tone = vary(form.leaf, (rnd(seed, i * 8 + k + 360) - 0.5) * 0.35);
-                ivy_leaf(
-                    painter,
-                    p,
-                    if out < 0.0 {
-                        std::f32::consts::PI * 0.88
-                    } else {
-                        0.12
-                    },
-                    len,
-                    air.lit(tone, 0.35 + 0.5 * rnd(seed, i * 8 + k + 380)),
+        // Two wires along the posts. A row of poles is a row of poles; the
+        // wires are what make it a fence, and they cost one line each.
+        let posts: Vec<&Support> = supports.iter().filter(|s| s.kind == Wood::Post).collect();
+        let wire = Color32::from_rgb(88, 80, 68);
+        for w in posts.windows(2) {
+            for f in [0.55_f32, 0.92] {
+                painter.line_segment(
+                    [w[0].axis(f), w[1].axis(f)],
+                    Stroke::new(1.0, air.far(air.lit(wire, 0.35), w[1].depth * 0.9)),
                 );
             }
         }
+        // `draw_bush` already lays a shadow under the plant itself; the log
+        // and the snag need their own or they float.
+        for s in &supports {
+            match s.kind {
+                Wood::Log => air.cast_shadow(
+                    painter,
+                    pos2(s.foot.x + s.dir * s.long_px * 0.5, s.ground_y()),
+                    s.long_px * 1.1,
+                    s.girth_px,
+                ),
+                Wood::Snag => air.cast_shadow(
+                    painter,
+                    pos2(s.foot.x, s.ground_y()),
+                    s.girth_px * 1.6,
+                    s.long_px,
+                ),
+                _ => {}
+            }
+        }
     }
 
-    // The groundcover sprawl: ivy is a creeper as well as a climber, and this
-    // is where it is one.
+    // Painted back to front, so a near piece of wood and the ivy on it cover
+    // what stands behind them.
+    let mut order: Vec<usize> = (0..supports.len()).collect();
+    order.sort_by(|a, b| supports[*b].depth.total_cmp(&supports[*a].depth));
+    for (n, &i) in order.iter().enumerate() {
+        let s = &supports[i];
+        let salt = seed.wrapping_add(n as u32 * 37);
+        if drawing("support") {
+            draw_wood(painter, air, s, salt);
+        }
+        // How heavily each piece is clothed. The stump and the log carry the
+        // weight of the plant; the snag is a lighter run; the far posts get
+        // less the further off they are, because at that size more leaves are
+        // only more vertices for a shape no one can resolve.
+        let (stems, per_stem, span) = match s.kind {
+            Wood::Stump => (form.stems, 6, (0.0, 0.84)),
+            Wood::Log => (4, 7, (0.08, 0.96)),
+            Wood::Snag => (3, 5, (0.0, 0.82)),
+            Wood::Post if s.depth < 0.62 => (2, 4, (0.0, 0.92)),
+            Wood::Post => (1, 2, (0.0, 0.9)),
+        };
+        clothe_wood(painter, air, s, form.leaf, stems, per_stem, span, salt);
+        if s.in_the_light() {
+            let shoots = if s.kind == Wood::Stump { 7 } else { 5 };
+            let mut crown = Vec::new();
+            adult_crown(painter, air, s, form.leaf, shoots, salt, &mut crown);
+            for mut node in crown {
+                node.scale = (s.pxm / near_pxm).clamp(0.3, 1.0);
+                nodes.push(node);
+            }
+        }
+    }
+
+    // The groundcover sprawl. Ivy is a creeper as well as a climber, and this
+    // is where it is one — but it runs from the stump's foot out along the
+    // fallen log rather than ignoring it, which is how a real sheet of ivy
+    // meets a log lying in it. None of it flowers: it has not reached the
+    // light (see [`IVY_LIGHT_M`]), so none of it carries a node.
     if drawing("leaves") {
-        for i in 0..10u32 {
-            let f = (i as f32 + 0.5) / 10.0 - 0.5;
-            let p = pos2(
-                cx + f * h * 1.5 + (rnd(seed, i + 420) - 0.5) * h * 0.1,
-                base_y - h * 0.03 * rnd(seed, i + 440),
-            );
+        let log = supports.iter().find(|s| s.kind == Wood::Log);
+        let far = log
+            .map(|s| s.axis(1.0))
+            .unwrap_or(pos2(cx + h * 0.7, base_y));
+        let near = pos2(cx - (far.x - cx) * 0.45, base_y);
+        for i in 0..12u32 {
+            let f = (i as f32 + 0.5) / 12.0;
+            // Never below the ivy's own feet: the plant's drawn height has to
+            // keep answering to its species' height, not to how far its
+            // litter sprawls toward the eye.
+            let p = near.lerp(far, f)
+                + vec2(
+                    (rnd(seed, i + 420) - 0.5) * h * 0.12,
+                    -rnd(seed, i + 440) * h * 0.04,
+                );
             let len = h * 0.075 * (0.8 + 0.5 * rnd(seed, i + 460));
             let tone = vary(form.leaf, (rnd(seed, i + 480) - 0.5) * 0.3);
             ivy_leaf(
                 painter,
                 p,
-                if f < 0.0 { 3.4 } else { -0.26 },
+                if p.x < cx { 3.4 } else { -0.26 },
                 len,
                 air.lit(gain(tone, 0.85), 0.3),
             );
         }
     }
 
-    // The adult crown: shrubby, unlobed, and up in the light. Nothing below it
-    // flowers, so nothing below it carries a node.
-    let shoots = 7u32;
-    for i in 0..shoots {
-        let a = -std::f32::consts::FRAC_PI_2 + (i as f32 / (shoots - 1) as f32 - 0.5) * 2.5;
-        let reach = h * (0.20 + 0.10 * rnd(seed, i + 600));
-        let tip = top + vec2(a.cos() * reach, a.sin() * reach * 0.8 + h * 0.06);
-        if drawing("canes") {
-            painter.line_segment(
-                [top + vec2(0.0, h * 0.05), tip],
-                Stroke::new(1.8, air.lit(stem_col, 0.6)),
-            );
-        }
-        let node_r = h * 0.055;
-        nodes.push(Node {
-            pos: tip,
-            r: node_r,
-        });
-        if !drawing("leaves") {
-            continue;
-        }
-        for k in 0..3u32 {
-            let ang = a + (k as f32 - 1.0) * 0.6;
-            let tone = vary(form.leaf, (rnd(seed, i * 8 + k + 660) - 0.5) * 0.3);
-            leaf_blade(
-                painter,
-                tip - vec2(a.cos(), a.sin()) * node_r * 0.5,
-                vec2(ang.cos(), ang.sin()),
-                node_r * 1.9,
-                node_r * 0.95,
-                air.lit(tone, 0.5 + 0.4 * rnd(seed, i * 8 + k + 680)),
-            );
-        }
-    }
     nodes
 }
 
@@ -2609,6 +3087,7 @@ fn hang_blossom(
             let a = rnd(seed, i + 840) * TAU;
             let d = rnd(seed, i + 860).sqrt() * node.r * 0.8;
             let c = node.pos + vec2(a.cos() * d, a.sin() * d * 0.8);
+            let br = (br * node.scale).max(1.0);
             for k in 0..fruit.per_head {
                 let ba = rnd(seed, i * 16 + k + 880) * TAU;
                 let bd = rnd(seed, i * 16 + k + 900).sqrt() * br * fruit.spread;
@@ -2645,11 +3124,14 @@ fn hang_blossom(
         let a = rnd(seed, i + 140) * TAU;
         let d = rnd(seed, i + 160).sqrt() * node.r * 0.8;
         let p = node.pos + vec2(a.cos() * d, a.sin() * d * 0.8);
+        // A flower on a crown further back is smaller, because it is further
+        // back. See [`Node::scale`].
+        let r = (r * node.scale).max(1.2);
         draw_blossom(painter, air, p, r, bloss, shape, seed.wrapping_add(i * 23));
         if r >= 3.0 && i % 2 == 0 {
             anchors.push(Perch {
                 pos: p,
-                scale: perch_scale,
+                scale: perch_scale * node.scale.max(0.5),
             });
         }
     }
@@ -3923,7 +4405,45 @@ pub(crate) mod tests {
             );
             let (sh2, an2) = plant(sp, 1.0, false, true, 3);
             println!("   fruit shapes={} anchors={}", sh2.len(), an2.len());
+            if sp == Species::Ivy {
+                for seed in [3u32, 71, 404] {
+                    let wood = solid_of(&plant_passes(sp, seed, &["support"]));
+                    let canes = solid_of(&plant_passes(sp, seed, &["canes"]));
+                    let leaves = solid_of(&plant_passes(sp, seed, &["leaves"]));
+                    let sil = Silhouette::of_tris(&wood);
+                    println!(
+                        "   ivy seed={seed} wood_tris={} cane_on_wood={:.3} leaf_on_wood={:.3} wood_w/h={:.2}",
+                        wood.len(),
+                        frac_on(&canes, &wood),
+                        frac_on(&leaves, &wood),
+                        sil.width_px() / sil.height_px().max(1.0),
+                    );
+                }
+            }
         }
+    }
+
+    /// What fraction of `tris` have their centre on one of `wood`.
+    ///
+    /// The question "is the ivy *on* the log, or merely beside it" has an
+    /// answer in the triangles: tessellate the wood on its own, tessellate the
+    /// stems or the leaves on their own, and ask how much of the second lands
+    /// on the first. A bush drawn next to a prop scores near nothing.
+    fn frac_on(tris: &[[Pos2; 3]], wood: &[[Pos2; 3]]) -> f32 {
+        if tris.is_empty() {
+            return 0.0;
+        }
+        let hits = tris
+            .iter()
+            .filter(|t| {
+                let c = pos2(
+                    (t[0].x + t[1].x + t[2].x) / 3.0,
+                    (t[0].y + t[1].y + t[2].y) / 3.0,
+                );
+                on_solid(wood, c)
+            })
+            .count();
+        hits as f32 / tris.len() as f32
     }
 
     /// Whether `p` lies on any of them, within half a pixel — a blossom whose
@@ -4666,6 +5186,210 @@ pub(crate) mod tests {
             bloom_of(Species::Ivy),
             "the bramble and the ivy flower in the same shape"
         );
+    }
+
+    /// The dead wood the scene's ivy is drawn over, for the seed `plant`
+    /// draws with. Built from the same two functions the drawing uses, so a
+    /// test cannot quietly describe a different arrangement.
+    fn ivy_wood(seed: u32) -> Vec<Support> {
+        let (rect, horizon) = measure_rect();
+        let base_y = horizon + (rect.bottom() - horizon) * BUSH_BASE_U;
+        ivy_supports(
+            bush_centre(rect, seed),
+            base_y,
+            horizon,
+            rect.top(),
+            &bush_form(Species::Ivy),
+            seed,
+        )
+    }
+
+    /// Ivy grows over a corner of dead wood, not up one post.
+    ///
+    /// This is the owner's complaint in their own words — make the ivy scene
+    /// "have some ivy climbing up dead logs etc. not just a bush". The old
+    /// drawing had exactly one support, a stump, and so the plant stood alone
+    /// on bare ground and read as a shrub with a prop.
+    ///
+    /// Three things are held: there is a fallen log, lying down rather than
+    /// standing up; there are several pieces at several depths; and the wood
+    /// as *drawn* does not all stand on one ground line, which is what
+    /// `foot_spread` measures. A single stump scores nothing on the last of
+    /// those, however big it is.
+    #[test]
+    fn ivy_grows_over_a_scatter_of_dead_wood() {
+        for seed in [3u32, 71, 404] {
+            let wood = ivy_wood(seed);
+            assert!(
+                wood.len() >= 4,
+                "seed {seed}: the ivy has only {} thing(s) to grow over",
+                wood.len()
+            );
+
+            let log = wood
+                .iter()
+                .find(|s| s.kind == Wood::Log)
+                .unwrap_or_else(|| panic!("seed {seed}: no fallen log for the ivy to run along"));
+            let run = log.axis(1.0) - log.axis(0.0);
+            assert!(
+                run.x.abs() > run.y.abs() * 3.0,
+                "seed {seed}: the log runs ({:.0}, {:.0}) px, which is standing up, not lying down",
+                run.x,
+                run.y,
+            );
+            assert!(
+                log.long_px > log.girth_px * 4.0,
+                "seed {seed}: the log is {:.0} px long and {:.0} px thick, which is a block",
+                log.long_px,
+                log.girth_px,
+            );
+
+            // Several depths, and further back genuinely drawn smaller — the
+            // ground-plane law doing the perspective rather than the eye.
+            let mut depths: Vec<f32> = wood.iter().map(|s| s.depth).collect();
+            depths.sort_by(f32::total_cmp);
+            let distinct = 1 + depths.windows(2).filter(|w| w[1] - w[0] > 0.05).count();
+            assert!(
+                distinct >= 4,
+                "seed {seed}: the wood stands at only {distinct} distinct depths — {depths:?}"
+            );
+            let posts: Vec<&Support> = wood.iter().filter(|s| s.kind == Wood::Post).collect();
+            assert!(posts.len() >= 3, "seed {seed}: that is not a fence line");
+            for w in posts.windows(2) {
+                assert!(
+                    w[1].depth > w[0].depth && w[1].long_px < w[0].long_px * 0.95,
+                    "seed {seed}: a post {:.2} back drew {:.0} px where one {:.2} back drew                      {:.0} px; the fence does not recede",
+                    w[1].depth,
+                    w[1].long_px,
+                    w[0].depth,
+                    w[0].long_px,
+                );
+            }
+
+            // Depth is only perspective if the pieces stand on different
+            // ground lines. Sizes alone taken from the law would let every
+            // foot sit on one line, which reads as a row of props cut to
+            // different heights rather than as wood at different distances.
+            let feet: Vec<f32> = wood.iter().map(Support::ground_y).collect();
+            let lo = feet.iter().copied().fold(f32::MAX, f32::min);
+            let hi = feet.iter().copied().fold(f32::MIN, f32::max);
+            let (rect, horizon) = measure_rect();
+            let band = (rect.bottom() - horizon) * BUSH_BASE_U;
+            assert!(
+                hi - lo >= band * 0.15,
+                "seed {seed}: every piece of wood stands within {:.0} px of the same ground \
+                 line, across a {band:.0} px band",
+                hi - lo,
+            );
+
+            // And it is all actually drawn, where the data says it is, as a
+            // corner of a scrubby paddock rather than as one post.
+            let tris = solid_of(&plant_passes(Species::Ivy, seed, &["support"]));
+            for s in &wood {
+                assert!(
+                    on_solid(&tris, s.axis(0.5)),
+                    "seed {seed}: nothing is drawn halfway up the {:?} at {:?}",
+                    s.kind,
+                    s.axis(0.5),
+                );
+            }
+            let sil = Silhouette::of_tris(&tris);
+            let squat = sil.width_px() / sil.height_px().max(1.0);
+            assert!(
+                squat >= 1.5,
+                "seed {seed}: the wood draws {:.0} px wide by {:.0} px tall ({squat:.2}), \
+                 which is the shape of one standing post",
+                sil.width_px(),
+                sil.height_px(),
+            );
+        }
+    }
+
+    /// The ivy is *on* the wood.
+    ///
+    /// A bush drawn beside a log is still a bush. What makes the scene read as
+    /// ivy is that the stems trace the support's own surface and the leaves
+    /// hang over its edges and break its silhouette — so this tessellates the
+    /// wood by itself, the stems and the leaves by themselves, and asks where
+    /// the second two land.
+    ///
+    /// The leaves are held from *both* sides. Too few on the wood and the
+    /// foliage is a mound standing next to a prop; too many and the ivy is
+    /// painted inside the log's outline like a decal, with nothing overhanging
+    /// and no broken edge at all.
+    #[test]
+    fn ivy_clothes_the_wood_it_climbs() {
+        for seed in [3u32, 71, 404] {
+            let wood = solid_of(&plant_passes(Species::Ivy, seed, &["support"]));
+            assert!(!wood.is_empty(), "seed {seed}: no wood was drawn");
+            let canes = solid_of(&plant_passes(Species::Ivy, seed, &["canes"]));
+            let leaves = solid_of(&plant_passes(Species::Ivy, seed, &["leaves"]));
+
+            let on_stem = frac_on(&canes, &wood);
+            assert!(
+                on_stem >= 0.75,
+                "seed {seed}: only {on_stem:.3} of the ivy's stems lie on the wood,                  so they are not climbing anything"
+            );
+            let on_leaf = frac_on(&leaves, &wood);
+            assert!(
+                (0.35..=0.85).contains(&on_leaf),
+                "seed {seed}: {on_leaf:.3} of the ivy's leaf is over the wood — outside the                  band where the foliage both clothes the wood and overhangs its edges"
+            );
+        }
+    }
+
+    /// Nothing flowers that has not climbed into the light.
+    ///
+    /// *Hedera helix* flowers only in its adult form, which it puts out once it
+    /// has climbed up out of the shade (see [`IVY_LIGHT_M`]). Now that the ivy
+    /// runs over four kinds of dead wood, that rule has to be enforced per
+    /// piece rather than by there being only one top: a log on the ground and a
+    /// waist-high fence post are juvenile ivy and bear nothing, however much of
+    /// them is covered.
+    ///
+    /// So: the log and the posts must not count as in the light, at least two
+    /// pieces must, and every blossom the bees are given must stand a full
+    /// [`IVY_LIGHT_M`] above the foot of the nearest crowned support — in that
+    /// support's own pixels-per-metre, because the far ones are smaller.
+    #[test]
+    fn only_ivy_that_has_climbed_into_the_light_flowers() {
+        for seed in [3u32, 71, 404] {
+            let wood = ivy_wood(seed);
+            for s in &wood {
+                let lit = s.in_the_light();
+                let should = matches!(s.kind, Wood::Stump | Wood::Snag);
+                assert_eq!(
+                    lit, should,
+                    "seed {seed}: {:?} reaches {:.2} m and in_the_light() = {lit}",
+                    s.kind, s.reach_m,
+                );
+            }
+            let crowned: Vec<&Support> = wood.iter().filter(|s| s.in_the_light()).collect();
+            assert!(
+                crowned.len() >= 2,
+                "seed {seed}: only {} piece(s) of wood reach the light, so the patch has                  one flowering crown and the scene is a specimen again",
+                crowned.len(),
+            );
+
+            let anchors = plant(Species::Ivy, 1.0, true, false, seed).1;
+            assert!(!anchors.is_empty(), "seed {seed}: the ivy drew no blossom");
+            for a in &anchors {
+                let s = crowned
+                    .iter()
+                    .min_by(|p, q| {
+                        (p.foot.x - a.pos.x)
+                            .abs()
+                            .total_cmp(&(q.foot.x - a.pos.x).abs())
+                    })
+                    .expect("there is at least one crowned support");
+                let up = (s.foot.y - a.pos.y) / s.pxm;
+                assert!(
+                    up >= IVY_LIGHT_M,
+                    "seed {seed}: a blossom sits {up:.2} m up the nearest {:?}, below the                      {IVY_LIGHT_M:.1} m an ivy has to climb before it flowers",
+                    s.kind,
+                );
+            }
+        }
     }
 }
 
