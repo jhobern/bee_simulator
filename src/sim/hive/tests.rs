@@ -1227,6 +1227,77 @@ fn colony_messages_log_events_and_banner_prioritises_alerts() {
 }
 
 #[test]
+fn a_forager_flies_home_at_dusk_rather_than_roosting_on_a_blossom() {
+    use crate::sim::RainKind;
+    use crate::sim::world::{Terrain, World};
+
+    let bare_world = || {
+        let mut world = World::flat(11, 11, Terrain::Grass, 0.5);
+        world.hive_pos = (5, 5);
+        world.seed = 0;
+        world.set_all_explored(true);
+        world
+    };
+    // Midnight: squarely dark, whatever the season's photoperiod.
+    let night = Clock { tick: 0 };
+    let gatherer = |kind| Bee {
+        pos: Vec2::from((1, 5)),
+        state: BeeState::Gathering {
+            tile: (1, 5),
+            kind,
+            ticks_since: 2,
+        },
+        carry: 2.0,
+        carry_kind: kind,
+        born: 0,
+        dies: 100_000,
+        news: None,
+        winter: false,
+    };
+
+    // Clear weather. A honeybee does not spend the night out on a flower, so
+    // the one condition that matters here is the dark — not the rain, which is
+    // where this check used to live.
+    let mut rng = StdRng::seed_from_u64(101);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    hive.bees.clear();
+    hive.bees.push(gatherer(Resource::Nectar));
+    let mut world = bare_world();
+    hive.forage_step(&night, &mut world, 1.0, 1.0, 1.0, RainKind::None, &mut rng);
+    assert!(
+        matches!(
+            hive.bees[0].state,
+            BeeState::Traveling {
+                purpose: Purpose::ToHive,
+                ..
+            }
+        ),
+        "a gathering bee should head home once it is dark, got {:?}",
+        hive.bees[0].state
+    );
+
+    // A water carrier at the river is unbothered and keeps working, which is
+    // the one exception the dusk rule has always carried.
+    let mut rng = StdRng::seed_from_u64(101);
+    let mut hive = Hive::new((5, 5), 0, &mut rng);
+    hive.bees.clear();
+    hive.bees.push(gatherer(Resource::Water));
+    let mut world = bare_world();
+    hive.forage_step(&night, &mut world, 1.0, 1.0, 1.0, RainKind::None, &mut rng);
+    assert!(
+        !matches!(
+            hive.bees[0].state,
+            BeeState::Traveling {
+                purpose: Purpose::ToHive,
+                ..
+            }
+        ),
+        "a water carrier should not be recalled by the dark, got {:?}",
+        hive.bees[0].state
+    );
+}
+
+#[test]
 fn heavy_rain_recalls_foragers_but_light_rain_lets_them_shelter() {
     use crate::sim::RainKind;
     use crate::sim::world::{Terrain, World};
@@ -2659,10 +2730,17 @@ fn scouts_stay_within_the_colonys_scout_range() {
         s.scout_range = range;
     }
 
-    // Dawn on a long day: the daylight budget alone would allow a flight of
-    // dozens of tiles, so anything the scouts do stay within is their range.
+    // Noon, so there is a real daylight budget whatever the season: it alone
+    // would allow a flight of dozens of tiles, so anything the scouts do stay
+    // within is their range, not the clock.
+    //
+    // This used to sit at a quarter past midnight and call it "dawn on a long
+    // day". It only put scouts in the air because `ticks_until_dusk` once
+    // reported a full photoperiod before sunrise, and because this call passes
+    // `forage_factor = 1.0`, which bypasses the light gate that would
+    // otherwise have kept them in.
     let clock = Clock {
-        tick: 30 * TICKS_PER_DAY + TICKS_PER_DAY / 4,
+        tick: 30 * TICKS_PER_DAY + TICKS_PER_DAY / 2,
     };
     let home = Vec2::from((20, 20));
     for bee in &mut hive.bees {

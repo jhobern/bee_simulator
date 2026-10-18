@@ -237,16 +237,21 @@ impl Hive {
                     kind,
                     ticks_since,
                 } => {
+                    // At dusk a forager flies home rather than roosting on a
+                    // blossom all night. This used to be written only inside
+                    // the light-rain arm below, so in clear weather — the usual
+                    // case — a bee caught gathering at sunset simply stayed
+                    // out, drifting home over the next couple of hours only as
+                    // it happened to fill its crop or strip the patch. Water
+                    // carriers at the river are unbothered and keep working.
+                    if !clock.is_day() && kind != Resource::Water {
+                        send_home(bee, center, tick, flight_speed);
+                        continue;
+                    }
                     // Light rain: a foraging bee simply shelters where it is,
                     // sitting out the drizzle on its blossom rather than heading
-                    // home, and resumes once it clears. But at dusk it still flies
-                    // home rather than roosting on a flower all night. Water
-                    // carriers at the river are unbothered and keep working.
+                    // home, and resumes once it clears.
                     if rain == RainKind::Light && kind != Resource::Water {
-                        if clock.is_day() {
-                            continue;
-                        }
-                        send_home(bee, center, tick, flight_speed);
                         continue;
                     }
                     let mut ts = ticks_since + 1;
