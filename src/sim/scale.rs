@@ -195,7 +195,17 @@ pub const S: f32 = CELLS_PER_DEEP_FRAME as f32 / BASELINE_CELLS_PER_DEEP_FRAME;
 /// wherever the 0.11 was chosen by watching how much honey a colony got
 /// through, which is nearly everywhere.
 pub const fn store_units(baseline_units: f32) -> f32 {
-    baseline_units * S
+    store_units_at(baseline_units, S)
+}
+
+/// [`store_units`] at an arbitrary scale.
+///
+/// The scale is a compile-time constant, so this is the only way a test can
+/// ask what a constant would be at the grid L2 is aiming for rather than
+/// re-deriving it by hand — and a test that re-derives the implementation
+/// proves nothing.
+pub const fn store_units_at(baseline_units: f32, s: f32) -> f32 {
+    baseline_units * s
 }
 
 /// A quantity that was tuned as a count of **comb cells** at the baseline
@@ -206,7 +216,12 @@ pub const fn store_units(baseline_units: f32) -> f32 {
 /// for the same area of comb. Used for build rates and for store thresholds
 /// quoted in cells.
 pub const fn comb_cells(baseline_cells: f32) -> f32 {
-    baseline_cells * S
+    comb_cells_at(baseline_cells, S)
+}
+
+/// [`comb_cells`] at an arbitrary scale — see [`store_units_at`].
+pub const fn comb_cells_at(baseline_cells: f32, s: f32) -> f32 {
+    baseline_cells * s
 }
 
 /// A rate quoted **per store unit** — a price, a wage, anything whose
@@ -216,7 +231,12 @@ pub const fn comb_cells(baseline_cells: f32) -> f32 {
 /// the dollars it fetches must be a quarter as many, or the crop quadruples in
 /// value the day the comb gets finer.
 pub const fn per_store_unit(baseline_rate: f32) -> f32 {
-    baseline_rate / S
+    per_store_unit_at(baseline_rate, S)
+}
+
+/// [`per_store_unit`] at an arbitrary scale — see [`store_units_at`].
+pub const fn per_store_unit_at(baseline_rate: f32, s: f32) -> f32 {
+    baseline_rate / s
 }
 
 /// Store units that stand for `grams` of honey (or nectar, or syrup) — the
@@ -416,11 +436,25 @@ mod tests {
     #[test]
     fn the_scale_conversions_invert_each_other() {
         for s in [1.0f32, 2.0, 4.0, 12.5] {
-            let units = 500.0 * s;
-            let price = 0.1 / s;
+            let units = store_units_at(500.0, s);
+            let price = per_store_unit_at(0.1, s);
             assert!(
                 ((units * price) - 50.0).abs() < 1e-3,
-                "a feed pack must cost the same at S = {s}"
+                "a feed pack must cost the same at S = {s}: {units} units at ${price}"
+            );
+            // A feed pack is a mass of sugar, and the mass is what must hold
+            // still: 500 units of the baseline grid is 417 g of honey-
+            // equivalent, and it is 417 g at every scale.
+            let grams = units * GRAMS_HONEY_PER_UNIT / s;
+            assert!(
+                (grams - 416.7).abs() < 1.0,
+                "a feed pack is {grams} g at S = {s}"
+            );
+            // And a count of comb cells covers the same area of comb.
+            let cells = comb_cells_at(180.0, s);
+            assert!(
+                ((cells * REAL_CELLS_PER_SIM_CELL / s) - 2250.0).abs() < 1.0,
+                "{cells} sim cells is the wrong patch of comb at S = {s}"
             );
         }
     }

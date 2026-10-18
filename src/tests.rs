@@ -4402,7 +4402,7 @@ fn a_save_from_a_coarser_comb_grid_is_resampled_not_wiped() {
     const OLD_COLS: usize = 20;
     const OLD_DEEP_ROWS: usize = 7;
 
-    let mut app = App::with_seed(100);
+    let mut app = App::with_seed_map(100, crate::sim::MapKind::Procedural { w: 60, h: 40 });
     // Long enough for brood, stores and drawn comb to be on the frames, so
     // the conversion has a real picture to carry across.
     for _ in 0..3000 {
@@ -4474,7 +4474,7 @@ fn a_save_from_a_coarser_comb_grid_is_resampled_not_wiped() {
 
     let bytes = App::encode_foreign_shape(&other).expect("the old grid's save should encode");
     let save = App::decode_save(&bytes).expect("a save on another comb grid should load");
-    let mut loaded = App::with_seed(1);
+    let mut loaded = App::with_seed_map(1, crate::sim::MapKind::Procedural { w: 60, h: 40 });
     loaded.apply_snapshot(save);
 
     let (mut got_units, mut got_brood) = (0.0f32, 0.0f32);
@@ -4549,7 +4549,7 @@ fn a_save_with_no_comb_grid_marker_loads_untouched() {
     use crate::sim::TICKS_PER_DAY;
     use crate::sim::interior::Cell;
 
-    let mut app = App::with_seed(100);
+    let mut app = App::with_seed_map(100, crate::sim::MapKind::Procedural { w: 60, h: 40 });
     for _ in 0..3000 {
         app.tick();
     }
@@ -4560,7 +4560,7 @@ fn a_save_with_no_comb_grid_marker_loads_untouched() {
     let legacy = SaveOnAnotherCombGrid::from_snapshot(&app.save_snapshot(), None);
     let bytes = App::encode_foreign_shape(&legacy).expect("a pre-L1 save should encode");
     let save = App::decode_save(&bytes).expect("a pre-L1 save should still load");
-    let mut loaded = App::with_seed(1);
+    let mut loaded = App::with_seed_map(1, crate::sim::MapKind::Procedural { w: 60, h: 40 });
     loaded.apply_snapshot(save);
 
     assert_eq!(
