@@ -195,6 +195,26 @@ impl Sun {
         }
     }
 
+    /// Everything about this light that [`Sun::apply`] can see, as one
+    /// comparable value, for a renderer caching ground it has already lit.
+    ///
+    /// Quantised on the *output* side rather than on the sun's elevation. The
+    /// elevation enters through a 0.45 power, which is vertical at first light
+    /// — an even step in elevation is a wildly uneven step in brightness
+    /// around dawn, and a step coarse enough to be worth having there is a
+    /// visible jump. `wash` and `night` are what actually reach the pixel, and
+    /// `apply` is linear in both, so a step of 1/512 in either moves any
+    /// channel of any colour by at most half of one of its 255 levels: under
+    /// the resolution of the thing being drawn on.
+    pub fn key(&self) -> (u32, i32, i32) {
+        const STEP: f32 = 1.0 / 512.0;
+        (
+            u32::from_le_bytes(self.tone.to_array()),
+            (self.wash / STEP).round() as i32,
+            (self.night / STEP).round() as i32,
+        )
+    }
+
     /// Colour `c` by the hour: warmed toward the low sun, then sunk toward a
     /// cool, desaturated night. The land never goes fully black — a map you
     /// cannot read at night is a map you cannot play at night.

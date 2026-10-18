@@ -27,22 +27,56 @@ use crate::sim::hex;
 /// √3, precomputed for the hex maths.
 pub const SQRT3: f32 = 1.732_050_8;
 
+/// The unit hexagon: `(cos, sin)` of 0°, 60°, … 300°, which is every corner
+/// direction a hexagon ever has, written out once.
+///
+/// A hexagon's corners are the same six directions however big it is and
+/// wherever it sits, so there is nothing per-hexagon for a `cos` and a `sin` to
+/// discover. The overworld puts tens of thousands of hexes on screen at once
+/// and was paying twelve transcendental calls for each of them to re-derive
+/// these same twelve numbers.
+///
+/// `cos 60° = 1/2` and `sin 60° = √3/2` exactly, so the table is written from
+/// those closed forms rather than from a `f32` evaluation of the trig.
+const UNIT_HEX: [(f32, f32); 6] = [
+    (1.0, 0.0),
+    (0.5, SQRT3_2),
+    (-0.5, SQRT3_2),
+    (-1.0, 0.0),
+    (-0.5, -SQRT3_2),
+    (0.5, -SQRT3_2),
+];
+
+/// √3/2 = sin 60°, the half-height of a unit hexagon.
+const SQRT3_2: f32 = SQRT3 / 2.0;
+
 /// The six corners of a hexagon of the given `size` (centre-to-corner radius),
 /// starting `start_deg` degrees off the +x axis and stepping 60° clockwise.
-fn corners(center: Pos2, size: f32, start_deg: f32) -> Vec<Pos2> {
-    (0..6)
-        .map(|i| {
-            let a = std::f32::consts::PI / 180.0 * (60.0 * i as f32 + start_deg);
-            pos2(center.x + size * a.cos(), center.y + size * a.sin())
-        })
-        .collect()
+///
+/// Returned as an array rather than a `Vec`: the bulk callers run this per
+/// hexagon and the allocation was the other half of the per-hex cost.
+fn corners(center: Pos2, size: f32, start_deg: f32) -> [Pos2; 6] {
+    // Rotating the table costs one `cos` and one `sin` for the whole hexagon
+    // instead of two per corner, and nothing at all at the one orientation the
+    // views actually ask for.
+    let (sn, cs) = if start_deg == 0.0 {
+        (0.0, 1.0)
+    } else {
+        (std::f32::consts::PI / 180.0 * start_deg).sin_cos()
+    };
+    UNIT_HEX.map(|(ux, uy)| {
+        pos2(
+            center.x + size * (ux * cs - uy * sn),
+            center.y + size * (ux * sn + uy * cs),
+        )
+    })
 }
 
 /// Draw a filled, outlined *flat-top* hexagon (a flat edge at the top). Used by
 /// the overworld.
 pub fn draw_hex_flat(painter: &Painter, center: Pos2, size: f32, fill: Color32, stroke: Stroke) {
     painter.add(Shape::convex_polygon(
-        corners(center, size, 0.0),
+        corners(center, size, 0.0).to_vec(),
         fill,
         stroke,
     ));
@@ -52,7 +86,11 @@ pub fn draw_hex_flat(painter: &Painter, center: Pos2, size: f32, fill: Color32, 
 /// overworld can lay its tile grid over the single batched mesh its fills go
 /// into rather than drawing each cell as a separate filled polygon.
 pub fn hex_outline_flat(center: Pos2, size: f32, stroke: Stroke) -> Shape {
-    Shape::convex_polygon(corners(center, size, 0.0), Color32::TRANSPARENT, stroke)
+    Shape::convex_polygon(
+        corners(center, size, 0.0).to_vec(),
+        Color32::TRANSPARENT,
+        stroke,
+    )
 }
 
 /// Append a filled flat-top hexagon to `mesh` — the cheap bulk path for the
@@ -206,5 +244,63 @@ impl HexView {
             (b.x / hex::COL_STEP).ceil() as i32 + 1,
             b.y.ceil() as i32 + 1,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The corner table against the trigonometry it replaced.
+    ///
+    /// The table is the whole of the hexagon's geometry now, so it is checked
+    /// against the closed form it was derived from — at several sizes, several
+    /// centres and every orientation, not only the one the views ask for, since
+    /// the rotation path is what a new caller would reach for.
+    #[test]
+    fn table_corners_match_the_trigonometry_they_replaced() {
+        fn by_trig(center: Pos2, size: f32, start_deg: f32) -> Vec<Pos2> {
+            (0..6)
+                .map(|i| {
+                    let a = std::f32::consts::PI / 180.0 * (60.0 * i as f32 + start_deg);
+                    pos2(center.x + size * a.cos(), center.y + size * a.sin())
+                })
+                .collect()
+        }
+        for center in [pos2(0.0, 0.0), pos2(-120.5, 73.25), pos2(1600.0, 1000.0)] {
+            for size in [0.5_f32, 2.0, 13.75, 400.0] {
+                for start in [0.0_f32, 30.0, 45.0, 90.0, 180.0, -60.0, 337.5] {
+                    let want = by_trig(center, size, start);
+                    let got = corners(center, size, start);
+                    for (w, g) in want.iter().zip(got.iter()) {
+                        // Scaled by the radius: the corner is a `size`-long
+                        // vector, so its absolute error grows with it.
+                        let tol = 1e-4 * size.max(1.0);
+                        assert!(
+                            (w.x - g.x).abs() <= tol && (w.y - g.y).abs() <= tol,
+                            "size={size} start={start} centre={center:?}: {w:?} vs {g:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A hexagon's corners are a hexagon: six points, all one radius out, 60°
+    /// apart. Pins the table itself rather than its agreement with a formula.
+    #[test]
+    fn the_unit_hexagon_is_regular() {
+        for (ux, uy) in UNIT_HEX {
+            assert!(
+                (ux * ux + uy * uy - 1.0).abs() < 1e-6,
+                "{ux},{uy} off-circle"
+            );
+        }
+        for i in 0..6 {
+            let (ax, ay) = UNIT_HEX[i];
+            let (bx, by) = UNIT_HEX[(i + 1) % 6];
+            // cos 60° = 1/2 between neighbouring corner directions.
+            assert!((ax * bx + ay * by - 0.5).abs() < 1e-6);
+        }
     }
 }
