@@ -26,9 +26,16 @@ pub struct Coat {
     /// Bands, and the overall read of the animal at a distance.
     pub band: Color32,
     /// The dark between the bands, and the sting end.
-    pub dark: Color32,
-    /// The thorax's fur.
-    pub fuzz: Color32,
+    ///
+    /// Private, and so is `fuzz`, because the sprite sheet bakes both: the
+    /// trim cell is one picture shared by every bee, painted in a worker's
+    /// dark and fur. A bee built with her own would wear the worker's below
+    /// `FULL_FROM` and her own above it — a colour that changes at a zoom
+    /// threshold. [`Coat::banded`] is the only way to vary a coat, and it
+    /// varies the one thing the sheet leaves to the vertex.
+    dark: Color32,
+    /// The thorax's fur. Private for the reason [`Coat::dark`] gives.
+    fuzz: Color32,
 }
 
 impl Coat {
@@ -1469,6 +1476,24 @@ pub enum Part {
     /// The abdomen, as a mask, tinted with the coat's band colour.
     Coat,
     /// The pollen baskets, as a mask, tinted with the load's own colour.
+    ///
+    /// One cell, baked at a full load, so a sprite bee's baskets are the right
+    /// *colour* for what she is carrying but always the size of a full load.
+    /// The vector drawing runs their radius from `0.45 s` to `1.2 s` — a 2.7x
+    /// span, which in a `Simple` cell is 1.5 to 3.6 texels of radius and on
+    /// screen, at the top of the band that tier covers, is a blob between
+    /// about 2 and 5 px across.
+    ///
+    /// Not quantised the way [`Wings`] is, because of who actually varies it.
+    /// The comb — the view the sheet exists for, and the only one that draws
+    /// hundreds of bees at these sizes — passes 0.0 or 1.0 and nothing
+    /// between: a bee is carrying a load of pollen or she is not. Only the
+    /// forage scene passes a fraction, and only its distant bees are small
+    /// enough to reach a tier the sheet serves. Four steps of load would take
+    /// the sheet from 66 cells to 102 and the page from 256 x 320 to 256 x
+    /// 480, which is 160 KB more texture on exactly the weak machines this
+    /// series is spending texture to help. So the load is quantised to one
+    /// step, and this is the note that says so.
     Pollen,
     /// Everything that does not vary from bee to bee, in its own colours.
     Trim(Wings),
@@ -1636,12 +1661,6 @@ fn atlas(ctx: &egui::Context) -> egui::TextureId {
     out
 }
 
-/// A colour no mix of the real ones can produce, standing in for the coat's
-/// band while baking so that the abdomen can be told from everything else.
-const MARK_COAT: Color32 = Color32::from_rgb(1, 2, 3);
-/// The same trick for the pollen load.
-const MARK_POLLEN: Color32 = Color32::from_rgb(4, 5, 6);
-
 /// Rasterise every cell of the sheet.
 fn bake_cells() -> Vec<Vec<super::sprite::Layer>> {
     let mut out: Vec<Vec<super::sprite::Layer>> = Vec::with_capacity(CELLS + 1);
@@ -1660,16 +1679,38 @@ fn bake_cells() -> Vec<Vec<super::sprite::Layer>> {
     out
 }
 
-/// The triangles of one cell, split into the groups the rasteriser composites.
+/// Which wings a cell is baked with. The abdomen and the baskets are the same
+/// shape whatever the wings are doing, so their cells are baked folded.
+fn cell_wings(key: SpriteKey) -> Wings {
+    match key.part {
+        Part::Trim(w) => w,
+        Part::Coat | Part::Pollen => Wings::Folded,
+    }
+}
+
+/// How loaded the baskets are in the bee a cell is baked from.
 ///
-/// The cell is taken from the *vector drawing itself* rather than from anything
-/// authored here, which is the whole point: there is one bee, and the sheet is
-/// a photograph of her. She is drawn twice over — once with sentinel colours in
-/// place of the two that vary per bee, which says which triangle belongs to
-/// which layer, and once in her real ones, which says what colour the fixed
-/// layer is. The geometry does not depend on the colours, so the two runs
-/// produce the same triangles in the same order.
-fn cell_layers(key: SpriteKey) -> Vec<super::sprite::Layer> {
+/// Only the cell that *draws* the baskets is baked with any: a laden bee's
+/// Pollen quad is drawn last and over everything, but an unladen one has no
+/// Pollen quad at all, so a basket baked into the Coat and Trim cells would
+/// punch a hole in them that nothing ever fills back in. Most bees on a comb
+/// carry nothing, so that is the common case and not the far one. See
+/// [`Part::Pollen`] for the load the baskets are baked at, which is one load
+/// and not a range.
+fn cell_pollen(key: SpriteKey) -> f32 {
+    match key.part {
+        Part::Pollen => 1.0,
+        Part::Coat | Part::Trim(_) => 0.0,
+    }
+}
+
+/// The cell's bee, drawn once, in whatever two colours the caller wants to
+/// find out about. See [`Mixture`] for why she is drawn more than once.
+///
+/// Split out so that the tests can get at the vector drawing a cell is cut
+/// from — the only honest reference for what the sprite is supposed to look
+/// like — without keeping their own copy of how the bee is posed.
+fn cell_mesh(key: SpriteKey, pollen: f32, band: Color32, load: Color32) -> Mesh {
     let cell = key.tier.cell() as f32;
     let centre = pos2(cell / 2.0, cell / 2.0);
     let s = scale_for(key.tier.baked(key.caste));
@@ -1677,55 +1718,190 @@ fn cell_layers(key: SpriteKey) -> Vec<super::sprite::Layer> {
         Tier::Simple => Lod::Simple,
         Tier::Blob => Lod::Blob,
     };
-    let wings = match key.part {
-        Part::Trim(w) => w,
-        // The abdomen and the baskets are the same shape whatever the wings are
-        // doing, so their cells are baked with them folded.
-        Part::Coat | Part::Pollen => Wings::Folded,
-    };
+    let wings = cell_wings(key);
     let lit = |c: Color32, _: f32| c;
-    let mut marked = Mesh::default();
-    let mut plain = Mesh::default();
-    for (mesh, coat, pollen) in [
-        (&mut marked, Coat::banded(MARK_COAT), MARK_POLLEN),
-        (&mut plain, Coat::WORKER, POLLEN_UNKNOWN),
-    ] {
-        let bee = Bee {
-            lit: &lit,
-            light: 1.0,
-            key_side: 0.0,
-            pose: if key.top {
-                Pose::Top { heading: 0.0 }
-            } else {
-                Pose::Side { dir: 1.0 }
-            },
-            beat: match wings {
-                // `flap` is `sin(beat * 26)`, so one beat is `TAU / 26` of it.
-                Wings::Beat(k) => k as f32 * TAU / 26.0 / key.tier.beats() as f32,
-                Wings::Folded => 0.0,
-            },
-            pollen: 1.0,
-            pollen_color: pollen,
-            wing: match wings {
-                Wings::Folded => 0.0,
-                Wings::Beat(_) => 1.0,
-            },
-            walk: 0.0,
-            gait: 0.0,
-            tongue: 0.0,
-            coat,
-            caste: key.caste,
-        };
-        body(mesh, centre, s, &bee, lod, key.tier.look());
-    }
-    debug_assert_eq!(
-        marked.indices.len(),
-        plain.indices.len(),
-        "the two bakes should differ only in colour"
-    );
+    let mut mesh = Mesh::default();
+    let bee = Bee {
+        lit: &lit,
+        light: 1.0,
+        key_side: 0.0,
+        pose: if key.top {
+            Pose::Top { heading: 0.0 }
+        } else {
+            Pose::Side { dir: 1.0 }
+        },
+        beat: match wings {
+            // `flap` is `sin(beat * 26)`, so one beat is `TAU / 26` of it.
+            Wings::Beat(k) => k as f32 * TAU / 26.0 / key.tier.beats() as f32,
+            Wings::Folded => 0.0,
+        },
+        pollen,
+        pollen_color: load,
+        wing: match wings {
+            Wings::Folded => 0.0,
+            Wings::Beat(_) => 1.0,
+        },
+        walk: 0.0,
+        gait: 0.0,
+        tongue: 0.0,
+        coat: Coat::banded(band),
+        caste: key.caste,
+    };
+    body(&mut mesh, centre, s, &bee, lod, key.tier.look());
+    mesh
+}
 
-    let shade = |m: &Mesh, t: usize| m.vertices[m.indices[t * 3] as usize].color;
-    let corner = |m: &Mesh, t: usize| {
+/// The two colours the cell is probed with, which bracket the channel range so
+/// that a run's dependence on a bee's own colours falls straight out of the
+/// difference. Black and white and not a pair of unlikely sentinels: the
+/// question is no longer "is this colour the one I planted?" but "how much did
+/// this colour move when I moved the bee's?", and the widest possible move is
+/// the one that answers it with the least rounding.
+const PROBE_LO: Color32 = Color32::from_rgb(0, 0, 0);
+const PROBE_HI: Color32 = Color32::from_rgb(255, 255, 255);
+
+/// What one run of triangles is made of: how much of it is the coat's band,
+/// how much is the load's colour, and what is left over that no bee can change.
+///
+/// This is the whole of the sheet's correctness. A cell has to know which of
+/// its texels must stay tintable, and the obvious way to find out — plant a
+/// sentinel colour in place of the coat and see which triangles come out
+/// wearing it — only finds the ones painted in the band *exactly*. The
+/// band-edge arcs are `mix(band_col, coat.band, 1 - hump)` over a `band_col`
+/// that is itself part of the way to the band, so they are not equal to it,
+/// fell through to the fixed layer, and were baked in a worker's amber on
+/// every bee in the game. That was 22% of the sheet's ink.
+///
+/// Every colour the drawing builds out of the two is an affine function of
+/// them — `mix` is a lerp and nothing else touches them — so drawing the cell
+/// at two known values of a colour solves for the dependence exactly, per
+/// channel, with no guessing about which mixes exist. That the relationship
+/// really is affine is not assumed: a fourth drawing in the bee's real colours
+/// is predicted from the solution and checked against what the drawing
+/// actually emitted, which is the assertion that would catch a colour built
+/// some other way.
+///
+/// Working in egui's *premultiplied* colours is what makes the answer directly
+/// usable. A run of alpha `a` whose colour is `(1 - w)·fixed + w·band` has
+/// premultiplied components `a(1-w)·fixed + a·w·band`, so probing the band
+/// from 0 to 255 moves each component by exactly `a·w` — which is the alpha
+/// the band's own mask wants, and what is left, `a - a·w`, is the alpha the
+/// fixed layer wants over colour components that are already `a(1-w)·fixed`.
+/// Nothing has to be divided out, and a split run costs no extra quad: it goes
+/// into the coat's mask and the trim in the proportions it is made of, and the
+/// two composite back to the vector colour because the coat's quad is drawn
+/// first and is opaque under the arcs.
+#[derive(Clone, Copy, Debug)]
+struct Mixture {
+    /// The run's alpha, as the drawing emitted it.
+    alpha: u8,
+    /// How much of `alpha` the coat's band accounts for: `alpha` for a run
+    /// painted in the band itself, 0 for one that does not involve it.
+    band: u8,
+    /// The same for the load's colour.
+    load: u8,
+    /// What is left, premultiplied: the run's fixed colour at the alpha the
+    /// two tints do not account for.
+    fixed: Color32,
+}
+
+/// Solve one run, given the same triangle drawn at the low probe, at the high
+/// band probe, at the high load probe, and in the bee's real colours.
+fn mixture(lo: Color32, band: Color32, load: Color32, real: Color32) -> Mixture {
+    debug_assert!(
+        band.a() == lo.a() && load.a() == lo.a() && real.a() == lo.a(),
+        "a run's alpha moved with the bee's colours: {lo:?} {band:?} {load:?} {real:?}"
+    );
+    // The probes are 0 and 255, so the rise *is* the slope, in the same units
+    // as the alpha. Taken as the mean of the three channels because `mix`
+    // truncates rather than rounds and so each channel can land a step short.
+    let slope = |hi: Color32| {
+        let d = [
+            hi.r() as i32 - lo.r() as i32,
+            hi.g() as i32 - lo.g() as i32,
+            hi.b() as i32 - lo.b() as i32,
+        ];
+        debug_assert!(
+            d.iter().all(|v| (v - d[0]).abs() <= 2),
+            "a run's channels do not move together, so its colour is not a \
+             blend of the bee's: {lo:?} -> {hi:?}"
+        );
+        ((d[0] + d[1] + d[2] + 1) / 3).clamp(0, 255) as u8
+    };
+    let m = Mixture {
+        alpha: lo.a(),
+        band: slope(band),
+        load: slope(load),
+        fixed: lo,
+    };
+    debug_assert!(
+        m.band == 0 || m.load == 0,
+        "a run blends the coat into the load, which no quad can carry: {m:?}"
+    );
+    debug_assert!(
+        m.band as u16 + m.load as u16 <= m.alpha as u16 + 2,
+        "a run claims more tint than it has alpha: {m:?}"
+    );
+    debug_assert!(
+        m.load == 0 || m.load as u16 + 2 >= m.alpha as u16,
+        "a run is part load and part something else. The load's quad is drawn \
+         last, so there is nothing underneath it for the rest to come from: {m:?}"
+    );
+    // The check that the drawing's colours really are affine in the bee's: a
+    // fourth evaluation, at the colours the bake actually uses, predicted from
+    // the three above. Three steps of slack, because every `mix` on the way
+    // truncates and the arcs are two deep.
+    #[cfg(debug_assertions)]
+    {
+        let want = |fixed: u8, b: u8, l: u8| {
+            fixed as u16 + (m.band as u16 * b as u16 + m.load as u16 * l as u16) / 255
+        };
+        let (wb, wl) = (Coat::WORKER.band, POLLEN_UNKNOWN);
+        for (f, b, l, got) in [
+            (lo.r(), wb.r(), wl.r(), real.r()),
+            (lo.g(), wb.g(), wl.g(), real.g()),
+            (lo.b(), wb.b(), wl.b(), real.b()),
+        ] {
+            let pred = want(f, b, l);
+            debug_assert!(
+                pred.abs_diff(got as u16) <= 3,
+                "a run's colour is not a blend of the bee's: predicted {pred} \
+                 from {m:?}, the drawing emitted {got}"
+            );
+        }
+    }
+    m
+}
+
+/// The triangles of one cell, split into the groups the rasteriser composites.
+///
+/// The cell is taken from the *vector drawing itself* rather than from anything
+/// authored here, which is the whole point: there is one bee, and the sheet is
+/// a photograph of her. She is drawn four times over the same geometry — the
+/// geometry does not depend on the colours, so every drawing emits the same
+/// triangles in the same order — and [`Mixture`] reads off each run what share
+/// of it belongs to which layer.
+fn cell_layers(key: SpriteKey) -> Vec<super::sprite::Layer> {
+    let pollen = cell_pollen(key);
+    let at = |band, load| cell_mesh(key, pollen, band, load);
+    let meshes = [
+        at(PROBE_LO, PROBE_LO),
+        at(PROBE_HI, PROBE_LO),
+        at(PROBE_LO, PROBE_HI),
+        at(Coat::WORKER.band, POLLEN_UNKNOWN),
+    ];
+    debug_assert!(
+        meshes
+            .iter()
+            .all(|m| m.indices.len() == meshes[0].indices.len()),
+        "the bakes should differ only in colour"
+    );
+    let shades = |t: usize| {
+        let c = |m: &Mesh| m.vertices[m.indices[t * 3] as usize].color;
+        [c(&meshes[0]), c(&meshes[1]), c(&meshes[2]), c(&meshes[3])]
+    };
+    let corner = |t: usize| {
+        let m = &meshes[0];
         [
             m.vertices[m.indices[t * 3] as usize].pos,
             m.vertices[m.indices[t * 3 + 1] as usize].pos,
@@ -1733,32 +1909,44 @@ fn cell_layers(key: SpriteKey) -> Vec<super::sprite::Layer> {
         ]
     };
     let mut layers = Vec::new();
-    let n = marked.indices.len() / 3;
+    let n = meshes[0].indices.len() / 3;
     let mut i = 0;
     while i < n {
-        let hue = (shade(&marked, i), shade(&plain, i));
+        let hue = shades(i);
         let mut j = i + 1;
-        while j < n && (shade(&marked, j), shade(&plain, j)) == hue {
+        while j < n && shades(j) == hue {
             j += 1;
         }
-        let tris: Vec<[Pos2; 3]> = (i..j).map(|t| corner(&marked, t)).collect();
-        let part = if hue.0 == MARK_COAT {
-            Part::Coat
-        } else if hue.0 == MARK_POLLEN {
-            Part::Pollen
-        } else {
-            Part::Trim(wings)
+        let tris: Vec<[Pos2; 3]> = (i..j).map(corner).collect();
+        let m = mixture(hue[0], hue[1], hue[2], hue[3]);
+        // How much of this run belongs in the cell being baked. A run can be
+        // in two of them at once: an arc part band and part fixed is drawn by
+        // the coat's mask and the trim together, in those proportions.
+        let share = match key.part {
+            Part::Coat => m.band,
+            Part::Pollen => m.load,
+            Part::Trim(_) => m.alpha.saturating_sub(m.band).saturating_sub(m.load),
         };
-        if part == key.part {
+        if share > 0 {
             layers.push(super::sprite::Layer::fill(
-                match part {
-                    // A mask: the colour arrives at draw time, per bee.
-                    Part::Coat | Part::Pollen => Color32::WHITE,
-                    Part::Trim(_) => hue.1,
+                match key.part {
+                    // A mask: the colour arrives at draw time, per bee, and
+                    // the alpha is how much of this run it is owed.
+                    Part::Coat | Part::Pollen => {
+                        Color32::from_rgba_premultiplied(share, share, share, share)
+                    }
+                    // The premultiplied remainder, which is already the fixed
+                    // colour scaled by the alpha it is being given.
+                    Part::Trim(_) => Color32::from_rgba_premultiplied(
+                        m.fixed.r(),
+                        m.fixed.g(),
+                        m.fixed.b(),
+                        share,
+                    ),
                 },
                 tris,
             ));
-        } else if hue.0.a() == 255 {
+        } else if m.alpha == 255 {
             // An opaque part drawn later hides this cell's content wherever it
             // falls, and the cell has to carry that hole or the layers come
             // back in the wrong order. A *translucent* one must not: the
@@ -1785,6 +1973,14 @@ fn beat_phase(beat: f32, tier: Tier) -> usize {
 /// `Blob` fans cost and the hundred and fifty `Simple` does. Rotation is the
 /// quad's four corners rather than every vertex of every fan, and the
 /// tessellator has nothing left to do but copy them.
+///
+/// What a quad cannot carry is per-part shading. The vector drawing passes
+/// `lit` a second factor per part — the head at 0.85, the dark tip at 0.7, the
+/// eye at 0.4, the far basket at 0.65 — and a quad has one vertex colour, so
+/// at bake time `lit` is the identity and every part of the cell is lit alike.
+/// The flank factor survives because it is per *bee*; the part factor does
+/// not. `Bee::light`, which the vector path uses only to hold the wing wash
+/// above `0.45`, goes the same way: the wash is baked at full light.
 fn sprites(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee, tier: Tier) {
     let Bee {
         lit,
@@ -1806,8 +2002,10 @@ fn sprites(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee, tier: Tier) {
         Pose::Top { heading } => (*heading, false, true, -1.0),
         Pose::Side { dir } => (0.0, *dir < 0.0, false, -dir),
     };
-    // The same near-flank shading the vector path applies, so that a view with
-    // a key light does not see the bee flip brightness at the tier boundary.
+    // The flank shading the vector path applies, which is the one factor of its
+    // lighting a quad can carry: it is the same for the whole bee, so a view
+    // with a key light does not see her flip brightness at the tier boundary.
+    // The per-part factor is gone — see this function's doc.
     let n = (0.5 + 0.5 * key_side * dir).clamp(0.0, 1.0);
     let col = |c: Color32| lit(c, n);
     // A cell covers `cell` texels and the bee inside it is `baked` points of
@@ -2067,6 +2265,317 @@ mod tests {
         assert!(
             !seen.contains_key(&CELLS),
             "the white texel is sharing a cell with a bee"
+        );
+    }
+
+    /// Composite a stack of cell images the way the drawing stacks their
+    /// quads: source-over, in layer order, on premultiplied colour.
+    fn stack(cell: usize, imgs: &[egui::ColorImage]) -> Vec<Color32> {
+        let mut out = vec![Color32::TRANSPARENT; cell * cell];
+        for img in imgs {
+            for (dst, src) in out.iter_mut().zip(&img.pixels) {
+                let keep = 1.0 - src.a() as f32 / 255.0;
+                let f = |a: u8, b: u8| (a as f32 + b as f32 * keep).round().min(255.0) as u8;
+                *dst = Color32::from_rgba_premultiplied(
+                    f(src.r(), dst.r()),
+                    f(src.g(), dst.g()),
+                    f(src.b(), dst.b()),
+                    f(src.a(), dst.a()),
+                );
+            }
+        }
+        out
+    }
+
+    /// The cell a bee's sprite is actually assembled from, given the layers she
+    /// is drawn in — Coat and Trim for an unladen bee, and the baskets on top
+    /// of those for a laden one.
+    fn assembled(key: SpriteKey, parts: &[Part]) -> Vec<Color32> {
+        let cell = key.tier.cell();
+        let imgs: Vec<egui::ColorImage> = parts
+            .iter()
+            .map(|&part| sprite::rasterise([cell, cell], &cell_layers(SpriteKey { part, ..key })))
+            .collect();
+        stack(cell, &imgs)
+    }
+
+    /// The vector drawing the cell is cut from, as a silhouette: every triangle
+    /// `body` emitted, filled opaque. What the sprite has to cover.
+    fn silhouette(key: SpriteKey, pollen: f32) -> Vec<Color32> {
+        let cell = key.tier.cell();
+        let plain = cell_mesh(key, pollen, Coat::WORKER.band, POLLEN_UNKNOWN);
+        let tris: Vec<[Pos2; 3]> = plain
+            .indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|t| {
+                [
+                    plain.vertices[t[0] as usize].pos,
+                    plain.vertices[t[1] as usize].pos,
+                    plain.vertices[t[2] as usize].pos,
+                ]
+            })
+            .collect();
+        sprite::rasterise([cell, cell], &[sprite::Layer::fill(Color32::WHITE, tris)]).pixels
+    }
+
+    /// Every bee the sheet draws, in both of the states `sprites` puts her in.
+    fn every_cell_bee() -> impl Iterator<Item = SpriteKey> {
+        Tier::each().into_iter().flat_map(|tier| {
+            [false, true].into_iter().flat_map(move |top| {
+                [Caste::Worker, Caste::Drone, Caste::Queen]
+                    .into_iter()
+                    .map(move |caste| SpriteKey {
+                        tier,
+                        top,
+                        caste,
+                        part: Part::Coat,
+                    })
+            })
+        })
+    }
+
+    /// Most bees on a comb are carrying nothing, so the unladen bee is the
+    /// common case — and she is the one the sheet can get wrong without anyone
+    /// noticing, because she is assembled from two of the three layers.
+    ///
+    /// The baskets used to be baked into every cell. In the Coat and the Trim
+    /// cells they were an opaque run belonging to somebody else, so they
+    /// punched a hole; a laden bee's Pollen quad filled it back in and an
+    /// unladen bee's — which is never drawn at all — did not. Every bee on the
+    /// comb without a load had a basket-shaped bite out of her abdomen.
+    ///
+    /// Neither of the other two cell tests could see it: one looks only at the
+    /// ink's bounding box and its total, and the other unions all three layers
+    /// back together, which fills the hole in. This one compares the stack of
+    /// layers an unladen bee is actually drawn from against the vector bee it
+    /// is cut from, texel by texel.
+    #[test]
+    fn an_unladen_sprite_bee_has_no_bite_taken_out_of_her() {
+        for base in every_cell_bee() {
+            for wings in [Wings::Folded, Wings::Beat(0)] {
+                let key = SpriteKey {
+                    part: Part::Trim(wings),
+                    ..base
+                };
+                let cell = key.tier.cell();
+                let drawn = assembled(key, &[Part::Coat, Part::Trim(wings)]);
+                let want = silhouette(key, 0.0);
+                // Only where the vector drawing is *solid*: an edge texel is a
+                // question of rounding, and the two paths round it in their own
+                // ways.
+                let holes: Vec<(usize, usize)> = drawn
+                    .iter()
+                    .zip(&want)
+                    .enumerate()
+                    .filter(|(_, (got, should))| should.a() == 255 && got.a() == 0)
+                    .map(|(i, _)| (i % cell, i / cell))
+                    .collect();
+                assert!(
+                    holes.is_empty(),
+                    "an unladen {key:?} is missing {} texels the vector bee \
+                     fills, starting at {:?}",
+                    holes.len(),
+                    holes[0]
+                );
+            }
+        }
+    }
+
+    /// And the laden one is the same drawing with her load on top, which is
+    /// only true because nothing in `body` is drawn over the baskets. If
+    /// anything ever is, the Pollen cell will need a hole in it and this is
+    /// what will say so.
+    #[test]
+    fn a_laden_sprite_bee_wears_her_baskets_on_the_outside() {
+        for base in every_cell_bee() {
+            let key = SpriteKey {
+                part: Part::Pollen,
+                ..base
+            };
+            let layers = cell_layers(key);
+            let fills: Vec<usize> = layers
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| !l.erase)
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(
+                fills.len(),
+                1,
+                "{key:?} bakes its baskets in {} runs",
+                fills.len()
+            );
+            assert_eq!(
+                fills[0],
+                layers.len() - 1,
+                "{key:?} has {} layers after its baskets, so something is drawn \
+                 over them and the cell needs a hole it has not got",
+                layers.len() - 1 - fills[0]
+            );
+            // And the whole bee comes out as the vector bee with her load on.
+            let drawn = assembled(key, &[Part::Coat, Part::Trim(Wings::Folded), Part::Pollen]);
+            let want = silhouette(key, 1.0);
+            let cell = key.tier.cell();
+            for (i, (got, should)) in drawn.iter().zip(&want).enumerate() {
+                assert!(
+                    should.a() != 255 || got.a() > 0,
+                    "a laden {key:?} is missing the texel at ({}, {})",
+                    i % cell,
+                    i / cell
+                );
+            }
+        }
+    }
+
+    /// Every coat the game puts on a bee, and one no bee wears, so that a
+    /// colour far from the worker's amber cannot hide a dependence on it.
+    const COATS: [(&str, Color32); 5] = [
+        ("worker amber", Coat::WORKER.band),
+        // comb.rs's QUEEN, WAGGLE and DRONE: the three colours the comb uses
+        // to say which bee this is and what she is doing.
+        ("queen gold", Color32::from_rgb(246, 180, 82)),
+        ("dancer orange", Color32::from_rgb(250, 88, 26)),
+        ("drone dark", Color32::from_rgb(70, 58, 44)),
+        ("nobody's blue", Color32::from_rgb(40, 90, 230)),
+    ];
+
+    /// The bee the cell is cut from, in her real colours: every run `body`
+    /// emitted, rasterised in the colour it was emitted in. This is the
+    /// drawing the sprite has to reproduce.
+    fn vector_cell(key: SpriteKey, pollen: f32, band: Color32, load: Color32) -> Vec<Color32> {
+        let mesh = cell_mesh(key, pollen, band, load);
+        let n = mesh.indices.len() / 3;
+        let shade = |t: usize| mesh.vertices[mesh.indices[t * 3] as usize].color;
+        let corner = |t: usize| {
+            [
+                mesh.vertices[mesh.indices[t * 3] as usize].pos,
+                mesh.vertices[mesh.indices[t * 3 + 1] as usize].pos,
+                mesh.vertices[mesh.indices[t * 3 + 2] as usize].pos,
+            ]
+        };
+        let mut layers = Vec::new();
+        let mut i = 0;
+        while i < n {
+            let hue = shade(i);
+            let mut j = i + 1;
+            while j < n && shade(j) == hue {
+                j += 1;
+            }
+            layers.push(sprite::Layer::fill(hue, (i..j).map(corner).collect()));
+            i = j;
+        }
+        let c = key.tier.cell();
+        sprite::rasterise([c, c], &layers).pixels
+    }
+
+    /// The same bee out of the sheet: her quads, in the order `sprites` lays
+    /// them, each tinted the way its vertex colour tints it.
+    fn sprite_cell(key: SpriteKey, pollen: f32, band: Color32, load: Color32) -> Vec<Color32> {
+        let cell = key.tier.cell();
+        let Part::Trim(wings) = key.part else {
+            panic!("ask for a bee by her wings")
+        };
+        let mut quads = vec![(Part::Coat, band), (Part::Trim(wings), Color32::WHITE)];
+        if pollen > 0.05 {
+            quads.push((Part::Pollen, load));
+        }
+        let mut out = vec![Color32::TRANSPARENT; cell * cell];
+        for (part, tint) in quads {
+            let img = sprite::rasterise([cell, cell], &cell_layers(SpriteKey { part, ..key }));
+            let t = tint.to_array().map(|v| v as f32 / 255.0);
+            for (dst, src) in out.iter_mut().zip(&img.pixels) {
+                let keep = 1.0 - src.a() as f32 / 255.0 * t[3];
+                let (s, d) = (src.to_array(), dst.to_array());
+                let f = |i: usize| {
+                    (s[i] as f32 * t[i] + d[i] as f32 * keep)
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                };
+                *dst = Color32::from_rgba_premultiplied(f(0), f(1), f(2), f(3));
+            }
+        }
+        out
+    }
+
+    /// The property the sheet exists to have, and the one that subsumes every
+    /// question about which triangle belongs to which layer: **a sprite bee is
+    /// the vector bee's colours**, whatever colours she was given.
+    ///
+    /// This is checked in ΔE₀₀ rather than in raw channels because that is
+    /// what [`crate::cielab`] exists for and what the comb's palette is held
+    /// to elsewhere: a difference under 1 is below the threshold of vision
+    /// under ideal conditions. The sheet is held to 1.0 on the mean over the
+    /// bee and 3.0 on any one texel, the single-texel allowance being for the
+    /// run boundaries, where the two paths antialias in different orders — the
+    /// sprite composites each layer into its own cell and then composites the
+    /// cells, where the vector draws every run into one image.
+    ///
+    /// The colours include one no bee wears. An error proportional to how far
+    /// the coat is from the worker's amber is exactly what baking a derived
+    /// colour produces, and a test that only ever asked about ambers would not
+    /// see it.
+    #[test]
+    fn a_sprite_bee_is_the_vector_bee_s_colours() {
+        use crate::cielab::delta_e;
+        let load = Color32::from_rgb(214, 196, 60);
+        let mut worst = (0.0f64, String::new());
+        let mut worst_mean = (0.0f64, String::new());
+        for tier in Tier::each() {
+            for top in [false, true] {
+                for caste in [Caste::Worker, Caste::Drone, Caste::Queen] {
+                    for wings in [Wings::Folded, Wings::Beat(0)] {
+                        for pollen in [0.0f32, 1.0] {
+                            for (name, band) in COATS {
+                                let key = SpriteKey {
+                                    tier,
+                                    top,
+                                    caste,
+                                    part: Part::Trim(wings),
+                                };
+                                let got = sprite_cell(key, pollen, band, load);
+                                let want = vector_cell(key, pollen, band, load);
+                                let (mut sum, mut n) = (0.0f64, 0.0f64);
+                                for (g, w) in got.iter().zip(&want) {
+                                    // Only where the drawing is solid: an edge
+                                    // texel is a question of rounding, and a
+                                    // ΔE against a half-transparent colour is
+                                    // a ΔE against the page behind it.
+                                    if w.a() != 255 || g.a() != 255 {
+                                        continue;
+                                    }
+                                    let d = delta_e((g.r(), g.g(), g.b()), (w.r(), w.g(), w.b()));
+                                    sum += d;
+                                    n += 1.0;
+                                    if d > worst.0 {
+                                        worst = (d, format!("{key:?} {name} pollen {pollen}"));
+                                    }
+                                }
+                                assert!(n > 0.0, "{key:?} drew nothing");
+                                let mean = sum / n;
+                                if mean > worst_mean.0 {
+                                    worst_mean = (mean, format!("{key:?} {name} pollen {pollen}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("worst texel dE00 {:.3} at {}", worst.0, worst.1);
+        println!("worst mean dE00 {:.3} at {}", worst_mean.0, worst_mean.1);
+        assert!(
+            worst_mean.0 <= 1.0,
+            "a sprite bee averages dE00 {:.2} from the vector bee at {}",
+            worst_mean.0,
+            worst_mean.1
+        );
+        assert!(
+            worst.0 <= 3.0,
+            "a sprite bee is dE00 {:.2} from the vector bee at one texel of {}",
+            worst.0,
+            worst.1
         );
     }
 
