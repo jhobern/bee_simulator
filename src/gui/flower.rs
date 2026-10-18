@@ -59,14 +59,28 @@ pub enum Bloom {
     Puff,
     /// A starburst of fine filaments: eucalypt blossom, which is all stamens.
     Filament,
+    /// A globular umbel: many tiny flowers on stalks all springing from one
+    /// point, making a ball on a stem. Ivy's head, and the thing that tells
+    /// ivy from a bramble when both are in flower.
+    ///
+    /// Weeds of Australia, *Hedera helix*: "The small flowers are arranged in
+    /// clusters, with all of the flower stalks (i.e. pedicels) emanating from
+    /// the same point (i.e. in umbels)... Each flower has five yellowish-green
+    /// petals (3-5 mm long)." Drawn as a head of florets rather than as one
+    /// flower, because at the scene's scale the head is what is visible.
+    Umbel,
 }
 
 /// The shape `sp`'s blossom is drawn with, in both the map symbol and the
 /// forage scene.
 pub fn bloom_of(sp: Species) -> Bloom {
     match sp {
-        // Acacia and ivy both flower in balls rather than petals.
-        Species::Wattle | Species::Ivy => Bloom::Puff,
+        // Wattle's pollen puffs.
+        Species::Wattle => Bloom::Puff,
+        // Ivy flowers in umbels: a ball of separate little flowers on stalks,
+        // which is a different thing from a wattle's puff of stamens and the
+        // feature that identifies the plant in flower.
+        Species::Ivy => Bloom::Umbel,
         // Eucalypt blossom has no petals at all: it is a brush of stamens.
         Species::BlueGum | Species::WhiteGum | Species::BlackGum | Species::Stringybark => {
             Bloom::Filament
@@ -273,6 +287,17 @@ fn blossom(mesh: &mut Mesh, c: Pos2, r: f32, sp: Species, rot: f32, ground: Colo
                 let at = c + vec2(dx * r, dy * r);
                 blob(mesh, at, r * s, r * s, 0.0, petal);
             }
+        }
+        Bloom::Umbel => {
+            // A ring of florets around one more at the centre: a ball of
+            // flowers rather than a flower. Kept to small blobs so the head
+            // reads as granular, which is what separates it from a puff.
+            for i in 0..7 {
+                let a = rot + i as f32 * std::f32::consts::TAU / 7.0;
+                let at = c + vec2(a.cos(), a.sin()) * r * 0.52;
+                blob(mesh, at, r * 0.26, r * 0.26, 0.0, petal);
+            }
+            blob(mesh, c, r * 0.3, r * 0.3, 0.0, eye);
         }
         Bloom::Filament => {
             // All stamens: fine threads radiating from a small cup.
