@@ -80,6 +80,23 @@ const SLOT_M: f32 = 0.5;
 const NEAR_BAND: f32 = 0.55;
 const FAR_BAND: f32 = 0.30;
 
+/// How far past the top edge of the panel an ambient bee's climb is aimed, in
+/// pixels.
+///
+/// The arc's apex has to be *outside* the scene, not on its edge, or she is
+/// still a visible sliver when she blinks out. Two things sit between the
+/// nominal apex and the pixels she occupies: the wander laid across the path,
+/// which is up to 13 px and has faded to 0.65 of that by the top of the climb
+/// — call it 8.5 px of possible sag — and her own radius, at most 5.2 px. 24 px
+/// clears both with room to spare, and costs a near hive about 3% more climb.
+const SKY_MARGIN: f32 = 24.0;
+
+/// How far an ambient bee swings sideways, as a fraction of the height of the
+/// sky. 0.4725 is exactly the `1.05 × 0.45` the old shared climb worked out
+/// to, kept to the pixel: the arc's width was tuned by eye and raising the
+/// climb is no reason to widen it.
+const SWEEP: f32 = 0.4725;
+
 /// Where one hive stands, once its yard slot has been projected onto the
 /// ground plane.
 struct Spot {
@@ -132,6 +149,49 @@ fn spots(rect: Rect, horizon: f32, n: usize) -> Vec<Spot> {
         .collect();
     out.sort_by(|a, b| a.y.total_cmp(&b.y));
     out
+}
+
+/// The flight geometry of one hive's ambient bees, in pixels.
+struct Arc {
+    /// The entrance board: everything a bee flies is an offset from here.
+    ey: f32,
+    /// How high above the entrance the top of her climb sits.
+    rmax: f32,
+    /// How far out to the side she swings.
+    reach: f32,
+    /// How far out she has to be to be clear of the woodwork.
+    clear: f32,
+}
+
+/// Where one hive's ambient bees fly.
+///
+/// The climb is measured from *the hive's own entrance*, because that is what
+/// the arc is anchored to. It used to be measured from the horizon, which
+/// every hive in the yard stands well in front of: on a 1000 px panel the
+/// nearest hive's entrance is at y ≈ 803 against a horizon at 620, so a climb
+/// of `(horizon - top) * 1.05` = 651 px put the apex at y ≈ 152 — 15% of the
+/// panel short of the top edge. The bee then winked out in clear sky and
+/// winked back in at the same spot on her way home, which is exactly the
+/// mid-flight vanishing the re-cast-at-the-wrap rule in [`draw_yard`] was
+/// written to make impossible. Taken from the entrance, every hive's bees
+/// genuinely leave the scene.
+///
+/// The sideways swing is deliberately *not* raised with the climb. It is tuned
+/// against the height of the sky — an earlier version that drove both axes off
+/// one number "looked like a firework" — and the near row now climbs some 60%
+/// further than the far row, so scaling the swing along with it would fan a
+/// near hive's traffic across its neighbours' stacks. Adjacent slots are 2 m
+/// apart, which at the near row's ~130 px/m is 261 px, against a swing that
+/// already reaches ~293 px.
+fn arc(rect: Rect, horizon: f32, spot: &Spot) -> Arc {
+    // The entrance sits on the bottom box, just above the stand.
+    let ey = spot.y - STAND_M * spot.ppm - 2.0;
+    Arc {
+        ey,
+        rmax: ey - rect.top() + SKY_MARGIN,
+        reach: (horizon - rect.top()) * SWEEP,
+        clear: spot.bw / 2.0 + 6.0,
+    }
 }
 
 /// Dim `c` toward night by the current daylight `light` (0 = midnight … 1 =
@@ -217,10 +277,12 @@ pub fn draw_yard(ui: &mut egui::Ui, app: &App, sub_tick: f32) -> Option<usize> {
         let cx = spot.cx;
         let bw = spot.bw;
         let ex = cx;
-        // The entrance sits on the bottom box, just above the stand.
-        let ey = spot.y - STAND_M * spot.ppm - 2.0;
-        let rmax = (horizon - rect.top()) * 1.05;
-        let clear = bw / 2.0 + 6.0;
+        let Arc {
+            ey,
+            rmax,
+            reach,
+            clear,
+        } = arc(rect, horizon, spot);
         // Bees are sized off the hive they work, so a yard of tall stacks does
         // not end up with outsized insects buzzing around it.
         //
@@ -256,16 +318,31 @@ pub fn draw_yard(ui: &mut egui::Ui, app: &App, sub_tick: f32) -> Option<usize> {
             if !fly {
                 continue;
             }
-            let Some((dx, dy)) = bee_offset(u, ha(1), ha(2), ha(5), rmax, clear) else {
+            let Some((dx, dy)) = bee_offset(u, ha(1), ha(2), ha(5), rmax, reach, clear) else {
                 continue;
             };
+            let at = pos2(ex + dx, ey + dy);
+            // She is now flown clean off the top of the panel rather than
+            // stopped short of it, so the top of her climb is spent outside
+            // the clip rect. It is not much — between 0.5% of a loop on a
+            // 1000 px panel and 1.7% on a short 360 px one, so at most about
+            // four bees of a full eight-hive yard at any instant — but at
+            // 8 vertices a bee with the sprite sheet on and 22.7 without it
+            // (the forage scene's blob tier, which is the tier a 2.6–5.2 px
+            // bee sits in) that is 30–90 vertices a frame of pure waste on a
+            // browser-tab budget, for the price of one comparison. So she is
+            // culled once she is wholly past the edge — but only then, which
+            // is the whole point: the edge of the screen is what takes her,
+            // not a disappearance in clear sky.
+            if at.y + bee_r < rect.top() {
+                continue;
+            }
             // Which way she is pointing has to come from which way she is
             // going. It used to be a coin flip fixed per bee, so half the yard
             // flew backwards — and every bee flew backwards on one of her two
             // legs, since she leaves on one side of the hive and comes back on
             // the other.
-            let face = bee_facing(u, ha(1), ha(2), ha(5), rmax, clear);
-            let at = pos2(ex + dx, ey + dy);
+            let face = bee_facing(u, ha(1), ha(2), ha(5), rmax, reach, clear);
             let flyer = Flyer {
                 at,
                 r: bee_r,
@@ -495,12 +572,20 @@ fn draw_hive_stack(
 /// `-1` facing left. A flying animal faces where it is going, so this is read
 /// off the path itself by looking a little further along it rather than being
 /// decided per bee — which is what used to have half the yard flying backwards.
-fn bee_facing(u: f32, r_ang: f32, r_ang2: f32, r_wob: f32, rmax: f32, clear: f32) -> f32 {
+fn bee_facing(
+    u: f32,
+    r_ang: f32,
+    r_ang2: f32,
+    r_wob: f32,
+    rmax: f32,
+    reach: f32,
+    clear: f32,
+) -> f32 {
     // Far enough ahead to span a weave on the long arcs, so she holds her
     // course through one rather than spinning round at every wobble — but much
     // shorter over the landing spiral, which is a real turn she has to follow.
     let look = if u < 0.78 { 0.05 } else { 0.01 };
-    let at = |u: f32| bee_offset(u, r_ang, r_ang2, r_wob, rmax, clear).map(|(x, _)| x);
+    let at = |u: f32| bee_offset(u, r_ang, r_ang2, r_wob, rmax, reach, clear).map(|(x, _)| x);
     let here = match at(u) {
         Some(x) => x,
         None => return 1.0,
@@ -690,8 +775,16 @@ fn bez(p0: Vec2, p1: Vec2, p2: Vec2, d: f32) -> (Vec2, Vec2) {
 }
 
 /// The screen-space offset (in pixels) of an ambient bee from its hive entrance
-/// at loop phase `u` in `0..1`. Returns `None` while the bee is off past the
-/// top of the scene (the pause between leaving and returning).
+/// at loop phase `u` in `0..1`. `rmax` is the height of the climb and
+/// `reach_x` how far she swings sideways, both in pixels and both measured
+/// from the entrance.
+///
+/// Returns `None` for `u` in `[0.42, 0.50)`, the pause between the top of the
+/// departure and the start of the return. Both legs end at `-rmax`, so the
+/// caller only gets a truthful pause out of this if it hands over an `rmax`
+/// that carries the apex past the top edge of the panel — which is what
+/// [`draw_yard`] now does and what it conspicuously did not do when `rmax` was
+/// measured from the horizon instead of from the hive's own entrance.
 ///
 /// Each leg is a Bézier arc. An earlier version drove the sideways spread and
 /// the climb from the *same* eased parameter, which fixes the ratio between
@@ -708,6 +801,7 @@ fn bee_offset(
     r_ang2: f32,
     r_wob: f32,
     rmax: f32,
+    reach_x: f32,
     clear: f32,
 ) -> Option<(f32, f32)> {
     // Nothing returned from here may put a bee below the entrance board. Below
@@ -724,7 +818,6 @@ fn bee_offset(
     // top, so no two trace the same arc.
     let vo = (r_ang * 2.0).fract();
     let vi = (r_ang2 * 2.0).fract();
-    let reach_x = rmax * 0.45;
     let wob = 4.0 + r_wob * 9.0;
     let wobn = 2.0 + (r_wob * 3.0).floor();
     let phase = r_ang * TAU;
@@ -1067,7 +1160,7 @@ mod tests {
     /// line between its endpoints, as a fraction of that line's length. Zero is
     /// a ray; a quarter is a generous arc.
     fn bow(r_ang: f32, r_ang2: f32, r_wob: f32) -> f32 {
-        let (rmax, clear) = (300.0, 20.0);
+        let (rmax, reach, clear) = (300.0, 135.0, 20.0);
         let path: Vec<_> = (0..=40)
             .filter_map(|i| {
                 bee_offset(
@@ -1076,6 +1169,7 @@ mod tests {
                     r_ang2,
                     r_wob,
                     rmax,
+                    reach,
                     clear,
                 )
             })
@@ -1108,12 +1202,12 @@ mod tests {
     fn two_bees_do_not_fly_the_same_path() {
         // Same side of the hive, different hash: the arcs must still differ, or
         // the yard shows two columns of bees in lockstep.
-        let (rmax, clear) = (300.0, 20.0);
+        let (rmax, reach, clear) = (300.0, 135.0, 20.0);
         let far = (0..30)
             .filter_map(|i| {
                 let u = 0.05 + 0.3 * (i as f32 / 30.0);
-                let p = bee_offset(u, 0.60, 0.7, 0.2, rmax, clear)?;
-                let q = bee_offset(u, 0.95, 0.7, 0.2, rmax, clear)?;
+                let p = bee_offset(u, 0.60, 0.7, 0.2, rmax, reach, clear)?;
+                let q = bee_offset(u, 0.95, 0.7, 0.2, rmax, reach, clear)?;
                 Some((p.0 - q.0).abs() + (p.1 - q.1).abs())
             })
             .fold(0.0f32, f32::max);
@@ -1138,13 +1232,13 @@ mod tests {
         // wandering about on the grass in front of it — and because the yard
         // paints the woodwork over its traffic she also disappears into the
         // bottom box on the way past.
-        let (rmax, clear) = (420.0, 26.0);
+        let (rmax, reach, clear) = (420.0, 189.0, 26.0);
         let mut lowest = f32::NEG_INFINITY;
         for b in 0..64 {
             let (ra, rb, rw) = (hash01(0, b, 1), hash01(0, b, 2), hash01(0, b, 5));
             for k in 0..=400 {
                 let u = k as f32 / 400.0;
-                if let Some((_, dy)) = bee_offset(u, ra, rb, rw, rmax, clear) {
+                if let Some((_, dy)) = bee_offset(u, ra, rb, rw, rmax, reach, clear) {
                     lowest = lowest.max(dy);
                 }
             }
@@ -1160,8 +1254,8 @@ mod tests {
         // The spiral has to sit on top of the entrance, so she is descending
         // as she arrives. Centred on the board instead, she spent half of each
         // circuit underneath it and finished by rising onto it from below.
-        let (rmax, clear) = (420.0, 26.0);
-        let at = |u: f32| bee_offset(u, 0.8, 0.8, 0.5, rmax, clear).unwrap().1;
+        let (rmax, reach, clear) = (420.0, 189.0, 26.0);
+        let at = |u: f32| bee_offset(u, 0.8, 0.8, 0.5, rmax, reach, clear).unwrap().1;
         let entry = at(0.81);
         assert!(
             entry < -1.0,
@@ -1175,7 +1269,7 @@ mod tests {
 
     #[test]
     fn a_bee_faces_the_way_she_is_flying() {
-        let (rmax, clear) = (300.0, 20.0);
+        let (rmax, reach, clear) = (300.0, 135.0, 20.0);
         // A window wide enough to span a weave, so what is compared is where
         // she is actually getting to rather than which way the wobble has her
         // leaning at this instant.
@@ -1191,7 +1285,7 @@ mod tests {
             let mut faces = (false, false);
             for i in 0..=200 {
                 let u = i as f32 / 200.0;
-                let face = bee_facing(u, a, b, w, rmax, clear);
+                let face = bee_facing(u, a, b, w, rmax, reach, clear);
                 faces.0 |= face > 0.0;
                 faces.1 |= face < 0.0;
                 // The landing spiral is a genuine loop, so she sweeps round
@@ -1200,8 +1294,8 @@ mod tests {
                     continue;
                 }
                 let (Some((x0, _)), Some((x1, _))) = (
-                    bee_offset(u, a, b, w, rmax, clear),
-                    bee_offset(u + SPAN, a, b, w, rmax, clear),
+                    bee_offset(u, a, b, w, rmax, reach, clear),
+                    bee_offset(u + SPAN, a, b, w, rmax, reach, clear),
                 ) else {
                     continue;
                 };
@@ -1228,6 +1322,212 @@ mod tests {
                 faces.0 && faces.1,
                 "bee ({a}, {b}, {w}) never turned round over her whole loop"
             );
+        }
+    }
+
+    /// Every panel the yard is asked to draw itself into, including a short
+    /// wide window where there is barely any sky.
+    fn panels() -> [(Rect, f32); 5] {
+        [
+            (1600.0, 1000.0),
+            (900.0, 600.0),
+            (1280.0, 420.0),
+            (640.0, 360.0),
+            (420.0, 900.0),
+        ]
+        .map(|(w, h)| {
+            let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(w, h));
+            (rect, rect.top() + rect.height() * 0.62)
+        })
+    }
+
+    /// Fly one bee's whole loop at a hive's real geometry, handing back her
+    /// screen position wherever `bee_offset` has one for her.
+    fn loop_of(a: &Arc, ex: f32, b: i32, steps: u32) -> Vec<(f32, Pos2)> {
+        let (ra, rb, rw) = (hash01(0, b, 1), hash01(0, b, 2), hash01(0, b, 5));
+        (0..=steps)
+            .filter_map(|k| {
+                let u = k as f32 / steps as f32;
+                let (dx, dy) = bee_offset(u, ra, rb, rw, a.rmax, a.reach, a.clear)?;
+                Some((u, pos2(ex + dx, a.ey + dy)))
+            })
+            .collect()
+    }
+
+    /// A bee leaves the *top of the panel*, not the middle of the sky.
+    ///
+    /// This is the one the owner reported: `bee_offset` goes dark for `u` in
+    /// `[0.42, 0.50)` and the climb used to be sized off `(horizon - top)`
+    /// while being flown from the entrance, which stands well in front of the
+    /// horizon. On a 1000 px panel that left the apex 57 px short of the top
+    /// edge at the far row and 152 px short — 15% of the panel — at the near
+    /// row, where the bees are biggest. She blinked out in clear sky and
+    /// blinked back in on the way home.
+    ///
+    /// Every slot is checked, because the near slots are the hard case and
+    /// they are the ones a player is looking at.
+    #[test]
+    fn a_departing_bee_is_off_the_top_of_the_panel_before_she_vanishes() {
+        for (rect, horizon) in panels() {
+            for spot in spots(rect, horizon, crate::sim::apiary::YARD_SLOTS.len()) {
+                let a = arc(rect, horizon, &spot);
+                // She has to be gone, not half-visible: her whole body must
+                // have cleared the edge.
+                let bee_r = (spot.bw * 0.08).clamp(2.6, 5.2);
+                for b in 0..32 {
+                    let path = loop_of(&a, spot.cx, b, 2000);
+                    let mut out = path.iter().filter(|(u, _)| *u < OUT_SPAN);
+                    let last = out.next_back().expect("the departure leg flew nothing");
+                    assert!(
+                        last.1.y + bee_r < rect.top(),
+                        "hive {} of {}x{}: bee {b} vanished at y {:.1}, {:.1}px inside \
+                         the top edge",
+                        spot.hi,
+                        rect.width(),
+                        rect.height(),
+                        last.1.y,
+                        last.1.y - rect.top(),
+                    );
+                    // …and comes back in from above, rather than popping into
+                    // existence in the middle of the sky.
+                    let home = path.iter().find(|(u, _)| *u >= HOME_SPAN);
+                    let first = home.expect("the return leg flew nothing");
+                    assert!(
+                        first.1.y + bee_r < rect.top(),
+                        "hive {} of {}x{}: bee {b} reappeared at y {:.1}, {:.1}px inside \
+                         the top edge",
+                        spot.hi,
+                        rect.width(),
+                        rect.height(),
+                        first.1.y,
+                        first.1.y - rect.top(),
+                    );
+                    // The return has to end back at the hive, or she has come
+                    // in from off-screen and stayed there.
+                    let lowest = path.iter().map(|(_, p)| p.y).fold(f32::MIN, f32::max);
+                    assert!(
+                        lowest >= rect.top(),
+                        "hive {}: bee {b} never came back down the panel",
+                        spot.hi,
+                    );
+                }
+            }
+        }
+    }
+
+    /// The board invariant, at the geometry the view actually uses rather than
+    /// at a made-up `rmax`. Raising the climb lengthens every control vector,
+    /// and the clamp that keeps a bee off the lawn has to survive that.
+    #[test]
+    fn no_bee_flies_below_the_entrance_at_any_hive_in_the_yard() {
+        for (rect, horizon) in panels() {
+            for spot in spots(rect, horizon, crate::sim::apiary::YARD_SLOTS.len()) {
+                let a = arc(rect, horizon, &spot);
+                for b in 0..32 {
+                    let low = loop_of(&a, spot.cx, b, 1000)
+                        .iter()
+                        .map(|(_, p)| p.y)
+                        .fold(f32::MIN, f32::max);
+                    assert!(
+                        low <= a.ey,
+                        "hive {}: bee {b} reached {:.2}px below the entrance board",
+                        spot.hi,
+                        low - a.ey,
+                    );
+                }
+            }
+        }
+    }
+
+    /// A taller climb must not turn into a wider one.
+    ///
+    /// The swing used to be `rmax * 0.45`, so deriving the climb from the
+    /// entrance would have widened it by the same factor it was raised by —
+    /// up to 1.6× at the near row, where 2 m of ground between neighbouring
+    /// slots is only about 261 px. It is read off the sky's height instead, so
+    /// the arcs stay exactly the width they were tuned to.
+    #[test]
+    fn raising_the_climb_did_not_widen_the_arc() {
+        for (rect, horizon) in panels() {
+            // What the swing was before the climb was re-anchored.
+            let was = (horizon - rect.top()) * 1.05 * 0.45;
+            for spot in spots(rect, horizon, crate::sim::apiary::YARD_SLOTS.len()) {
+                let a = arc(rect, horizon, &spot);
+                let widest = |reach: f32| {
+                    (0..32)
+                        .map(|b| {
+                            let (ra, rb, rw) = (hash01(0, b, 1), hash01(0, b, 2), hash01(0, b, 5));
+                            (0..=500)
+                                .filter_map(|k| {
+                                    bee_offset(k as f32 / 500.0, ra, rb, rw, a.rmax, reach, a.clear)
+                                })
+                                .map(|(dx, _)| dx.abs())
+                                .fold(0.0f32, f32::max)
+                        })
+                        .fold(0.0f32, f32::max)
+                };
+                let (now, before) = (widest(a.reach), widest(was));
+                assert!(
+                    now <= before + 0.5,
+                    "hive {}: the arc widened from {before:.1}px to {now:.1}px",
+                    spot.hi,
+                );
+                // And the hives next door are still not being flown over any
+                // more than they were.
+                assert!(
+                    now < before + 0.5 && a.reach <= was + 0.01,
+                    "hive {}: swing {:.1}px is wider than the tuned {was:.1}px",
+                    spot.hi,
+                    a.reach,
+                );
+            }
+        }
+    }
+
+    /// She still faces the way she is going on both legs, at every hive. The
+    /// facing is read off the path by sampling it a little further on, so it
+    /// has to be given the same `rmax` and `reach` the path was flown with —
+    /// pass it one and not the other and half the yard flies backwards again.
+    #[test]
+    fn every_hives_bees_face_the_way_they_fly() {
+        const SPAN: f32 = 0.05;
+        for (rect, horizon) in panels() {
+            for spot in spots(rect, horizon, crate::sim::apiary::YARD_SLOTS.len()) {
+                let a = arc(rect, horizon, &spot);
+                for b in 0..16 {
+                    let (ra, rb, rw) = (hash01(0, b, 1), hash01(0, b, 2), hash01(0, b, 5));
+                    let (mut checked, mut backwards) = (0, 0);
+                    for k in 0..=200 {
+                        let u = k as f32 / 200.0;
+                        // The landing spiral sweeps through every heading, so
+                        // only the two flight legs are judged.
+                        if !(0.02..0.75).contains(&u) {
+                            continue;
+                        }
+                        let (Some((x0, _)), Some((x1, _))) = (
+                            bee_offset(u, ra, rb, rw, a.rmax, a.reach, a.clear),
+                            bee_offset(u + SPAN, ra, rb, rw, a.rmax, a.reach, a.clear),
+                        ) else {
+                            continue;
+                        };
+                        // Ignore the top of the arc, where she turns round and
+                        // is barely crossing the scene at all.
+                        if (x1 - x0).abs() < 4.0 {
+                            continue;
+                        }
+                        checked += 1;
+                        backwards += ((x1 - x0).signum()
+                            != bee_facing(u, ra, rb, rw, a.rmax, a.reach, a.clear))
+                            as i32;
+                    }
+                    assert!(checked > 30, "hive {}: only {checked} samples", spot.hi);
+                    assert_eq!(
+                        backwards, 0,
+                        "hive {}: bee {b} flew backwards for {backwards} of {checked} samples",
+                        spot.hi,
+                    );
+                }
+            }
         }
     }
 }
