@@ -16,6 +16,7 @@ mod operation;
 mod overlay;
 mod overview;
 mod palette;
+mod sprite;
 mod stack;
 mod summary;
 mod terrain;
@@ -375,9 +376,42 @@ enum BusyThen {
 }
 
 /// The eframe application: the simulation plus GUI-only view state.
+/// What the player has chosen about how the game is *drawn*.
+///
+/// Not to be confused with `HiveSettings`, which is how a colony is *run* and
+/// is saved with the game. These are preferences about this machine's
+/// rendering, so they are deliberately not saved: a game carried to another
+/// computer should draw itself the way that computer can.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Settings {
+    /// Whether bees below `bee::Lod::Full` are drawn from the sprite sheet
+    /// instead of as vector geometry.
+    ///
+    /// On by default, because a sprite bee is eight to twelve vertices against
+    /// a blob's forty and a simple bee's hundred and fifty, and the whole point
+    /// of the performance series is that a crowd should be affordable on a weak
+    /// machine and in a browser tab.
+    ///
+    /// It is a switch and not a one-way door for three reasons: it is how the
+    /// two drawings are compared side by side, it is what a player on a machine
+    /// with a broken texture path falls back to, and it is how the geometry
+    /// diagnostic measures what the sheet is actually saving. It is not a fork
+    /// in the drawing — the vector path has to exist for `Full` whatever this
+    /// says.
+    pub bee_sprites: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { bee_sprites: true }
+    }
+}
+
 struct GuiApp {
     app: App,
     view: GuiView,
+    /// How this machine draws the game. See [`Settings`].
+    settings: Settings,
     /// Overworld hex radius in pixels (zoom).
     world_size: f32,
     /// Smallest overworld zoom that still frames the whole island in the current
@@ -474,6 +508,7 @@ impl GuiApp {
         Self {
             app,
             view: GuiView::Overworld,
+            settings: Settings::default(),
             world_size: 12.0,
             min_zoom: MIN_ZOOM,
             cam: cam_on(fx, fy),
@@ -1405,6 +1440,14 @@ impl GuiApp {
                 ui.label("O / Esc — back to the overworld");
             }
         }
+        ui.separator();
+        hdr(ui, "Drawing");
+        ui.checkbox(&mut self.settings.bee_sprites, "Sprite bees at small sizes")
+            .on_hover_text(
+                "Draws distant and crowded bees from a baked sheet instead of as \
+             geometry: three or four times fewer vertices on a busy frame. \
+             Turn it off if bees look wrong, or to compare the two drawings.",
+            );
     }
 
     /// The colony status dashboard (right panel): whole-operation totals, the
@@ -3137,6 +3180,10 @@ impl GuiApp {
     /// was given, which is what the panels around it are there to leave room
     /// for.
     fn draw(&mut self, ui: &mut egui::Ui) -> egui::Rect {
+        // The drawing settings are read by the bee art itself, several views
+        // down, so they are left where it can find them rather than threaded
+        // through every view's arguments.
+        bee::set_sprites(ui.ctx(), self.settings.bee_sprites);
         egui::Panel::top("timebar").show(ui, |ui| self.top_bar(ui));
 
         // The status panel is the player's instrument board, but it is also
@@ -3438,9 +3485,16 @@ pub fn run_web() {
 pub(crate) struct Geometry {
     /// How many bees the frame asked [`bee::add`] for.
     pub bees: usize,
-    /// Of `vertices`, how many the bees and their shadows accounted for. The
-    /// rest is the scene they stand on, which this drawing cannot move.
+    /// Of `vertices`, how many the bees themselves accounted for. The rest is
+    /// the scene they stand on, which this drawing cannot move.
+    ///
+    /// It used to include the shadow discs the comb view dropped under its
+    /// crowd; those are gone, so this is now bees and nothing else.
     pub bee_vertices: usize,
+    /// The same split by tier — `[(bees, vertices); 3]`, `Full`, `Simple`,
+    /// `Blob` — so that a view whose every bee is `Full` can be told from one
+    /// the sprite sheet has already emptied.
+    pub tiers: [(usize, usize); 3],
     /// Leaf shapes handed to the tessellator, counting into nested `Shape::Vec`
     /// rather than calling each of those one shape.
     pub shapes: usize,
@@ -3501,6 +3555,20 @@ pub(crate) fn geometry_at(
     frames: usize,
     warm: bool,
 ) -> Geometry {
+    geometry_drawn(app, view, size, frames, warm, true)
+}
+
+/// [`geometry_at`], with the `bee_sprites` setting under the caller's hand, so
+/// that the diagnostic can measure the same frame both ways.
+#[cfg(test)]
+pub(crate) fn geometry_drawn(
+    app: App,
+    view: &str,
+    size: egui::Vec2,
+    frames: usize,
+    warm: bool,
+    sprites: bool,
+) -> Geometry {
     fn leaves(shape: &egui::Shape, out: &mut usize) {
         match shape {
             egui::Shape::Vec(v) => {
@@ -3513,6 +3581,7 @@ pub(crate) fn geometry_at(
     }
 
     let mut gui = GuiApp::with_app(app);
+    gui.settings.bee_sprites = sprites;
     gui.view = match view {
         "yard" => GuiView::Yard,
         "comb" => GuiView::Comb,
@@ -3555,6 +3624,7 @@ pub(crate) fn geometry_at(
         out.builds = cache_builds(&ctx) - before;
         out.bees = bee::drawn_count();
         out.bee_vertices = bee::drawn_vertices();
+        out.tiers = bee::drawn_tiers();
         let (frame_scans, scanned_cells, work_spot_reads) =
             crate::sim::hive::interior_anim::scans::counts();
         out.frame_scans = frame_scans;
@@ -3587,8 +3657,9 @@ pub(crate) fn geometry_at(
 /// on-screen radius measured at, and the vertices she tessellates to. The
 /// per-bee budget the views are spending, for `gui_geometry_report`.
 #[cfg(test)]
-pub(crate) fn bee_tier_costs() -> Vec<(String, f32, usize)> {
+pub(crate) fn bee_tier_costs(sprites: bool) -> Vec<(String, f32, usize)> {
     let ctx = egui::Context::default();
+    bee::set_sprites(&ctx, sprites);
     let mut out = Vec::new();
     // 14.6 is the comb's own bee on a 1600-wide window, which is the figure
     // the budget is argued over.
@@ -3658,7 +3729,7 @@ pub(crate) fn bee_tier_costs() -> Vec<(String, f32, usize)> {
 /// vertices and 7 ms, so this measures the same crowd rather than arguing from
 /// a per-bee figure.
 #[cfg(test)]
-pub(crate) fn bee_crowd_cost(n: usize, r: f32) -> (String, usize, f32, f32) {
+pub(crate) fn bee_crowd_cost(n: usize, r: f32, sprites: bool) -> (String, usize, f32, f32) {
     let lit = |c: egui::Color32, _: f32| c;
     let bee = bee::Bee {
         lit: &lit,
@@ -3675,18 +3746,12 @@ pub(crate) fn bee_crowd_cost(n: usize, r: f32) -> (String, usize, f32, f32) {
         coat: bee::Coat::WORKER,
         caste: bee::Caste::Worker,
     };
-    let start = std::time::Instant::now();
-    let mut mesh = egui::Mesh::default();
-    for i in 0..n {
-        let x = 20.0 + (i % 40) as f32 * 2.5 * r;
-        let y = 20.0 + (i / 40) as f32 * 2.5 * r;
-        bee::add(&mut mesh, egui::pos2(x, y), bee::scale_for(r), &bee);
-    }
-    let build_ms = start.elapsed().as_secs_f32() * 1000.0;
-    let verts = mesh.vertices.len();
     let ctx = egui::Context::default();
+    bee::set_sprites(&ctx, sprites);
     // The tessellator wants fonts loaded even for a mesh that has no text in
-    // it, and they only arrive on the first pass through the context.
+    // it, and they only arrive on the first pass through the context. Baking
+    // the sheet also wants a context that has been through a frame, and both
+    // happen here so that neither lands inside the timed stretch below.
     let _ = ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -3697,6 +3762,16 @@ pub(crate) fn bee_crowd_cost(n: usize, r: f32) -> (String, usize, f32, f32) {
         },
         |_| {},
     );
+    let empty = bee::crowd(&ctx);
+    let start = std::time::Instant::now();
+    let mut mesh = empty.clone();
+    for i in 0..n {
+        let x = 20.0 + (i % 40) as f32 * 2.5 * r;
+        let y = 20.0 + (i / 40) as f32 * 2.5 * r;
+        bee::add(&mut mesh, egui::pos2(x, y), bee::scale_for(r), &bee);
+    }
+    let build_ms = start.elapsed().as_secs_f32() * 1000.0;
+    let verts = mesh.vertices.len();
     let shapes = vec![egui::epaint::ClippedShape {
         clip_rect: egui::Rect::EVERYTHING,
         shape: egui::Shape::mesh(mesh),

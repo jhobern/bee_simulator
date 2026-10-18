@@ -26,9 +26,16 @@ pub struct Coat {
     /// Bands, and the overall read of the animal at a distance.
     pub band: Color32,
     /// The dark between the bands, and the sting end.
-    pub dark: Color32,
-    /// The thorax's fur.
-    pub fuzz: Color32,
+    ///
+    /// Private, and so is `fuzz`, because the sprite sheet bakes both: the
+    /// trim cell is one picture shared by every bee, painted in a worker's
+    /// dark and fur. A bee built with her own would wear the worker's below
+    /// `FULL_FROM` and her own above it — a colour that changes at a zoom
+    /// threshold. [`Coat::banded`] is the only way to vary a coat, and it
+    /// varies the one thing the sheet leaves to the vertex.
+    dark: Color32,
+    /// The thorax's fur. Private for the reason [`Coat::dark`] gives.
+    fuzz: Color32,
 }
 
 impl Coat {
@@ -280,9 +287,9 @@ const WING_HALF: f32 = 3.7;
 /// stamping an oval costs the drawing nothing.
 const ABDOMEN_STEPS: usize = 10;
 /// How far the front of the head reaches ahead of the thorax, in body units:
-/// the head's centre plus its own half-length. Only the tests need it spelled
-/// out; the drawing places the head directly.
-#[cfg(test)]
+/// the head's centre plus its own half-length. The drawing places the head
+/// directly; this is for the things that need to know how far forward she
+/// goes — the tests, and the cell the sprite sheet has to fit her into.
 const HEAD_FRONT: f32 = -3.1 - 1.0;
 
 /// How long a bee of this caste is drawn, nose to abdomen tip, in body units.
@@ -379,6 +386,9 @@ static DRAWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::n
 pub(super) fn drawn_reset() {
     DRAWN.store(0, std::sync::atomic::Ordering::Relaxed);
     VERTS.store(0, std::sync::atomic::Ordering::Relaxed);
+    for t in &TIERS {
+        t.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -405,6 +415,28 @@ pub(super) fn drawn_vertices() -> usize {
     VERTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The same tally split by tier, as `[(bees, vertices); 3]` indexed
+/// `Full`, `Simple`, `Blob`.
+///
+/// A view's total says what the crowd cost; this says which tier it cost it
+/// at, which is the only way to tell a view the sheet cannot help — because
+/// every bee in it is `Full` — from one it has already helped.
+#[cfg(test)]
+static TIERS: [std::sync::atomic::AtomicUsize; 6] = [
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+];
+
+#[cfg(test)]
+pub(super) fn drawn_tiers() -> [(usize, usize); 3] {
+    let at = |i: usize| TIERS[i].load(std::sync::atomic::Ordering::Relaxed);
+    [(at(0), at(1)), (at(2), at(3)), (at(4), at(5))]
+}
+
 /// Draw one bee centred on `p` at scale `s` (an ordinary worker is about
 /// `8.8 * s` long).
 ///
@@ -413,7 +445,7 @@ pub(super) fn drawn_vertices() -> usize {
 /// shared mesh instead — that is the whole point of the mesh — but a view
 /// drawing one bee at a time loses nothing here.
 pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
-    let mut mesh = Mesh::default();
+    let mut mesh = crowd(painter.ctx());
     add(&mut mesh, p, s, bee);
     if !mesh.is_empty() {
         painter.add(Shape::mesh(mesh));
@@ -430,21 +462,62 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
 /// How much of the animal is actually drawn follows her size on screen — see
 /// [`Lod`]. Nothing about *where* she is, which way she faces or how she is
 /// animated depends on it; only how much detail is worth spending on her.
+///
+/// Below `Full` the drawing is a handful of textured quads cut from the sprite
+/// sheet rather than the vector animal — but only if `mesh` is already carrying
+/// the sheet's texture. An untextured mesh always gets the vector path, which
+/// is what the `bee_sprites` setting switches by simply not putting the texture
+/// on. A mesh can hold one texture and no more, so a textured mesh's *vector*
+/// vertices are pointed at the sheet's one opaque white texel instead of at
+/// egui's font atlas: that is what lets a single mesh carry a crowd of mixed
+/// tiers, which the forage scene needs and the comb will need as it zooms.
 pub fn add(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
     #[cfg(test)]
     let before = mesh.vertices.len();
-    body(mesh, p, s, bee);
+    let s = s.max(0.35);
+    let lod = lod_for(s * REACH);
+    let sheet = mesh.texture_id != egui::TextureId::default();
+    match (sheet, Tier::of(lod)) {
+        (true, Some(tier)) => sprites(mesh, p, s, bee, tier),
+        _ => {
+            let first = mesh.vertices.len();
+            body(mesh, p, s, bee, lod, s);
+            if sheet {
+                for v in &mut mesh.vertices[first..] {
+                    v.uv = LAYOUT.white;
+                }
+            }
+        }
+    }
     #[cfg(test)]
     {
         DRAWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         charge(mesh.vertices.len() - before);
+        let rung = match lod {
+            Lod::Full => 0,
+            Lod::Simple => 1,
+            Lod::Blob => 2,
+        };
+        TIERS[rung * 2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        TIERS[rung * 2 + 1].fetch_add(
+            mesh.vertices.len() - before,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 }
 
-/// The drawing itself. Split from [`add`] only so that the test-build tally can
+/// The drawing itself. Split from [`add`] so that the test-build tally can
 /// measure what one call put in the mesh without threading a return value
-/// through every early exit in it.
-fn body(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
+/// through every early exit in it — and so that the sprite sheet can bake one
+/// tier's worth of geometry at a size of its own choosing.
+///
+/// `lod` is how much of the animal to draw and `look` the scale the *detail*
+/// decisions are made at, which is normally `s` and is not when baking: a cell
+/// is rasterised at about twice the size it will be drawn, and a bee baked with
+/// the banding, the eyes and the wing-wash of a bee twice as big does not match
+/// the vector bee she takes over from at the tier boundary. Sizes that are
+/// geometry — a leg's width, how finely a curve is cut — stay on `s`.
+fn body(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee, lod: Lod, look: f32) {
     let Bee {
         lit,
         light,
@@ -469,7 +542,6 @@ fn body(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
         eye_gap,
     } = caste.build();
     let s = s.max(0.35);
-    let lod = lod_for(s * REACH);
     // How many straight steps an ellipse is cut into at this tier. Twelve is
     // past the point a curve on screen stops looking cut; six is enough for
     // something a few pixels across.
@@ -604,7 +676,7 @@ fn body(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
     // floored at 0.6 pt, so under about eleven points of radius a leg is
     // already a hairline the renderer cannot thin any further: what the player
     // sees there is a faint smudge under the body, not six legs.
-    if lod == Lod::Full && s > 1.0 {
+    if lod == Lod::Full && look > 1.0 {
         // Thin, and well short of the body's dark. Seen from above, a real bee
         // keeps nearly all of her legs tucked underneath her: in a photograph
         // of a working frame most of the crowd show no legs at all, and the
@@ -744,9 +816,9 @@ fn body(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
     // stay fine and close rather than stretching into broad stripes. They are
     // not multiplied by her full length — a real queen is not a longer wasp,
     // and spacing them out is as wrong as spreading five across her.
-    let bands = if s > 1.9 {
+    let bands = if look > 1.9 {
         5
-    } else if s > 1.1 {
+    } else if look > 1.1 {
         4
     } else {
         2
@@ -857,7 +929,7 @@ fn body(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
     // visible once she is drawn big enough for a wing to be worth seeing.
     let rest = 1.0 - wing;
     if rest > 0.01 {
-        let show = 0.5 + 0.5 * ((s - 1.0) / 2.0).clamp(0.0, 1.0);
+        let show = 0.5 + 0.5 * ((look - 1.0) / 2.0).clamp(0.0, 1.0);
         let a = (78.0 * rest * show * light.max(0.5)) as u8;
         // Warm rather than blue-white, and not even neutral: a real wing over a
         // gold abdomen tints it, it does not bleach it. A cold or a plain white
@@ -892,7 +964,7 @@ fn body(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
             let c = at(WING_ROOT, off);
             let half = WING_HALF * s;
             oval(mesh, c, half, 0.66 * s, lean + skew, segs, pane);
-            if s > 0.9 {
+            if look > 0.9 {
                 let ang = lean + skew;
                 let along = vec2(ang.cos(), ang.sin()) * half * 0.94;
                 let out = vec2(-ang.sin(), ang.cos()) * 0.34 * s * side * dir;
@@ -940,7 +1012,7 @@ fn body(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
     // worker's thorax is the furriest part of her and the one place the
     // silhouette should *not* have a clean edge; a hard-edged disc reads as a
     // bead threaded onto her, however well its colour is judged.
-    if lod == Lod::Full && s > 2.0 {
+    if lod == Lod::Full && look > 2.0 {
         let fur = col(coat.fuzz, 1.0);
         let pw = (0.1 * s).max(0.5);
         let pc = Color32::from_rgba_unmultiplied(fur.r(), fur.g(), fur.b(), 120);
@@ -992,7 +1064,7 @@ fn body(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
         segs,
         col(mix(coat.dark, coat.fuzz, 0.3), 0.85),
     );
-    if s > 0.8 {
+    if look > 0.8 {
         // Dark brown rather than black: a compound eye is the largest
         // feature on her face, and at full black it is a hole in the drawing.
         let eye_col = col(Color32::from_rgb(38, 28, 22), 0.4);
@@ -1031,7 +1103,7 @@ fn body(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
             );
         }
     }
-    if lod == Lod::Full && s > 2.5 && !top {
+    if lod == Lod::Full && look > 2.5 && !top {
         oval(
             mesh,
             at(-3.6, -0.9),
@@ -1044,7 +1116,7 @@ fn body(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
     }
     // Antennae, like the legs, are a hairline below `Full` and only fog her
     // head there.
-    if lod == Lod::Full && s > 1.0 {
+    if lod == Lod::Full && look > 1.0 {
         let aw = (0.3 * s).max(0.7);
         let ac = col(coat.dark, 0.9);
         for k in 0..2 {
@@ -1255,9 +1327,762 @@ fn path(mesh: &mut Mesh, pts: &[Pos2], w: f32, color: Color32) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The sprite sheet: the small tiers, baked once from the drawing above.
+// ---------------------------------------------------------------------------
+
+/// Which rung of the ladder a sheet cell stands in for.
+///
+/// `Full` has no sprite and is not meant to get one. The comb zooms, and a
+/// fixed-resolution cell blurs the moment the bee's on-screen radius passes the
+/// texel density it was baked at; at `Full` there are also far fewer bees on
+/// screen, so the vertices the sheet would save are vertices nobody is short
+/// of. Keeping the vector path is not a compromise — it is where the detail
+/// G3 made parametric still lives.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tier {
+    Simple,
+    Blob,
+}
+
+/// How far past her own radius a bee reaches, which is what a quad has to
+/// cover if a beating wing is not to be clipped off at the cell edge. P1's own
+/// fits-the-room test allows a fifth; a twentieth over that is the margin.
+const SPREAD: f32 = 1.25;
+
+/// The same, for a caste whose body alone already reaches further than that.
+///
+/// `scale_for` fits a *worker* in the room it is given, and the extra length
+/// of a drone or a queen is all added behind the waist rather than scaled out
+/// of the drawing — so a queen's sting ends about twice her radius from her
+/// centre. The vector drawing is content to let her overhang the circle she
+/// was given; a cell is not, because what hangs over its edge is either cut
+/// off or is the neighbour's. So her cell is cut to her own reach, and the
+/// quad that carries it is cut to match: a queen among her daughters comes out
+/// the size the vector drawing made her, which is the point of her.
+fn reach_of(caste: Caste) -> f32 {
+    let tip = ABDOMEN_FRONT + 2.0 * ABDOMEN_HALF * caste.build().long;
+    SPREAD.max(tip.max(-HEAD_FRONT) / REACH)
+}
+
+/// Transparent texels left inside every cell, so that the sampler blending
+/// across a cell boundary finds nothing rather than finding the neighbour.
+///
+/// A twentieth of the cell rather than a fixed count, so that the two tiers
+/// draw their quads at the same multiple of the bee inside them: a fixed
+/// gutter is twice the proportion of a `Blob`'s cell that it is of a
+/// `Simple`'s, which would make the blob's quad the larger of the two
+/// relative to its bee. One texel on the smaller cell is still enough for a
+/// bilinear tap, which only ever reaches half a texel past the edge.
+fn gutter(cell: usize) -> f32 {
+    cell as f32 / 20.0
+}
+
+impl Tier {
+    /// Which tier, if any, draws `lod` from the sheet.
+    fn of(lod: Lod) -> Option<Tier> {
+        match lod {
+            Lod::Full => None,
+            Lod::Simple => Some(Tier::Simple),
+            Lod::Blob => Some(Tier::Blob),
+        }
+    }
+
+    /// The side of this tier's cell, in texels.
+    ///
+    /// Twice the largest bee the tier ever draws, which is what keeps the band
+    /// just under the boundary sharp: the GPU minifying a cell by half is doing
+    /// what a mip level would have done, where magnifying one is simply blur.
+    /// The two tiers get their own size because a `Blob` baked in a `Simple`
+    /// cell would be minified six-fold, and egui has no mip chain to do that
+    /// without sparkling.
+    const fn cell(self) -> usize {
+        match self {
+            // 2 x 2 x FULL_FROM (9.6), rounded up to a round number of texels.
+            Tier::Simple => 40,
+            // 2 x 2 x BLOB_UNDER (5.0).
+            Tier::Blob => 20,
+        }
+    }
+
+    /// The on-screen radius this caste's bee is drawn at while baking: as
+    /// large as her own reach lets her be inside the cell, because every texel
+    /// of the cell she does not fill is resolution thrown away.
+    fn baked(self, caste: Caste) -> f32 {
+        (self.cell() as f32 / 2.0 - gutter(self.cell())) / reach_of(caste)
+    }
+
+    /// The scale the cell's *detail* decisions are taken at: the middle of the
+    /// band of sizes this tier covers, rather than the size it is baked at.
+    /// See [`body`] — a cell baked with the banding of a bee twice as big does
+    /// not match the vector bee it takes over from.
+    fn look(self) -> f32 {
+        scale_for(match self {
+            Tier::Simple => 0.5 * (BLOB_UNDER + FULL_FROM),
+            Tier::Blob => 0.5 * BLOB_UNDER,
+        })
+    }
+
+    /// How many phases of the wing-beat this tier keeps.
+    ///
+    /// Four at `Simple`, where the pair sweep through a visible arc. One at
+    /// `Blob`, where the whole beat is a single faint smear that does not move
+    /// with the phase anyway, so a second frame of it would be the same
+    /// picture twice.
+    const fn beats(self) -> usize {
+        match self {
+            Tier::Simple => 4,
+            Tier::Blob => 1,
+        }
+    }
+
+    /// How many cells one caste in one view costs at this tier.
+    const fn parts(self) -> usize {
+        // Coat, pollen, folded wings, and one per beat phase.
+        3 + self.beats()
+    }
+
+    const fn each() -> [Tier; 2] {
+        [Tier::Simple, Tier::Blob]
+    }
+}
+
+/// What the wings are doing, as far as the sheet can tell them apart.
+///
+/// The drawing takes `wing` as a continuous 0..1 — how hard she is working
+/// them — and the sheet cannot: a cell is a picture, so the strength has to
+/// become a choice between pictures. Folded or beating is the choice that
+/// survives, because the two are different *shapes* rather than the same shape
+/// at different strengths. The comb's dancer, who beats hers at 0.55, is drawn
+/// at a full beat from under ten points of radius, where the difference is a
+/// shade of a translucent wash.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Wings {
+    Folded,
+    Beat(usize),
+}
+
+/// One layer of a sprite bee.
+///
+/// Three and not one because egui multiplies a *single* vertex colour through
+/// the texture, and G3 made two of a bee's colours independent of each other:
+/// her coat says what job she is doing and her baskets say what flower she has
+/// been on. Baking either into the cell would throw that away, so each gets its
+/// own quad and its own vertex colour, and what is left — the fur, the dark
+/// bands, the eyes and the wings, which are the same on every bee — is baked
+/// with its real colours on one shared quad.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Part {
+    /// The abdomen, as a mask, tinted with the coat's band colour.
+    Coat,
+    /// The pollen baskets, as a mask, tinted with the load's own colour.
+    ///
+    /// One cell, baked at a full load, so a sprite bee's baskets are the right
+    /// *colour* for what she is carrying but always the size of a full load.
+    /// The vector drawing runs their radius from `0.45 s` to `1.2 s` — a 2.7x
+    /// span, which in a `Simple` cell is 1.5 to 3.6 texels of radius and on
+    /// screen, at the top of the band that tier covers, is a blob between
+    /// about 2 and 5 px across.
+    ///
+    /// Not quantised the way [`Wings`] is, because of who actually varies it.
+    /// The comb — the view the sheet exists for, and the only one that draws
+    /// hundreds of bees at these sizes — passes 0.0 or 1.0 and nothing
+    /// between: a bee is carrying a load of pollen or she is not. Only the
+    /// forage scene passes a fraction, and only its distant bees are small
+    /// enough to reach a tier the sheet serves. Four steps of load would take
+    /// the sheet from 66 cells to 102 and the page from 256 x 320 to 256 x
+    /// 480, which is 160 KB more texture on exactly the weak machines this
+    /// series is spending texture to help. So the load is quantised to one
+    /// step, and this is the note that says so.
+    Pollen,
+    /// Everything that does not vary from bee to bee, in its own colours.
+    Trim(Wings),
+}
+
+/// One cell of the sheet.
+///
+/// The enumeration is deliberately small: it is built from what is actually
+/// *visible* below ten points of radius, not from everything a [`Bee`] can
+/// express. Walking gait, the tongue, the thoracic pile and the antennae are
+/// all sub-pixel there and the drawing already refuses to draw them, so none of
+/// them is a cell. What is left is the caste (three builds), the view (from
+/// above on the comb, from the side in the air) and the wings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SpriteKey {
+    pub tier: Tier,
+    /// Seen from above, as the comb sees her, rather than from the side.
+    pub top: bool,
+    pub caste: Caste,
+    pub part: Part,
+}
+
+/// How many castes the sheet carries one of each for.
+const CASTES: usize = 3;
+/// How many points of view: from above and from the side.
+const VIEWS: usize = 2;
+
+impl SpriteKey {
+    /// Which cell of the sheet this key is in.
+    ///
+    /// The caste arm is written out rather than derived, so that a fourth caste
+    /// is a compile error here — a sheet silently one cell short would show the
+    /// new bee as whichever of her sisters happened to land in her slot.
+    fn slot(self) -> usize {
+        let caste = match self.caste {
+            Caste::Worker => 0,
+            Caste::Drone => 1,
+            Caste::Queen => 2,
+        };
+        let part = match self.part {
+            Part::Coat => 0,
+            Part::Pollen => 1,
+            Part::Trim(Wings::Folded) => 2,
+            Part::Trim(Wings::Beat(k)) => 3 + k.min(self.tier.beats() - 1),
+        };
+        let before = match self.tier {
+            Tier::Simple => 0,
+            Tier::Blob => VIEWS * CASTES * Tier::Simple.parts(),
+        };
+        before + (usize::from(self.top) * CASTES + caste) * self.tier.parts() + part
+    }
+}
+
+/// Every cell of the sheet, in slot order.
+fn keys() -> Vec<SpriteKey> {
+    let mut out = Vec::new();
+    for tier in Tier::each() {
+        for top in [false, true] {
+            for caste in [Caste::Worker, Caste::Drone, Caste::Queen] {
+                for part in [Part::Coat, Part::Pollen, Part::Trim(Wings::Folded)] {
+                    out.push(SpriteKey {
+                        tier,
+                        top,
+                        caste,
+                        part,
+                    });
+                }
+                for k in 0..tier.beats() {
+                    out.push(SpriteKey {
+                        tier,
+                        top,
+                        caste,
+                        part: Part::Trim(Wings::Beat(k)),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// How many cells the bee sheet holds, not counting the white texel.
+const CELLS: usize = VIEWS * CASTES * (Tier::Simple.parts() + Tier::Blob.parts());
+
+/// The side of the white cell, in texels. Four so that there is a texel of
+/// margin on every side of the one the drawing samples.
+const WHITE_CELL: usize = 4;
+
+/// The page width the cells are packed across. 256 holds six `Simple` cells to
+/// a row and brings the whole sheet in at well under the 512 x 512 the plan
+/// budgeted, which matters because a weak machine's texture memory is the thing
+/// this series is spending to save vertices.
+const PAGE: usize = 256;
+
+/// Where everything lives on the page.
+///
+/// Worked out from the cell sizes alone — a pure function of the enumeration
+/// above — so [`add`] can emit a quad's texture coordinates without being
+/// handed the texture. That is what lets the drawing keep P1's signature.
+struct Layout {
+    packing: super::sprite::Packing,
+    /// The one opaque white texel, which is what the *vector* path's vertices
+    /// point at when they are going into a textured mesh. A mesh carries one
+    /// texture, so without this a view could not hold a crowd of mixed tiers.
+    white: Pos2,
+}
+
+static LAYOUT: std::sync::LazyLock<Layout> = std::sync::LazyLock::new(|| {
+    let mut sizes: Vec<usize> = keys().iter().map(|k| k.tier.cell()).collect();
+    debug_assert_eq!(sizes.len(), CELLS);
+    sizes.push(WHITE_CELL);
+    let packing = super::sprite::Packing::new(&sizes, PAGE);
+    let white = packing.uv(CELLS).center();
+    Layout { packing, white }
+});
+
+/// Where the `bee_sprites` setting is kept while the frame is drawn.
+///
+/// On the context rather than threaded through every view's arguments: it is
+/// one bit that only the innermost drawing cares about, and the three views it
+/// would have to be carried through are the three files the rest of the
+/// performance series is also editing.
+fn switch() -> egui::Id {
+    egui::Id::new("bee_sprites")
+}
+
+/// Turn the sheet on or off for the frames that follow. See
+/// [`crate::gui::Settings::bee_sprites`] for why the switch exists.
+pub fn set_sprites(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(switch(), on));
+}
+
+/// The sheet to draw the small tiers from, or `None` when the setting is off —
+/// in which case nothing is ever baked, which is the point of having the
+/// switch at all.
+pub fn sheet(ctx: &egui::Context) -> Option<egui::TextureId> {
+    ctx.data(|d| d.get_temp::<bool>(switch()))
+        .unwrap_or(true)
+        .then(|| atlas(ctx))
+}
+
+/// A mesh for a crowd of bees, carrying the sheet if the setting allows it.
+///
+/// Views build one of these instead of a bare [`Mesh`]. One mesh still holds
+/// the whole crowd, whatever mixture of tiers it is: the vector path points its
+/// vertices at the sheet's white texel when the mesh is textured, so the two
+/// paths share a buffer and keep their drawing order.
+pub fn crowd(ctx: &egui::Context) -> Mesh {
+    Mesh {
+        texture_id: sheet(ctx).unwrap_or_default(),
+        ..Default::default()
+    }
+}
+
+/// The sheet's texture, baked and uploaded the first time it is asked for and
+/// held on the context thereafter.
+fn atlas(ctx: &egui::Context) -> egui::TextureId {
+    let id = egui::Id::new("bee_sprite_sheet");
+    if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return tex.id();
+    }
+    let tex = super::sprite::bake(ctx, "bee_sprites", &LAYOUT.packing, &bake_cells());
+    let out = tex.id();
+    ctx.data_mut(|d| d.insert_temp(id, tex));
+    out
+}
+
+/// Rasterise every cell of the sheet.
+fn bake_cells() -> Vec<Vec<super::sprite::Layer>> {
+    let mut out: Vec<Vec<super::sprite::Layer>> = Vec::with_capacity(CELLS + 1);
+    out.extend(keys().into_iter().map(cell_layers));
+    // The white texel, inset so that the sampler cannot reach the transparent
+    // page around it however the quad lands on the grid.
+    let m = 1.0;
+    let n = WHITE_CELL as f32 - 1.0;
+    out.push(vec![super::sprite::Layer::fill(
+        Color32::WHITE,
+        vec![
+            [pos2(m, m), pos2(n, m), pos2(n, n)],
+            [pos2(m, m), pos2(n, n), pos2(m, n)],
+        ],
+    )]);
+    out
+}
+
+/// Which wings a cell is baked with. The abdomen and the baskets are the same
+/// shape whatever the wings are doing, so their cells are baked folded.
+fn cell_wings(key: SpriteKey) -> Wings {
+    match key.part {
+        Part::Trim(w) => w,
+        Part::Coat | Part::Pollen => Wings::Folded,
+    }
+}
+
+/// How loaded the baskets are in the bee a cell is baked from.
+///
+/// Only the cell that *draws* the baskets is baked with any: a laden bee's
+/// Pollen quad is drawn last and over everything, but an unladen one has no
+/// Pollen quad at all, so a basket baked into the Coat and Trim cells would
+/// punch a hole in them that nothing ever fills back in. Most bees on a comb
+/// carry nothing, so that is the common case and not the far one. See
+/// [`Part::Pollen`] for the load the baskets are baked at, which is one load
+/// and not a range.
+fn cell_pollen(key: SpriteKey) -> f32 {
+    match key.part {
+        Part::Pollen => 1.0,
+        Part::Coat | Part::Trim(_) => 0.0,
+    }
+}
+
+/// The cell's bee, drawn once, in whatever two colours the caller wants to
+/// find out about. See [`Mixture`] for why she is drawn more than once.
+///
+/// Split out so that the tests can get at the vector drawing a cell is cut
+/// from — the only honest reference for what the sprite is supposed to look
+/// like — without keeping their own copy of how the bee is posed.
+fn cell_mesh(key: SpriteKey, pollen: f32, band: Color32, load: Color32) -> Mesh {
+    let cell = key.tier.cell() as f32;
+    let centre = pos2(cell / 2.0, cell / 2.0);
+    let s = scale_for(key.tier.baked(key.caste));
+    let lod = match key.tier {
+        Tier::Simple => Lod::Simple,
+        Tier::Blob => Lod::Blob,
+    };
+    let wings = cell_wings(key);
+    let lit = |c: Color32, _: f32| c;
+    let mut mesh = Mesh::default();
+    let bee = Bee {
+        lit: &lit,
+        light: 1.0,
+        key_side: 0.0,
+        pose: if key.top {
+            Pose::Top { heading: 0.0 }
+        } else {
+            Pose::Side { dir: 1.0 }
+        },
+        beat: match wings {
+            // `flap` is `sin(beat * 26)`, so one beat is `TAU / 26` of it.
+            Wings::Beat(k) => k as f32 * TAU / 26.0 / key.tier.beats() as f32,
+            Wings::Folded => 0.0,
+        },
+        pollen,
+        pollen_color: load,
+        wing: match wings {
+            Wings::Folded => 0.0,
+            Wings::Beat(_) => 1.0,
+        },
+        walk: 0.0,
+        gait: 0.0,
+        tongue: 0.0,
+        coat: Coat::banded(band),
+        caste: key.caste,
+    };
+    body(&mut mesh, centre, s, &bee, lod, key.tier.look());
+    mesh
+}
+
+/// The two colours the cell is probed with, which bracket the channel range so
+/// that a run's dependence on a bee's own colours falls straight out of the
+/// difference. Black and white and not a pair of unlikely sentinels: the
+/// question is no longer "is this colour the one I planted?" but "how much did
+/// this colour move when I moved the bee's?", and the widest possible move is
+/// the one that answers it with the least rounding.
+const PROBE_LO: Color32 = Color32::from_rgb(0, 0, 0);
+const PROBE_HI: Color32 = Color32::from_rgb(255, 255, 255);
+
+/// What one run of triangles is made of: how much of it is the coat's band,
+/// how much is the load's colour, and what is left over that no bee can change.
+///
+/// This is the whole of the sheet's correctness. A cell has to know which of
+/// its texels must stay tintable, and the obvious way to find out — plant a
+/// sentinel colour in place of the coat and see which triangles come out
+/// wearing it — only finds the ones painted in the band *exactly*. The
+/// band-edge arcs are `mix(band_col, coat.band, 1 - hump)` over a `band_col`
+/// that is itself part of the way to the band, so they are not equal to it,
+/// fell through to the fixed layer, and were baked in a worker's amber on
+/// every bee in the game. That was 22% of the sheet's ink.
+///
+/// Every colour the drawing builds out of the two is an affine function of
+/// them — `mix` is a lerp and nothing else touches them — so drawing the cell
+/// at two known values of a colour solves for the dependence exactly, per
+/// channel, with no guessing about which mixes exist. That the relationship
+/// really is affine is not assumed: a fourth drawing in the bee's real colours
+/// is predicted from the solution and checked against what the drawing
+/// actually emitted, which is the assertion that would catch a colour built
+/// some other way.
+///
+/// Working in egui's *premultiplied* colours is what makes the answer directly
+/// usable. A run of alpha `a` whose colour is `(1 - w)·fixed + w·band` has
+/// premultiplied components `a(1-w)·fixed + a·w·band`, so probing the band
+/// from 0 to 255 moves each component by exactly `a·w` — which is the alpha
+/// the band's own mask wants, and what is left, `a - a·w`, is the alpha the
+/// fixed layer wants over colour components that are already `a(1-w)·fixed`.
+/// Nothing has to be divided out, and a split run costs no extra quad: it goes
+/// into the coat's mask and the trim in the proportions it is made of, and the
+/// two composite back to the vector colour because the coat's quad is drawn
+/// first and is opaque under the arcs.
+#[derive(Clone, Copy, Debug)]
+struct Mixture {
+    /// The run's alpha, as the drawing emitted it.
+    alpha: u8,
+    /// How much of `alpha` the coat's band accounts for: `alpha` for a run
+    /// painted in the band itself, 0 for one that does not involve it.
+    band: u8,
+    /// The same for the load's colour.
+    load: u8,
+    /// What is left, premultiplied: the run's fixed colour at the alpha the
+    /// two tints do not account for.
+    fixed: Color32,
+}
+
+/// Solve one run, given the same triangle drawn at the low probe, at the high
+/// band probe, at the high load probe, and in the bee's real colours.
+fn mixture(lo: Color32, band: Color32, load: Color32, real: Color32) -> Mixture {
+    debug_assert!(
+        band.a() == lo.a() && load.a() == lo.a() && real.a() == lo.a(),
+        "a run's alpha moved with the bee's colours: {lo:?} {band:?} {load:?} {real:?}"
+    );
+    // The probes are 0 and 255, so the rise *is* the slope, in the same units
+    // as the alpha. Taken as the mean of the three channels because `mix`
+    // truncates rather than rounds and so each channel can land a step short.
+    let slope = |hi: Color32| {
+        let d = [
+            hi.r() as i32 - lo.r() as i32,
+            hi.g() as i32 - lo.g() as i32,
+            hi.b() as i32 - lo.b() as i32,
+        ];
+        debug_assert!(
+            d.iter().all(|v| (v - d[0]).abs() <= 2),
+            "a run's channels do not move together, so its colour is not a \
+             blend of the bee's: {lo:?} -> {hi:?}"
+        );
+        ((d[0] + d[1] + d[2] + 1) / 3).clamp(0, 255) as u8
+    };
+    let m = Mixture {
+        alpha: lo.a(),
+        band: slope(band),
+        load: slope(load),
+        fixed: lo,
+    };
+    debug_assert!(
+        m.band == 0 || m.load == 0,
+        "a run blends the coat into the load, which no quad can carry: {m:?}"
+    );
+    debug_assert!(
+        m.band as u16 + m.load as u16 <= m.alpha as u16 + 2,
+        "a run claims more tint than it has alpha: {m:?}"
+    );
+    debug_assert!(
+        m.load == 0 || m.load as u16 + 2 >= m.alpha as u16,
+        "a run is part load and part something else. The load's quad is drawn \
+         last, so there is nothing underneath it for the rest to come from: {m:?}"
+    );
+    // The check that the drawing's colours really are affine in the bee's: a
+    // fourth evaluation, at the colours the bake actually uses, predicted from
+    // the three above. Three steps of slack, because every `mix` on the way
+    // truncates and the arcs are two deep.
+    #[cfg(debug_assertions)]
+    {
+        let want = |fixed: u8, b: u8, l: u8| {
+            fixed as u16 + (m.band as u16 * b as u16 + m.load as u16 * l as u16) / 255
+        };
+        let (wb, wl) = (Coat::WORKER.band, POLLEN_UNKNOWN);
+        for (f, b, l, got) in [
+            (lo.r(), wb.r(), wl.r(), real.r()),
+            (lo.g(), wb.g(), wl.g(), real.g()),
+            (lo.b(), wb.b(), wl.b(), real.b()),
+        ] {
+            let pred = want(f, b, l);
+            debug_assert!(
+                pred.abs_diff(got as u16) <= 3,
+                "a run's colour is not a blend of the bee's: predicted {pred} \
+                 from {m:?}, the drawing emitted {got}"
+            );
+        }
+    }
+    m
+}
+
+/// The triangles of one cell, split into the groups the rasteriser composites.
+///
+/// The cell is taken from the *vector drawing itself* rather than from anything
+/// authored here, which is the whole point: there is one bee, and the sheet is
+/// a photograph of her. She is drawn four times over the same geometry — the
+/// geometry does not depend on the colours, so every drawing emits the same
+/// triangles in the same order — and [`Mixture`] reads off each run what share
+/// of it belongs to which layer.
+fn cell_layers(key: SpriteKey) -> Vec<super::sprite::Layer> {
+    let pollen = cell_pollen(key);
+    let at = |band, load| cell_mesh(key, pollen, band, load);
+    let meshes = [
+        at(PROBE_LO, PROBE_LO),
+        at(PROBE_HI, PROBE_LO),
+        at(PROBE_LO, PROBE_HI),
+        at(Coat::WORKER.band, POLLEN_UNKNOWN),
+    ];
+    debug_assert!(
+        meshes
+            .iter()
+            .all(|m| m.indices.len() == meshes[0].indices.len()),
+        "the bakes should differ only in colour"
+    );
+    let shades = |t: usize| {
+        let c = |m: &Mesh| m.vertices[m.indices[t * 3] as usize].color;
+        [c(&meshes[0]), c(&meshes[1]), c(&meshes[2]), c(&meshes[3])]
+    };
+    let corner = |t: usize| {
+        let m = &meshes[0];
+        [
+            m.vertices[m.indices[t * 3] as usize].pos,
+            m.vertices[m.indices[t * 3 + 1] as usize].pos,
+            m.vertices[m.indices[t * 3 + 2] as usize].pos,
+        ]
+    };
+    let mut layers = Vec::new();
+    let n = meshes[0].indices.len() / 3;
+    let mut i = 0;
+    while i < n {
+        let hue = shades(i);
+        let mut j = i + 1;
+        while j < n && shades(j) == hue {
+            j += 1;
+        }
+        let tris: Vec<[Pos2; 3]> = (i..j).map(corner).collect();
+        let m = mixture(hue[0], hue[1], hue[2], hue[3]);
+        // How much of this run belongs in the cell being baked. A run can be
+        // in two of them at once: an arc part band and part fixed is drawn by
+        // the coat's mask and the trim together, in those proportions.
+        let share = match key.part {
+            Part::Coat => m.band,
+            Part::Pollen => m.load,
+            Part::Trim(_) => m.alpha.saturating_sub(m.band).saturating_sub(m.load),
+        };
+        if share > 0 {
+            layers.push(super::sprite::Layer::fill(
+                match key.part {
+                    // A mask: the colour arrives at draw time, per bee, and
+                    // the alpha is how much of this run it is owed.
+                    Part::Coat | Part::Pollen => {
+                        Color32::from_rgba_premultiplied(share, share, share, share)
+                    }
+                    // The premultiplied remainder, which is already the fixed
+                    // colour scaled by the alpha it is being given.
+                    Part::Trim(_) => Color32::from_rgba_premultiplied(
+                        m.fixed.r(),
+                        m.fixed.g(),
+                        m.fixed.b(),
+                        share,
+                    ),
+                },
+                tris,
+            ));
+        } else if m.alpha == 255 {
+            // An opaque part drawn later hides this cell's content wherever it
+            // falls, and the cell has to carry that hole or the layers come
+            // back in the wrong order. A *translucent* one must not: the
+            // drawing blends it over what is underneath, and erasing first
+            // would let the background through twice.
+            layers.push(super::sprite::Layer::hole(tris));
+        }
+        i = j;
+    }
+    layers
+}
+
+/// Which phase of the beat `beat` has reached, at a tier that keeps `n` of
+/// them.
+fn beat_phase(beat: f32, tier: Tier) -> usize {
+    let n = tier.beats();
+    let t = (beat * 26.0 / TAU).rem_euclid(1.0);
+    ((t * n as f32) as usize).min(n - 1)
+}
+
+/// Draw one bee as two or three textured quads.
+///
+/// Eight vertices, or twelve with a load on her, against the forty-odd the
+/// `Blob` fans cost and the hundred and fifty `Simple` does. Rotation is the
+/// quad's four corners rather than every vertex of every fan, and the
+/// tessellator has nothing left to do but copy them.
+///
+/// What a quad cannot carry is per-part shading. The vector drawing passes
+/// `lit` a second factor per part — the head at 0.85, the dark tip at 0.7, the
+/// eye at 0.4, the far basket at 0.65 — and a quad has one vertex colour, so
+/// at bake time `lit` is the identity and every part of the cell is lit alike.
+/// The flank factor survives because it is per *bee*; the part factor does
+/// not. `Bee::light`, which the vector path uses only to hold the wing wash
+/// above `0.45`, goes the same way: the wash is baked at full light.
+fn sprites(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee, tier: Tier) {
+    let Bee {
+        lit,
+        key_side,
+        pose,
+        beat,
+        pollen,
+        pollen_color,
+        wing,
+        coat,
+        caste,
+        ..
+    } = bee;
+    // The cell was baked facing the way a bee built with `dir = -1` faces, which
+    // is what both `Pose::Top` and a right-facing `Pose::Side` give. A bee
+    // facing the other way is that picture mirrored; a bee on the comb is that
+    // picture turned.
+    let (angle, flip, top, dir) = match pose {
+        Pose::Top { heading } => (*heading, false, true, -1.0),
+        Pose::Side { dir } => (0.0, *dir < 0.0, false, -dir),
+    };
+    // The flank shading the vector path applies, which is the one factor of its
+    // lighting a quad can carry: it is the same for the whole bee, so a view
+    // with a key light does not see her flip brightness at the tier boundary.
+    // The per-part factor is gone — see this function's doc.
+    let n = (0.5 + 0.5 * key_side * dir).clamp(0.0, 1.0);
+    let col = |c: Color32| lit(c, n);
+    // A cell covers `cell` texels and the bee inside it is `baked` points of
+    // radius, so a bee of radius `s * REACH` wants a quad this much across.
+    let half = s * REACH * tier.cell() as f32 / (2.0 * tier.baked(*caste));
+    let mut lay = |part: Part, color: Color32| {
+        let key = SpriteKey {
+            tier,
+            top,
+            caste: *caste,
+            part,
+        };
+        quad(
+            mesh,
+            p,
+            half,
+            angle,
+            flip,
+            LAYOUT.packing.uv(key.slot()),
+            color,
+        );
+    };
+    lay(Part::Coat, col(coat.band));
+    let wings = if *wing > 0.01 {
+        Wings::Beat(beat_phase(*beat, tier))
+    } else {
+        Wings::Folded
+    };
+    // The fixed layer is baked in its own colours, so the vertex colour is only
+    // the view's light and whatever fade it is applying — white, put through
+    // the same lamp as everything else.
+    lay(Part::Trim(wings), col(Color32::WHITE));
+    if *pollen > 0.05 {
+        lay(Part::Pollen, col(*pollen_color));
+    }
+}
+
+/// One textured quad of half-extent `half`, turned by `angle` about `p` and
+/// optionally mirrored left to right.
+fn quad(
+    mesh: &mut Mesh,
+    p: Pos2,
+    half: f32,
+    angle: f32,
+    flip: bool,
+    uv: egui::Rect,
+    color: Color32,
+) {
+    if color.a() == 0 {
+        return;
+    }
+    let (sin, cos) = angle.sin_cos();
+    let (left, right) = if flip {
+        (uv.max.x, uv.min.x)
+    } else {
+        (uv.min.x, uv.max.x)
+    };
+    let base = mesh.vertices.len() as u32;
+    for (cx, cy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let (x, y) = (cx * half, cy * half);
+        mesh.vertices.push(Vertex {
+            pos: pos2(p.x + x * cos - y * sin, p.y + x * sin + y * cos),
+            uv: pos2(
+                if cx < 0.0 { left } else { right },
+                if cy < 0.0 { uv.min.y } else { uv.max.y },
+            ),
+            color,
+        });
+    }
+    mesh.add_triangle(base, base + 1, base + 2);
+    mesh.add_triangle(base, base + 2, base + 3);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui::sprite;
     use egui::Rect;
 
     /// A real abdomen's plates telescope: broad at the waist, progressively
@@ -1386,6 +2211,739 @@ mod tests {
         // Both still close at the very tip, or the body would be cut off square.
         for blunt in [Caste::Worker, Caste::Drone, Caste::Queen] {
             assert!(profile(1.0, blunt.build().blunt).abs() < 1e-6);
+        }
+    }
+
+    /// A context with the sheet on it, and one bee's sprite geometry out of a
+    /// mesh that carries it.
+    fn sheeted() -> egui::Context {
+        let ctx = egui::Context::default();
+        // Baking wants a frame's worth of context around it.
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        ctx
+    }
+
+    /// One bee drawn into a textured mesh, which is what the views now hand to
+    /// `add`.
+    fn sprite_mesh(ctx: &egui::Context, r: f32, caste: Caste, wing: f32, pollen: Color32) -> Mesh {
+        let mut mesh = crowd(ctx);
+        add(
+            &mut mesh,
+            pos2(200.0, 150.0),
+            scale_for(r),
+            &sample(caste, wing, pollen),
+        );
+        mesh
+    }
+
+    /// Every cell the drawing can ask for has to exist, be inside the page, and
+    /// be nobody else's. A key that collided with another would not fail: it
+    /// would quietly draw a drone's thorax on a queen, which is the kind of
+    /// thing nobody looking at a crowd of eight-pixel bees would ever catch.
+    #[test]
+    fn the_sheet_gives_every_bee_a_cell_of_her_own() {
+        let keys = keys();
+        let mut seen = std::collections::HashMap::new();
+        for key in &keys {
+            let slot = key.slot();
+            assert!(
+                slot < CELLS,
+                "{key:?} wants cell {slot} of a sheet holding {CELLS}"
+            );
+            if let Some(other) = seen.insert(slot, *key) {
+                panic!("{key:?} and {other:?} both want cell {slot}");
+            }
+            let uv = LAYOUT.packing.uv(slot);
+            assert!(
+                uv.min.x >= 0.0 && uv.min.y >= 0.0 && uv.max.x <= 1.0 && uv.max.y <= 1.0,
+                "{key:?} is packed at {uv:?}, off the page"
+            );
+            assert!(uv.width() > 0.0 && uv.height() > 0.0, "{key:?} is empty");
+        }
+        assert_eq!(seen.len(), keys.len());
+        // And the white texel the vector path points at is not one of them.
+        assert!(
+            !seen.contains_key(&CELLS),
+            "the white texel is sharing a cell with a bee"
+        );
+    }
+
+    /// Composite a stack of cell images the way the drawing stacks their
+    /// quads: source-over, in layer order, on premultiplied colour.
+    fn stack(cell: usize, imgs: &[egui::ColorImage]) -> Vec<Color32> {
+        let mut out = vec![Color32::TRANSPARENT; cell * cell];
+        for img in imgs {
+            for (dst, src) in out.iter_mut().zip(&img.pixels) {
+                let keep = 1.0 - src.a() as f32 / 255.0;
+                let f = |a: u8, b: u8| (a as f32 + b as f32 * keep).round().min(255.0) as u8;
+                *dst = Color32::from_rgba_premultiplied(
+                    f(src.r(), dst.r()),
+                    f(src.g(), dst.g()),
+                    f(src.b(), dst.b()),
+                    f(src.a(), dst.a()),
+                );
+            }
+        }
+        out
+    }
+
+    /// The cell a bee's sprite is actually assembled from, given the layers she
+    /// is drawn in — Coat and Trim for an unladen bee, and the baskets on top
+    /// of those for a laden one.
+    fn assembled(key: SpriteKey, parts: &[Part]) -> Vec<Color32> {
+        let cell = key.tier.cell();
+        let imgs: Vec<egui::ColorImage> = parts
+            .iter()
+            .map(|&part| sprite::rasterise([cell, cell], &cell_layers(SpriteKey { part, ..key })))
+            .collect();
+        stack(cell, &imgs)
+    }
+
+    /// The vector drawing the cell is cut from, as a silhouette: every triangle
+    /// `body` emitted, filled opaque. What the sprite has to cover.
+    fn silhouette(key: SpriteKey, pollen: f32) -> Vec<Color32> {
+        let cell = key.tier.cell();
+        let plain = cell_mesh(key, pollen, Coat::WORKER.band, POLLEN_UNKNOWN);
+        let tris: Vec<[Pos2; 3]> = plain
+            .indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|t| {
+                [
+                    plain.vertices[t[0] as usize].pos,
+                    plain.vertices[t[1] as usize].pos,
+                    plain.vertices[t[2] as usize].pos,
+                ]
+            })
+            .collect();
+        sprite::rasterise([cell, cell], &[sprite::Layer::fill(Color32::WHITE, tris)]).pixels
+    }
+
+    /// Every bee the sheet draws, in both of the states `sprites` puts her in.
+    fn every_cell_bee() -> impl Iterator<Item = SpriteKey> {
+        Tier::each().into_iter().flat_map(|tier| {
+            [false, true].into_iter().flat_map(move |top| {
+                [Caste::Worker, Caste::Drone, Caste::Queen]
+                    .into_iter()
+                    .map(move |caste| SpriteKey {
+                        tier,
+                        top,
+                        caste,
+                        part: Part::Coat,
+                    })
+            })
+        })
+    }
+
+    /// Most bees on a comb are carrying nothing, so the unladen bee is the
+    /// common case — and she is the one the sheet can get wrong without anyone
+    /// noticing, because she is assembled from two of the three layers.
+    ///
+    /// The baskets used to be baked into every cell. In the Coat and the Trim
+    /// cells they were an opaque run belonging to somebody else, so they
+    /// punched a hole; a laden bee's Pollen quad filled it back in and an
+    /// unladen bee's — which is never drawn at all — did not. Every bee on the
+    /// comb without a load had a basket-shaped bite out of her abdomen.
+    ///
+    /// Neither of the other two cell tests could see it: one looks only at the
+    /// ink's bounding box and its total, and the other unions all three layers
+    /// back together, which fills the hole in. This one compares the stack of
+    /// layers an unladen bee is actually drawn from against the vector bee it
+    /// is cut from, texel by texel.
+    #[test]
+    fn an_unladen_sprite_bee_has_no_bite_taken_out_of_her() {
+        for base in every_cell_bee() {
+            for wings in [Wings::Folded, Wings::Beat(0)] {
+                let key = SpriteKey {
+                    part: Part::Trim(wings),
+                    ..base
+                };
+                let cell = key.tier.cell();
+                let drawn = assembled(key, &[Part::Coat, Part::Trim(wings)]);
+                let want = silhouette(key, 0.0);
+                // Only where the vector drawing is *solid*: an edge texel is a
+                // question of rounding, and the two paths round it in their own
+                // ways.
+                let holes: Vec<(usize, usize)> = drawn
+                    .iter()
+                    .zip(&want)
+                    .enumerate()
+                    .filter(|(_, (got, should))| should.a() == 255 && got.a() == 0)
+                    .map(|(i, _)| (i % cell, i / cell))
+                    .collect();
+                assert!(
+                    holes.is_empty(),
+                    "an unladen {key:?} is missing {} texels the vector bee \
+                     fills, starting at {:?}",
+                    holes.len(),
+                    holes[0]
+                );
+            }
+        }
+    }
+
+    /// And the laden one is the same drawing with her load on top, which is
+    /// only true because nothing in `body` is drawn over the baskets. If
+    /// anything ever is, the Pollen cell will need a hole in it and this is
+    /// what will say so.
+    #[test]
+    fn a_laden_sprite_bee_wears_her_baskets_on_the_outside() {
+        for base in every_cell_bee() {
+            let key = SpriteKey {
+                part: Part::Pollen,
+                ..base
+            };
+            let layers = cell_layers(key);
+            let fills: Vec<usize> = layers
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| !l.erase)
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(
+                fills.len(),
+                1,
+                "{key:?} bakes its baskets in {} runs",
+                fills.len()
+            );
+            assert_eq!(
+                fills[0],
+                layers.len() - 1,
+                "{key:?} has {} layers after its baskets, so something is drawn \
+                 over them and the cell needs a hole it has not got",
+                layers.len() - 1 - fills[0]
+            );
+            // And the whole bee comes out as the vector bee with her load on.
+            let drawn = assembled(key, &[Part::Coat, Part::Trim(Wings::Folded), Part::Pollen]);
+            let want = silhouette(key, 1.0);
+            let cell = key.tier.cell();
+            for (i, (got, should)) in drawn.iter().zip(&want).enumerate() {
+                assert!(
+                    should.a() != 255 || got.a() > 0,
+                    "a laden {key:?} is missing the texel at ({}, {})",
+                    i % cell,
+                    i / cell
+                );
+            }
+        }
+    }
+
+    /// Every coat the game puts on a bee, and one no bee wears, so that a
+    /// colour far from the worker's amber cannot hide a dependence on it.
+    const COATS: [(&str, Color32); 5] = [
+        ("worker amber", Coat::WORKER.band),
+        // comb.rs's QUEEN, WAGGLE and DRONE: the three colours the comb uses
+        // to say which bee this is and what she is doing.
+        ("queen gold", Color32::from_rgb(246, 180, 82)),
+        ("dancer orange", Color32::from_rgb(250, 88, 26)),
+        ("drone dark", Color32::from_rgb(70, 58, 44)),
+        ("nobody's blue", Color32::from_rgb(40, 90, 230)),
+    ];
+
+    /// The bee the cell is cut from, in her real colours: every run `body`
+    /// emitted, rasterised in the colour it was emitted in. This is the
+    /// drawing the sprite has to reproduce.
+    fn vector_cell(key: SpriteKey, pollen: f32, band: Color32, load: Color32) -> Vec<Color32> {
+        let mesh = cell_mesh(key, pollen, band, load);
+        let n = mesh.indices.len() / 3;
+        let shade = |t: usize| mesh.vertices[mesh.indices[t * 3] as usize].color;
+        let corner = |t: usize| {
+            [
+                mesh.vertices[mesh.indices[t * 3] as usize].pos,
+                mesh.vertices[mesh.indices[t * 3 + 1] as usize].pos,
+                mesh.vertices[mesh.indices[t * 3 + 2] as usize].pos,
+            ]
+        };
+        let mut layers = Vec::new();
+        let mut i = 0;
+        while i < n {
+            let hue = shade(i);
+            let mut j = i + 1;
+            while j < n && shade(j) == hue {
+                j += 1;
+            }
+            layers.push(sprite::Layer::fill(hue, (i..j).map(corner).collect()));
+            i = j;
+        }
+        let c = key.tier.cell();
+        sprite::rasterise([c, c], &layers).pixels
+    }
+
+    /// The same bee out of the sheet: her quads, in the order `sprites` lays
+    /// them, each tinted the way its vertex colour tints it.
+    fn sprite_cell(key: SpriteKey, pollen: f32, band: Color32, load: Color32) -> Vec<Color32> {
+        let cell = key.tier.cell();
+        let Part::Trim(wings) = key.part else {
+            panic!("ask for a bee by her wings")
+        };
+        let mut quads = vec![(Part::Coat, band), (Part::Trim(wings), Color32::WHITE)];
+        if pollen > 0.05 {
+            quads.push((Part::Pollen, load));
+        }
+        let mut out = vec![Color32::TRANSPARENT; cell * cell];
+        for (part, tint) in quads {
+            let img = sprite::rasterise([cell, cell], &cell_layers(SpriteKey { part, ..key }));
+            let t = tint.to_array().map(|v| v as f32 / 255.0);
+            for (dst, src) in out.iter_mut().zip(&img.pixels) {
+                let keep = 1.0 - src.a() as f32 / 255.0 * t[3];
+                let (s, d) = (src.to_array(), dst.to_array());
+                let f = |i: usize| {
+                    (s[i] as f32 * t[i] + d[i] as f32 * keep)
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                };
+                *dst = Color32::from_rgba_premultiplied(f(0), f(1), f(2), f(3));
+            }
+        }
+        out
+    }
+
+    /// The property the sheet exists to have, and the one that subsumes every
+    /// question about which triangle belongs to which layer: **a sprite bee is
+    /// the vector bee's colours**, whatever colours she was given.
+    ///
+    /// This is checked in ΔE₀₀ rather than in raw channels because that is
+    /// what [`crate::cielab`] exists for and what the comb's palette is held
+    /// to elsewhere: a difference under 1 is below the threshold of vision
+    /// under ideal conditions. The sheet is held to 1.0 on the mean over the
+    /// bee and 3.0 on any one texel, the single-texel allowance being for the
+    /// run boundaries, where the two paths antialias in different orders — the
+    /// sprite composites each layer into its own cell and then composites the
+    /// cells, where the vector draws every run into one image.
+    ///
+    /// The colours include one no bee wears. An error proportional to how far
+    /// the coat is from the worker's amber is exactly what baking a derived
+    /// colour produces, and a test that only ever asked about ambers would not
+    /// see it.
+    #[test]
+    fn a_sprite_bee_is_the_vector_bee_s_colours() {
+        use crate::cielab::delta_e;
+        let load = Color32::from_rgb(214, 196, 60);
+        let mut worst = (0.0f64, String::new());
+        let mut worst_mean = (0.0f64, String::new());
+        for tier in Tier::each() {
+            for top in [false, true] {
+                for caste in [Caste::Worker, Caste::Drone, Caste::Queen] {
+                    for wings in [Wings::Folded, Wings::Beat(0)] {
+                        for pollen in [0.0f32, 1.0] {
+                            for (name, band) in COATS {
+                                let key = SpriteKey {
+                                    tier,
+                                    top,
+                                    caste,
+                                    part: Part::Trim(wings),
+                                };
+                                let got = sprite_cell(key, pollen, band, load);
+                                let want = vector_cell(key, pollen, band, load);
+                                let (mut sum, mut n) = (0.0f64, 0.0f64);
+                                for (g, w) in got.iter().zip(&want) {
+                                    // Only where the drawing is solid: an edge
+                                    // texel is a question of rounding, and a
+                                    // ΔE against a half-transparent colour is
+                                    // a ΔE against the page behind it.
+                                    if w.a() != 255 || g.a() != 255 {
+                                        continue;
+                                    }
+                                    let d = delta_e((g.r(), g.g(), g.b()), (w.r(), w.g(), w.b()));
+                                    sum += d;
+                                    n += 1.0;
+                                    if d > worst.0 {
+                                        worst = (d, format!("{key:?} {name} pollen {pollen}"));
+                                    }
+                                }
+                                assert!(n > 0.0, "{key:?} drew nothing");
+                                let mean = sum / n;
+                                if mean > worst_mean.0 {
+                                    worst_mean = (mean, format!("{key:?} {name} pollen {pollen}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("worst texel dE00 {:.3} at {}", worst.0, worst.1);
+        println!("worst mean dE00 {:.3} at {}", worst_mean.0, worst_mean.1);
+        assert!(
+            worst_mean.0 <= 1.0,
+            "a sprite bee averages dE00 {:.2} from the vector bee at {}",
+            worst_mean.0,
+            worst_mean.1
+        );
+        assert!(
+            worst.0 <= 3.0,
+            "a sprite bee is dE00 {:.2} from the vector bee at one texel of {}",
+            worst.0,
+            worst.1
+        );
+    }
+
+    /// Nobody on this project can see the screen, so the only evidence that a
+    /// cell holds a bee rather than a blank, a smear or something pressed up
+    /// against its own edge is a look at the texels.
+    ///
+    /// Three things are checked of every cell: the gutter is clear, so that
+    /// the sampler blending across a boundary cannot find the neighbour; there
+    /// is real ink in it, with enough opaque texels to be a drawing; and the
+    /// ink is centred, because the quad is drawn about the bee's own centre
+    /// and a cell whose bee sat off to one side would read as a crowd that had
+    /// slipped sideways.
+    #[test]
+    fn every_baked_cell_holds_a_centred_bee_clear_of_its_edges() {
+        // Where a whole bee's ink ends up, gathered across the layers she is
+        // drawn in: a single layer is a part of her and is off-centre by
+        // design, but the stack of them is the animal, and the quad is drawn
+        // about her centre.
+        let mut whole: std::collections::HashMap<(usize, bool, usize), egui::Rect> =
+            std::collections::HashMap::new();
+        for (key, layers) in keys().into_iter().zip(bake_cells()) {
+            let cell = key.tier.cell();
+            let img = sprite::rasterise([cell, cell], &layers);
+            let gut = gutter(cell).floor() as usize;
+            let mut ink = egui::Rect::NOTHING;
+            let mut solid = 0;
+            let mut lit = 0;
+            for y in 0..cell {
+                for x in 0..cell {
+                    let a = img.pixels[y * cell + x].a();
+                    if a == 0 {
+                        continue;
+                    }
+                    lit += 1;
+                    if a >= 200 {
+                        solid += 1;
+                    }
+                    ink.extend_with(pos2(x as f32, y as f32));
+                    assert!(
+                        x >= gut && y >= gut && x < cell - gut && y < cell - gut,
+                        "{key:?} has ink at ({x}, {y}) in a {cell}-texel cell's {gut}-texel gutter"
+                    );
+                }
+            }
+            assert!(lit >= 4, "{key:?} came out all but empty: {lit} texels");
+            assert!(
+                solid >= 1,
+                "{key:?} is a smear: not one of its {lit} texels is opaque"
+            );
+            // The baskets hang off her hind legs and the wings reach behind
+            // her; what has to sit in the middle of the cell is the bee.
+            if !matches!(key.part, Part::Pollen) {
+                let slot = (key.tier.cell(), key.top, key.caste as usize);
+                let box_ = whole.entry(slot).or_insert(egui::Rect::NOTHING);
+                *box_ = box_.union(ink);
+            }
+        }
+        assert_eq!(whole.len(), Tier::each().len() * VIEWS * CASTES);
+        for ((cell, top, caste), ink) in whole {
+            let cell = cell as f32;
+            let mid = cell / 2.0 - 0.5;
+            let off = (ink.center() - pos2(mid, mid)).length();
+            assert!(
+                off <= cell / 6.0,
+                "a {cell}-texel top={top} caste {caste} is baked {off} texels \
+                 off the centre of her cell"
+            );
+            // And she fills it: a bee rattling around in a cell is resolution
+            // thrown away, which is the only thing the sheet has to spend.
+            let fill = ink.width().max(ink.height()) / cell;
+            assert!(
+                (0.55..=1.0).contains(&fill),
+                "a {cell}-texel top={top} caste {caste} fills {fill} of her cell"
+            );
+        }
+    }
+
+    /// The sheet is baked once and kept. Rebaking it would be worse than the
+    /// drawing it replaced: it rasterises sixty-six cells by hand.
+    #[test]
+    fn the_sheet_is_baked_once_however_many_frames_are_drawn() {
+        let ctx = sheeted();
+        for _ in 0..10 {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                for i in 0..20 {
+                    let mut mesh = crowd(ui.ctx());
+                    add(
+                        &mut mesh,
+                        pos2(10.0 + i as f32, 20.0),
+                        scale_for(7.0),
+                        &sample(Caste::Worker, 1.0, POLLEN_UNKNOWN),
+                    );
+                    ui.painter().add(Shape::mesh(mesh));
+                }
+            });
+        }
+        assert_eq!(
+            sprite::bakes(&ctx, "bee_sprites"),
+            1,
+            "ten frames of bees baked the sheet more than once"
+        );
+    }
+
+    /// The whole justification for the sheet, in one number. A blob was forty
+    /// vertices and a simple bee a hundred and fifty; both are now a stack of
+    /// quads, and the stack is three high only because the coat and the pollen
+    /// are tinted rather than baked.
+    #[test]
+    fn a_sprite_bee_is_a_dozen_vertices_at_most() {
+        let ctx = sheeted();
+        for caste in [Caste::Worker, Caste::Drone, Caste::Queen] {
+            for wing in [0.0, 1.0] {
+                for r in [3.0, 7.0] {
+                    let loaded = sprite_mesh(&ctx, r, caste, wing, Color32::from_rgb(230, 200, 90));
+                    assert!(
+                        loaded.vertices.len() <= 12,
+                        "a {caste:?} at radius {r} with pollen cost {} vertices",
+                        loaded.vertices.len()
+                    );
+                    let mut empty = sample(caste, wing, POLLEN_UNKNOWN);
+                    empty.pollen = 0.0;
+                    let mut bare = crowd(&ctx);
+                    add(&mut bare, pos2(200.0, 150.0), scale_for(r), &empty);
+                    assert!(
+                        bare.vertices.len() <= 8,
+                        "an unladen {caste:?} at radius {r} cost {} vertices",
+                        bare.vertices.len()
+                    );
+                }
+            }
+        }
+        // And at the scale the sheet was built for.
+        let mut crowd_mesh = crowd(&ctx);
+        for i in 0..500 {
+            add(
+                &mut crowd_mesh,
+                pos2((i % 25) as f32 * 8.0, (i / 25) as f32 * 8.0),
+                scale_for(3.0),
+                &sample(Caste::Worker, 1.0, POLLEN_UNKNOWN),
+            );
+        }
+        let n = crowd_mesh.vertices.len();
+        assert!(n < 8_000, "five hundred blobs cost {n} vertices");
+    }
+
+    /// The ladder's promise survives the change of medium: a bee given less
+    /// room still never costs more. The sprite tiers are flat against each
+    /// other rather than stepped, which is the point of them, so this is the
+    /// weaker "never more" and not the vector path's strict "always less".
+    #[test]
+    fn a_smaller_sprite_bee_never_costs_more_than_a_larger_one() {
+        let ctx = sheeted();
+        for caste in [Caste::Worker, Caste::Drone, Caste::Queen] {
+            for wing in [0.0, 1.0] {
+                let cost = |r: f32| {
+                    sprite_mesh(&ctx, r, caste, wing, POLLEN_UNKNOWN)
+                        .vertices
+                        .len()
+                };
+                let (blob, simple, full) = (cost(3.0), cost(7.0), cost(15.0));
+                assert!(
+                    blob <= simple && simple < full,
+                    "{caste:?} wing {wing} cost {blob}/{simple}/{full} vertices \
+                     at blob/simple/full"
+                );
+            }
+        }
+    }
+
+    /// G3 made the basket's colour say what she is carrying. Baking it into the
+    /// cell would have thrown that away for four vertices, so it is a white
+    /// mask with the colour on the vertices — and this is the test that says
+    /// so, because nothing else would notice a basket going permanently amber.
+    #[test]
+    fn a_sprite_bee_still_carries_the_colour_of_her_load() {
+        let ctx = sheeted();
+        let hues = [
+            Color32::from_rgb(240, 200, 60),
+            Color32::from_rgb(60, 90, 220),
+            Color32::from_rgb(40, 180, 70),
+        ];
+        let mut seen: Vec<Vec<Color32>> = Vec::new();
+        for hue in hues {
+            let mesh = sprite_mesh(&ctx, 3.0, Caste::Worker, 0.0, hue);
+            let cols: Vec<Color32> = mesh.vertices.iter().map(|v| v.color).collect();
+            assert!(
+                cols.contains(&hue),
+                "a basket of {hue:?} was drawn in {cols:?}"
+            );
+            seen.push(cols);
+        }
+        assert!(
+            seen[0] != seen[1] && seen[1] != seen[2],
+            "three different loads came out the same colour"
+        );
+        // And the coat is hers too, not the cell's.
+        let mut gold = sample(Caste::Worker, 0.0, POLLEN_UNKNOWN);
+        let band = Color32::from_rgb(30, 160, 210);
+        gold.coat = Coat::banded(band);
+        let mut mesh = crowd(&ctx);
+        add(&mut mesh, pos2(50.0, 50.0), scale_for(3.0), &gold);
+        assert!(
+            mesh.vertices.iter().any(|v| v.color == band),
+            "a job-coloured bee lost her coat to the sheet"
+        );
+    }
+
+    /// A queen among her daughters is the one thing a player is looking for on
+    /// a frame, and at blob size she is a different shape rather than a
+    /// different colour — so she has to be a different cell.
+    #[test]
+    fn a_queen_is_still_her_own_bee_at_sprite_size() {
+        let ctx = sheeted();
+        let uvs = |caste| -> Vec<egui::Pos2> {
+            sprite_mesh(&ctx, 3.0, caste, 0.0, POLLEN_UNKNOWN)
+                .vertices
+                .iter()
+                .map(|v| v.uv)
+                .collect()
+        };
+        let worker = uvs(Caste::Worker);
+        for other in [Caste::Queen, Caste::Drone] {
+            assert_ne!(
+                uvs(other),
+                worker,
+                "a {other:?} is being drawn out of a worker's cell"
+            );
+        }
+    }
+
+    /// And the switch really switches: off, the mesh has no texture on it and
+    /// the geometry is the vector bee's, to the vertex.
+    #[test]
+    fn turning_the_sheet_off_gives_the_vector_bee_back() {
+        let ctx = sheeted();
+        set_sprites(&ctx, false);
+        assert!(sheet(&ctx).is_none(), "the sheet is still on offer");
+        for r in [3.0, 7.0, 15.0] {
+            let off = sprite_mesh(&ctx, r, Caste::Worker, 1.0, POLLEN_UNKNOWN);
+            let plain = bee_mesh(r, Caste::Worker, 1.0, POLLEN_UNKNOWN);
+            assert_eq!(
+                off.vertices.len(),
+                plain.vertices.len(),
+                "at radius {r} the switch did not give the vector bee back"
+            );
+        }
+        set_sprites(&ctx, true);
+        let on = sprite_mesh(&ctx, 3.0, Caste::Worker, 1.0, POLLEN_UNKNOWN);
+        assert!(on.vertices.len() <= 12, "the switch did not come back on");
+    }
+
+    /// A mesh carries one texture, so a crowd of mixed tiers would be two
+    /// meshes and two draw calls — except that the sheet keeps an opaque white
+    /// texel for the vector path to point at. One buffer, both drawings, and
+    /// the near bees still drawn after the far ones.
+    #[test]
+    fn a_crowd_of_mixed_sizes_is_still_one_mesh() {
+        let ctx = sheeted();
+        let shapes = frame(|_| {});
+        drop(shapes);
+        let mut mesh = crowd(&ctx);
+        for (i, r) in [3.0_f32, 7.0, 15.0, 40.0].into_iter().enumerate() {
+            add(
+                &mut mesh,
+                pos2(40.0 + i as f32 * 80.0, 100.0),
+                scale_for(r),
+                &sample(Caste::Worker, 1.0, POLLEN_UNKNOWN),
+            );
+        }
+        let white = LAYOUT.white;
+        let big = mesh.vertices.iter().filter(|v| v.uv == white).count();
+        let full = verts(15.0, Caste::Worker, 1.0) + verts(40.0, Caste::Worker, 1.0);
+        assert_eq!(
+            big, full,
+            "the vector bees in a textured mesh are not all on the white texel"
+        );
+        assert!(
+            mesh.vertices.len() > big,
+            "nothing in the crowd was drawn from the sheet"
+        );
+    }
+
+    /// The sprite has to fill the room it is given like the drawing it
+    /// replaced. It reaches a little further, because a cell is square and a
+    /// beating wing reaches into its corner, but it cannot swell or shrink
+    /// against the hole the caller left for it.
+    #[test]
+    fn a_sprite_bee_fits_the_room_she_is_given() {
+        let ctx = sheeted();
+        let mut last = 0.0;
+        for r in [3.0_f32, 4.9, 5.0, 9.0] {
+            let mesh = sprite_mesh(&ctx, r, Caste::Worker, 1.0, POLLEN_UNKNOWN);
+            let b = Shape::mesh(mesh).visual_bounding_rect();
+            let half = b.width().max(b.height()) / 2.0;
+            assert!(
+                half <= r * 1.45,
+                "{:?} at radius {r} reached {half} points",
+                lod_for(r)
+            );
+            assert!(
+                half >= r * 0.9,
+                "{:?} at radius {r} only reached {half} points",
+                lod_for(r)
+            );
+            assert!(half > last, "a bee of radius {r} should outgrow the last");
+            last = half;
+            assert!(
+                (b.center() - pos2(200.0, 150.0)).length() < r * 0.25,
+                "{:?} at radius {r} is drawn off its own centre",
+                lod_for(r)
+            );
+        }
+    }
+
+    /// The quad is a square with transparent margin in it, so its size says
+    /// nothing about the bee's. This is the one that does: the ink in the cell
+    /// is found, put through the same arithmetic the drawing puts the cell
+    /// through, and measured against the vector bee it stands in for.
+    ///
+    /// It matters most for the queen. Her extra length is added behind the
+    /// waist rather than scaled out of the drawing, so she overhangs the
+    /// circle `scale_for` gave her by about half again — and she is the one
+    /// bee a player is scanning a frame for. A queen quietly baked at her
+    /// daughters' size would be the sheet's worst failure and the hardest to
+    /// see.
+    #[test]
+    fn a_sprite_bee_is_the_size_of_the_bee_she_replaces() {
+        let r = 7.0;
+        for caste in [Caste::Worker, Caste::Drone, Caste::Queen] {
+            let tier = Tier::Simple;
+            let cell = tier.cell();
+            let key = SpriteKey {
+                tier,
+                top: false,
+                caste,
+                part: Part::Trim(Wings::Folded),
+            };
+            let mut ink = egui::Rect::NOTHING;
+            // Every layer she is drawn in, baskets included: the vector bee
+            // measured against her is carrying a load too, and it is what
+            // sticks out furthest sideways.
+            for part in [Part::Coat, Part::Pollen, Part::Trim(Wings::Folded)] {
+                let k = SpriteKey { part, ..key };
+                let img = sprite::rasterise([cell, cell], &cell_layers(k));
+                for y in 0..cell {
+                    for x in 0..cell {
+                        if img.pixels[y * cell + x].a() > 0 {
+                            ink.extend_with(pos2(x as f32, y as f32));
+                        }
+                    }
+                }
+            }
+            // A texel's centre, through the quad the drawing lays the cell on.
+            let half = r * reach_of(caste) * cell as f32 / (cell as f32 - 2.0 * gutter(cell));
+            let to_points = |t: f32| (t + 0.5) / cell as f32 * 2.0 * half - half;
+            let w = to_points(ink.max.x) - to_points(ink.min.x);
+            let h = to_points(ink.max.y) - to_points(ink.min.y);
+
+            let b = Shape::mesh(bee_mesh(r, caste, 0.0, POLLEN_UNKNOWN)).visual_bounding_rect();
+            for (what, drawn, want) in [("long", w, b.width()), ("wide", h, b.height())] {
+                let ratio = drawn / want;
+                assert!(
+                    (0.85..=1.15).contains(&ratio),
+                    "a {caste:?} sprite is drawn {drawn} {what} against the \
+                     vector bee's {want} — {ratio} times"
+                );
+            }
         }
     }
 
