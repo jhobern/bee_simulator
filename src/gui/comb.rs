@@ -160,7 +160,10 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
 
     // The whole crowd goes into one pair of meshes, emitted together once the
     // last of them has been placed. See [`Swarm`].
-    let mut swarm = Swarm::default();
+    let mut swarm = Swarm {
+        bees: bee::crowd(painter.ctx()),
+        ..Default::default()
+    };
 
     // Drones: the fat, dark males loaf on drawn comb through the warm months,
     // most numerous in high summer and gone by winter. Each sits on a cell for
