@@ -413,7 +413,7 @@ pub(super) fn drawn_vertices() -> usize {
 /// shared mesh instead — that is the whole point of the mesh — but a view
 /// drawing one bee at a time loses nothing here.
 pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
-    let mut mesh = Mesh::default();
+    let mut mesh = crowd(painter.ctx());
     add(&mut mesh, p, s, bee);
     if !mesh.is_empty() {
         painter.add(Shape::mesh(mesh));
@@ -430,10 +430,33 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
 /// How much of the animal is actually drawn follows her size on screen — see
 /// [`Lod`]. Nothing about *where* she is, which way she faces or how she is
 /// animated depends on it; only how much detail is worth spending on her.
+///
+/// Below `Full` the drawing is a handful of textured quads cut from the sprite
+/// sheet rather than the vector animal — but only if `mesh` is already carrying
+/// the sheet's texture. An untextured mesh always gets the vector path, which
+/// is what the `bee_sprites` setting switches by simply not putting the texture
+/// on. A mesh can hold one texture and no more, so a textured mesh's *vector*
+/// vertices are pointed at the sheet's one opaque white texel instead of at
+/// egui's font atlas: that is what lets a single mesh carry a crowd of mixed
+/// tiers, which the forage scene needs and the comb will need as it zooms.
 pub fn add(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
     #[cfg(test)]
     let before = mesh.vertices.len();
-    body(mesh, p, s, bee);
+    let s = s.max(0.35);
+    let lod = lod_for(s * REACH);
+    let sheet = mesh.texture_id != egui::TextureId::default();
+    match (sheet, Tier::of(lod)) {
+        (true, Some(tier)) => sprites(mesh, p, s, bee, tier),
+        _ => {
+            let first = mesh.vertices.len();
+            body(mesh, p, s, bee, lod, s);
+            if sheet {
+                for v in &mut mesh.vertices[first..] {
+                    v.uv = LAYOUT.white;
+                }
+            }
+        }
+    }
     #[cfg(test)]
     {
         DRAWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -441,10 +464,18 @@ pub fn add(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
     }
 }
 
-/// The drawing itself. Split from [`add`] only so that the test-build tally can
+/// The drawing itself. Split from [`add`] so that the test-build tally can
 /// measure what one call put in the mesh without threading a return value
-/// through every early exit in it.
-fn body(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
+/// through every early exit in it — and so that the sprite sheet can bake one
+/// tier's worth of geometry at a size of its own choosing.
+///
+/// `lod` is how much of the animal to draw and `look` the scale the *detail*
+/// decisions are made at, which is normally `s` and is not when baking: a cell
+/// is rasterised at about twice the size it will be drawn, and a bee baked with
+/// the banding, the eyes and the wing-wash of a bee twice as big does not match
+/// the vector bee she takes over from at the tier boundary. Sizes that are
+/// geometry — a leg's width, how finely a curve is cut — stay on `s`.
+fn body(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee, lod: Lod, look: f32) {
     let Bee {
         lit,
         light,
@@ -469,7 +500,6 @@ fn body(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
         eye_gap,
     } = caste.build();
     let s = s.max(0.35);
-    let lod = lod_for(s * REACH);
     // How many straight steps an ellipse is cut into at this tier. Twelve is
     // past the point a curve on screen stops looking cut; six is enough for
     // something a few pixels across.
@@ -604,7 +634,7 @@ fn body(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
     // floored at 0.6 pt, so under about eleven points of radius a leg is
     // already a hairline the renderer cannot thin any further: what the player
     // sees there is a faint smudge under the body, not six legs.
-    if lod == Lod::Full && s > 1.0 {
+    if lod == Lod::Full && look > 1.0 {
         // Thin, and well short of the body's dark. Seen from above, a real bee
         // keeps nearly all of her legs tucked underneath her: in a photograph
         // of a working frame most of the crowd show no legs at all, and the
@@ -744,9 +774,9 @@ fn body(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
     // stay fine and close rather than stretching into broad stripes. They are
     // not multiplied by her full length — a real queen is not a longer wasp,
     // and spacing them out is as wrong as spreading five across her.
-    let bands = if s > 1.9 {
+    let bands = if look > 1.9 {
         5
-    } else if s > 1.1 {
+    } else if look > 1.1 {
         4
     } else {
         2
@@ -857,7 +887,7 @@ fn body(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
     // visible once she is drawn big enough for a wing to be worth seeing.
     let rest = 1.0 - wing;
     if rest > 0.01 {
-        let show = 0.5 + 0.5 * ((s - 1.0) / 2.0).clamp(0.0, 1.0);
+        let show = 0.5 + 0.5 * ((look - 1.0) / 2.0).clamp(0.0, 1.0);
         let a = (78.0 * rest * show * light.max(0.5)) as u8;
         // Warm rather than blue-white, and not even neutral: a real wing over a
         // gold abdomen tints it, it does not bleach it. A cold or a plain white
@@ -892,7 +922,7 @@ fn body(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
             let c = at(WING_ROOT, off);
             let half = WING_HALF * s;
             oval(mesh, c, half, 0.66 * s, lean + skew, segs, pane);
-            if s > 0.9 {
+            if look > 0.9 {
                 let ang = lean + skew;
                 let along = vec2(ang.cos(), ang.sin()) * half * 0.94;
                 let out = vec2(-ang.sin(), ang.cos()) * 0.34 * s * side * dir;
@@ -940,7 +970,7 @@ fn body(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
     // worker's thorax is the furriest part of her and the one place the
     // silhouette should *not* have a clean edge; a hard-edged disc reads as a
     // bead threaded onto her, however well its colour is judged.
-    if lod == Lod::Full && s > 2.0 {
+    if lod == Lod::Full && look > 2.0 {
         let fur = col(coat.fuzz, 1.0);
         let pw = (0.1 * s).max(0.5);
         let pc = Color32::from_rgba_unmultiplied(fur.r(), fur.g(), fur.b(), 120);
@@ -992,7 +1022,7 @@ fn body(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
         segs,
         col(mix(coat.dark, coat.fuzz, 0.3), 0.85),
     );
-    if s > 0.8 {
+    if look > 0.8 {
         // Dark brown rather than black: a compound eye is the largest
         // feature on her face, and at full black it is a hole in the drawing.
         let eye_col = col(Color32::from_rgb(38, 28, 22), 0.4);
@@ -1031,7 +1061,7 @@ fn body(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
             );
         }
     }
-    if lod == Lod::Full && s > 2.5 && !top {
+    if lod == Lod::Full && look > 2.5 && !top {
         oval(
             mesh,
             at(-3.6, -0.9),
@@ -1044,7 +1074,7 @@ fn body(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
     }
     // Antennae, like the legs, are a hairline below `Full` and only fog her
     // head there.
-    if lod == Lod::Full && s > 1.0 {
+    if lod == Lod::Full && look > 1.0 {
         let aw = (0.3 * s).max(0.7);
         let ac = col(coat.dark, 0.9);
         for k in 0..2 {
@@ -1253,6 +1283,541 @@ fn path(mesh: &mut Mesh, pts: &[Pos2], w: f32, color: Color32) {
     for pair in pts.windows(2) {
         bar(mesh, pair[0], pair[1], w, color);
     }
+}
+
+// ---------------------------------------------------------------------------
+// The sprite sheet: the small tiers, baked once from the drawing above.
+// ---------------------------------------------------------------------------
+
+/// Which rung of the ladder a sheet cell stands in for.
+///
+/// `Full` has no sprite and is not meant to get one. The comb zooms, and a
+/// fixed-resolution cell blurs the moment the bee's on-screen radius passes the
+/// texel density it was baked at; at `Full` there are also far fewer bees on
+/// screen, so the vertices the sheet would save are vertices nobody is short
+/// of. Keeping the vector path is not a compromise — it is where the detail
+/// G3 made parametric still lives.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tier {
+    Simple,
+    Blob,
+}
+
+/// How far past her own radius a bee reaches, which is what a quad has to
+/// cover if a beating wing is not to be clipped off at the cell edge. P1's own
+/// fits-the-room test allows a fifth; a twentieth over that is the margin.
+const SPREAD: f32 = 1.25;
+
+/// Transparent texels left around every cell, so that the sampler blending
+/// across a cell boundary finds nothing rather than finding the neighbour.
+const GUTTER: f32 = 2.0;
+
+impl Tier {
+    /// Which tier, if any, draws `lod` from the sheet.
+    fn of(lod: Lod) -> Option<Tier> {
+        match lod {
+            Lod::Full => None,
+            Lod::Simple => Some(Tier::Simple),
+            Lod::Blob => Some(Tier::Blob),
+        }
+    }
+
+    /// The side of this tier's cell, in texels.
+    ///
+    /// Twice the largest bee the tier ever draws, which is what keeps the band
+    /// just under the boundary sharp: the GPU minifying a cell by half is doing
+    /// what a mip level would have done, where magnifying one is simply blur.
+    /// The two tiers get their own size because a `Blob` baked in a `Simple`
+    /// cell would be minified six-fold, and egui has no mip chain to do that
+    /// without sparkling.
+    const fn cell(self) -> usize {
+        match self {
+            // 2 x 2 x FULL_FROM (9.6), rounded up to a round number of texels.
+            Tier::Simple => 40,
+            // 2 x 2 x BLOB_UNDER (5.0).
+            Tier::Blob => 20,
+        }
+    }
+
+    /// The on-screen radius the cell's bee is drawn at while baking.
+    fn baked(self) -> f32 {
+        (self.cell() as f32 / 2.0 - GUTTER) / SPREAD
+    }
+
+    /// The scale the cell's *detail* decisions are taken at: the middle of the
+    /// band of sizes this tier covers, rather than the size it is baked at.
+    /// See [`body`] — a cell baked with the banding of a bee twice as big does
+    /// not match the vector bee it takes over from.
+    fn look(self) -> f32 {
+        scale_for(match self {
+            Tier::Simple => 0.5 * (BLOB_UNDER + FULL_FROM),
+            Tier::Blob => 0.5 * BLOB_UNDER,
+        })
+    }
+
+    /// How many phases of the wing-beat this tier keeps.
+    ///
+    /// Four at `Simple`, where the pair sweep through a visible arc. One at
+    /// `Blob`, where the whole beat is a single faint smear that does not move
+    /// with the phase anyway, so a second frame of it would be the same
+    /// picture twice.
+    const fn beats(self) -> usize {
+        match self {
+            Tier::Simple => 4,
+            Tier::Blob => 1,
+        }
+    }
+
+    /// How many cells one caste in one view costs at this tier.
+    const fn parts(self) -> usize {
+        // Coat, pollen, folded wings, and one per beat phase.
+        3 + self.beats()
+    }
+
+    const fn each() -> [Tier; 2] {
+        [Tier::Simple, Tier::Blob]
+    }
+}
+
+/// What the wings are doing, as far as the sheet can tell them apart.
+///
+/// The drawing takes `wing` as a continuous 0..1 — how hard she is working
+/// them — and the sheet cannot: a cell is a picture, so the strength has to
+/// become a choice between pictures. Folded or beating is the choice that
+/// survives, because the two are different *shapes* rather than the same shape
+/// at different strengths. The comb's dancer, who beats hers at 0.55, is drawn
+/// at a full beat from under ten points of radius, where the difference is a
+/// shade of a translucent wash.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Wings {
+    Folded,
+    Beat(usize),
+}
+
+/// One layer of a sprite bee.
+///
+/// Three and not one because egui multiplies a *single* vertex colour through
+/// the texture, and G3 made two of a bee's colours independent of each other:
+/// her coat says what job she is doing and her baskets say what flower she has
+/// been on. Baking either into the cell would throw that away, so each gets its
+/// own quad and its own vertex colour, and what is left — the fur, the dark
+/// bands, the eyes and the wings, which are the same on every bee — is baked
+/// with its real colours on one shared quad.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Part {
+    /// The abdomen, as a mask, tinted with the coat's band colour.
+    Coat,
+    /// The pollen baskets, as a mask, tinted with the load's own colour.
+    Pollen,
+    /// Everything that does not vary from bee to bee, in its own colours.
+    Trim(Wings),
+}
+
+/// One cell of the sheet.
+///
+/// The enumeration is deliberately small: it is built from what is actually
+/// *visible* below ten points of radius, not from everything a [`Bee`] can
+/// express. Walking gait, the tongue, the thoracic pile and the antennae are
+/// all sub-pixel there and the drawing already refuses to draw them, so none of
+/// them is a cell. What is left is the caste (three builds), the view (from
+/// above on the comb, from the side in the air) and the wings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SpriteKey {
+    pub tier: Tier,
+    /// Seen from above, as the comb sees her, rather than from the side.
+    pub top: bool,
+    pub caste: Caste,
+    pub part: Part,
+}
+
+/// How many castes the sheet carries one of each for.
+const CASTES: usize = 3;
+/// How many points of view: from above and from the side.
+const VIEWS: usize = 2;
+
+impl SpriteKey {
+    /// Which cell of the sheet this key is in.
+    ///
+    /// The caste arm is written out rather than derived, so that a fourth caste
+    /// is a compile error here — a sheet silently one cell short would show the
+    /// new bee as whichever of her sisters happened to land in her slot.
+    fn slot(self) -> usize {
+        let caste = match self.caste {
+            Caste::Worker => 0,
+            Caste::Drone => 1,
+            Caste::Queen => 2,
+        };
+        let part = match self.part {
+            Part::Coat => 0,
+            Part::Pollen => 1,
+            Part::Trim(Wings::Folded) => 2,
+            Part::Trim(Wings::Beat(k)) => 3 + k.min(self.tier.beats() - 1),
+        };
+        let before = match self.tier {
+            Tier::Simple => 0,
+            Tier::Blob => VIEWS * CASTES * Tier::Simple.parts(),
+        };
+        before + (usize::from(self.top) * CASTES + caste) * self.tier.parts() + part
+    }
+}
+
+/// Every cell of the sheet, in slot order.
+fn keys() -> Vec<SpriteKey> {
+    let mut out = Vec::new();
+    for tier in Tier::each() {
+        for top in [false, true] {
+            for caste in [Caste::Worker, Caste::Drone, Caste::Queen] {
+                for part in [Part::Coat, Part::Pollen, Part::Trim(Wings::Folded)] {
+                    out.push(SpriteKey {
+                        tier,
+                        top,
+                        caste,
+                        part,
+                    });
+                }
+                for k in 0..tier.beats() {
+                    out.push(SpriteKey {
+                        tier,
+                        top,
+                        caste,
+                        part: Part::Trim(Wings::Beat(k)),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// How many cells the bee sheet holds, not counting the white texel.
+const CELLS: usize = VIEWS * CASTES * (Tier::Simple.parts() + Tier::Blob.parts());
+
+/// The side of the white cell, in texels. Four so that there is a texel of
+/// margin on every side of the one the drawing samples.
+const WHITE_CELL: usize = 4;
+
+/// The page width the cells are packed across. 256 holds six `Simple` cells to
+/// a row and brings the whole sheet in at well under the 512 x 512 the plan
+/// budgeted, which matters because a weak machine's texture memory is the thing
+/// this series is spending to save vertices.
+const PAGE: usize = 256;
+
+/// Where everything lives on the page.
+///
+/// Worked out from the cell sizes alone — a pure function of the enumeration
+/// above — so [`add`] can emit a quad's texture coordinates without being
+/// handed the texture. That is what lets the drawing keep P1's signature.
+struct Layout {
+    packing: super::sprite::Packing,
+    /// The one opaque white texel, which is what the *vector* path's vertices
+    /// point at when they are going into a textured mesh. A mesh carries one
+    /// texture, so without this a view could not hold a crowd of mixed tiers.
+    white: Pos2,
+}
+
+static LAYOUT: std::sync::LazyLock<Layout> = std::sync::LazyLock::new(|| {
+    let mut sizes: Vec<usize> = keys().iter().map(|k| k.tier.cell()).collect();
+    debug_assert_eq!(sizes.len(), CELLS);
+    sizes.push(WHITE_CELL);
+    let packing = super::sprite::Packing::new(&sizes, PAGE);
+    let white = packing.uv(CELLS).center();
+    Layout { packing, white }
+});
+
+/// Where the `bee_sprites` setting is kept while the frame is drawn.
+///
+/// On the context rather than threaded through every view's arguments: it is
+/// one bit that only the innermost drawing cares about, and the three views it
+/// would have to be carried through are the three files the rest of the
+/// performance series is also editing.
+fn switch() -> egui::Id {
+    egui::Id::new("bee_sprites")
+}
+
+/// Turn the sheet on or off for the frames that follow. See
+/// [`crate::gui::Settings::bee_sprites`] for why the switch exists.
+pub fn set_sprites(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(switch(), on));
+}
+
+/// The sheet to draw the small tiers from, or `None` when the setting is off —
+/// in which case nothing is ever baked, which is the point of having the
+/// switch at all.
+pub fn sheet(ctx: &egui::Context) -> Option<egui::TextureId> {
+    ctx.data(|d| d.get_temp::<bool>(switch()))
+        .unwrap_or(true)
+        .then(|| atlas(ctx))
+}
+
+/// A mesh for a crowd of bees, carrying the sheet if the setting allows it.
+///
+/// Views build one of these instead of a bare [`Mesh`]. One mesh still holds
+/// the whole crowd, whatever mixture of tiers it is: the vector path points its
+/// vertices at the sheet's white texel when the mesh is textured, so the two
+/// paths share a buffer and keep their drawing order.
+pub fn crowd(ctx: &egui::Context) -> Mesh {
+    Mesh {
+        texture_id: sheet(ctx).unwrap_or_default(),
+        ..Default::default()
+    }
+}
+
+/// The sheet's texture, baked and uploaded the first time it is asked for and
+/// held on the context thereafter.
+fn atlas(ctx: &egui::Context) -> egui::TextureId {
+    let id = egui::Id::new("bee_sprite_sheet");
+    if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return tex.id();
+    }
+    let tex = super::sprite::bake(ctx, "bee_sprites", &LAYOUT.packing, &bake_cells());
+    let out = tex.id();
+    ctx.data_mut(|d| d.insert_temp(id, tex));
+    out
+}
+
+/// A colour no mix of the real ones can produce, standing in for the coat's
+/// band while baking so that the abdomen can be told from everything else.
+const MARK_COAT: Color32 = Color32::from_rgb(1, 2, 3);
+/// The same trick for the pollen load.
+const MARK_POLLEN: Color32 = Color32::from_rgb(4, 5, 6);
+
+/// Rasterise every cell of the sheet.
+fn bake_cells() -> Vec<Vec<super::sprite::Layer>> {
+    let mut out: Vec<Vec<super::sprite::Layer>> = Vec::with_capacity(CELLS + 1);
+    out.extend(keys().into_iter().map(cell_layers));
+    // The white texel, inset so that the sampler cannot reach the transparent
+    // page around it however the quad lands on the grid.
+    let m = 1.0;
+    let n = WHITE_CELL as f32 - 1.0;
+    out.push(vec![super::sprite::Layer::fill(
+        Color32::WHITE,
+        vec![
+            [pos2(m, m), pos2(n, m), pos2(n, n)],
+            [pos2(m, m), pos2(n, n), pos2(m, n)],
+        ],
+    )]);
+    out
+}
+
+/// The triangles of one cell, split into the groups the rasteriser composites.
+///
+/// The cell is taken from the *vector drawing itself* rather than from anything
+/// authored here, which is the whole point: there is one bee, and the sheet is
+/// a photograph of her. She is drawn twice over — once with sentinel colours in
+/// place of the two that vary per bee, which says which triangle belongs to
+/// which layer, and once in her real ones, which says what colour the fixed
+/// layer is. The geometry does not depend on the colours, so the two runs
+/// produce the same triangles in the same order.
+fn cell_layers(key: SpriteKey) -> Vec<super::sprite::Layer> {
+    let cell = key.tier.cell() as f32;
+    let centre = pos2(cell / 2.0, cell / 2.0);
+    let s = scale_for(key.tier.baked());
+    let lod = match key.tier {
+        Tier::Simple => Lod::Simple,
+        Tier::Blob => Lod::Blob,
+    };
+    let wings = match key.part {
+        Part::Trim(w) => w,
+        // The abdomen and the baskets are the same shape whatever the wings are
+        // doing, so their cells are baked with them folded.
+        Part::Coat | Part::Pollen => Wings::Folded,
+    };
+    let lit = |c: Color32, _: f32| c;
+    let mut marked = Mesh::default();
+    let mut plain = Mesh::default();
+    for (mesh, coat, pollen) in [
+        (&mut marked, Coat::banded(MARK_COAT), MARK_POLLEN),
+        (&mut plain, Coat::WORKER, POLLEN_UNKNOWN),
+    ] {
+        let bee = Bee {
+            lit: &lit,
+            light: 1.0,
+            key_side: 0.0,
+            pose: if key.top {
+                Pose::Top { heading: 0.0 }
+            } else {
+                Pose::Side { dir: 1.0 }
+            },
+            beat: match wings {
+                // `flap` is `sin(beat * 26)`, so one beat is `TAU / 26` of it.
+                Wings::Beat(k) => k as f32 * TAU / 26.0 / key.tier.beats() as f32,
+                Wings::Folded => 0.0,
+            },
+            pollen: 1.0,
+            pollen_color: pollen,
+            wing: match wings {
+                Wings::Folded => 0.0,
+                Wings::Beat(_) => 1.0,
+            },
+            walk: 0.0,
+            gait: 0.0,
+            tongue: 0.0,
+            coat,
+            caste: key.caste,
+        };
+        body(mesh, centre, s, &bee, lod, key.tier.look());
+    }
+    debug_assert_eq!(
+        marked.indices.len(),
+        plain.indices.len(),
+        "the two bakes should differ only in colour"
+    );
+
+    let shade = |m: &Mesh, t: usize| m.vertices[m.indices[t * 3] as usize].color;
+    let corner = |m: &Mesh, t: usize| {
+        [
+            m.vertices[m.indices[t * 3] as usize].pos,
+            m.vertices[m.indices[t * 3 + 1] as usize].pos,
+            m.vertices[m.indices[t * 3 + 2] as usize].pos,
+        ]
+    };
+    let mut layers = Vec::new();
+    let n = marked.indices.len() / 3;
+    let mut i = 0;
+    while i < n {
+        let hue = (shade(&marked, i), shade(&plain, i));
+        let mut j = i + 1;
+        while j < n && (shade(&marked, j), shade(&plain, j)) == hue {
+            j += 1;
+        }
+        let tris: Vec<[Pos2; 3]> = (i..j).map(|t| corner(&marked, t)).collect();
+        let part = if hue.0 == MARK_COAT {
+            Part::Coat
+        } else if hue.0 == MARK_POLLEN {
+            Part::Pollen
+        } else {
+            Part::Trim(wings)
+        };
+        if part == key.part {
+            layers.push(super::sprite::Layer::fill(
+                match part {
+                    // A mask: the colour arrives at draw time, per bee.
+                    Part::Coat | Part::Pollen => Color32::WHITE,
+                    Part::Trim(_) => hue.1,
+                },
+                tris,
+            ));
+        } else if hue.0.a() == 255 {
+            // An opaque part drawn later hides this cell's content wherever it
+            // falls, and the cell has to carry that hole or the layers come
+            // back in the wrong order. A *translucent* one must not: the
+            // drawing blends it over what is underneath, and erasing first
+            // would let the background through twice.
+            layers.push(super::sprite::Layer::hole(tris));
+        }
+        i = j;
+    }
+    layers
+}
+
+/// Which phase of the beat `beat` has reached, at a tier that keeps `n` of
+/// them.
+fn beat_phase(beat: f32, tier: Tier) -> usize {
+    let n = tier.beats();
+    let t = (beat * 26.0 / TAU).rem_euclid(1.0);
+    ((t * n as f32) as usize).min(n - 1)
+}
+
+/// Draw one bee as two or three textured quads.
+///
+/// Eight vertices, or twelve with a load on her, against the forty-odd the
+/// `Blob` fans cost and the hundred and fifty `Simple` does. Rotation is the
+/// quad's four corners rather than every vertex of every fan, and the
+/// tessellator has nothing left to do but copy them.
+fn sprites(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee, tier: Tier) {
+    let Bee {
+        lit,
+        key_side,
+        pose,
+        beat,
+        pollen,
+        pollen_color,
+        wing,
+        coat,
+        caste,
+        ..
+    } = bee;
+    // The cell was baked facing the way a bee built with `dir = -1` faces, which
+    // is what both `Pose::Top` and a right-facing `Pose::Side` give. A bee
+    // facing the other way is that picture mirrored; a bee on the comb is that
+    // picture turned.
+    let (angle, flip, top, dir) = match pose {
+        Pose::Top { heading } => (*heading, false, true, -1.0),
+        Pose::Side { dir } => (0.0, *dir < 0.0, false, -dir),
+    };
+    // The same near-flank shading the vector path applies, so that a view with
+    // a key light does not see the bee flip brightness at the tier boundary.
+    let n = (0.5 + 0.5 * key_side * dir).clamp(0.0, 1.0);
+    let col = |c: Color32| lit(c, n);
+    // A cell covers `cell` texels and the bee inside it is `baked` points of
+    // radius, so a bee of radius `s * REACH` wants a quad this much across.
+    let half = s * REACH * tier.cell() as f32 / (2.0 * tier.baked());
+    let mut lay = |part: Part, color: Color32| {
+        let key = SpriteKey {
+            tier,
+            top,
+            caste: *caste,
+            part,
+        };
+        quad(
+            mesh,
+            p,
+            half,
+            angle,
+            flip,
+            LAYOUT.packing.uv(key.slot()),
+            color,
+        );
+    };
+    lay(Part::Coat, col(coat.band));
+    let wings = if *wing > 0.01 {
+        Wings::Beat(beat_phase(*beat, tier))
+    } else {
+        Wings::Folded
+    };
+    // The fixed layer is baked in its own colours, so the vertex colour is only
+    // the view's light and whatever fade it is applying — white, put through
+    // the same lamp as everything else.
+    lay(Part::Trim(wings), col(Color32::WHITE));
+    if *pollen > 0.05 {
+        lay(Part::Pollen, col(*pollen_color));
+    }
+}
+
+/// One textured quad of half-extent `half`, turned by `angle` about `p` and
+/// optionally mirrored left to right.
+fn quad(
+    mesh: &mut Mesh,
+    p: Pos2,
+    half: f32,
+    angle: f32,
+    flip: bool,
+    uv: egui::Rect,
+    color: Color32,
+) {
+    if color.a() == 0 {
+        return;
+    }
+    let (sin, cos) = angle.sin_cos();
+    let (left, right) = if flip {
+        (uv.max.x, uv.min.x)
+    } else {
+        (uv.min.x, uv.max.x)
+    };
+    let base = mesh.vertices.len() as u32;
+    for (cx, cy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let (x, y) = (cx * half, cy * half);
+        mesh.vertices.push(Vertex {
+            pos: pos2(p.x + x * cos - y * sin, p.y + x * sin + y * cos),
+            uv: pos2(
+                if cx < 0.0 { left } else { right },
+                if cy < 0.0 { uv.min.y } else { uv.max.y },
+            ),
+            color,
+        });
+    }
+    mesh.add_triangle(base, base + 1, base + 2);
+    mesh.add_triangle(base, base + 2, base + 3);
 }
 
 #[cfg(test)]

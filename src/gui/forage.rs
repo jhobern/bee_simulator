@@ -3888,7 +3888,11 @@ fn draw_bees(painter: &Painter, stage: &Stage, flights: &Flights) {
     // else's in among them — so gathering them up puts not one shape in a
     // different order than it was in before, and costs one buffer where a
     // crowded patch used to cost hundreds.
-    let mut mesh = egui::Mesh::default();
+    //
+    // One mesh still, now that the small ones are sprites: the sheet carries an
+    // opaque white texel for the vector path to point at, so a scene holding
+    // both tiers at once is one buffer and keeps its order.
+    let mut mesh = bee::crowd(painter.ctx());
     for (&seed, v) in flights.visits.iter().filter(|(_, v)| v.shown) {
         let progress = |start: f64| ((now - start) as f32 / FLIGHT_SECS).clamp(0.0, 1.0);
         let arrived = v.arrive_at.map_or(1.0, progress);

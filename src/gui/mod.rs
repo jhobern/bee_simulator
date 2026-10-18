@@ -376,9 +376,42 @@ enum BusyThen {
 }
 
 /// The eframe application: the simulation plus GUI-only view state.
+/// What the player has chosen about how the game is *drawn*.
+///
+/// Not to be confused with `HiveSettings`, which is how a colony is *run* and
+/// is saved with the game. These are preferences about this machine's
+/// rendering, so they are deliberately not saved: a game carried to another
+/// computer should draw itself the way that computer can.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Settings {
+    /// Whether bees below `bee::Lod::Full` are drawn from the sprite sheet
+    /// instead of as vector geometry.
+    ///
+    /// On by default, because a sprite bee is eight to twelve vertices against
+    /// a blob's forty and a simple bee's hundred and fifty, and the whole point
+    /// of the performance series is that a crowd should be affordable on a weak
+    /// machine and in a browser tab.
+    ///
+    /// It is a switch and not a one-way door for three reasons: it is how the
+    /// two drawings are compared side by side, it is what a player on a machine
+    /// with a broken texture path falls back to, and it is how the geometry
+    /// diagnostic measures what the sheet is actually saving. It is not a fork
+    /// in the drawing — the vector path has to exist for `Full` whatever this
+    /// says.
+    pub bee_sprites: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { bee_sprites: true }
+    }
+}
+
 struct GuiApp {
     app: App,
     view: GuiView,
+    /// How this machine draws the game. See [`Settings`].
+    settings: Settings,
     /// Overworld hex radius in pixels (zoom).
     world_size: f32,
     /// Smallest overworld zoom that still frames the whole island in the current
@@ -475,6 +508,7 @@ impl GuiApp {
         Self {
             app,
             view: GuiView::Overworld,
+            settings: Settings::default(),
             world_size: 12.0,
             min_zoom: MIN_ZOOM,
             cam: cam_on(fx, fy),
@@ -1398,6 +1432,14 @@ impl GuiApp {
                 ui.label("O / Esc — back to the overworld");
             }
         }
+        ui.separator();
+        hdr(ui, "Drawing");
+        ui.checkbox(&mut self.settings.bee_sprites, "Sprite bees at small sizes")
+            .on_hover_text(
+                "Draws distant and crowded bees from a baked sheet instead of as \
+             geometry: three or four times fewer vertices on a busy frame. \
+             Turn it off if bees look wrong, or to compare the two drawings.",
+            );
     }
 
     /// The colony status dashboard (right panel): whole-operation totals, the
@@ -3125,6 +3167,10 @@ impl GuiApp {
     /// was given, which is what the panels around it are there to leave room
     /// for.
     fn draw(&mut self, ui: &mut egui::Ui) -> egui::Rect {
+        // The drawing settings are read by the bee art itself, several views
+        // down, so they are left where it can find them rather than threaded
+        // through every view's arguments.
+        bee::set_sprites(ui.ctx(), self.settings.bee_sprites);
         egui::Panel::top("timebar").show(ui, |ui| self.top_bar(ui));
 
         // The status panel is the player's instrument board, but it is also
