@@ -3485,8 +3485,11 @@ pub fn run_web() {
 pub(crate) struct Geometry {
     /// How many bees the frame asked [`bee::add`] for.
     pub bees: usize,
-    /// Of `vertices`, how many the bees and their shadows accounted for. The
-    /// rest is the scene they stand on, which this drawing cannot move.
+    /// Of `vertices`, how many the bees themselves accounted for. The rest is
+    /// the scene they stand on, which this drawing cannot move.
+    ///
+    /// It used to include the shadow discs the comb view dropped under its
+    /// crowd; those are gone, so this is now bees and nothing else.
     pub bee_vertices: usize,
     /// The same split by tier — `[(bees, vertices); 3]`, `Full`, `Simple`,
     /// `Blob` — so that a view whose every bee is `Full` can be told from one
