@@ -846,6 +846,47 @@ impl SaveFromAnotherBuild {
     }
 }
 
+/// A save as a build on a different comb grid would have written it: the same
+/// colonies, but with the grid marker saying how finely *its* frames were
+/// chopped up — or, with `None`, missing altogether, which is every save
+/// written before L1.
+///
+/// Test-only scaffolding, like [`SaveFromAnotherBuild`] above. It exists
+/// because the comb-scale conversion is the one load path that cannot be
+/// exercised from inside a single build: the grid is a compile-time constant,
+/// so the only way to produce a save on another one is to write the file by
+/// hand.
+#[cfg(test)]
+#[derive(Serialize)]
+pub(crate) struct SaveOnAnotherCombGrid {
+    seed: u32,
+    map: MapKind,
+    pub(crate) apiaries: Vec<Apiary>,
+    clock: Clock,
+    wallet: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frame_cols: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frame_rows: Option<usize>,
+}
+
+#[cfg(test)]
+impl SaveOnAnotherCombGrid {
+    /// `grid` is the frame shape the save claims; `None` writes no marker at
+    /// all, which is what a pre-L1 file looks like.
+    pub(crate) fn from_snapshot(snap: &SaveGame, grid: Option<(usize, usize)>) -> Self {
+        Self {
+            seed: snap.seed,
+            map: snap.map,
+            apiaries: snap.apiaries.clone(),
+            clock: snap.clock,
+            wallet: snap.wallet,
+            frame_cols: grid.map(|g| g.0),
+            frame_rows: grid.map(|g| g.1),
+        }
+    }
+}
+
 fn default_wallet() -> u64 {
     STARTING_WALLET
 }
