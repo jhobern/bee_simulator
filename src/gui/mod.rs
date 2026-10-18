@@ -799,6 +799,14 @@ impl GuiApp {
         self.sub
     }
 
+    /// Ticks since the game began plus the renderer's fraction of the current
+    /// one — the single clock every animated view is drawn from, so the comb
+    /// and the frame stack beside it can never disagree about where the queen
+    /// is. See [`comb::draw_comb`], which builds the same value.
+    fn anim_time(&self) -> f64 {
+        self.app.clock.tick as f64 + self.sub_tick() as f64
+    }
+
     /// Read keyboard shortcuts. GUI input drives the public `App` state directly
     /// rather than going through the crossterm-flavoured `App::on_key`.
     fn handle_input(&mut self, ctx: &egui::Context) {
@@ -2541,12 +2549,14 @@ impl GuiApp {
         };
 
         let sub = self.sub_tick();
+        let time = self.anim_time();
         let parent_opts = stack::StackOpts {
             hive: parent,
             vacant: Some(&lifted),
             verdict: Some(&rule),
             caption: Some(format!("Hive {}", parent + 1)),
             draggable: true,
+            time: Some(time),
         };
         let parent_event =
             stack::draw_stack(ui, parent_rect, self.app.current_hive(), &parent_opts);
@@ -2556,6 +2566,7 @@ impl GuiApp {
             verdict: Some(&rule),
             caption: Some("Nucleus".to_string()),
             draggable: true,
+            time: Some(time),
         };
         let nuc_event = stack::draw_stack(ui, nuc_rect, &nuc, &nuc_opts);
         comb::draw_comb(ui, &self.app, sub, comb_rect);
@@ -2844,6 +2855,7 @@ impl GuiApp {
         let col_w = (avail.width() / n as f32).clamp(130.0, 280.0);
         let col_h = (avail.height() - preview_h - 6.0).max(80.0);
         let sel = self.app.sel_hive;
+        let time = self.anim_time();
         let mut event = None;
         egui::ScrollArea::horizontal()
             .id_salt("bench")
@@ -2866,6 +2878,7 @@ impl GuiApp {
                             verdict: None,
                             caption: Some(caption),
                             draggable: true,
+                            time: Some(time),
                         };
                         if let Some(ev) = stack::draw_stack(ui, rect, hive, &opts) {
                             event = Some(ev);
@@ -3295,7 +3308,7 @@ impl GuiApp {
                         full.max,
                     );
                     let sub = self.sub_tick();
-                    let opts = stack::StackOpts::hive(self.app.sel_hive);
+                    let opts = stack::StackOpts::hive(self.app.sel_hive).at(self.anim_time());
                     let ev = stack::draw_stack(ui, stack_rect, self.app.current_hive(), &opts);
                     comb::draw_comb(ui, &self.app, sub, comb_rect);
                     self.apply_stack_event(ev);
