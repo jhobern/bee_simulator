@@ -3885,9 +3885,31 @@ impl Flights {
         pollen: &HashMap<u64, (f32, Option<Species>)>,
         pace: Pace,
     ) {
-        // A fresh look at the tile (switched tile, or reopened the scene) seats
-        // the bees already working it rather than flying them all in.
-        let fresh = self.tile != Some(tile) || now - self.last > 0.5;
+        // A fresh look at the tile seats the bees already working it rather
+        // than flying them all in. Two quite different events can call for
+        // that, and they used to share one branch with a bare half-second on
+        // it, which made every repaint gap over half a second re-seat the whole
+        // patch — bees stopped mid-glide and reappeared on their flowers.
+        //
+        // Looking at a different tile is a genuinely new scene: there is no
+        // carried state that means anything, and the bees working the new patch
+        // should already be on it when the player arrives.
+        let moved = self.tile != Some(tile);
+        // A gap is different. It is the same patch and the same bees; the scene
+        // only missed some frames — because the window was occluded, another
+        // view was open, or one frame simply took a long time — so the honest
+        // thing is to carry every visit forward and let it resume where the
+        // clock says it has got to. Past a whole residency, though, nothing
+        // carried forward can still be true: every bee on screen has had time
+        // to arrive, work its blossom and leave again unseen, so the state is
+        // not stale by a little, it is meaningless, and re-seating is right.
+        //
+        // The threshold is a [`Pace`] rather than a fixed half-second for the
+        // same reason the flights are: half a second is a twelfth of a visit at
+        // 1x but a whole arrival flight at 32x, so a bare number means
+        // something different at every speed.
+        let stale = now - self.last > (2.0 * pace.flight + pace.stay) as f64;
+        let fresh = moved || stale;
         if fresh {
             *self = Flights {
                 tile: Some(tile),
@@ -5070,6 +5092,62 @@ pub(crate) mod tests {
         assert!(
             residency * 2.0 < night,
             "a {residency}s visit does not comfortably fit the {night}s shortest night"
+        );
+    }
+
+    #[test]
+    fn a_repaint_gap_does_not_teleport_the_bees() {
+        let mut f = Flights::default();
+        // Open on an empty patch, then send one bee in and let it get a little
+        // way down.
+        update(&mut f, 0.0, &[], &[]);
+        update(&mut f, 0.1, &[], &[(1.0, 9)]);
+        let arrived = f.visits[&9].arrive_at.expect("a flight is under way");
+        // Now the scene misses five seconds of frames — an occluded window,
+        // another view, one very slow frame. It is the same patch and the same
+        // bee, so the visit carries forward and the bee resumes its glide where
+        // the clock has got to, rather than being re-seated on a flower.
+        update(&mut f, 5.1, &[9], &[]);
+        assert_eq!(
+            f.visits[&9].arrive_at,
+            Some(arrived),
+            "the gap restarted the scene and seated the bee"
+        );
+        assert_eq!(f.visits.len(), 1);
+    }
+
+    #[test]
+    fn a_gap_longer_than_a_whole_visit_does_re_seat() {
+        let pace = Pace::default();
+        let residency = (2.0 * pace.flight + pace.stay) as f64;
+        let mut f = Flights::default();
+        update(&mut f, 0.0, &[], &[]);
+        update(&mut f, 0.1, &[], &[(1.0, 9)]);
+        assert!(f.visits[&9].arrive_at.is_some());
+        // Past a whole residency the carried state is not stale by a little,
+        // it is meaningless: the bee has had time to arrive, work and leave
+        // again unseen. So the patch is seated afresh instead.
+        update(&mut f, 0.1 + residency + 1.0, &[9], &[]);
+        assert_eq!(
+            f.visits[&9].arrive_at, None,
+            "a visit older than any possible visit was carried forward"
+        );
+    }
+
+    #[test]
+    fn switching_tile_still_seats_the_new_patch() {
+        let mut f = Flights::default();
+        update(&mut f, 0.0, &[], &[]);
+        update(&mut f, 0.1, &[], &[(1.0, 9)]);
+        assert!(f.visits[&9].arrive_at.is_some());
+        // The player picks a different tile. Nothing carried over means
+        // anything: the bees working the new patch are already on it.
+        let other = (TILE.0 + 1, TILE.1);
+        f.update(other, 0.2, &[4, 5], &[], &HashMap::new(), Pace::default());
+        assert!(!f.visits.contains_key(&9), "the old patch's bee came along");
+        assert!(
+            f.visits.values().all(|v| v.arrive_at.is_none()),
+            "the new patch's residents were flown in rather than seated"
         );
     }
 
