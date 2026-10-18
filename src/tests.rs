@@ -4545,9 +4545,20 @@ fn gui_geometry_report() {
 
     /// One measured frame as a line of the report.
     fn line(label: &str, cache: &str, g: &crate::gui::Geometry) {
+        // Per tier, and per bee within it: a view whose every bee is `Full`
+        // has nothing for the sprite sheet to take, and the only way to know
+        // that is to see where its crowd sits on the ladder.
+        let per = |(n, v): (usize, usize)| {
+            if n == 0 {
+                "0@0".to_string()
+            } else {
+                format!("{n}@{:.1}", v as f32 / n as f32)
+            }
+        };
         println!(
             "view={label} cache={cache} builds={} bees={} shapes={} vertices={} \
-             bee_vertices={} scene_vertices={} build_ms={:.2} tess_ms={:.2}",
+             bee_vertices={} scene_vertices={} build_ms={:.2} tess_ms={:.2} \
+             full={} simple={} blob={}",
             g.builds,
             g.bees,
             g.shapes,
@@ -4555,8 +4566,20 @@ fn gui_geometry_report() {
             g.bee_vertices,
             g.vertices - g.bee_vertices.min(g.vertices),
             g.build_ms,
-            g.tess_ms
+            g.tess_ms,
+            per(g.tiers[0]),
+            per(g.tiers[1]),
+            per(g.tiers[2]),
         );
+    }
+
+    /// A view measured on a warm frame with the sprite sheet off and then on,
+    /// which is the before-and-after this work package is judged by.
+    fn sides(label: &str, app: impl Fn() -> App, view: &str, size: egui::Vec2, frames: usize) {
+        for (tag, on) in [("off", false), ("on", true)] {
+            let g = crate::gui::geometry_drawn(app(), view, size, frames, true, on);
+            line(&format!("{label} sprites={tag}"), "hit", &g);
+        }
     }
 
     /// A view measured twice over: once with its caches emptied immediately
@@ -4612,6 +4635,20 @@ fn gui_geometry_report() {
         app
     };
     both("comb", comb, "comb", size, 4);
+    // With the sheet off and on. And at two window sizes, because the tier a
+    // comb bee lands on is the whole question: a frame on a 1600-wide window
+    // gives her about 15 points of room, which is `Full` and out of the
+    // sheet's reach, while the 900 px minimum — a small laptop, or the game in
+    // half a browser window — puts her on `Simple`, where it is not.
+    for small in [size, egui::vec2(900.0, 600.0)] {
+        sides(
+            &format!("comb@{}x{}", small.x, small.y),
+            comb,
+            "comb",
+            small,
+            4,
+        );
+    }
     let g = crate::gui::geometry(app, "comb", size, 4);
     // What the frame's searches cost, per drawn frame. The drones' loafing
     // spots are the frame searches; the work-spot walks are the held cells.
@@ -4679,6 +4716,7 @@ fn gui_geometry_report() {
             scene
         };
         both(&format!("forage({label})"), scene, "forage", size, 240);
+        sides(&format!("forage({label})"), scene, "forage", size, 240);
     }
 
     // Every plant form, on the test map, which holds one tile of every kind
@@ -4714,18 +4752,22 @@ fn gui_geometry_report() {
     }
 
     // One bee at each tier of the detail ladder, which is the per-bee budget
-    // the views are spending.
-    for (tier, r, verts) in crate::gui::bee_tier_costs() {
-        println!("bee tier={tier} radius_px={r:.1} vertices={verts}");
+    // the views are spending, drawn both ways.
+    for (tag, on) in [("off", false), ("on", true)] {
+        for (tier, r, verts) in crate::gui::bee_tier_costs(on) {
+            println!("bee sprites={tag} tier={tier} radius_px={r:.1} vertices={verts}");
+        }
     }
 
     // And the crowd the review measured: five hundred of them at once.
-    for r in [15.0_f32, 7.0, 3.0] {
-        let (tier, verts, build, tess) = crate::gui::bee_crowd_cost(500, r);
-        println!(
-            "crowd=500 tier={tier} radius_px={r:.1} vertices={verts} \
-             build_ms={build:.2} tess_ms={tess:.2}"
-        );
+    for (tag, on) in [("off", false), ("on", true)] {
+        for r in [15.0_f32, 7.0, 3.0] {
+            let (tier, verts, build, tess) = crate::gui::bee_crowd_cost(500, r, on);
+            println!(
+                "crowd=500 sprites={tag} tier={tier} radius_px={r:.1} vertices={verts} \
+                 build_ms={build:.2} tess_ms={tess:.2}"
+            );
+        }
     }
 }
 

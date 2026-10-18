@@ -160,7 +160,7 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
 
     // The whole crowd goes into one mesh, emitted once the last of them has
     // been placed. See [`Swarm`].
-    let mut swarm = Swarm::default();
+    let mut swarm = Swarm::new(painter.ctx());
 
     // Drones: the fat, dark males loaf on drawn comb through the warm months,
     // most numerous in high summer and gone by winter. Each sits on a cell for
@@ -719,6 +719,19 @@ struct Swarm {
 }
 
 impl Swarm {
+    /// An empty crowd whose bee mesh is already pointed at the sprite sheet.
+    ///
+    /// A constructor and not a `Default` because the seeding is not optional:
+    /// a bee mesh that has not been through [`bee::crowd`] carries no texture,
+    /// so every small bee in it would be drawn by the vector path instead.
+    /// `Swarm::default()` let the tests build a crowd that silently took the
+    /// other path, which is why this is the only way in.
+    fn new(ctx: &egui::Context) -> Self {
+        Self {
+            bees: bee::crowd(ctx),
+        }
+    }
+
     /// Put the crowd on the comb.
     fn emit(self, painter: &egui::Painter) {
         if !self.bees.is_empty() {
@@ -1506,6 +1519,12 @@ mod tests {
     /// then: that a crowd of any size is *batched*, not drawn bee by bee. A
     /// frame of sixty bees that comes out as sixty shapes is the regression
     /// this guards, on a view the browser build re-uploads every frame.
+    ///
+    /// Both the crowd and the bare bees it is measured against are built
+    /// through [`Swarm::new`]/[`bee::crowd`], the same way `draw_comb` does, so
+    /// that they go down the path the view actually uses. Built from a bare
+    /// `Mesh` they would take the vector path instead, and the test would both
+    /// measure the wrong drawing and compare two different ones.
     #[test]
     fn the_crowd_is_one_batched_mesh() {
         let ctx = egui::Context::default();
@@ -1518,7 +1537,7 @@ mod tests {
         };
         const BEES: usize = 60;
         let out = ctx.run_ui(input, |ui| {
-            let mut swarm = Swarm::default();
+            let mut swarm = Swarm::new(ui.ctx());
             for i in 0..BEES {
                 creature(
                     &mut swarm,
@@ -1542,12 +1561,20 @@ mod tests {
         let egui::Shape::Mesh(mesh) = &shapes[0] else {
             panic!("the crowd should be a mesh");
         };
+        assert_ne!(
+            mesh.texture_id,
+            egui::TextureId::default(),
+            "the comb's bees should come off the sprite sheet, not the vector path"
+        );
         // Every bee in the one mesh and nothing else in it. The crowd is
         // measured against sixty bare bees drawn straight through `bee::add`,
         // so any per-bee extra the comb view adds under or behind them — a
         // shadow disc, a backing plate — shows up as a surplus of vertices
-        // here rather than only on the owner's screen.
-        let mut bare = egui::Mesh::default();
+        // here rather than only on the owner's screen. The bare mesh is seeded
+        // from `bee::crowd` for the same reason the swarm is: an untextured
+        // mesh would send these bees down the vector path and compare a
+        // drawing against a different drawing.
+        let mut bare = bee::crowd(&ctx);
         let lit = |col: Color32, n: f32| {
             crate::gui::palette::lerp(RING, col, 0.74 + 0.26 * n.clamp(0.0, 1.0))
                 .gamma_multiply(1.0)
