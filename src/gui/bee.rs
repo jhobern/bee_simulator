@@ -27,15 +27,30 @@ pub struct Coat {
     pub band: Color32,
     /// The dark between the bands, and the sting end.
     ///
-    /// Private, and so is `fuzz`, because the sprite sheet bakes both: the
-    /// trim cell is one picture shared by every bee, painted in a worker's
-    /// dark and fur. A bee built with her own would wear the worker's below
-    /// `FULL_FROM` and her own above it — a colour that changes at a zoom
-    /// threshold. [`Coat::banded`] is the only way to vary a coat, and it
-    /// varies the one thing the sheet leaves to the vertex.
+    /// Private, and so is `fuzz`, because the sprite sheet bakes both — but
+    /// the sheet bakes them *per caste*, not once for the whole game.
+    /// [`SpriteKey`] already carries the caste and [`keys`] already enumerates
+    /// all three, so a worker, a drone and a queen have had their own cells
+    /// since the sheet was built; [`cell_layers`] simply painted every one of
+    /// them in a worker's dark and fur. It now paints each in `key.caste`'s
+    /// own, which costs no extra cell and leaves nothing to change at a zoom
+    /// threshold.
+    ///
+    /// What is left of the old rule is the per-caste form of it, which
+    /// [`add`] asserts: a bee's `dark` and `fuzz` must be *her caste's*, or
+    /// she wears one pair below `FULL_FROM` and another above it.
+    /// [`Coat::banded`] is still the only way to vary a coat, and it varies
+    /// the one thing the sheet leaves to the vertex.
     dark: Color32,
     /// The thorax's fur. Private for the reason [`Coat::dark`] gives.
     fuzz: Color32,
+    /// How bare and glossy the abdomen is, 0 (furred, matt — a worker or a
+    /// drone) to 1 (naked cuticle with a specular sheen on it — a queen).
+    ///
+    /// A colour, not a proportion, which is why it is here and not in
+    /// [`Build`]: it says what the abdomen's surface is made of rather than
+    /// how big it is. See the sheen in [`body`] for what is drawn with it.
+    gloss: f32,
 }
 
 impl Coat {
@@ -52,15 +67,69 @@ impl Coat {
         band: Color32::from_rgb(238, 180, 72),
         dark: Color32::from_rgb(44, 30, 16),
         fuzz: Color32::from_rgb(212, 172, 108),
+        gloss: 0.0,
     };
 
-    /// The same animal in a different jersey: keeps the worker's dark and fur
+    /// A laying queen of the same race: a bare chestnut abdomen under a pale,
+    /// densely furred thorax.
+    ///
+    /// **The race is Italian, *Apis mellifera ligustica*.** Both Italian and
+    /// Carniolan lines are kept in Tasmania and the owner left the choice
+    /// open; Italian is the one this game's worker is already drawn as. Her
+    /// bands are a warm amber rather than the grey-brown a *carnica* worker
+    /// shows, and a Carniolan queen is correspondingly dark — nearly black,
+    /// with at most a little leather on the first tergites — which would make
+    /// the queen the *darkest* bee on the frame again. That has been tried
+    /// here and was removed for sinking her into the wax. An Italian queen is
+    /// the opposite, and the owner's own reference photograph is of one.
+    ///
+    /// Three things carry her, and only one of them is hue:
+    ///
+    /// 1. **Her abdomen is bare.** A worker's is furred and matt; a queen's is
+    ///    naked cuticle, which is why it has a sheen on it (`gloss`) and why
+    ///    it is this much more saturated — fur scatters, cuticle does not.
+    /// 2. **Her thorax is pale.** (232, 215, 160) against a worker's
+    ///    (212, 172, 108) is ΔE₀₀ 12.1 — 11.2 as the drawing paints it, which
+    ///    is `mix(fuzz, dark, 0.18)` — and it sits against that bare abdomen
+    ///    rather than against more fur of the same colour. A worker is furry
+    ///    and hard-banded end to end; the queen is furry only at the front.
+    ///    Her thorax is within ΔE₀₀ 5.3 of fresh wax, which sounds alarming
+    ///    and is not new: a worker's is 6.0 from the same wax. A thorax is a
+    ///    small, round, shaded part of a bee whose abdomen is doing the
+    ///    reading, and this one has that abdomen right behind it.
+    /// 3. **Her banding is faint.** `dark` is (92, 44, 18) — a deep chestnut,
+    ///    not the worker's near-black (44, 30, 16) — so the chevrons at her
+    ///    plate edges are a tonal step on her own colour rather than stripes
+    ///    cut across it, which is what the reference shows.
+    ///
+    /// (201, 104, 30) against the worker's (238, 180, 72) is ΔE₀₀ 23.9 — 21.4
+    /// protan, 16.8 deutan — where G14 asks 10 and 6. That is a long way past
+    /// the bar and it is not pushed there: it is simply where a *ligustica*
+    /// queen's leather-orange abdomen sits against a worker's pale amber
+    /// bands, and the old queen colour (246, 180, 82) was ΔE₀₀ 3.05 from a
+    /// worker — 1.05 to a deuteranope — which is to say she was a long bee.
+    /// She stays clear of the comb she stands on, too: 21.6 from new wax,
+    /// 18.5 from two-season comb, 28.7 from black brood comb, 36.8 from bare
+    /// foundation and 21.9 from bee bread, all measured in
+    /// `a_queen_reads_as_a_queen_and_not_as_a_long_worker`.
+    pub const QUEEN: Coat = Coat {
+        band: Color32::from_rgb(201, 104, 30),
+        dark: Color32::from_rgb(92, 44, 18),
+        fuzz: Color32::from_rgb(232, 215, 160),
+        gloss: 1.0,
+    };
+
+    /// The same animal in a different jersey: keeps `caste`'s own dark and fur
     /// but takes `band` for its body, so a view can colour-code by job without
     /// the bee stopping looking like a bee.
-    pub fn banded(band: Color32) -> Coat {
+    ///
+    /// The caste is an argument because the sheet bakes a caste's dark and fur
+    /// into that caste's own cells — see [`Coat::dark`] — so a coat built for
+    /// one caste and worn by another would come apart at the tier boundary.
+    pub fn banded(caste: Caste, band: Color32) -> Coat {
         Coat {
             band,
-            ..Coat::WORKER
+            ..caste.coat()
         }
     }
 }
@@ -113,6 +182,19 @@ pub struct Build {
 }
 
 impl Caste {
+    /// This caste's own colours. See [`Coat::QUEEN`] for the one that is not
+    /// a worker's, and why.
+    ///
+    /// A drone wears his sisters' coat. He is the same colour as they are —
+    /// furry thorax, hard-banded amber abdomen — and what tells him apart is
+    /// his build: broad, blunt, and with eyes that meet over his head.
+    pub const fn coat(self) -> Coat {
+        match self {
+            Caste::Worker | Caste::Drone => Coat::WORKER,
+            Caste::Queen => Coat::QUEEN,
+        }
+    }
+
     /// This caste's proportions. See [`Build`] for what each means.
     pub const fn build(self) -> Build {
         match self {
@@ -472,6 +554,21 @@ pub fn draw(painter: &Painter, p: Pos2, s: f32, bee: &Bee) {
 /// egui's font atlas: that is what lets a single mesh carry a crowd of mixed
 /// tiers, which the forage scene needs and the comb will need as it zooms.
 pub fn add(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
+    // The sheet bakes a caste's dark, her fur and her sheen into that caste's
+    // own cells, so a bee wearing somebody else's would be drawn in hers below
+    // `FULL_FROM` and in her own above it — a colour that changes at a zoom
+    // threshold. Checked here rather than in `sprites` so that it fails for
+    // the bee who is drawn, whichever path she takes: the vector bee above the
+    // boundary is the other half of the same mismatch.
+    debug_assert!(
+        bee.coat.dark == bee.caste.coat().dark
+            && bee.coat.fuzz == bee.caste.coat().fuzz
+            && bee.coat.gloss == bee.caste.coat().gloss,
+        "a {:?} is wearing another caste's dark and fur, which the sheet bakes \
+         per caste: build her coat with Coat::banded({:?}, ..)",
+        bee.caste,
+        bee.caste
+    );
     #[cfg(test)]
     let before = mesh.vertices.len();
     let s = s.max(0.35);
@@ -812,10 +909,17 @@ fn body(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee, lod: Lod, look: f32) {
     // third dark stripe stops reading as a stripe and just drains the colour
     // out of the abdomen — and on the comb that colour is carrying the bee's
     // job, so it is the last thing that can be allowed to go muddy.
-    // A worker gets five; a queen's longer abdomen gets a few more so the rings
-    // stay fine and close rather than stretching into broad stripes. They are
-    // not multiplied by her full length — a real queen is not a longer wasp,
-    // and spacing them out is as wrong as spreading five across her.
+    //
+    // The count does not grow with the animal, because the animal's segments
+    // do not: every caste has the same abdominal terga, and a queen's are
+    // *longer*, not more numerous. She used to get her worker's five scaled by
+    // her length, which came to seven — a queen with seven plate edges is a
+    // creature that does not exist, and drawing them crowded her long back
+    // with exactly the ruled-barcode look the telescoping below exists to
+    // avoid. Five edges spread down an abdomen 1.73 times as long is what the
+    // reference photograph shows: broad overlapping plates with a faint
+    // chevron at each join. It also gives back 32 vertices at `Full`, which is
+    // what pays for her sheen.
     let bands = if look > 1.9 {
         5
     } else if look > 1.1 {
@@ -823,7 +927,6 @@ fn body(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee, lod: Lod, look: f32) {
     } else {
         2
     };
-    let bands = (bands as f32 * (0.55 + 0.45 * long)).round() as i32;
     // The dark has to stay a *minority* of the abdomen. Bands as thick as the
     // gaps between them make a zebra, and a zebra on wax reads as a wasp; on a
     // real worker each dark band is perhaps a third of its segment. They are
@@ -913,6 +1016,63 @@ fn body(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee, lod: Lod, look: f32) {
             wedge.push(on(t * half_long, across(t)));
         }
         fan(mesh, &wedge, tip);
+    }
+
+    // The sheen on a bare abdomen.
+    //
+    // A worker's abdomen is furred, and fur scatters: it has no highlight on
+    // it at all. A queen's is naked cuticle, and in the reference photograph
+    // the length of her back carries a specular streak — that gloss, against
+    // her daughters' matt, is half of what makes her read as a different
+    // animal rather than as a long one.
+    //
+    // Drawn *on* her, shaped to her own outline, and never as a backing shape.
+    // A disc behind the bee has been tried twice here and removed twice, the
+    // second time this week, and a highlight is the opposite thing anyway: it
+    // belongs to the surface it is on.
+    //
+    // Fixed warm white rather than a mix of her band, because a specular
+    // reflection is the colour of the light and not of the thing reflecting
+    // it. That it does not depend on her coat is also what lets the sheet bake
+    // it into the fixed trim layer, where it costs nothing per frame and
+    // cannot fight the per-vertex tint underneath it.
+    //
+    // Not at `Blob`. There the whole abdomen is one six-sided ellipse a couple
+    // of points across, and a streak down it would be a third of a pixel: the
+    // smaller tiers say "queen" with her colour and her silhouette, which is
+    // all that survives at that size anyway.
+    if coat.gloss > 0.0 && lod != Lod::Blob {
+        let g = coat.gloss.clamp(0.0, 1.0);
+        // From just behind the waist to short of the dark tip, which is the
+        // stretch of her the folded wings leave bare.
+        const SHEEN_FROM: f32 = -0.60;
+        const SHEEN_TO: f32 = 0.56;
+        // Seen from above it runs down the midline, which is the strip of her
+        // own colour the two folded wings leave between them; seen from the
+        // side it sits high on the flank, where the top of a rounded body
+        // turns towards the light.
+        let vmid = if top { 0.0 } else { -0.40 * half_wide };
+        let steps = if lod == Lod::Full { 6 } else { 4 };
+        let alpha = (if lod == Lod::Full { 104.0 } else { 74.0 } * g) as u8;
+        let glint = col(Color32::from_rgb(255, 238, 202), 1.0);
+        let paint = Color32::from_rgba_unmultiplied(glint.r(), glint.g(), glint.b(), alpha);
+        // A lens: widest in the middle and closed at both ends, so it reads as
+        // a streak of light lying along her rather than as a painted stripe.
+        let edge = |k: usize| {
+            let t = -1.0 + 2.0 * k as f32 / steps as f32;
+            let u = (SHEEN_FROM + (SHEEN_TO - SHEEN_FROM) * (0.5 + 0.5 * t)) * half_long;
+            (u, 0.30 * half_wide * (1.0 - t * t).powf(0.6))
+        };
+        let mut lens = Vec::with_capacity(2 * steps);
+        for k in 0..=steps {
+            let (u, w) = edge(k);
+            lens.push(on(u, vmid - w));
+        }
+        for k in (1..steps).rev() {
+            let (u, w) = edge(k);
+            lens.push(on(u, vmid + w));
+        }
+        fan(mesh, &lens, paint);
     }
 
     // Folded wings lie *on* the abdomen, not under it, so they are drawn after
@@ -1711,6 +1871,13 @@ fn cell_pollen(key: SpriteKey) -> f32 {
 /// from — the only honest reference for what the sprite is supposed to look
 /// like — without keeping their own copy of how the bee is posed.
 fn cell_mesh(key: SpriteKey, pollen: f32, band: Color32, load: Color32) -> Mesh {
+    cell_mesh_in(key, pollen, Coat::banded(key.caste, band), load)
+}
+
+/// The same, in a whole coat rather than in a band colour. Only the tests want
+/// this: it is how they draw a queen in somebody else's dark and fur to show
+/// that the sheet is carrying hers.
+fn cell_mesh_in(key: SpriteKey, pollen: f32, coat: Coat, load: Color32) -> Mesh {
     let cell = key.tier.cell() as f32;
     let centre = pos2(cell / 2.0, cell / 2.0);
     let s = scale_for(key.tier.baked(key.caste));
@@ -1744,7 +1911,7 @@ fn cell_mesh(key: SpriteKey, pollen: f32, band: Color32, load: Color32) -> Mesh 
         walk: 0.0,
         gait: 0.0,
         tongue: 0.0,
-        coat: Coat::banded(band),
+        coat,
         caste: key.caste,
     };
     body(&mut mesh, centre, s, &bee, lod, key.tier.look());
@@ -1806,8 +1973,18 @@ struct Mixture {
 }
 
 /// Solve one run, given the same triangle drawn at the low probe, at the high
-/// band probe, at the high load probe, and in the bee's real colours.
-fn mixture(lo: Color32, band: Color32, load: Color32, real: Color32) -> Mixture {
+/// band probe, at the high load probe, and in the bee's real colours — which
+/// are her *caste's*, passed in as `real_band` because the queen's are not a
+/// worker's.
+fn mixture(
+    lo: Color32,
+    band: Color32,
+    load: Color32,
+    real: Color32,
+    // Only the debug-only prediction below reads this, and `debug_assert!`
+    // still mentions `real` in release where a `cfg` block does not.
+    #[cfg_attr(not(debug_assertions), allow(unused_variables))] real_band: Color32,
+) -> Mixture {
     debug_assert!(
         band.a() == lo.a() && load.a() == lo.a() && real.a() == lo.a(),
         "a run's alpha moved with the bee's colours: {lo:?} {band:?} {load:?} {real:?}"
@@ -1856,7 +2033,7 @@ fn mixture(lo: Color32, band: Color32, load: Color32, real: Color32) -> Mixture 
         let want = |fixed: u8, b: u8, l: u8| {
             fixed as u16 + (m.band as u16 * b as u16 + m.load as u16 * l as u16) / 255
         };
-        let (wb, wl) = (Coat::WORKER.band, POLLEN_UNKNOWN);
+        let (wb, wl) = (real_band, POLLEN_UNKNOWN);
         for (f, b, l, got) in [
             (lo.r(), wb.r(), wl.r(), real.r()),
             (lo.g(), wb.g(), wl.g(), real.g()),
@@ -1884,11 +2061,16 @@ fn mixture(lo: Color32, band: Color32, load: Color32, real: Color32) -> Mixture 
 fn cell_layers(key: SpriteKey) -> Vec<super::sprite::Layer> {
     let pollen = cell_pollen(key);
     let at = |band, load| cell_mesh(key, pollen, band, load);
+    // The fourth drawing is in this caste's own colours — the queen's chestnut
+    // and not a worker's amber — because that is what the affine check below
+    // is predicting, and because the dark and the fur it is drawn with are now
+    // hers too. See [`Coat::dark`].
+    let real_band = key.caste.coat().band;
     let meshes = [
         at(PROBE_LO, PROBE_LO),
         at(PROBE_HI, PROBE_LO),
         at(PROBE_LO, PROBE_HI),
-        at(Coat::WORKER.band, POLLEN_UNKNOWN),
+        at(real_band, POLLEN_UNKNOWN),
     ];
     debug_assert!(
         meshes
@@ -1918,7 +2100,7 @@ fn cell_layers(key: SpriteKey) -> Vec<super::sprite::Layer> {
             j += 1;
         }
         let tris: Vec<[Pos2; 3]> = (i..j).map(corner).collect();
-        let m = mixture(hue[0], hue[1], hue[2], hue[3]);
+        let m = mixture(hue[0], hue[1], hue[2], hue[3], real_band);
         // How much of this run belongs in the cell being baked. A run can be
         // in two of them at once: an arc part band and part fixed is drawn by
         // the coat's mask and the trim together, in those proportions.
@@ -2303,7 +2485,7 @@ mod tests {
     /// `body` emitted, filled opaque. What the sprite has to cover.
     fn silhouette(key: SpriteKey, pollen: f32) -> Vec<Color32> {
         let cell = key.tier.cell();
-        let plain = cell_mesh(key, pollen, Coat::WORKER.band, POLLEN_UNKNOWN);
+        let plain = cell_mesh(key, pollen, key.caste.coat().band, POLLEN_UNKNOWN);
         let tris: Vec<[Pos2; 3]> = plain
             .indices
             .as_chunks::<3>()
@@ -2434,8 +2616,10 @@ mod tests {
     const COATS: [(&str, Color32); 5] = [
         ("worker amber", Coat::WORKER.band),
         // comb.rs's QUEEN, WAGGLE and DRONE: the three colours the comb uses
-        // to say which bee this is and what she is doing.
-        ("queen gold", Color32::from_rgb(246, 180, 82)),
+        // to say which bee this is and what she is doing. The queen's is her
+        // own coat's band rather than a number written out again here, so
+        // that she is tested in the colour she is actually drawn in.
+        ("queen chestnut", Coat::QUEEN.band),
         ("dancer orange", Color32::from_rgb(250, 88, 26)),
         ("drone dark", Color32::from_rgb(70, 58, 44)),
         ("nobody's blue", Color32::from_rgb(40, 90, 230)),
@@ -2516,6 +2700,16 @@ mod tests {
     /// the coat is from the worker's amber is exactly what baking a derived
     /// colour produces, and a test that only ever asked about ambers would not
     /// see it.
+    ///
+    /// It is also the test that holds the *per-caste* coats together. Since
+    /// the sheet began baking each caste's cells in that caste's own dark,
+    /// fur and sheen (see [`Coat::dark`]), the reference this is measured
+    /// against — `cell_mesh`, which builds her coat with
+    /// `Coat::banded(key.caste, band)` — is a queen in a queen's colours and
+    /// a worker in a worker's, so every one of the five bands below is now
+    /// drawn over three different sets of fixed colours.
+    /// [`a_queen_s_cells_are_baked_in_her_own_dark_and_fur`] is the other
+    /// half of that: it says the sheet took *hers* and not a worker's.
     #[test]
     fn a_sprite_bee_is_the_vector_bee_s_colours() {
         use crate::cielab::delta_e;
@@ -2775,7 +2969,7 @@ mod tests {
         // And the coat is hers too, not the cell's.
         let mut gold = sample(Caste::Worker, 0.0, POLLEN_UNKNOWN);
         let band = Color32::from_rgb(30, 160, 210);
-        gold.coat = Coat::banded(band);
+        gold.coat = Coat::banded(Caste::Worker, band);
         let mut mesh = crowd(&ctx);
         add(&mut mesh, pos2(50.0, 50.0), scale_for(3.0), &gold);
         assert!(
@@ -2972,7 +3166,9 @@ mod tests {
             walk: 0.0,
             gait: 0.0,
             tongue: 0.0,
-            coat: Coat::WORKER,
+            // Her own caste's, which `add` insists on: the sheet bakes a
+            // queen's dark, fur and sheen into a queen's cells.
+            coat: caste.coat(),
             caste,
         }
     }
@@ -2997,6 +3193,25 @@ mod tests {
             scale_for(r),
             &sample(caste, wing, pollen_color),
         );
+        mesh
+    }
+
+    /// The same, in a coat of the caller's choosing — which only a test
+    /// wants, and only to draw the same bee twice and difference the two.
+    ///
+    /// Straight to [`body`] rather than through [`add`], because [`add`] is
+    /// where the rule that a bee wears her own caste's dark and fur is
+    /// enforced, and the whole point here is to break it on purpose.
+    fn bee_mesh_in(r: f32, caste: Caste, coat: Coat, wing: f32) -> Mesh {
+        let lit = |c: Color32, _: f32| c;
+        let bee = Bee {
+            lit: &lit,
+            coat,
+            ..sample(caste, wing, POLLEN_UNKNOWN)
+        };
+        let mut mesh = Mesh::default();
+        let s = scale_for(r);
+        body(&mut mesh, pos2(200.0, 150.0), s, &bee, lod_for(r), s);
         mesh
     }
 
@@ -3302,6 +3517,432 @@ mod tests {
             one * 100,
             "a hundred bees should cost a hundred bees"
         );
+    }
+
+    /// The queen as she was before this work: the comb's old `QUEEN` amber on
+    /// a worker's dark and fur, with nothing glossy about her. Kept so that
+    /// the measurements below have a *before* as well as an after, which is
+    /// the only way to say that a change is an improvement rather than just a
+    /// change.
+    const QUEEN_BEFORE: Coat = Coat {
+        band: Color32::from_rgb(246, 180, 82),
+        dark: Coat::WORKER.dark,
+        fuzz: Coat::WORKER.fuzz,
+        gloss: 0.0,
+    };
+
+    fn rgb(c: Color32) -> (u8, u8, u8) {
+        (c.r(), c.g(), c.b())
+    }
+
+    /// One bee as a view actually draws her at `Full`, rasterised: every run
+    /// of the vector drawing, in the colour it was emitted in, composited in
+    /// order, on a square big enough to hold a queen's overhang.
+    ///
+    /// The coat is an argument rather than taken from the caste so that the
+    /// queen can be drawn in somebody else's colours — which is what the
+    /// before-and-after below and the sheet's own test both need.
+    fn painted(caste: Caste, coat: Coat) -> Vec<Color32> {
+        const CELL: usize = 160;
+        let lit = |c: Color32, _: f32| c;
+        let bee = Bee {
+            lit: &lit,
+            light: 1.0,
+            key_side: 0.0,
+            pose: Pose::Top { heading: 0.0 },
+            beat: 0.0,
+            pollen: 0.0,
+            pollen_color: POLLEN_UNKNOWN,
+            wing: 0.0,
+            walk: 0.0,
+            gait: 0.0,
+            tongue: 0.0,
+            coat,
+            caste,
+        };
+        let s = scale_for(32.0);
+        let mut mesh = Mesh::default();
+        body(
+            &mut mesh,
+            pos2(CELL as f32 / 2.0, CELL as f32 / 2.0),
+            s,
+            &bee,
+            Lod::Full,
+            s,
+        );
+        sprite::rasterise([CELL, CELL], &runs(&mesh)).pixels
+    }
+
+    /// A mesh cut into runs of one colour, which is how both the sheet and
+    /// these measurements turn a drawing into layers.
+    fn runs(mesh: &Mesh) -> Vec<sprite::Layer> {
+        let n = mesh.indices.len() / 3;
+        let shade = |t: usize| mesh.vertices[mesh.indices[t * 3] as usize].color;
+        let corner = |t: usize| {
+            [
+                mesh.vertices[mesh.indices[t * 3] as usize].pos,
+                mesh.vertices[mesh.indices[t * 3 + 1] as usize].pos,
+                mesh.vertices[mesh.indices[t * 3 + 2] as usize].pos,
+            ]
+        };
+        let mut layers = Vec::new();
+        let mut i = 0;
+        while i < n {
+            let hue = shade(i);
+            let mut j = i + 1;
+            while j < n && shade(j) == hue {
+                j += 1;
+            }
+            layers.push(sprite::Layer::fill(hue, (i..j).map(corner).collect()));
+            i = j;
+        }
+        layers
+    }
+
+    /// What the whole animal averages to, over the texels she covers solidly.
+    ///
+    /// Averaged in sRGB rather than in light, which is the cruder of the two
+    /// and the more conservative here: it pulls both bees towards the middle
+    /// of their range. Useful against a *ground*, where one flat colour is
+    /// being compared with another flat colour; useless between two bees,
+    /// which is what [`mean_apart`] is for — a worker is pale amber cut by
+    /// near-black stripes and averages to much the same muddy brown a queen
+    /// of a quite different colour does.
+    fn mean_ink(px: &[Color32]) -> (u8, u8, u8) {
+        let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
+        for c in px.iter().filter(|c| c.a() == 255) {
+            r += c.r() as u64;
+            g += c.g() as u64;
+            b += c.b() as u64;
+            n += 1;
+        }
+        assert!(n > 100, "only {n} texels of bee were drawn");
+        ((r / n) as u8, (g / n) as u8, (b / n) as u8)
+    }
+
+    /// How far apart two drawn bees are, averaged over the texels where both
+    /// of them are solid.
+    ///
+    /// The two are drawn at the same scale about the same centre, and a bee
+    /// is built forwards from her waist — the queen's extra length goes out
+    /// behind her — so a texel that is thorax on one is thorax on the other,
+    /// head is head, and the overlap is abdomen against abdomen. The part of
+    /// her that hangs out past a worker's sting is not compared with
+    /// anything, which is the conservative choice: it is the part of her that
+    /// is most obviously not a worker.
+    fn mean_apart(a: &[Color32], b: &[Color32], cvd: Option<crate::cielab::Cvd>) -> f64 {
+        use crate::cielab::{delta_e, delta_e_cvd};
+        let (mut sum, mut n) = (0.0f64, 0.0f64);
+        for (x, y) in a.iter().zip(b) {
+            if x.a() != 255 || y.a() != 255 {
+                continue;
+            }
+            sum += match cvd {
+                None => delta_e(rgb(*x), rgb(*y)),
+                Some(c) => delta_e_cvd(rgb(*x), rgb(*y), c),
+            };
+            n += 1.0;
+        }
+        assert!(n > 100.0, "only {n} texels of the two bees overlap");
+        sum / n
+    }
+
+    /// The thorax's core, which is the colour the fur actually comes out:
+    /// [`body`] paints it `mix(fuzz, dark, 0.18)` under a halo of plain fuzz.
+    fn thorax_of(coat: Coat) -> (u8, u8, u8) {
+        rgb(mix(coat.fuzz, coat.dark, 0.18))
+    }
+
+    /// **The measurement this work exists for.** A queen has to read as a
+    /// queen rather than as a long worker, and nobody on this project can see
+    /// the screen, so the claim is made in ΔE₀₀ against the bar G14 set for
+    /// the comb's palette: 10 for normal vision and 6 for a protanope or a
+    /// deuteranope, who are the players an amber-on-tan game is hardest on.
+    ///
+    /// Three surfaces, because that is how many a bee has at this size: the
+    /// abdomen (her bands, which is most of her), the thorax (her fur, which
+    /// is the next largest piece of her and the one the reference photograph
+    /// says is the strongest cue — pale fur against a bare abdomen), and the
+    /// whole animal averaged over every texel she covers, which is what an
+    /// eye skimming a frame has to work with.
+    #[test]
+    fn a_queen_reads_as_a_queen_and_not_as_a_long_worker() {
+        use crate::cielab::{Cvd, delta_e, delta_e_cvd};
+        // Through `coat()` rather than the constants directly, so that this
+        // also says the queen is *wearing* the queen's coat.
+        let worker = Caste::Worker.coat();
+        let queen = Caste::Queen.coat();
+        let surfaces = [
+            (
+                "abdomen",
+                rgb(queen.band),
+                rgb(QUEEN_BEFORE.band),
+                rgb(worker.band),
+            ),
+            (
+                "thorax",
+                thorax_of(queen),
+                thorax_of(QUEEN_BEFORE),
+                thorax_of(worker),
+            ),
+        ];
+        for (what, now, before, worker) in surfaces {
+            let d = |x: (u8, u8, u8)| {
+                (
+                    delta_e(x, worker),
+                    delta_e_cvd(x, worker, Cvd::Protanopia),
+                    delta_e_cvd(x, worker, Cvd::Deuteranopia),
+                )
+            };
+            let (n0, n1, n2) = d(now);
+            let (b0, b1, b2) = d(before);
+            println!(
+                "{what:>12}: queen {now:?} vs worker {worker:?} — dE00 {n0:.2} \
+                 (protan {n1:.2}, deutan {n2:.2}); was {before:?}, dE00 {b0:.2} \
+                 (protan {b1:.2}, deutan {b2:.2})"
+            );
+            assert!(
+                n0 >= 10.0,
+                "a queen's {what} is dE00 {n0:.2} from a worker's, under G14's 10"
+            );
+            assert!(
+                n1 >= 6.0 && n2 >= 6.0,
+                "a queen's {what} is dE00 {n1:.2} protan and {n2:.2} deutan \
+                 from a worker's, under G14's 6"
+            );
+            assert!(
+                n0 > b0,
+                "the new queen's {what} is no further from a worker than the \
+                 old one's: {n0:.2} against {b0:.2}"
+            );
+        }
+        // And the whole animal, texel by texel against a worker drawn the
+        // same size in the same pose.
+        let sister = painted(Caste::Worker, worker);
+        let now = painted(Caste::Queen, queen);
+        let before = painted(Caste::Queen, QUEEN_BEFORE);
+        for (cvd, bar) in [
+            (None, 10.0),
+            (Some(Cvd::Protanopia), 6.0),
+            (Some(Cvd::Deuteranopia), 6.0),
+        ] {
+            let (n, b) = (
+                mean_apart(&now, &sister, cvd),
+                mean_apart(&before, &sister, cvd),
+            );
+            println!("whole animal {cvd:?}: mean dE00 {n:.2} from a worker, was {b:.2}");
+            assert!(
+                n >= bar,
+                "a queen averages dE00 {n:.2} from a worker ({cvd:?}), under {bar}"
+            );
+            assert!(
+                n > b,
+                "the new queen is no further from a worker than the old one \
+                 ({cvd:?}): {n:.2} against {b:.2}"
+            );
+        }
+    }
+
+    /// And she has to stay legible against the comb she is standing on, which
+    /// is the trap a queen's colour has fallen into here twice: a deep tawny
+    /// queen was the darkest thing on a dark frame, and a bright amber one is
+    /// the colour of fresh honey.
+    ///
+    /// Every ground she is ever drawn over, at the stains the comb actually
+    /// paints: new wax, a two-season frame, black old brood comb, bare
+    /// foundation, a brood capping, and the bee bread she walks across.
+    #[test]
+    fn a_queen_still_stands_out_from_the_comb_she_walks_on() {
+        use crate::cielab::delta_e;
+        use crate::comb_palette as cp;
+        let grounds: [(&str, (u8, u8, u8)); 7] = [
+            ("new wax", cp::wax(0.0)),
+            ("two-season comb", cp::wax(cp::LEGEND_STAIN)),
+            ("old brood comb", cp::wax(1.0)),
+            ("foundation", cp::FOUNDATION),
+            ("brood capping", cp::brood_capping(cp::LEGEND_STAIN)),
+            ("bee bread", cp::CellClass::BeeBread.swatch()),
+            ("honey", cp::HONEY),
+        ];
+        let now = mean_ink(&painted(Caste::Queen, Caste::Queen.coat()));
+        let before = mean_ink(&painted(Caste::Queen, QUEEN_BEFORE));
+        for (what, ground) in grounds {
+            let (d, was) = (delta_e(now, ground), delta_e(before, ground));
+            println!("{what:>16}: queen dE00 {d:.2}, was {was:.2}");
+            assert!(
+                d >= 10.0,
+                "a queen on {what} is dE00 {d:.2}, under the 10 the palette is held to"
+            );
+        }
+    }
+
+    /// The sheen, which is the other half of "glossy": a queen's abdomen is
+    /// bare cuticle and carries a highlight, a worker's is furred and does
+    /// not. It is drawn *on* her, so it has to be there at the tiers that can
+    /// show it and gone at the one that cannot — at `Blob` her whole abdomen
+    /// is one six-sided ellipse and a streak down it would be a third of a
+    /// pixel.
+    #[test]
+    fn only_a_bare_abdomen_catches_the_light() {
+        let matt = Coat {
+            gloss: 0.0,
+            ..Coat::QUEEN
+        };
+        // What the sheen costs, which is the question the budget asks, and
+        // where it is spent. A lens of 2n points at `Full` and at `Simple`;
+        // nothing at `Blob`, where it would be a third of a pixel wide.
+        for (r, tier, want) in [(15.0, "full", 12), (7.0, "simple", 8), (3.0, "blob", 0)] {
+            let glossy = bee_mesh_in(r, Caste::Queen, Coat::QUEEN, 0.0);
+            let dull = bee_mesh_in(r, Caste::Queen, matt, 0.0);
+            let cost = glossy.vertices.len() - dull.vertices.len();
+            println!("{tier}: a queen's sheen costs {cost} vertices");
+            assert_eq!(
+                cost, want,
+                "a queen's sheen cost {cost} vertices at {tier}, not {want}"
+            );
+            if want == 0 {
+                continue;
+            }
+            // And it is a *highlight*: one translucent run, inserted where
+            // the two drawings first part company, that leaves what is under
+            // it lighter than her band.
+            let start = (0..dull.vertices.len())
+                .find(|&i| glossy.vertices[i].color != dull.vertices[i].color)
+                .unwrap_or(dull.vertices.len());
+            let extra: Vec<Color32> = glossy.vertices[start..start + cost]
+                .iter()
+                .map(|v| v.color)
+                .collect();
+            let ink = extra[0];
+            assert!(
+                extra.iter().all(|&c| c == ink),
+                "the sheen should be one run, not {extra:?}"
+            );
+            assert!(
+                glossy.vertices[start + cost..]
+                    .iter()
+                    .zip(&dull.vertices[start..])
+                    .all(|(a, b)| a.color == b.color && a.pos == b.pos),
+                "the sheen changed the rest of the drawing as well as adding to it"
+            );
+            assert!(
+                ink.a() > 0 && ink.a() < 255,
+                "a sheen at alpha {} is paint, not light",
+                ink.a()
+            );
+            // egui holds colours premultiplied, so the run is already the
+            // light's own contribution and what shows through is the rest.
+            let keep = 1.0 - ink.a() as f32 / 255.0;
+            let band = Coat::QUEEN.band;
+            let over = |i: usize| {
+                (ink.to_array()[i] as f32 + band.to_array()[i] as f32 * keep).min(255.0) as u8
+            };
+            let lit = crate::comb_palette::luma((over(0), over(1), over(2)));
+            let plain = crate::comb_palette::luma((band.r(), band.g(), band.b()));
+            assert!(
+                lit > plain + 0.08,
+                "a sheen that takes her band from {plain:.3} to {lit:.3} is not a highlight"
+            );
+        }
+        // Nobody else gets one: a worker's abdomen and a drone's are furred,
+        // and fur has no specular in it.
+        for dull in [Caste::Worker, Caste::Drone] {
+            for r in [15.0, 7.0, 3.0] {
+                assert_eq!(
+                    verts(r, dull, 0.0),
+                    bee_mesh_in(
+                        r,
+                        dull,
+                        Coat {
+                            gloss: 0.0,
+                            ..dull.coat()
+                        },
+                        0.0
+                    )
+                    .vertices
+                    .len(),
+                    "a {dull:?} at radius {r} is drawn with a bare abdomen's highlight"
+                );
+            }
+        }
+        for caste in [Caste::Worker, Caste::Drone, Caste::Queen] {
+            println!(
+                "{caste:?}: blob {} simple {} full {} vertices",
+                verts(3.0, caste, 0.0),
+                verts(7.0, caste, 0.0),
+                verts(15.0, caste, 0.0),
+            );
+        }
+    }
+
+    /// The sheet bakes a caste's dark, fur and sheen into that caste's own
+    /// cells, which is what makes [`Coat::QUEEN`] possible at all: the trim
+    /// cell is shared per *caste*, not across the game, so a queen can have
+    /// her own colours without anything changing at `FULL_FROM`.
+    ///
+    /// [`a_sprite_bee_is_the_vector_bee_s_colours`] already holds the sheet to
+    /// the vector bee, and now that `cell_mesh` draws each caste in her own
+    /// coat it holds it to the right one. What it cannot see is the failure
+    /// this test is for: a sheet that went on baking every caste in a
+    /// worker's dark and fur would still match a vector queen drawn the same
+    /// way, and the two tests would agree with each other all the way to the
+    /// screen. So this one draws the queen *both* ways and insists the sheet
+    /// has taken hers.
+    #[test]
+    fn a_queen_s_cells_are_baked_in_her_own_dark_and_fur() {
+        use crate::cielab::delta_e;
+        let load = POLLEN_UNKNOWN;
+        let wrong = Coat {
+            band: Coat::QUEEN.band,
+            dark: Coat::WORKER.dark,
+            fuzz: Coat::WORKER.fuzz,
+            gloss: 0.0,
+        };
+        for tier in Tier::each() {
+            for top in [false, true] {
+                let key = SpriteKey {
+                    tier,
+                    top,
+                    caste: Caste::Queen,
+                    part: Part::Trim(Wings::Folded),
+                };
+                let got = sprite_cell(key, 0.0, Coat::QUEEN.band, load);
+                let hers = {
+                    let cell = tier.cell();
+                    let mesh = cell_mesh_in(key, 0.0, Coat::QUEEN, load);
+                    sprite::rasterise([cell, cell], &runs(&mesh)).pixels
+                };
+                let theirs = {
+                    let cell = tier.cell();
+                    let mesh = cell_mesh_in(key, 0.0, wrong, load);
+                    sprite::rasterise([cell, cell], &runs(&mesh)).pixels
+                };
+                let mean = |want: &[Color32]| {
+                    let (mut sum, mut n) = (0.0f64, 0.0f64);
+                    for (g, w) in got.iter().zip(want) {
+                        if g.a() != 255 || w.a() != 255 {
+                            continue;
+                        }
+                        sum += delta_e(rgb(*g), rgb(*w));
+                        n += 1.0;
+                    }
+                    assert!(n > 0.0, "{key:?} drew nothing");
+                    sum / n
+                };
+                let (own, worker) = (mean(&hers), mean(&theirs));
+                println!("{key:?}: dE00 {own:.3} from her own coat, {worker:.3} from a worker's");
+                assert!(
+                    own <= 1.0,
+                    "a sheet queen is dE00 {own:.2} from the queen she is cut from"
+                );
+                assert!(
+                    worker > own + 2.0,
+                    "a sheet queen baked in her own dark and fur is only dE00 \
+                     {worker:.2} from one baked in a worker's, so the sheet is \
+                     not carrying hers"
+                );
+            }
+        }
     }
 
     #[test]
