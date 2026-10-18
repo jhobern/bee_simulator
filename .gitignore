@@ -1,4 +1,9 @@
 /target
+# Each worktree must have its own CARGO_TARGET_DIR -- sharing one between
+# worktrees corrupts builds -- and they are conventionally named for the work
+# package, e.g. target-g15. Only `/target` was ignored, so the first `git add
+# -A` in such a worktree committed nine thousand build artefacts.
+/target-*
 /bee_save.dat
 /bee_save_auto.dat
 /bee_save_*.dat
