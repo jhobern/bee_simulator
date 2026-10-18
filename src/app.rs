@@ -184,6 +184,7 @@ impl SlotSummary {
         match self.map {
             MapKind::Tasmania => "Tasmania",
             MapKind::Procedural { .. } => "Procedural island",
+            MapKind::TestMap => "Test map",
         }
     }
 }
@@ -925,11 +926,12 @@ impl App {
     pub fn with_seed(seed: u32) -> Self {
         // The map is Tasmania by default; set BEE_MAP=procedural for the old
         // noise-generated island instead (design §11.6: procedural as an
-        // alternative to the baked coastline).
-        let map = if std::env::var("BEE_MAP").as_deref() == Ok("procedural") {
-            MapKind::Procedural { w: 287, h: 170 }
-        } else {
-            MapKind::Tasmania
+        // alternative to the baked coastline), or BEE_MAP=test for the
+        // one-tile-of-everything sampler.
+        let map = match std::env::var("BEE_MAP").as_deref() {
+            Ok("procedural") => MapKind::Procedural { w: 287, h: 170 },
+            Ok("test") => MapKind::TestMap,
+            _ => MapKind::Tasmania,
         };
         Self::with_seed_map(seed, map)
     }
@@ -943,6 +945,7 @@ impl App {
         let world = match map {
             MapKind::Procedural { w, h } => World::generate(w, h, seed, &mut rng),
             MapKind::Tasmania => World::tasmania(seed, &mut rng),
+            MapKind::TestMap => World::test_map(seed, &mut rng),
         };
         let worldgen_ms = started.elapsed().as_secs_f64() * 1000.0;
         let clock = Clock::new();

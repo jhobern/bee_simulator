@@ -36,8 +36,8 @@ pub struct GameMenu {
     slots: Vec<SlotInfo>,
     /// Typed seed for a new game; empty means "pick one for me".
     seed_text: String,
-    /// Whether a new game uses the procedural island instead of Tasmania.
-    procedural: bool,
+    /// Which map a new game starts on.
+    map: MapKind,
     pending: Option<Pending>,
 }
 
@@ -222,8 +222,22 @@ impl GameMenu {
         );
         ui.horizontal(|ui| {
             ui.label("Map:");
-            ui.selectable_value(&mut self.procedural, false, "Tasmania");
-            ui.selectable_value(&mut self.procedural, true, "Procedural island");
+            ui.selectable_value(&mut self.map, MapKind::Tasmania, "Tasmania");
+            ui.selectable_value(
+                &mut self.map,
+                MapKind::Procedural {
+                    w: PROC_SIZE.0,
+                    h: PROC_SIZE.1,
+                },
+                "Procedural island",
+            )
+            .on_hover_text("A noise-generated island, as an alternative coastline.");
+            ui.selectable_value(&mut self.map, MapKind::TestMap, "Test map")
+                .on_hover_text(
+                    "A tiny sampler holding one tile of every kind, for checking \
+                     every scene quickly. Species stay put all year, but they \
+                     still only flower in their own season.",
+                );
         });
         ui.horizontal(|ui| {
             ui.label("Seed:");
@@ -300,15 +314,7 @@ impl GameMenu {
                     Pending::Clear(slot) => app.delete_slot(slot),
                     Pending::NewGame => {
                         let seed = self.chosen_seed();
-                        let map = if self.procedural {
-                            MapKind::Procedural {
-                                w: PROC_SIZE.0,
-                                h: PROC_SIZE.1,
-                            }
-                        } else {
-                            MapKind::Tasmania
-                        };
-                        app.start_new_game(seed, map);
+                        app.start_new_game(seed, self.map);
                         *action = MenuAction::GameChanged;
                         self.open = false;
                     }
