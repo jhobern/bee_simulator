@@ -3458,6 +3458,14 @@ pub(crate) fn geometry(app: App, view: &str, size: egui::Vec2, frames: usize) ->
     geometry_at(app, view, size, frames, true)
 }
 
+/// How many times the view's geometry caches have built, across all three of
+/// them. Only one is ever in play in a given view, so a sum is as good as a
+/// breakdown and does not need the caller to know which view uses which.
+#[cfg(test)]
+fn cache_builds(ctx: &egui::Context) -> usize {
+    comb::cache_builds(ctx) + world::cache_builds(ctx) + forage::cache_builds(ctx)
+}
+
 /// [`geometry`], with the choice of a cold or a warm measured frame.
 #[cfg(test)]
 pub(crate) fn geometry_at(
@@ -3510,14 +3518,15 @@ pub(crate) fn geometry_at(
         if measured && !warm {
             comb::forget_cache(&ctx);
             world::forget_cache(&ctx);
+            forage::forget_cache(&ctx);
         }
-        let before = comb::cache_builds(&ctx) + world::cache_builds(&ctx);
+        let before = cache_builds(&ctx);
         let start = std::time::Instant::now();
         let frame = ctx.run_ui(input, |ui| {
             let _ = gui.draw(ui);
         });
         out.build_ms = start.elapsed().as_secs_f32() * 1000.0;
-        out.builds = comb::cache_builds(&ctx) + world::cache_builds(&ctx) - before;
+        out.builds = cache_builds(&ctx) - before;
         out.bees = bee::drawn_count();
         out.bee_vertices = bee::drawn_vertices();
         let (frame_scans, scanned_cells, work_spot_reads) =
