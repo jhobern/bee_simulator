@@ -1562,3 +1562,28 @@ mod lattice_cache_tests {
         assert!(held <= super::super::cache::CAPACITY, "{held} held");
     }
 }
+
+/// Empty this cache, and say how many times it had built. For the standing
+/// geometry diagnostic, which reports a cold frame and a warm one and so needs
+/// to be able to put a context back into the cold.
+#[cfg(test)]
+pub(crate) fn forget_cache(ctx: &egui::Context) -> usize {
+    ctx.data_mut(|d| {
+        let n = d
+            .get_temp::<LatticeCache>(lattice_cache_id())
+            .map(|c| c.stats().0)
+            .unwrap_or(0);
+        d.remove_temp::<LatticeCache>(lattice_cache_id());
+        n
+    })
+}
+
+/// How many times this cache has had to build since the context was made.
+#[cfg(test)]
+pub(crate) fn cache_builds(ctx: &egui::Context) -> usize {
+    ctx.data_mut(|d| {
+        d.get_temp::<LatticeCache>(lattice_cache_id())
+            .map(|c| c.stats().0)
+            .unwrap_or(0)
+    })
+}
