@@ -2448,6 +2448,12 @@ impl GuiApp {
                     && slot < nuc.frames.len()
                 {
                     nuc.frames[slot].cells = p.frames[fi].cells.clone();
+                    // Writing `cells` directly goes round `Frame::set_at`, so
+                    // the frame's search index and its render stamp are both
+                    // out of date until this puts them back. The preview is
+                    // drawn from, so it has to hold to the same rule as the
+                    // comb proper.
+                    nuc.frames[slot].rebuild_bits();
                 }
             }
             nuc.queen_frame = usize::MAX;
