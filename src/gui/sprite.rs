@@ -8,8 +8,10 @@
 //! only a few pixels across the cheapest accurate drawing of it is a
 //! photograph of the expensive one.
 //!
-//! So this module bakes the expensive drawing once, at startup, into a single
-//! texture page. It does not know what it is drawing: it takes triangles and a
+//! So this module bakes the expensive drawing once — lazily, on the first
+//! frame that asks for it, and then kept for the life of the context — into a
+//! single texture page. It does not know what it is drawing: it takes
+//! triangles and a
 //! colour and gives back an image. That is deliberate — the bee is its first
 //! customer and the comb's cell tiers are meant to be its second — and it is
 //! also what makes it testable, since a triangle covering a known rectangle
@@ -222,10 +224,26 @@ impl Packing {
     /// Shelves rather than anything cleverer because the input is a handful of
     /// sizes in descending runs; the packing is computed once and the waste is
     /// a few thousand texels.
+    ///
+    /// Unlike [`rasterise`], which clips a misjudged cell rather than panic,
+    /// this refuses one: a cell wider than the page cannot be placed at all,
+    /// and placing it anyway would hand [`bake`] a destination row that runs
+    /// off the end of its own line and into the next — a sprite wrapped round
+    /// the page, which no test of the drawing would read as anything but
+    /// strange art. Latent today, with cells of 40 and 20 on a page of 256.
     pub fn new(sizes: &[usize], width: usize) -> Self {
+        assert!(width > 0, "a page needs a width to pack across");
+        assert!(
+            !sizes.is_empty(),
+            "an empty page has no texture coordinates"
+        );
         let mut cells = Vec::with_capacity(sizes.len());
         let (mut x, mut y, mut shelf) = (0, 0, 0);
         for &s in sizes {
+            assert!(
+                s > 0 && s <= width,
+                "a cell of {s} does not fit a page {width} across"
+            );
             if x + s > width {
                 x = 0;
                 y += shelf;
@@ -271,6 +289,10 @@ pub fn bake(ctx: &Context, name: &str, packing: &Packing, cells: &[Vec<Layer>]) 
     let [w, h] = packing.page;
     let mut page = ColorImage::new([w, h], vec![Color32::TRANSPARENT; w * h]);
     for (layers, &([x, y], s)) in cells.iter().zip(&packing.cells) {
+        assert!(
+            x + s <= w && y + s <= h,
+            "cell {s} at ({x}, {y}) runs off a page {w} x {h}"
+        );
         let cell = rasterise([s, s], layers);
         for row in 0..s {
             let dst = (y + row) * w + x;
@@ -443,5 +465,25 @@ mod tests {
                 assert!(apart, "cells {i} and {j} overlap");
             }
         }
+    }
+
+    /// A cell too wide for its page has nowhere to go: the shelf break fires,
+    /// `x` resets, and the cell is placed anyway at `x + s > width`. `uv` then
+    /// hands back coordinates past the right-hand edge and `bake` copies each
+    /// of the cell's rows off the end of its line and into the next one, which
+    /// on the last row runs off the page entirely. The packer promises a
+    /// placement or nothing, so it says so here rather than at the memcpy.
+    #[test]
+    #[should_panic(expected = "does not fit a page")]
+    fn a_cell_wider_than_the_page_is_refused() {
+        Packing::new(&[40, 300], 256);
+    }
+
+    /// An empty page has zero height, so `uv` would divide by it. Unreachable
+    /// from the bee sheet, which always has cells, and a cent to reject.
+    #[test]
+    #[should_panic(expected = "no texture coordinates")]
+    fn an_empty_page_is_refused() {
+        Packing::new(&[], 256);
     }
 }
