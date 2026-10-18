@@ -60,6 +60,22 @@ pub struct FlowerPatch {
     /// rebuilt by [`World::wake_all_flora`].
     #[serde(skip)]
     pub regrowing: bool,
+    /// Hold this patch in blossom whatever the month, ignoring its species'
+    /// bloom window.
+    ///
+    /// **This is a property of the fixture, not of the plant.** Nothing on a
+    /// real map ever sets it, and it makes no claim that (say) clover flowers
+    /// in July. It exists so [`World::test_map`] can be a viewer: a map whose
+    /// whole purpose is to show how each species is drawn is useless if two
+    /// thirds of it is standing bare because of the date. A colony living on
+    /// such a map is in endless summer, so its population and stores mean
+    /// nothing — which is fine, because nobody is measuring a colony there.
+    ///
+    /// Defaulted rather than saved: a world is rebuilt from its seed and map
+    /// kind on load, so the test map's patches come back with this set the
+    /// same way they were built.
+    #[serde(default)]
+    pub forced_bloom: bool,
 }
 
 impl FlowerPatch {
@@ -74,7 +90,10 @@ impl FlowerPatch {
     /// offer. Off-season and depleted patches return `false`, so the map and
     /// forage view can draw the tile bare (bare trees, no blossom, no bees).
     pub fn in_bloom(&self, month: Month) -> bool {
-        self.species.bloom(month) > 0.0 || self.has_nectar() || self.has_pollen()
+        self.forced_bloom
+            || self.species.bloom(month) > 0.0
+            || self.has_nectar()
+            || self.has_pollen()
     }
 
     /// Everything about a patch the map draws it by: which blossom it shows,
@@ -91,6 +110,11 @@ impl FlowerPatch {
     /// builds and fades over days rather than stepping on the first of the
     /// month.
     fn targets(&self, t: f32) -> (f32, f32) {
+        // A forced patch sits at its full ceiling all year, so regrowth has
+        // somewhere to climb to in every month and the blossom never fades.
+        if self.forced_bloom {
+            return (self.max_nectar, self.max_pollen);
+        }
         let bloom = self.species.bloom_at(t);
         (self.max_nectar * bloom, self.max_pollen * bloom)
     }
@@ -969,7 +993,14 @@ impl World {
     /// time the calendar moved and the regrowth queue would spend most of the
     /// year full, which defeats the point of having one.
     fn reflow_patch(f: &mut FlowerPatch, from: f32, to: f32) {
-        let (was, now) = (f.species.bloom_at(from), f.species.bloom_at(to));
+        // Through `targets`, not `bloom_at`, so there is exactly one
+        // definition of what a patch's ceiling is. Reading the bloom window
+        // directly here would quietly ignore anything that overrides the
+        // ceiling -- as `FlowerPatch::forced_bloom` does, which would see the
+        // test map's blossom wound to nothing on the first day of a month its
+        // plant does not flower in.
+        let (was_n, was_p) = f.targets(from);
+        let (now_n, now_p) = f.targets(to);
         // A patch that wasn't blooming has no draw-down to carry, so it
         // simply takes up its new ceiling.
         let share = |level: f32, was: f32| {
@@ -979,8 +1010,8 @@ impl World {
                 1.0
             }
         };
-        f.nectar = f.max_nectar * now * share(f.nectar, f.max_nectar * was);
-        f.pollen = f.max_pollen * now * share(f.pollen, f.max_pollen * was);
+        f.nectar = now_n * share(f.nectar, was_n);
+        f.pollen = now_p * share(f.pollen, was_p);
     }
 
     /// Put every flowering patch that has work to do back on the regrowth
@@ -1225,10 +1256,11 @@ impl World {
     /// * The whole map starts explored. There is no fog to walk off, because
     ///   the point is to reach a scene in one click.
     ///
-    /// Bloom windows are **not** faked: a species out of season stands bare,
-    /// exactly as it would on Tasmania. That is deliberate — a scene has to
-    /// look right out of bloom too — so sweep the year at speed to see
-    /// everything flower.
+    /// Every patch is also held in blossom all year
+    /// ([`FlowerPatch::forced_bloom`]), because a viewer that hides two thirds
+    /// of its subject behind the date is not a viewer. The cost is that a
+    /// colony here lives in endless summer, so nothing about its population or
+    /// its stores means anything — measure colonies on Tasmania.
     pub fn test_map(seed: u32, rng: &mut impl Rng) -> World {
         use super::flora::GrowthForm;
 
@@ -1256,9 +1288,15 @@ impl World {
                 GrowthForm::Meadow => Terrain::Meadow,
             };
             world.set_terrain(x, y, terrain);
-            // A generous, near-uniform density: the tiles are here to be            // looked at, and a sparse draw would hide the very differences
-            // between species this map exists to show.
-            world.set_flowers(x, y, make_patch(rng, species, 0.75, 0.85));
+            // A generous, near-uniform density: the tiles are here to be
+            // looked at, and a sparse draw would hide the very differences
+            // between species this map exists to show. Held in blossom all
+            // year for the same reason -- see `FlowerPatch::forced_bloom`.
+            let mut patch = make_patch(rng, species, 0.75, 0.85);
+            patch.forced_bloom = true;
+            patch.nectar = patch.max_nectar;
+            patch.pollen = patch.max_pollen;
+            world.set_flowers(x, y, patch);
             if let Some(i) = world.idx(x, y) {
                 planted.push((i as u32, species));
             }
@@ -1942,6 +1980,7 @@ fn make_patch(rng: &mut impl Rng, species: Species, min_d: f32, max_d: f32) -> F
         max_pollen,
         color,
         regrowing: true,
+        forced_bloom: false,
     }
 }
 
@@ -2143,6 +2182,45 @@ mod tests {
             w.flowers(w.w / 2, w.h - 2).is_none(),
             "the bare water tile must stay bare"
         );
+    }
+
+    /// The test map is a viewer, so every species has to be showing its
+    /// blossom in every month -- including the winter-flowering ones, and
+    /// including the many that would be standing bare in July on the island.
+    #[test]
+    fn the_test_map_is_in_blossom_in_every_month() {
+        let mut rng = StdRng::seed_from_u64(4);
+        let mut w = World::test_map(4, &mut rng);
+
+        for day in 0..=370 {
+            w.settle_flora(day);
+            let month = Month::from_index(day / 30);
+            for (n, f) in w.flora.iter().enumerate() {
+                let f = f.as_ref().expect("every test-map site carries a patch");
+                assert!(
+                    f.in_bloom(month),
+                    "{:?} is out of blossom on day {day} ({month:?}), so its \
+                     flowering scene cannot be checked",
+                    f.species
+                );
+                // Not "has nectar and pollen": some species honestly offer
+                // only one. Poppy, for instance, is a pollen flower with
+                // next to no nectar, so its nectar ceiling is near zero and
+                // always will be. The property that matters is that each
+                // patch sits at whatever its own full ceiling is, rather
+                // than being wound down by the season.
+                let (want_n, want_p) = f.targets(day_coord(day));
+                assert!(
+                    f.nectar >= want_n * 0.99 && f.pollen >= want_p * 0.99,
+                    "{:?} was wound down by the season on day {day}: \
+                     nectar {:.2}/{want_n:.2}, pollen {:.2}/{want_p:.2}",
+                    f.species,
+                    f.nectar,
+                    f.pollen
+                );
+                let _ = n;
+            }
+        }
     }
 
     /// The layout has to survive the calendar. The monthly reseat re-picks
