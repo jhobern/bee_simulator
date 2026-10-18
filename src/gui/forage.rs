@@ -3654,12 +3654,29 @@ impl Stage {
     /// curve, slowing as it comes, hangs a moment over its flower, then drops
     /// onto it — rather than sliding down a straight line at constant speed.
     /// Returns the position and the drawing scale.
+    ///
+    /// The cruise is eased with the same smoothstep [`Stage::wander_at`] uses
+    /// between blossoms and `QueenLeg::pos` uses on the comb, so the bee starts
+    /// and stops like a flying insect rather than snapping into motion. It used
+    /// to be eased only at the far end, by `1 - (1 - u)²`, which is at its
+    /// fastest at `u = 0` — the instant the bee crosses into frame. Measured on
+    /// an 800x500 scene that put the peak of the whole glide at 2.6–3.1x its
+    /// own average speed and put it at the moment of entry, and a departure is
+    /// this flight reversed, so it left at that same peak. Nothing was moving
+    /// quickly in absolute terms — even that peak is some 9–28 body-lengths a
+    /// second against a real honeybee's ≈ 500 — but a thing that appears
+    /// already at full tilt and vanishes the same way reads as shot from a gun.
+    /// Easing both ends halves the peak and moves it to the middle of the
+    /// glide, where it is the bee crossing open sky rather than arriving.
+    ///
+    /// This changes only *where* a bee is at a given `t`, never how long the
+    /// flight lasts: [`Pace`] still sets that.
     fn approach(&self, sky: Pos2, land: Spot, t: f32, seed: u64) -> (Pos2, f32) {
         const CRUISE: f32 = 0.72;
         const SKY_SCALE: f32 = 1.1;
         let hover = land.pos - vec2(0.0, 16.0 * land.scale);
         if t < CRUISE {
-            let u = 1.0 - (1.0 - t / CRUISE).powi(2);
+            let u = smoothstep(t / CRUISE);
             let swing = (h(seed, 11) - 0.5) * self.rect.width() * 0.25;
             let p1 = sky + vec2(swing, (hover.y - sky.y) * 0.2);
             let p2 = hover + vec2(swing * 0.4, -50.0 * land.scale);
@@ -5149,6 +5166,88 @@ pub(crate) mod tests {
             f.visits.values().all(|v| v.arrive_at.is_none()),
             "the new patch's residents were flown in rather than seated"
         );
+    }
+
+    /// A bee enters and leaves the scene like a flying animal, not like a
+    /// bullet.
+    ///
+    /// The owner reported foragers that "enter and leave like rockets", and at
+    /// 1x, which no pacing change had touched. Measuring told us which of the
+    /// two possible complaints it was. A glide covers 180–440 px of an 800x500
+    /// scene in its six seconds — 30–74 px/s on average, and at its very
+    /// fastest 9–31 of the bee's own body lengths a second, against a real
+    /// honeybee's ≈ 500 (6.5 m/s against a 13 mm body). Nothing here is too
+    /// fast; [`FLIGHT_TICKS`] is already far slower than life on purpose.
+    ///
+    /// What was wrong was the shape of the velocity. The cruise was eased only
+    /// at its far end, by `1 - (1 - u)²`, whose rate is *greatest at zero*, so
+    /// the bee was at or near the peak speed of its whole glide at the instant
+    /// it crossed into frame — and a departure is the flight reversed, so it
+    /// left at that peak too. It appeared at 64–103 px/s and vanished the same
+    /// way. That is what reads as a rocket.
+    ///
+    /// So this asserts the profile, not the speed: both ends of the flight
+    /// start from rest, the fastest moment is out in the middle where the bee
+    /// is crossing open sky, and the peak stays inside a sane multiple of the
+    /// animal's own size in case anyone shortens the flight later.
+    #[test]
+    fn a_bee_eases_into_the_scene_rather_than_shooting_into_it() {
+        let (rect, horizon) = measure_rect();
+        let air = Air::new(0.9, 0.4, 0.8);
+        let (_, anchors) = plant(Species::Ivy, 0.7, true, false, 11);
+        let stage = Stage::new(rect, horizon, &anchors, 3.0, air);
+        let flight = Pace::default().flight;
+        for seed in [1u64, 7, 23, 99] {
+            let spot = stage.wander(seed, &HONEYBEE_GAIT);
+            let sky = stage.sky_pt(seed);
+            let n = 4000;
+            let dt = 1.0 / n as f32;
+            // Speed in px/s, and in the bee's own body lengths per second,
+            // over the step starting at `t`. A bee is drawn about `2 * REACH`
+            // long at scale `s`.
+            let step = |t: f32| {
+                let (a, sa) = stage.approach(sky, spot, t, seed);
+                let (b, _) = stage.approach(sky, spot, t + dt, seed);
+                let px = (b - a).length() / (dt * flight);
+                (px, px / (2.0 * crate::gui::bee::REACH * sa))
+            };
+            let (mut peak, mut peak_bl, mut at_peak) = (0.0f32, 0.0f32, 0.0f32);
+            for i in 0..n {
+                let t = i as f32 * dt;
+                let (px, bl) = step(t);
+                if px > peak {
+                    peak = px;
+                    at_peak = t;
+                    peak_bl = bl;
+                }
+            }
+            // Entering: from rest, not at speed. The old easing left this at
+            // 87–218 px/s, which was the peak of the whole glide.
+            let enter = step(0.0).0;
+            assert!(
+                enter < 0.1 * peak,
+                "seed {seed} enters at {enter:.0} px/s against a peak of {peak:.0}"
+            );
+            // Leaving is this flight played backwards, so the far end has to
+            // come to rest as well.
+            let leave = step(1.0 - dt).0;
+            assert!(
+                leave < 0.1 * peak,
+                "seed {seed} leaves at {leave:.0} px/s against a peak of {peak:.0}"
+            );
+            // And the fastest moment belongs out in the open sky, not at the
+            // edge of the frame where the bee appears.
+            assert!(
+                (0.15..0.85).contains(&at_peak),
+                "seed {seed} is fastest at t={at_peak:.2}, at the edge of its flight"
+            );
+            // A guard on the speed itself, so shortening the flight cannot
+            // quietly turn the glide back into a streak. Measured peak is 31.
+            assert!(
+                peak_bl < 60.0,
+                "seed {seed} peaks at {peak_bl:.0} body-lengths a second"
+            );
+        }
     }
 
     #[test]
