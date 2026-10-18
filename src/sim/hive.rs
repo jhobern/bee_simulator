@@ -1669,13 +1669,39 @@ impl Hive {
         hive
     }
 
-    /// Add `n` young adult workers to the colony, staggered so they don't all
-    /// leave the hive on the same tick.
+    /// Add `n` adult workers to a colony that is being *created* rather than
+    /// reared — a starter colony, or a nucleus bought in a box.
+    ///
+    /// Two things these bees need that a reared bee gets for free.
+    ///
+    /// **A caste.** Every bee here used to be made a summer bee, which meant a
+    /// nucleus hived on 1 June arrived as a boxful of 25-to-45-day bees in the
+    /// middle of a Tasmanian winter, standing next to a parent colony that was
+    /// entirely *diutinus*. They are cast by the same cue the reared path uses
+    /// — [`season_closing`] — paired, in place of the reared path's
+    /// open-brood-per-bee reading, with the seasonal drive itself: a colony
+    /// conjured into existence has no brood-nest history to read, so the nest
+    /// it *would* have had is taken from [`laying_drive`] against the same
+    /// [`LAY_SEASON_DRIVE`] threshold the laying code uses for "in season".
+    /// Shortening days over a nest the season has closed down is Fluri's pair
+    /// of cues, stated in the only terms a created colony has.
+    ///
+    /// **An age spread.** They used to be born, every one of them, on the tick
+    /// the colony came into being: one synchronous cohort that then died as a
+    /// block, which is why a young colony's population used to slosh. Each bee
+    /// is instead placed at a uniform random point through her own lifespan,
+    /// the stationary age distribution a real colony holds, so the colony
+    /// starts with nurses, foragers and old bees in the proportions it should
+    /// have and turns over smoothly from the first day.
     fn add_starter_bees(&mut self, n: usize, rng: &mut impl Rng) {
         let center: Vec2 = self.pos.into();
         let now = self.now;
+        let clock = Clock { tick: now };
+        let winter = season_closing(&clock) && laying_drive(&clock) < LAY_SEASON_DRIVE;
         for i in 0..n {
-            let lifespan = birth_lifespan(false, rng);
+            let lifespan = birth_lifespan(winter, rng);
+            let age = (rng.random_range(0.0..1.0) * lifespan as f32) as u64;
+            let born = now.saturating_sub(age);
             self.bees.push(Bee {
                 pos: center,
                 state: BeeState::InHive {
