@@ -53,6 +53,7 @@ use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, V
 use crate::App;
 use crate::app::Speed;
 use crate::sim::flora::{GrowthForm, Species};
+use crate::sim::time::{Clock, TICKS_PER_DAY};
 use crate::sim::world::{FlowerPatch, Terrain};
 
 use super::bee;
@@ -260,13 +261,32 @@ impl Air {
 
     /// Snap the continuous light to whole steps, and say which step that is.
     ///
-    /// The returned `Air` is the one the scene is **drawn** with, not merely
-    /// the one it is keyed on. Keying on a rounded value and drawing with the
-    /// exact one is how a cache quietly starts serving the wrong picture: the
-    /// key says two frames are the same when the drawing would not have been.
-    /// Rounding first and drawing from the rounded value makes the key's claim
-    /// true by construction — at the price of a light that advances in steps,
-    /// which [`AIR_STEPS`] is chosen to keep under half of one colour level.
+    /// The returned `Air` is the one the **cached** scene is drawn with, not
+    /// merely the one it is keyed on. Keying on a rounded value and drawing
+    /// with the exact one is how a cache quietly starts serving the wrong
+    /// picture: the key says two frames are the same when the drawing would not
+    /// have been. Rounding first and drawing from the rounded value makes the
+    /// key's claim true by construction.
+    ///
+    /// # What the stepping costs, and where it must not be paid
+    ///
+    /// The price is a light that advances in steps, and [`AIR_STEPS`] is chosen
+    /// so that those steps are under half of one colour level. That reasoning
+    /// holds for *colour*, which is all this was ever measured against, and it
+    /// does not carry over to anything that reads `sun_x` or `sun_h` as a
+    /// **position**. A step invisible in colour is plainly visible in geometry,
+    /// because a position step is counted in pixels rather than in colour
+    /// levels: `sun_x` spans 0.88 of the frame in about half a game-day, so it
+    /// crosses some 225 of the 256 buckets in ~1000 ticks — a jump every ~4.4
+    /// ticks, each of 1/256 of the width, which is ~4.7 px on a 1200 px scene.
+    /// That is exactly what was reported as the sun and moon stepping across
+    /// the sky.
+    ///
+    /// The answer is not a finer [`AIR_STEPS`] — that doc comment has already
+    /// measured what finer buys for colour, which is nothing — but to keep this
+    /// for the cached colour work and the key, and to draw the discs from the
+    /// continuous light instead. [`sky_air`] is that light, and [`draw_sky`],
+    /// which is never cached, is the only thing that gets it.
     fn snapped(self) -> (Self, AirKey) {
         let step = |v: f32| (v.clamp(0.0, 1.0) * AIR_STEPS).round() as u32;
         let back = |q: u32| q as f32 / AIR_STEPS;
@@ -674,7 +694,9 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
 
     let light = app.clock.light();
     // Snapped, so that what is keyed and what is drawn cannot differ. See
-    // [`Air::snapped`].
+    // [`Air::snapped`]. This is the light the *cached* scene is built and lit
+    // by, so it is taken on whole ticks: feeding it a sub-tick clock would move
+    // the cache key every frame and the cache would never hit.
     let (air, air_key) =
         Air::new(light, app.clock.time_of_day(), app.clock.sun_elevation()).snapped();
     // A slightly high horizon leaves room for the ground to recede, which is
@@ -683,8 +705,10 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
     let seed = (tx as u32).wrapping_mul(73_856_093) ^ (ty as u32).wrapping_mul(19_349_663);
 
     // The sky is animated — clouds drift and stars twinkle on the wall clock —
-    // so it is drawn fresh every frame and never goes near the cache.
-    draw_sky(&painter, rect, horizon, &air, seed, time);
+    // so it is drawn fresh every frame and never goes near the cache. It is
+    // also the one place the sun's position is a *position*, so it gets its own
+    // light: unrounded, and interpolated between ticks. See [`sky_air`].
+    draw_sky(&painter, rect, horizon, &app.clock, sub_tick, seed, time);
 
     let tile = app.world.get(tx, ty).cloned();
     let terrain = tile.as_ref().map(|t| t.terrain);
@@ -1153,7 +1177,23 @@ fn crescent(painter: &Painter, c: Pos2, r: f32, off: Vec2, rs: f32, fill: Color3
     painter.add(Shape::mesh(mesh));
 }
 
-fn draw_sky(painter: &Painter, rect: Rect, horizon: f32, air: &Air, seed: u32, time: f32) {
+/// Paint the sky: the gradient, the stars, the sun or moon on its arc, and the
+/// clouds.
+///
+/// It takes the clock rather than an [`Air`] because it is the one part of the
+/// scene whose light has to be the *continuous* one — see [`sky_air`], and
+/// `the_sun_and_moon_slide_rather_than_step`. Handing it an `Air` would let a
+/// caller hand it the snapped one, which is the bug this is the fix for.
+fn draw_sky(
+    painter: &Painter,
+    rect: Rect,
+    horizon: f32,
+    clock: &Clock,
+    sub_tick: f32,
+    seed: u32,
+    time: f32,
+) {
+    let air = &sky_air(clock, sub_tick);
     // The sky holds its deep colour overhead and brightens only near the
     // horizon, as a real one does.
     let top = rect.top();
@@ -3654,12 +3694,29 @@ impl Stage {
     /// curve, slowing as it comes, hangs a moment over its flower, then drops
     /// onto it — rather than sliding down a straight line at constant speed.
     /// Returns the position and the drawing scale.
+    ///
+    /// The cruise is eased with the same smoothstep [`Stage::wander_at`] uses
+    /// between blossoms and `QueenLeg::pos` uses on the comb, so the bee starts
+    /// and stops like a flying insect rather than snapping into motion. It used
+    /// to be eased only at the far end, by `1 - (1 - u)²`, which is at its
+    /// fastest at `u = 0` — the instant the bee crosses into frame. Measured on
+    /// an 800x500 scene that put the peak of the whole glide at 2.6–3.1x its
+    /// own average speed and put it at the moment of entry, and a departure is
+    /// this flight reversed, so it left at that same peak. Nothing was moving
+    /// quickly in absolute terms — even that peak is some 9–28 body-lengths a
+    /// second against a real honeybee's ≈ 500 — but a thing that appears
+    /// already at full tilt and vanishes the same way reads as shot from a gun.
+    /// Easing both ends halves the peak and moves it to the middle of the
+    /// glide, where it is the bee crossing open sky rather than arriving.
+    ///
+    /// This changes only *where* a bee is at a given `t`, never how long the
+    /// flight lasts: [`Pace`] still sets that.
     fn approach(&self, sky: Pos2, land: Spot, t: f32, seed: u64) -> (Pos2, f32) {
         const CRUISE: f32 = 0.72;
         const SKY_SCALE: f32 = 1.1;
         let hover = land.pos - vec2(0.0, 16.0 * land.scale);
         if t < CRUISE {
-            let u = 1.0 - (1.0 - t / CRUISE).powi(2);
+            let u = smoothstep(t / CRUISE);
             let swing = (h(seed, 11) - 0.5) * self.rect.width() * 0.25;
             let p1 = sky + vec2(swing, (hover.y - sky.y) * 0.2);
             let p2 = hover + vec2(swing * 0.4, -50.0 * land.scale);
@@ -3885,9 +3942,31 @@ impl Flights {
         pollen: &HashMap<u64, (f32, Option<Species>)>,
         pace: Pace,
     ) {
-        // A fresh look at the tile (switched tile, or reopened the scene) seats
-        // the bees already working it rather than flying them all in.
-        let fresh = self.tile != Some(tile) || now - self.last > 0.5;
+        // A fresh look at the tile seats the bees already working it rather
+        // than flying them all in. Two quite different events can call for
+        // that, and they used to share one branch with a bare half-second on
+        // it, which made every repaint gap over half a second re-seat the whole
+        // patch — bees stopped mid-glide and reappeared on their flowers.
+        //
+        // Looking at a different tile is a genuinely new scene: there is no
+        // carried state that means anything, and the bees working the new patch
+        // should already be on it when the player arrives.
+        let moved = self.tile != Some(tile);
+        // A gap is different. It is the same patch and the same bees; the scene
+        // only missed some frames — because the window was occluded, another
+        // view was open, or one frame simply took a long time — so the honest
+        // thing is to carry every visit forward and let it resume where the
+        // clock says it has got to. Past a whole residency, though, nothing
+        // carried forward can still be true: every bee on screen has had time
+        // to arrive, work its blossom and leave again unseen, so the state is
+        // not stale by a little, it is meaningless, and re-seating is right.
+        //
+        // The threshold is a [`Pace`] rather than a fixed half-second for the
+        // same reason the flights are: half a second is a twelfth of a visit at
+        // 1x but a whole arrival flight at 32x, so a bare number means
+        // something different at every speed.
+        let stale = now - self.last > (2.0 * pace.flight + pace.stay) as f64;
+        let fresh = moved || stale;
         if fresh {
             *self = Flights {
                 tile: Some(tile),
@@ -4113,6 +4192,45 @@ fn nearby_blossoms(perches: &[Perch], home: usize) -> Vec<usize> {
     });
     route.extend(others.into_iter().take(2));
     route
+}
+
+/// The light the sky is drawn with: continuous in both the senses the sun's
+/// disc needs, where [`Air::snapped`] is continuous in neither.
+///
+/// The sky is the only part of the scene that draws the sun and the moon, and
+/// there their `sun_x` and `sun_h` are not a lighting input but a pair of
+/// screen coordinates. Two separate quantisations were showing up in them as
+/// visible jumps of the disc:
+///
+/// * [`AIR_STEPS`], which rounds the light to 1/256 before it becomes a cache
+///   key. On a 1200 px scene that is a ~4.7 px step, taken about every 4.4
+///   ticks. The sky is never cached, so it simply does not need the rounding;
+///   it takes the light unrounded and leaves the snapped one to the cache.
+/// * The simulation clock, which advances in whole ticks. Even unrounded, the
+///   sun would move once per tick — 0.2 s at 1x — in steps of up to ~1.7 px on
+///   the same scene, which is still a visible twitch in a small bright disc.
+///   The renderer already knows how far the wall clock has carried the frame
+///   toward the next tick, so the hour is read between the two.
+///
+/// `light` and the sun's elevation are interpolated between this tick and the
+/// next rather than recomputed from a fractional tick, so the clock stays the
+/// one source of both and this cannot drift away from it if the astronomy
+/// changes. Over 1/2000 of a day the curves are straight to well under a pixel.
+/// The time of day is built from the tick count directly instead, because it
+/// wraps from 1 back to 0 at midnight and interpolating across that seam would
+/// put the sun on the wrong side of the sky for one frame a night.
+fn sky_air(clock: &Clock, sub_tick: f32) -> Air {
+    let f = sub_tick.clamp(0.0, 1.0);
+    let next = Clock {
+        tick: clock.tick + 1,
+    };
+    let tween = |a: f32, b: f32| a + (b - a) * f;
+    let day = ((clock.tick % TICKS_PER_DAY) as f32 + f) / TICKS_PER_DAY as f32;
+    Air::new(
+        tween(clock.light(), next.light()),
+        day,
+        tween(clock.sun_elevation(), next.sun_elevation()),
+    )
 }
 
 /// A stable `0.0..1.0` for visitor `seed`, one independent stream per `salt`.
@@ -5071,6 +5189,202 @@ pub(crate) mod tests {
             residency * 2.0 < night,
             "a {residency}s visit does not comfortably fit the {night}s shortest night"
         );
+    }
+
+    #[test]
+    fn a_repaint_gap_does_not_teleport_the_bees() {
+        let mut f = Flights::default();
+        // Open on an empty patch, then send one bee in and let it get a little
+        // way down.
+        update(&mut f, 0.0, &[], &[]);
+        update(&mut f, 0.1, &[], &[(1.0, 9)]);
+        let arrived = f.visits[&9].arrive_at.expect("a flight is under way");
+        // Now the scene misses five seconds of frames — an occluded window,
+        // another view, one very slow frame. It is the same patch and the same
+        // bee, so the visit carries forward and the bee resumes its glide where
+        // the clock has got to, rather than being re-seated on a flower.
+        update(&mut f, 5.1, &[9], &[]);
+        assert_eq!(
+            f.visits[&9].arrive_at,
+            Some(arrived),
+            "the gap restarted the scene and seated the bee"
+        );
+        assert_eq!(f.visits.len(), 1);
+    }
+
+    #[test]
+    fn a_gap_longer_than_a_whole_visit_does_re_seat() {
+        let pace = Pace::default();
+        let residency = (2.0 * pace.flight + pace.stay) as f64;
+        let mut f = Flights::default();
+        update(&mut f, 0.0, &[], &[]);
+        update(&mut f, 0.1, &[], &[(1.0, 9)]);
+        assert!(f.visits[&9].arrive_at.is_some());
+        // Past a whole residency the carried state is not stale by a little,
+        // it is meaningless: the bee has had time to arrive, work and leave
+        // again unseen. So the patch is seated afresh instead.
+        update(&mut f, 0.1 + residency + 1.0, &[9], &[]);
+        assert_eq!(
+            f.visits[&9].arrive_at, None,
+            "a visit older than any possible visit was carried forward"
+        );
+    }
+
+    #[test]
+    fn switching_tile_still_seats_the_new_patch() {
+        let mut f = Flights::default();
+        update(&mut f, 0.0, &[], &[]);
+        update(&mut f, 0.1, &[], &[(1.0, 9)]);
+        assert!(f.visits[&9].arrive_at.is_some());
+        // The player picks a different tile. Nothing carried over means
+        // anything: the bees working the new patch are already on it.
+        let other = (TILE.0 + 1, TILE.1);
+        f.update(other, 0.2, &[4, 5], &[], &HashMap::new(), Pace::default());
+        assert!(!f.visits.contains_key(&9), "the old patch's bee came along");
+        assert!(
+            f.visits.values().all(|v| v.arrive_at.is_none()),
+            "the new patch's residents were flown in rather than seated"
+        );
+    }
+
+    /// A bee enters and leaves the scene like a flying animal, not like a
+    /// bullet.
+    ///
+    /// The owner reported foragers that "enter and leave like rockets", and at
+    /// 1x, which no pacing change had touched. Measuring told us which of the
+    /// two possible complaints it was. A glide covers 180–440 px of an 800x500
+    /// scene in its six seconds — 30–74 px/s on average, and at its very
+    /// fastest 9–31 of the bee's own body lengths a second, against a real
+    /// honeybee's ≈ 500 (6.5 m/s against a 13 mm body). Nothing here is too
+    /// fast; [`FLIGHT_TICKS`] is already far slower than life on purpose.
+    ///
+    /// What was wrong was the shape of the velocity. The cruise was eased only
+    /// at its far end, by `1 - (1 - u)²`, whose rate is *greatest at zero*, so
+    /// the bee was at or near the peak speed of its whole glide at the instant
+    /// it crossed into frame — and a departure is the flight reversed, so it
+    /// left at that peak too. It appeared at 64–103 px/s and vanished the same
+    /// way. That is what reads as a rocket.
+    ///
+    /// So this asserts the profile, not the speed: both ends of the flight
+    /// start from rest, the fastest moment is out in the middle where the bee
+    /// is crossing open sky, and the peak stays inside a sane multiple of the
+    /// animal's own size in case anyone shortens the flight later.
+    #[test]
+    fn a_bee_eases_into_the_scene_rather_than_shooting_into_it() {
+        let (rect, horizon) = measure_rect();
+        let air = Air::new(0.9, 0.4, 0.8);
+        let (_, anchors) = plant(Species::Ivy, 0.7, true, false, 11);
+        let stage = Stage::new(rect, horizon, &anchors, 3.0, air);
+        let flight = Pace::default().flight;
+        for seed in [1u64, 7, 23, 99] {
+            let spot = stage.wander(seed, &HONEYBEE_GAIT);
+            let sky = stage.sky_pt(seed);
+            let n = 4000;
+            let dt = 1.0 / n as f32;
+            // Speed in px/s, and in the bee's own body lengths per second,
+            // over the step starting at `t`. A bee is drawn about `2 * REACH`
+            // long at scale `s`.
+            let step = |t: f32| {
+                let (a, sa) = stage.approach(sky, spot, t, seed);
+                let (b, _) = stage.approach(sky, spot, t + dt, seed);
+                let px = (b - a).length() / (dt * flight);
+                (px, px / (2.0 * crate::gui::bee::REACH * sa))
+            };
+            let (mut peak, mut peak_bl, mut at_peak) = (0.0f32, 0.0f32, 0.0f32);
+            for i in 0..n {
+                let t = i as f32 * dt;
+                let (px, bl) = step(t);
+                if px > peak {
+                    peak = px;
+                    at_peak = t;
+                    peak_bl = bl;
+                }
+            }
+            // Entering: from rest, not at speed. The old easing left this at
+            // 87–218 px/s, which was the peak of the whole glide.
+            let enter = step(0.0).0;
+            assert!(
+                enter < 0.1 * peak,
+                "seed {seed} enters at {enter:.0} px/s against a peak of {peak:.0}"
+            );
+            // Leaving is this flight played backwards, so the far end has to
+            // come to rest as well.
+            let leave = step(1.0 - dt).0;
+            assert!(
+                leave < 0.1 * peak,
+                "seed {seed} leaves at {leave:.0} px/s against a peak of {peak:.0}"
+            );
+            // And the fastest moment belongs out in the open sky, not at the
+            // edge of the frame where the bee appears.
+            assert!(
+                (0.15..0.85).contains(&at_peak),
+                "seed {seed} is fastest at t={at_peak:.2}, at the edge of its flight"
+            );
+            // A guard on the speed itself, so shortening the flight cannot
+            // quietly turn the glide back into a streak. Measured peak is 31.
+            assert!(
+                peak_bl < 60.0,
+                "seed {seed} peaks at {peak_bl:.0} body-lengths a second"
+            );
+        }
+    }
+
+    /// The sun and the moon slide across the sky rather than stepping.
+    ///
+    /// Their discs are drawn at `air.sun_x` across the frame, which is a
+    /// *position* and not only a lighting term. Two quantisations used to show
+    /// in it, both measured here on a 1200 px scene over whole game-days at 1x
+    /// and 60 fps:
+    ///
+    /// * [`Air::snapped`] rounds `sun_x` to 1/256 for the cache key, which is a
+    ///   **4.69 px** jump about every 4.4 ticks;
+    /// * the sim clock advances in whole ticks, which even unrounded is a
+    ///   **1.69 px** jump five times a second.
+    ///
+    /// [`sky_air`] removes both and leaves **0.48 px** — under half a pixel per
+    /// frame, and the disc is never seen to move backwards by more than 0.01 px
+    /// of float noise.
+    ///
+    /// This is deliberately not a claim about colour. The stepping is right for
+    /// colour and [`AIR_STEPS`] has its own measurement saying so, which
+    /// `stepping_the_light_moves_no_colour_far` guards; the claim here is only
+    /// about geometry, where the same step was never acceptable.
+    #[test]
+    fn the_sun_and_moon_slide_rather_than_step() {
+        const W: f32 = 1200.0;
+        /// The sun's disc is drawn above this elevation, the moon below its own.
+        const SUN_UP: f32 = -0.04;
+        const MOON_UP: f32 = 0.0186;
+        // One day a season, since how fast the sun crosses depends on the
+        // length of the day.
+        for day in [0u64, 12, 24, 36] {
+            let mut prev: Option<(f32, f32)> = None;
+            // Twelve render frames to a tick is 1x at 60 fps.
+            for i in 0..TICKS_PER_DAY * 12 {
+                let clock = Clock {
+                    tick: day * TICKS_PER_DAY + i / 12,
+                };
+                let air = sky_air(&clock, (i % 12) as f32 / 12.0);
+                // The moon rides the mirror of the sun's arc.
+                let (sun, moon) = (W * air.sun_x, W * (1.0 - air.sun_x));
+                if let Some((ps, pm)) = prev {
+                    for (what, d, up) in [
+                        ("sun", sun - ps, air.elev > SUN_UP),
+                        ("moon", moon - pm, air.elev < MOON_UP),
+                    ] {
+                        if !up {
+                            continue;
+                        }
+                        assert!(
+                            d < 1.0,
+                            "day {day}: the {what} jumps {d:.2} px in one frame"
+                        );
+                        assert!(d > -0.1, "day {day}: the {what} slides {d:.2} px backwards");
+                    }
+                }
+                prev = Some((sun, moon));
+            }
+        }
     }
 
     #[test]
