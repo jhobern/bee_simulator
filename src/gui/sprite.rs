@@ -250,17 +250,16 @@ impl Packing {
     }
 }
 
-/// How many sheets have been uploaded since the process started.
+/// How many times `name` has been baked onto this context.
 ///
 /// A sheet is baked once and kept for the life of the context; rebaking one
-/// per frame would cost more than the drawing it replaces, so the tests watch
-/// this rather than take it on trust.
+/// per frame would cost far more than the drawing it replaces, so the tests
+/// watch this rather than take it on trust. Counted on the context and not in
+/// a global, because the test suite runs several contexts at once.
 #[cfg(test)]
-static BAKES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-#[cfg(test)]
-pub(super) fn bakes() -> usize {
-    BAKES.load(std::sync::atomic::Ordering::Relaxed)
+pub(super) fn bakes(ctx: &Context, name: &str) -> usize {
+    ctx.data(|d| d.get_temp::<usize>(egui::Id::new(("bakes", name))))
+        .unwrap_or(0)
 }
 
 /// Bake one page and upload it.
@@ -279,7 +278,11 @@ pub fn bake(ctx: &Context, name: &str, packing: &Packing, cells: &[Vec<Layer>]) 
         }
     }
     #[cfg(test)]
-    BAKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ctx.data_mut(|d| {
+        let id = egui::Id::new(("bakes", name));
+        let n = d.get_temp::<usize>(id).unwrap_or(0);
+        d.insert_temp(id, n + 1);
+    });
     // Linear both ways. A cell is baked at about twice the size it is drawn
     // at, so what the sampler does on the way *down* is what decides whether
     // the sprite reads as the drawing it was taken from or as a smear of it.
