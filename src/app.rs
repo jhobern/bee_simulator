@@ -864,6 +864,10 @@ pub(crate) struct SaveOnAnotherCombGrid {
     pub(crate) apiaries: Vec<Apiary>,
     clock: Clock,
     wallet: u64,
+    /// Carried so that the comb-scale conversion is the *only* thing the
+    /// tests using this are exercising: without it a save reads as pre-S2 and
+    /// the time-scale conversion rescales every brood age as well.
+    life_cycle: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     frame_cols: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -881,6 +885,7 @@ impl SaveOnAnotherCombGrid {
             apiaries: snap.apiaries.clone(),
             clock: snap.clock,
             wallet: snap.wallet,
+            life_cycle: snap.life_cycle,
             frame_cols: grid.map(|g| g.0),
             frame_rows: grid.map(|g| g.1),
         }

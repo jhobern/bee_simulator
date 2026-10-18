@@ -870,14 +870,27 @@ fn default_frame_rows() -> usize {
 // and they are deliberately not [`Cell::category`] — that one exists for
 // change detection and is free to be renumbered.
 
-/// Store amounts are written as a fraction of the cell's own capacity in
-/// 1/65 535ths, so the round-trip error is at most 0.00009 of a unit on a
-/// honey cell. The thresholds the simulation tests a cell's fill against —
-/// capped at [`CELL_UNITS`], ripe, packed full — are all coarser than that by
-/// four orders of magnitude, so no cell can come back from a save on the other
-/// side of a decision from the one it went in on. A full cell is written as
-/// the top code and decodes back to exactly its capacity.
-const PACKED_AMOUNT_STEPS: f32 = u16::MAX as f32;
+/// Steps a store amount is quantised to, **per unit**, for a cell of the given
+/// capacity: the largest power of two that still fits the full cell into a
+/// `u16`. That is 8,192 steps a unit for a honey cell (6 units) and 2,048 for a
+/// pollen cell (24), so the round-trip error is at most 0.00006 of a unit —
+/// four orders of magnitude finer than any threshold the simulation tests a
+/// cell against.
+///
+/// A power of two per *unit* rather than 65,535 steps across the cell, which
+/// is what this started as, because the economy moves stores a whole unit at a
+/// time: every cell on a real frame holds an integer number of units, and a
+/// dyadic step makes those — and halves, and quarters — survive a save
+/// exactly. The coarser-looking scheme is the one that is lossless in practice,
+/// and `a_save_with_no_comb_grid_marker_loads_untouched` holds a 3,000-tick
+/// colony to coming back cell for cell.
+const fn packed_steps_per_unit(capacity: f32) -> f32 {
+    let mut steps = 1.0;
+    while capacity * steps * 2.0 <= u16::MAX as f32 {
+        steps *= 2.0;
+    }
+    steps
+}
 
 /// `Cell` kinds as they appear in a save. Never renumber these.
 mod cell_code {
@@ -916,9 +929,8 @@ impl PackedCells {
         for c in cells {
             let amount = |out: &mut Vec<u8>, kind: u8, a: f32, cap: f32| {
                 out.push(kind);
-                let q = (a / cap * PACKED_AMOUNT_STEPS)
-                    .round()
-                    .clamp(0.0, PACKED_AMOUNT_STEPS) as u16;
+                let steps = packed_steps_per_unit(cap);
+                let q = (a * steps).round().clamp(0.0, cap * steps) as u16;
                 out.extend_from_slice(&q.to_le_bytes());
             };
             // Brood ages go in whole ticks: they are already small (the
@@ -988,13 +1000,10 @@ impl PackedCells {
                     } else {
                         CELL_UNITS
                     };
-                    // The top code is the full cell exactly, so a capped cell
-                    // comes back capped rather than a hair under.
-                    let a = if q == u16::MAX {
-                        cap
-                    } else {
-                        q as f32 / PACKED_AMOUNT_STEPS * cap
-                    };
+                    // A whole number of units — which on a real frame is every
+                    // cell — is a whole number of steps, so it comes back
+                    // exactly, full cells included.
+                    let a = q as f32 / packed_steps_per_unit(cap);
                     match kind {
                         cell_code::HONEY => Cell::Honey(a),
                         cell_code::CAPPED_HONEY => Cell::CappedHoney(a),
@@ -1084,16 +1093,23 @@ impl From<Frame> for FrameSave {
 
 impl From<FrameSave> for Frame {
     fn from(s: FrameSave) -> Self {
-        let mut cells = if s.cells_packed.is_empty() {
+        let cells = if s.cells_packed.is_empty() {
             s.cells
         } else {
             s.cells_packed.unpack()
         };
-        // A frame is always a whole grid, whatever the file said. Sizing it
-        // here rather than leaving it to `Hive::normalize_frames` matters:
-        // that one throws the *whole frame* away when the length is wrong,
-        // where this keeps every cell it could read.
-        cells.resize(s.rows * FRAME_COLS, Cell::Bare);
+        // Deliberately *not* reshaped here.
+        //
+        // Sizing a frame to this build's grid on the way off the wire looks
+        // like a kindness and is a trap: a save written on another comb grid
+        // has a cell count this build's [`FRAME_COLS`] knows nothing about,
+        // and [`Hive::migrate_comb_scale`](crate::sim::Hive::migrate_comb_scale)
+        // has to see those cells to resample them. Padding or truncating here
+        // would destroy the comb before the converter ran, and would leave a
+        // frame that *looks* well-formed, so nothing downstream would notice.
+        // A frame that is genuinely the wrong shape — a truncated file, a
+        // stream this build can't read — is still caught by
+        // [`Hive::normalize_frames`](crate::sim::Hive::normalize_frames).
         Frame {
             cells,
             rows: s.rows,
@@ -1537,7 +1553,7 @@ mod generation_tests {
                     assert_eq!(a.min(u16::MAX as u32), b, "a brood age moved");
                 }
                 _ => {
-                    let step = after.capacity() / u16::MAX as f32;
+                    let step = 1.0 / packed_steps_per_unit(after.capacity());
                     assert!(
                         (before.amount() - after.amount()).abs() <= step,
                         "{before:?} came back as {after:?}"
@@ -1552,15 +1568,15 @@ mod generation_tests {
     ///
     /// The thresholds the simulation tests a store cell against are whole
     /// units (it fills and empties a unit at a time) and the cell's own
-    /// capacity. Rounding to the nearest of 65,535 steps can of course flip
-    /// an amount that sits *within half a step* of a threshold — a tenth of a
-    /// milligram of honey — and no caller can tell those two apart, so the
-    /// sweep stays a step clear of each one. Empty and full are the two
-    /// amounts that must be exact, because a cell that came back a hair under
-    /// full would be topped up again for ever.
+    /// capacity. Rounding to the nearest step can of course flip an amount
+    /// that sits *within half a step* of a threshold — a tenth of a milligram
+    /// of honey — and no caller can tell those two apart, so the sweep stays a
+    /// step clear of each one. The whole-unit amounts, which is every cell on
+    /// a real frame, must be exact: a cell that came back a hair under full
+    /// would be topped up again for ever.
     #[test]
     fn a_round_trip_never_moves_a_cell_across_a_threshold() {
-        let step = CELL_UNITS / PACKED_AMOUNT_STEPS;
+        let step = 1.0 / packed_steps_per_unit(CELL_UNITS);
         let thresholds: Vec<f32> = (0..=CELL_UNITS as u32).map(|u| u as f32).collect();
         let mut amounts = vec![0.0f32, CELL_UNITS];
         for t in &thresholds {
@@ -1584,10 +1600,13 @@ mod generation_tests {
                 "{a} changed whether the cell reads as full"
             );
         }
-        assert_eq!(
-            PackedCells::pack(&[Cell::Honey(CELL_UNITS)]).unpack()[0].amount(),
-            CELL_UNITS
-        );
+        for u in 0..=CELL_UNITS as u32 {
+            assert_eq!(
+                PackedCells::pack(&[Cell::Honey(u as f32)]).unpack()[0].amount(),
+                u as f32,
+                "a whole-unit cell must survive a save exactly"
+            );
+        }
         assert_eq!(
             PackedCells::pack(&[Cell::Honey(0.0)]).unpack()[0].amount(),
             0.0

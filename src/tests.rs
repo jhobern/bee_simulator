@@ -4380,6 +4380,202 @@ fn a_save_of_a_different_shape_still_hands_back_the_apiary() {
     );
 }
 
+/// L1: a save written on a *coarser* comb grid is resampled on the way in —
+/// never handed to `normalize_frames`, which would wipe every frame in it.
+///
+/// This is the load path that cost the most to get wrong: `normalize_frames`
+/// makes a wrongly-shaped frame safe by replacing it with bare comb, so a
+/// build that changed the grid without converting would silently hand the
+/// player back an empty hive. The save records the grid it was written on and
+/// [`Hive::migrate_comb_scale`] resamples it, so by the time the safety net
+/// runs there is nothing left for it to find — which is what the
+/// `normalize_frames` assertion below is for.
+///
+/// The old grid here is 20 × 7, half the current one on each axis, i.e. the
+/// file a build at a quarter of today's comb scale would have written.
+#[test]
+fn a_save_from_a_coarser_comb_grid_is_resampled_not_wiped() {
+    use crate::app::SaveOnAnotherCombGrid;
+    use crate::sim::TICKS_PER_DAY;
+    use crate::sim::interior::{Cell, FRAME_COLS, FRAME_ROWS};
+
+    const OLD_COLS: usize = 20;
+    const OLD_DEEP_ROWS: usize = 7;
+
+    let mut app = App::with_seed(100);
+    // Long enough for brood, stores and drawn comb to be on the frames, so
+    // the conversion has a real picture to carry across.
+    for _ in 0..3000 {
+        app.tick();
+    }
+    let snap = app.save_snapshot();
+    let mut other = SaveOnAnotherCombGrid::from_snapshot(&snap, Some((OLD_COLS, OLD_DEEP_ROWS)));
+
+    // Chop every frame down onto the old grid, which is the one thing a
+    // single build cannot do for itself: the grid is a compile-time constant.
+    let (mut want_units, mut want_brood) = (0.0f32, 0.0f32);
+    let mut oldest_brood = 0u32;
+    for ap in &mut other.apiaries {
+        for hive in &mut ap.hives {
+            for f in &mut hive.frames {
+                let new_rows = f.rows;
+                let old_rows = if new_rows == FRAME_ROWS {
+                    OLD_DEEP_ROWS
+                } else {
+                    (OLD_DEEP_ROWS / 2).max(1)
+                };
+                let pick = |y: usize, x: usize| {
+                    (y * new_rows / old_rows) * FRAME_COLS + x * FRAME_COLS / OLD_COLS
+                };
+                let mut cells = Vec::with_capacity(OLD_COLS * old_rows);
+                let mut cocoons = Vec::new();
+                let mut pollen = Vec::new();
+                for y in 0..old_rows {
+                    for x in 0..OLD_COLS {
+                        let src = pick(y, x);
+                        cells.push(f.cells[src]);
+                        if !f.cocoons.is_empty() {
+                            cocoons.push(f.cocoons[src]);
+                        }
+                        if !f.pollen.is_empty() {
+                            pollen.push(f.pollen[src]);
+                        }
+                    }
+                }
+                // What the conversion owes us: each old cell becomes `k` new
+                // ones holding what it held, so the unit *count* rises by `k`
+                // and the grams it stands for do not.
+                let k = (FRAME_COLS * new_rows) as f32 / (OLD_COLS * old_rows) as f32;
+                want_units += k * cells.iter().map(|c| c.amount()).sum::<f32>();
+                want_brood += k * cells.iter().filter(|c| c.is_brood()).count() as f32;
+                oldest_brood = oldest_brood.max(
+                    cells
+                        .iter()
+                        .filter_map(|c| match c {
+                            Cell::Egg { age } | Cell::Larva { age } | Cell::Capped { age } => {
+                                Some(*age)
+                            }
+                            _ => None,
+                        })
+                        .max()
+                        .unwrap_or(0),
+                );
+                f.cells = cells;
+                f.cocoons = cocoons;
+                f.pollen = pollen;
+                f.rows = old_rows;
+            }
+        }
+    }
+    assert!(
+        want_units > 100.0 && want_brood > 100.0,
+        "the test colony has nothing to carry across: {want_units} units, {want_brood} brood"
+    );
+
+    let bytes = App::encode_foreign_shape(&other).expect("the old grid's save should encode");
+    let save = App::decode_save(&bytes).expect("a save on another comb grid should load");
+    let mut loaded = App::with_seed(1);
+    loaded.apply_snapshot(save);
+
+    let (mut got_units, mut got_brood) = (0.0f32, 0.0f32);
+    let mut got_oldest = 0u32;
+    for ap in &mut loaded.apiaries {
+        for hive in &mut ap.hives {
+            assert!(
+                hive.frames_are_the_right_shape(),
+                "a frame came off the old grid the wrong size"
+            );
+            for f in &hive.frames {
+                assert!(
+                    f.rows == FRAME_ROWS || f.rows == crate::sim::interior::FRAME_ROWS_SHALLOW,
+                    "a frame kept the old grid's depth ({} rows)",
+                    f.rows
+                );
+                got_units += f.cells.iter().map(|c| c.amount()).sum::<f32>();
+                got_brood += f.cells.iter().filter(|c| c.is_brood()).count() as f32;
+                got_oldest = got_oldest.max(
+                    f.cells
+                        .iter()
+                        .filter_map(|c| match c {
+                            Cell::Egg { age } | Cell::Larva { age } | Cell::Capped { age } => {
+                                Some(*age)
+                            }
+                            _ => None,
+                        })
+                        .max()
+                        .unwrap_or(0),
+                );
+            }
+            // The whole point: the safety net finds nothing to make safe.
+            assert!(
+                !hive.normalize_frames(),
+                "the conversion left a frame for normalize_frames to wipe"
+            );
+        }
+    }
+    assert!(
+        (got_units - want_units).abs() <= want_units * 0.001,
+        "stores changed mass: wanted {want_units} units, got {got_units}"
+    );
+    assert!(
+        (got_brood - want_brood).abs() <= want_brood * 0.001,
+        "the brood nest changed size: wanted {want_brood} cells, got {got_brood}"
+    );
+    assert_eq!(
+        got_oldest, oldest_brood,
+        "a brood age moved; development clocks are durations and do not scale"
+    );
+
+    // And it is a live game afterwards, not just a well-shaped one.
+    let before = loaded.current_hive().population();
+    for _ in 0..TICKS_PER_DAY {
+        loaded.tick();
+    }
+    assert!(
+        loaded.current_hive().population() > 0,
+        "the converted colony died inside a day (was {before})"
+    );
+}
+
+/// L1: a save with no comb-grid marker at all — which is every file the
+/// player already has — loads exactly as it did before the marker existed.
+///
+/// The marker is a defaulted field rather than a [`SAVE_VERSION`] bump
+/// precisely so that this keeps working; the defaults say "40 × 14", which is
+/// the grid those files are on, so nothing is converted at all.
+#[test]
+fn a_save_with_no_comb_grid_marker_loads_untouched() {
+    use crate::app::SaveOnAnotherCombGrid;
+    use crate::sim::TICKS_PER_DAY;
+    use crate::sim::interior::Cell;
+
+    let mut app = App::with_seed(100);
+    for _ in 0..3000 {
+        app.tick();
+    }
+    let before: Vec<Cell> = app.current_hive().frames[0].cells.clone();
+    let honey = app.current_hive().counts.honey;
+    let capped = app.current_hive().counts.capped;
+
+    let legacy = SaveOnAnotherCombGrid::from_snapshot(&app.save_snapshot(), None);
+    let bytes = App::encode_foreign_shape(&legacy).expect("a pre-L1 save should encode");
+    let save = App::decode_save(&bytes).expect("a pre-L1 save should still load");
+    let mut loaded = App::with_seed(1);
+    loaded.apply_snapshot(save);
+
+    assert_eq!(
+        loaded.current_hive().frames[0].cells,
+        before,
+        "an unmarked save was converted when it should have been left alone"
+    );
+    assert_eq!(loaded.current_hive().counts.honey, honey);
+    assert_eq!(loaded.current_hive().counts.capped, capped);
+    for _ in 0..TICKS_PER_DAY {
+        loaded.tick();
+    }
+    assert!(loaded.current_hive().population() > 0, "the colony died");
+}
+
 /// G4: the terminal front-end reads in the same real-world units as the GUI.
 ///
 /// The colony panel is the TUI's status readout, and it used to print the
