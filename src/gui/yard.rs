@@ -31,13 +31,103 @@ const NIGHT: Color32 = Color32::from_rgb(14, 17, 30);
 /// at 1x speed at about the pace they used to on the wall clock.
 const TICK_SECONDS: f32 = 0.2;
 
-/// Stack proportions, in "box units" (a deep box is two units tall, a shallow
-/// super one); the shared unit pixel height is chosen so the tallest hive fills
-/// most of the sky and shorter ones stand proportionally lower.
-const DEEP_UNITS: f32 = 2.0;
+/// Stack proportions, in "box units", where one unit is a shallow super. A
+/// Langstroth shallow is 144 mm deep and a full-depth brood box 244 mm, so a
+/// deep is **1.69** shallows. This view used to call it 2.0, which made every
+/// super look a fifth too short next to the brood box under it.
+const DEEP_UNITS: f32 = 1.69;
 const SHALLOW_UNITS: f32 = 1.0;
-const BASE_UNITS: f32 = 0.7;
-const LID_UNITS: f32 = 0.7;
+
+/// One box unit — a shallow super — in metres.
+const UNIT_M: f32 = 0.144;
+/// The entrance face of a ten-frame box, 414 mm across.
+const BOX_W_M: f32 = 0.414;
+/// How high the boxes sit above the grass, and how far the lid stands proud of
+/// the top box. Both are framing choices rather than sourced figures: no
+/// authority was found for stand heights in an Australian yard. The lid is
+/// drawn at about the 100 mm a cleated migratory cover occupies.
+const STAND_M: f32 = 0.40;
+const LID_M: f32 = 0.10;
+
+/// Eye height of whoever is standing in the yard looking at it, in metres.
+/// This is the one number that fixes the scale of the whole scene, and it is a
+/// **framing choice, not biology** — the same choice, and the same value, that
+/// the forage scene uses, so a hive and a hedgerow agree about how big a metre
+/// is.
+const EYE_M: f32 = 1.6;
+
+/// Pixels per metre for something whose base rests at `y_base` on the ground
+/// plane. Everything that stands in the yard is sized through this, so a
+/// hive's size is a function of **where it stands** — which is what size is —
+/// rather than of how tall the tallest hive happens to be or how many hives
+/// share the yard.
+fn px_per_metre(y_base: f32, horizon: f32) -> f32 {
+    ((y_base - horizon) / EYE_M).max(0.0)
+}
+
+/// Metres of lateral ground per unit of yard-slot offset. The slots are a
+/// readable cluster rather than a survey, so this converts them to a spacing
+/// that looks like a yard: four units apart becomes two metres.
+const SLOT_M: f32 = 0.5;
+/// Where the nearest and furthest rows of hives stand, as a fraction of the
+/// band of ground between the horizon and the bottom of the panel. The
+/// remaining foreground is deliberately left clear.
+const NEAR_BAND: f32 = 0.55;
+const FAR_BAND: f32 = 0.30;
+
+/// Where one hive stands, once its yard slot has been projected onto the
+/// ground plane.
+struct Spot {
+    hi: usize,
+    cx: f32,
+    /// The ground line the stand rests on.
+    y: f32,
+    ppm: f32,
+    bw: f32,
+}
+
+/// Overall height of a hive, stand and lid included, in metres.
+fn stack_metres(hive: &crate::sim::hive::Hive) -> f32 {
+    STAND_M
+        + LID_M
+        + (0..hive.boxes())
+            .map(|bi| box_units(hive.box_kind(bi)))
+            .sum::<f32>()
+            * UNIT_M
+}
+
+/// Project the apiary's yard slots onto the ground plane, back to front.
+///
+/// The simulation already keeps an offset for every hive in the yard and this
+/// view used to throw it away, pasting the hives in a row along the horizon —
+/// which, under the projection law, is infinitely far off. Reading the slots
+/// turns a shelf of hives into a yard with a near and a far.
+fn spots(rect: Rect, horizon: f32, n: usize) -> Vec<Spot> {
+    let band = rect.bottom() - horizon;
+    let mut out: Vec<Spot> = (0..n)
+        .map(|hi| {
+            let (sx, sy) = crate::sim::apiary::YARD_SLOTS
+                .get(hi)
+                .copied()
+                .unwrap_or((0, 0));
+            // A slot's `y` runs south, which is toward the viewer, so it is
+            // depth; its `x` is lateral and shrinks with distance for free,
+            // because it is measured in metres on the ground.
+            let near = (sy as f32 + 4.0) / 8.0;
+            let y = horizon + band * (FAR_BAND + (NEAR_BAND - FAR_BAND) * near);
+            let ppm = px_per_metre(y, horizon);
+            Spot {
+                hi,
+                cx: rect.center().x + sx as f32 * SLOT_M * ppm,
+                y,
+                ppm,
+                bw: BOX_W_M * ppm,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| a.y.total_cmp(&b.y));
+    out
+}
 
 /// Dim `c` toward night by the current daylight `light` (0 = midnight … 1 =
 /// full day), matching the overworld's day/night feel.
@@ -102,23 +192,7 @@ pub fn draw_yard(ui: &mut egui::Ui, app: &App, sub_tick: f32) -> Option<usize> {
         return None;
     }
 
-    // A shared unit height so the tallest hive fills ~85% of the sky.
-    let max_units = apiary
-        .hives
-        .iter()
-        .map(|h| {
-            BASE_UNITS
-                + LID_UNITS
-                + (0..h.boxes())
-                    .map(|bi| box_units(h.box_kind(bi)))
-                    .sum::<f32>()
-        })
-        .fold(1.0f32, f32::max);
-    let sky_h = (horizon - rect.top() - 24.0).max(24.0);
-    let uh = (sky_h * 0.85 / max_units).clamp(6.0, 40.0);
-
-    let slot_w = rect.width() / n as f32;
-    let bw = (slot_w * 0.5).clamp(14.0, uh * 3.4);
+    let spots = spots(rect, horizon, n);
 
     // The yard is a flat painting, so a bee is only ever in front of the
     // woodwork or behind it, and which one has to be decided per bee rather
@@ -133,11 +207,13 @@ pub fn draw_yard(ui: &mut egui::Ui, app: &App, sub_tick: f32) -> Option<usize> {
     let traffic_id = egui::Id::new("yard_traffic");
     let mut traffic: Traffic =
         ui.data_mut(|d| std::mem::take(d.get_temp_mut_or_default(traffic_id)));
-    for (hi, hive) in apiary.hives.iter().enumerate() {
-        let cx = rect.left() + (hi as f32 + 0.5) * slot_w;
-        let stack_top_gap = BASE_UNITS * uh; // entrance sits on the bottom box
+    for spot in &spots {
+        let (hi, hive) = (spot.hi, &apiary.hives[spot.hi]);
+        let cx = spot.cx;
+        let bw = spot.bw;
         let ex = cx;
-        let ey = horizon - stack_top_gap - 2.0;
+        // The entrance sits on the bottom box, just above the stand.
+        let ey = spot.y - STAND_M * spot.ppm - 2.0;
         let rmax = (horizon - rect.top()) * 1.05;
         let clear = bw / 2.0 + 6.0;
         // Bees are sized off the hive they work, so a yard of tall stacks does
@@ -152,13 +228,7 @@ pub fn draw_yard(ui: &mut egui::Ui, app: &App, sub_tick: f32) -> Option<usize> {
         // bumblebees rather than a hive's traffic.
         let bee_r = (bw * 0.08).clamp(2.6, 5.2);
         // The top of the lid: everything below this line is woodwork.
-        let stack_top = horizon
-            - (BASE_UNITS
-                + LID_UNITS
-                + (0..hive.boxes())
-                    .map(|bi| box_units(hive.box_kind(bi)))
-                    .sum::<f32>())
-                * uh;
+        let stack_top = spot.y - stack_metres(hive) * spot.ppm;
         let (out, home) = hive.bees_in_flight();
         let want = bee_count(hive.bees_foraging());
         let lanes = traffic.lanes(hi);
@@ -211,15 +281,16 @@ pub fn draw_yard(ui: &mut egui::Ui, app: &App, sub_tick: f32) -> Option<usize> {
         draw_bee(&painter, b.at, b.r, time, b.seed, light, b.face);
     }
 
-    // Hives + number labels.
-    for (hi, hive) in apiary.hives.iter().enumerate() {
-        let cx = rect.left() + (hi as f32 + 0.5) * slot_w;
-        draw_hive_stack(&painter, cx, horizon, bw, uh, hive, light);
+    // Hives + number labels, back to front so a nearer hive occludes a further
+    // one rather than the other way about.
+    for spot in &spots {
+        let (hi, hive) = (spot.hi, &apiary.hives[spot.hi]);
+        draw_hive_stack(&painter, spot.cx, spot.y, spot.bw, spot.ppm, hive, light);
 
         let selected = hi == app.sel_hive;
         let label = format!("{}", hi + 1);
-        let ly = horizon + 14.0;
-        let anchor = pos2(cx, ly);
+        let ly = spot.y + 14.0;
+        let anchor = pos2(spot.cx, ly);
         if selected {
             let galley =
                 painter.layout_no_wrap(label.clone(), FontId::proportional(15.0), Color32::BLACK);
@@ -254,13 +325,20 @@ pub fn draw_yard(ui: &mut egui::Ui, app: &App, sub_tick: f32) -> Option<usize> {
 
     title(&painter, rect, app, apiary_name(app));
 
-    // A click on the yard opens the hive whose vertical slot it fell in.
+    // A click opens the hive it landed on, tested front to back so that where
+    // two stacks overlap the nearer one — the one you can actually see — wins.
     if resp.clicked()
         && let Some(p) = resp.interact_pointer_pos()
     {
-        let hi = ((p.x - rect.left()) / slot_w).floor() as i32;
-        if hi >= 0 && (hi as usize) < n {
-            return Some(hi as usize);
+        for spot in spots.iter().rev() {
+            let hive = &apiary.hives[spot.hi];
+            let top = spot.y - stack_metres(hive) * spot.ppm;
+            let half = spot.bw * 0.5 + 6.0;
+            if (spot.cx - half..=spot.cx + half).contains(&p.x)
+                && (top..=spot.y + 22.0).contains(&p.y)
+            {
+                return Some(spot.hi);
+            }
         }
     }
     None
@@ -304,13 +382,15 @@ fn draw_hive_stack(
     cx: f32,
     baseline: f32,
     bw: f32,
-    uh: f32,
+    ppm: f32,
     hive: &crate::sim::hive::Hive,
     light: f32,
 ) {
     let half = bw / 2.0;
+    // One box unit on screen, at the depth this hive stands at.
+    let uh = UNIT_M * ppm;
     // Stand: a slightly wider dark plinth the stack rests on.
-    let base_h = BASE_UNITS * uh;
+    let base_h = STAND_M * ppm;
     let stand = Rect::from_min_max(
         pos2(cx - half - 2.0, baseline - base_h),
         pos2(cx + half + 2.0, baseline),
@@ -354,7 +434,7 @@ fn draw_hive_stack(
     }
 
     // Lid: a wider slab with a shallow peaked roof sitting on the top box.
-    let lid_h = LID_UNITS * uh;
+    let lid_h = LID_M * ppm;
     let over = half + (bw * 0.12).max(3.0);
     let (lfill, ledge) = wood_colors(hive.lid);
     let lid_body = Rect::from_min_max(
@@ -670,6 +750,112 @@ fn bee_offset(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 1600×1000 panel with the horizon where `draw_yard` puts it.
+    fn panel() -> (Rect, f32) {
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(1600.0, 1000.0));
+        (rect, rect.top() + rect.height() * 0.62)
+    }
+
+    /// A hive's drawn size is a function of where it stands and of nothing
+    /// else.
+    ///
+    /// This is the regression that matters most about the ground plane. The
+    /// view used to derive one shared unit height by dividing the sky by the
+    /// *tallest* stack in the yard, and to clamp the box width against that
+    /// unit height — so putting a super on one colony shrank every hive in the
+    /// yard, boxes and all, and so did adding a ninth hive. Size now comes
+    /// from the slot, which is why `spots` is not even shown the hives.
+    #[test]
+    fn a_hive_is_sized_by_where_it_stands_not_by_its_neighbours() {
+        let (rect, horizon) = panel();
+        let alone = spots(rect, horizon, 1);
+        let crowded = spots(rect, horizon, crate::sim::apiary::YARD_SLOTS.len());
+        let first = |v: &[Spot]| {
+            let s = v
+                .iter()
+                .find(|s| s.hi == 0)
+                .expect("hive 0 stands somewhere");
+            (s.cx, s.y, s.ppm, s.bw)
+        };
+        assert_eq!(
+            first(&alone),
+            first(&crowded),
+            "the first hive must stand and draw the same whether it is alone \
+             in the yard or sharing it with seven others"
+        );
+        assert!(
+            alone[0].bw > 0.0 && alone[0].ppm > 0.0,
+            "a hive standing on the ground has a size"
+        );
+    }
+
+    /// Nearer is bigger, which is the whole point of giving the yard a ground
+    /// plane, and the ordering is back to front so a near hive occludes a far
+    /// one rather than the other way about.
+    #[test]
+    fn a_nearer_hive_draws_larger_and_is_drawn_later() {
+        let (rect, horizon) = panel();
+        let v = spots(rect, horizon, crate::sim::apiary::YARD_SLOTS.len());
+        for w in v.windows(2) {
+            assert!(
+                w[0].y <= w[1].y,
+                "hives must come back to front: {} then {}",
+                w[0].y,
+                w[1].y
+            );
+            assert!(
+                w[0].bw <= w[1].bw,
+                "the further hive must not draw wider than the nearer one"
+            );
+        }
+        let (far, near) = (&v[0], &v[v.len() - 1]);
+        assert!(
+            near.bw > far.bw * 1.2,
+            "the depth of the yard must be worth having: near {} vs far {}",
+            near.bw,
+            far.bw
+        );
+    }
+
+    /// Every hive stands on the ground: below the horizon, inside the panel,
+    /// with its lid above the horizon and clear of the top of the window.
+    #[test]
+    fn every_hive_stands_on_the_ground_inside_the_panel() {
+        let (rect, horizon) = panel();
+        // The tallest stack the view can be asked to draw.
+        let tall = STAND_M + LID_M + 6.0 * DEEP_UNITS * UNIT_M;
+        for s in spots(rect, horizon, crate::sim::apiary::YARD_SLOTS.len()) {
+            assert!(
+                s.y > horizon && s.y < rect.bottom(),
+                "hive {} must rest on the ground band, not on the horizon",
+                s.hi
+            );
+            let top = s.y - tall * s.ppm;
+            assert!(
+                top < horizon,
+                "even a short stack should break the horizon line"
+            );
+            assert!(top > rect.top(), "a tall stack must not run off the top");
+            assert!(
+                s.cx - s.bw > rect.left() && s.cx + s.bw < rect.right(),
+                "hive {} must stand inside the panel",
+                s.hi
+            );
+        }
+    }
+
+    /// A full-depth brood box is 244 mm and a shallow super 144 mm, so a deep
+    /// is 1.69 shallows. This view called it 2.0 for a long time, which made
+    /// every super look a fifth too short against the box below it.
+    #[test]
+    fn a_deep_box_is_one_and_seven_tenths_shallows() {
+        let ratio = box_units(BoxKind::Deep) / box_units(BoxKind::Shallow);
+        assert!(
+            (ratio - 244.0 / 144.0).abs() < 0.01,
+            "a deep is 244/144 shallows, got {ratio}"
+        );
+    }
 
     /// Run `frames` of the ambient loop for one hive, returning for each frame
     /// the slots on the board with the leg and phase they are flying.
