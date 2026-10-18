@@ -99,6 +99,15 @@ pub struct StackOpts<'a> {
     /// stack, so a view that isn't about rearranging can't be rearranged by a
     /// stray drag.
     pub draggable: bool,
+    /// Fractional time (whole tick plus the renderer's sub-tick) the queen
+    /// marker is read at, the same value the comb view animates her by. The
+    /// marker and the comb are two views of one queen drawn side by side, so
+    /// they have to come from one source: her logical `queen_frame` is set the
+    /// moment a hop is *planned*, while she is still walking the frame she is
+    /// on, so a marker drawn from it sits on a frame she is not on yet.
+    /// `None` where no time is available, which falls back to the logical
+    /// frame (see [`marker_frame`]).
+    pub time: Option<f64>,
 }
 
 impl StackOpts<'_> {
@@ -110,8 +119,29 @@ impl StackOpts<'_> {
             verdict: None,
             caption: None,
             draggable: true,
+            time: None,
         }
     }
+
+    /// The same stack with the queen marker read at fractional time `time`
+    /// (whole tick plus the renderer's sub-tick).
+    pub fn at(mut self, time: f64) -> Self {
+        self.time = Some(time);
+        self
+    }
+}
+
+/// Which frame the queen marker is painted on: where she is actually being
+/// drawn at `time`, falling back to her logical frame.
+///
+/// The fallback is load-bearing, not a formality. `queen_anim` is
+/// interior-view only and never persisted, and `QueenAnim::ready` is false
+/// until she has been placed, so a freshly loaded game — or any hive that has
+/// not been opened — has no animation at all and the logical frame is the only
+/// answer there is.
+fn marker_frame(hive: &Hive, time: Option<f64>) -> usize {
+    time.and_then(|t| hive.queen_anim.at(t))
+        .map_or(hive.queen_frame, |(f, _)| f)
 }
 
 /// Colour of the outline drawn round a slot a frame is hovering over: green
@@ -140,6 +170,8 @@ pub fn draw_stack(
     if boxes == 0 || hive.frames.is_empty() {
         return None;
     }
+
+    let queen_frame = marker_frame(hive, opts.time);
 
     let margin = 8.0;
     let cap_h = if opts.caption.is_some() { 16.0 } else { 0.0 };
@@ -217,7 +249,7 @@ pub fn draw_stack(
             if is_vacant(opts, fi) {
                 draw_gap(&painter, strip);
             } else {
-                draw_frame_strip(&painter, strip, hive, fi);
+                draw_frame_strip(&painter, strip, hive, fi, queen_frame);
             }
             frame_rects.push((
                 fi,
@@ -521,6 +553,10 @@ pub fn draw_dragged_frame(ui: &egui::Ui, hives: &[Hive]) {
 /// Draw frame `fi` of `hive` as a frame lifted out of its box, held at `p`.
 /// Used for the pointer's ghost while dragging, including by views whose
 /// stacks aren't hives of the apiary (a split's nucleus box).
+///
+/// A frame in the air is not being drawn in the comb view beside it, and the
+/// drag rules ("the queen stays with her hive") are about the real queen, so
+/// the ghost marks her logical frame.
 pub fn draw_frame_ghost(ui: &egui::Ui, hive: &Hive, fi: usize, p: Pos2) {
     if fi >= hive.frames.len() {
         return;
@@ -532,7 +568,7 @@ pub fn draw_frame_ghost(ui: &egui::Ui, hive: &Hive, fi: usize, p: Pos2) {
         Id::new("dragged-frame"),
     ));
     painter.rect_filled(ghost.expand(2.0), 2.0, Color32::from_black_alpha(120));
-    draw_frame_strip(&painter, ghost, hive, fi);
+    draw_frame_strip(&painter, ghost, hive, fi, hive.queen_frame);
     painter.rect_stroke(
         ghost,
         0.0,
@@ -569,6 +605,7 @@ fn draw_box_ghost(ui: &egui::Ui, hive: &Hive, bi: usize, p: Pos2) {
             ),
             hive,
             base_fi + fpos,
+            hive.queen_frame,
         );
     }
     painter.rect_stroke(
@@ -594,7 +631,7 @@ fn draw_box_ghost(ui: &egui::Ui, hive: &Hive, bi: usize, p: Pos2) {
 /// Syrup is counted. A colony fed through a dearth can hold most of a frame in
 /// it, and leaving it out made a frame you had just fed look as bare as one
 /// that was starving.
-fn draw_frame_strip(painter: &egui::Painter, r: Rect, hive: &Hive, fi: usize) {
+fn draw_frame_strip(painter: &egui::Painter, r: Rect, hive: &Hive, fi: usize, queen_frame: usize) {
     let f = &hive.frames[fi];
     let cap = f.capacity().max(1) as f32;
     let h = r.height();
@@ -618,8 +655,11 @@ fn draw_frame_strip(painter: &egui::Painter, r: Rect, hive: &Hive, fi: usize) {
         }
     }
 
-    // Queen marker on her current frame.
-    if hive.queen_frame == fi {
+    // Queen marker on the frame she is drawn on (see [`marker_frame`]). During
+    // a crossing she is deliberately out of sight round the frame's edge; the
+    // marker stays on the frame she left until that leg ends, because that is
+    // the frame the comb view is still drawing her off.
+    if queen_frame == fi {
         painter.circle_filled(r.center(), (r.width() * 0.34).clamp(2.0, 5.0), QUEEN);
     }
 
@@ -759,5 +799,147 @@ mod tests {
         let bands = strip_bands(&f);
         assert_eq!(bands[0].0, 40);
         assert_eq!(bands[1].0, 0);
+    }
+
+    /// Every shape a headless paint of `hive`'s stack laid down, flattened:
+    /// a painter hands back nested groups, and the queen's dot is one circle
+    /// somewhere inside them.
+    fn stack_shapes(hive: &Hive, opts: &StackOpts<'_>) -> Vec<egui::Shape> {
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(240.0, 520.0));
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| {
+            draw_stack(ui, rect, hive, opts);
+        });
+        let mut flat = Vec::new();
+        fn push(flat: &mut Vec<egui::Shape>, s: egui::Shape) {
+            match s {
+                egui::Shape::Vec(v) => v.into_iter().for_each(|s| push(flat, s)),
+                s => flat.push(s),
+            }
+        }
+        for c in out.shapes {
+            push(&mut flat, c.shape);
+        }
+        flat
+    }
+
+    /// Where the queen's pink dot was painted.
+    fn queen_dot(shapes: &[egui::Shape]) -> Pos2 {
+        let dots: Vec<Pos2> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Circle(c) if c.fill == QUEEN => Some(c.center),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dots.len(), 1, "exactly one queen marker is painted");
+        dots[0]
+    }
+
+    /// The horizontal span of the selection cap, which marks the strip of
+    /// `hive.selected_frame`. Setting the selection is how a test asks "which
+    /// frame is this column?" without rebuilding the stack's own layout.
+    fn selected_span(shapes: &[egui::Shape]) -> egui::Rangef {
+        let caps: Vec<egui::Rangef> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Rect(r) if r.fill == SEL_CAP => Some(r.rect.x_range()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(caps.len(), 1, "exactly one frame is capped as selected");
+        caps[0]
+    }
+
+    /// A colony far enough along to have the queen mid-round, with the hive
+    /// open so her walk is being animated, wound on until her logical frame
+    /// and the frame she is drawn on are two different frames.
+    ///
+    /// That state is not a corner case: she is moved logically the instant a
+    /// hop is planned, and the plan she is working through can be seconds
+    /// long, so it is most of the time.
+    fn hive_mid_hop() -> (Hive, f64) {
+        let mut app =
+            crate::App::with_seed_map(7, crate::sim::MapKind::Procedural { w: 24, h: 16 });
+        app.view = crate::app::ViewMode::Hive;
+        for _ in 0..600 {
+            app.tick();
+        }
+        for _ in 0..4000 {
+            app.tick();
+            let time = app.clock.tick as f64;
+            let hive = app.current_hive();
+            if hive
+                .queen_anim
+                .at(time)
+                .is_some_and(|(f, _)| f != hive.queen_frame)
+            {
+                return (hive.clone(), time);
+            }
+        }
+        panic!("the queen never got mid-hop, so there is nothing to test");
+    }
+
+    /// The marker is painted on the frame the comb view draws her on.
+    ///
+    /// The pink dot and the comb are read side by side, and they used to come
+    /// from different places: the dot from `queen_frame`, which `amble_queen`
+    /// sets the moment a hop is *planned*, and the comb from
+    /// `queen_anim.at`, the leg she is actually walking. Since legs are queued
+    /// after the end of the existing plan, the dot ran a whole plan ahead of
+    /// the queen — on a frame she had not reached while she was still drawn on
+    /// the one she was leaving.
+    #[test]
+    fn the_marker_sits_on_the_frame_the_comb_draws_her_on() {
+        let (mut hive, time) = hive_mid_hop();
+        let drawn = hive.queen_anim.at(time).unwrap().0;
+        assert_ne!(
+            drawn, hive.queen_frame,
+            "the setup must actually catch her mid-plan, or this proves nothing"
+        );
+
+        // Cap the frame she is drawn on: the dot must land in that column.
+        hive.selected_frame = drawn;
+        let shapes = stack_shapes(&hive, &StackOpts::hive(0).at(time));
+        let dot = queen_dot(&shapes);
+        assert!(
+            selected_span(&shapes).contains(dot.x),
+            "the queen marker is painted on frame {drawn}, where she is drawn"
+        );
+
+        // And not on her logical frame, which is where she is only going.
+        hive.selected_frame = hive.queen_frame;
+        let shapes = stack_shapes(&hive, &StackOpts::hive(0).at(time));
+        let dot = queen_dot(&shapes);
+        assert!(
+            !selected_span(&shapes).contains(dot.x),
+            "the marker must not run ahead to frame {}, which she has not reached",
+            hive.queen_frame
+        );
+    }
+
+    /// With no animation to read, the marker falls back to her logical frame.
+    ///
+    /// `queen_anim` is interior-view only and is never saved, so a freshly
+    /// loaded game — or any hive the player has not opened — has nothing else
+    /// to go on, and a stack with no queen on it at all would be worse than
+    /// one drawn a frame ahead.
+    #[test]
+    fn an_unanimated_queen_falls_back_to_her_logical_frame() {
+        let (mut hive, time) = hive_mid_hop();
+        hive.queen_anim = crate::sim::hive::QueenAnim::default();
+        assert!(!hive.queen_anim.ready);
+        hive.selected_frame = hive.queen_frame;
+        let shapes = stack_shapes(&hive, &StackOpts::hive(0).at(time));
+        let dot = queen_dot(&shapes);
+        assert!(
+            selected_span(&shapes).contains(dot.x),
+            "with no animation the marker belongs on frame {}",
+            hive.queen_frame
+        );
     }
 }
