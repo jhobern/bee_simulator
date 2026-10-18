@@ -6,6 +6,7 @@
 //! No simulation logic lives here.
 
 mod bee;
+mod cache;
 mod comb;
 mod flower;
 mod forage;
