@@ -1663,7 +1663,7 @@ impl GuiApp {
             format!(
                 "{} of brood · {} cells",
                 units::frames_of_brood(brood_cells),
-                units::real_cells(brood_cells)
+                units::brood_cells(brood_cells)
             ),
         );
         kv(
@@ -1671,9 +1671,9 @@ impl GuiApp {
             "  of which",
             format!(
                 "{} egg · {} larva · {} capped",
-                units::real_cells(c.eggs as f32),
-                units::real_cells(c.larvae as f32),
-                units::real_cells(c.capped as f32)
+                units::brood_cells(c.eggs as f32),
+                units::brood_cells(c.larvae as f32),
+                units::brood_cells(c.capped as f32)
             ),
         );
         kv(ui, "Honey", units::honey_mass(c.honey as f32));
@@ -2588,7 +2588,7 @@ impl GuiApp {
                     format!(
                         "{} of brood — {} cells",
                         units::frames_of_brood(brood as f32),
-                        units::real_cells(brood as f32)
+                        units::brood_cells(brood as f32)
                     )
                 })
                 .weak(),
