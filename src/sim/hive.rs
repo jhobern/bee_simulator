@@ -8,7 +8,7 @@ use super::interior::*;
 use super::observation::{Observation, Snapshot};
 use super::scale::{
     AGENTS_PER_BROOD_CELL, REAL_BEES_PER_AGENT, REAL_CELLS_PER_SIM_CELL, REAL_DAYS_PER_GAME_DAY,
-    real_days,
+    real_days, ticks_to_real_days,
 };
 use super::stats::{DayCounters, DeathCause};
 use super::time::{Clock, REF_LAT, Season, TICKS_PER_DAY, day_length_hours};
@@ -1283,16 +1283,49 @@ const POLLEN_FRESH_WEIGHT: f32 = 1.0;
 /// times as hard as one that is merely comfortable.
 const POLLEN_DRIVE_HALF: f32 = 0.5;
 
-/// Real open-brood cells one real in-hive bee can nurse.
+/// Real open-brood cells one real *nurse* can tend, as a **capability**.
 ///
-/// A nurse feeds a larva over a thousand times a day, and the ratio of open
-/// brood a colony will actually carry against its adult population is the
-/// practical limit on how fast it can grow — it is why a nucleus builds up
-/// slowly however good the queen is. 2.5 open cells per bee is the band's top
-/// end (Winston 1987 ch. 12, cited from the work package), i.e. the most a
-/// colony manages on a strong flow. With today's scales this works out at an
-/// open-brood cap of 2 sim cells per agent at home.
-const OPEN_BROOD_PER_NURSE: f32 = 2.5;
+/// Two separately sourced numbers make this one, and neither is fitted to any
+/// target in the calibration suite, so that the suite stays an independent
+/// check.
+///
+/// 1. **Larvae one nurse can feed: 2.** A worker larva receives on the order
+///    of 1,300 feeding visits over her six larval days (Winston 1987 ch. 4),
+///    and a nurse's working day leaves her able to carry that for two to three
+///    larvae at once; the lower end is taken. Which bees count as nurses is
+///    the separate question answered by [`NURSE_AGE_FIRST_DAYS`].
+/// 2. **Open cells per larva: 9/6.** The cap is applied to open brood, which
+///    is nine of the twenty-one days, but the three egg days need no feeding
+///    at all. A nurse who can feed two larvae is therefore standing over three
+///    open cells.
+///
+/// It is tempting to read the figure straight off a peak colony instead —
+/// Winston 1987 ch. 4 gives 40,000–60,000 adults carrying 13,000–17,000 open
+/// cells, against roughly 30% of adults in the nurse window, which is about
+/// *one* cell per nurse. That reading was tried and it collapses the colony,
+/// for a reason worth writing down: in this model the constant **is** the
+/// growth factor. With adult life `L`, nurses are `9/L` of the colony, the cap
+/// puts open brood at `c × 9A/L`, laying is a ninth of that, and a bee laid
+/// today is an adult for `L` days — so next generation's adults are `c ×` this
+/// generation's, whatever `L` is. A peak colony is by definition the one that
+/// has *stopped* growing, so reading `c` off it pins the model at exact
+/// replacement and the first bad week kills it. The capability is the ceiling;
+/// the equilibrium is what the other factors do to it.
+///
+/// This replaces a figure of 2.5 cells per *bee at home*, which was loose
+/// enough that the factor it governs never once bound in a two-year run.
+const OPEN_BROOD_PER_NURSE: f32 = 3.0;
+/// Adult age, in real days, at which the brood-food (hypopharyngeal) glands
+/// have developed far enough to feed larvae.
+///
+/// Winston 1987 ch. 6, temporal polyethism: a worker spends her first days on
+/// cell cleaning, her glands come up over days two to three, she nurses
+/// through the middle of her second week, and the glands then regress as she
+/// moves on to wax, receiving, guarding and finally foraging.
+const NURSE_AGE_FIRST_DAYS: f32 = 3.0;
+/// Adult age, in real days, by which the brood-food glands have regressed and
+/// the bee has moved on from nursing (see [`NURSE_AGE_FIRST_DAYS`]).
+const NURSE_AGE_LAST_DAYS: f32 = 12.0;
 /// Fraction of the nurse cap over which **N** tapers to zero, so the queen
 /// eases off as the nest fills rather than slamming shut at the line.
 const NURSE_SOFT_FRAC: f32 = 0.25;
@@ -1709,10 +1742,10 @@ impl Hive {
                 },
                 carry: 0.0,
                 carry_kind: Resource::Nectar,
-                born: now,
-                dies: now + lifespan,
+                born,
+                dies: born + lifespan,
                 news: None,
-                winter: false,
+                winter,
             });
         }
     }
@@ -2132,6 +2165,39 @@ impl Hive {
         self.set_cell(fi, Frame::idx(x, y), cell);
     }
 
+    /// Empty every brood cell in the nest, through [`Hive::set_cell`] so the
+    /// tallies and the derived bit planes stay exact.
+    #[cfg(test)]
+    pub(crate) fn clear_brood_for_test(&mut self) {
+        for fi in 0..self.frames.len() {
+            for ci in 0..self.frames[fi].cells.len() {
+                if matches!(
+                    self.frames[fi].cells[ci],
+                    Cell::Egg { .. } | Cell::Larva { .. } | Cell::Capped { .. }
+                ) {
+                    self.set_cell(fi, ci, Cell::Comb);
+                }
+            }
+        }
+    }
+
+    /// Lay `n` sim cells of open brood into whatever comb will take it.
+    #[cfg(test)]
+    pub(crate) fn fill_open_brood_for_test(&mut self, n: u32) {
+        let mut left = n;
+        for fi in 0..self.frames.len() {
+            for ci in 0..self.frames[fi].cells.len() {
+                if left == 0 {
+                    return;
+                }
+                if matches!(self.frames[fi].cells[ci], Cell::Comb) {
+                    self.set_cell(fi, ci, Cell::Egg { age: 0 });
+                    left -= 1;
+                }
+            }
+        }
+    }
+
     /// The tallies a fresh scan of the comb would produce.
     ///
     /// `recount` is kept as a **verifier** for the maintained counts (and as
@@ -2483,19 +2549,59 @@ impl Hive {
 
     /// The nurse-capacity factor **N** of the laying rate, `0..=1`.
     ///
-    /// However willing the queen and however good the flow, a colony will only
-    /// carry so much open brood per bee at home to feed it
-    /// ([`OPEN_BROOD_PER_NURSE`]) — which is why a nucleus builds up at the
-    /// pace it does instead of exploding. The taper over the last
-    /// [`NURSE_SOFT_FRAC`] of the cap keeps the brood nest from oscillating
-    /// against a hard edge.
-    fn nurse_drive(&self, home: f32) -> f32 {
-        let cap = OPEN_BROOD_PER_NURSE * home * REAL_BEES_PER_AGENT / REAL_CELLS_PER_SIM_CELL;
+    /// However willing the queen and however good the flow, a colony can only
+    /// feed as much open brood as it has bees able to feed it. This is the one
+    /// factor in the laying rate that scales with the colony, and so the one
+    /// that makes a nucleus build up at a nucleus's pace instead of its
+    /// queen's. The taper over the last [`NURSE_SOFT_FRAC`] of the cap keeps
+    /// the brood nest from oscillating against a hard edge.
+    ///
+    /// The denominator is the nursing-capable *population*
+    /// ([`Hive::nurse_bees`]), not a count of who happens to be indoors at
+    /// this instant. It used to be the latter, which was wrong twice over: a
+    /// queen does not stop laying because the foragers are out on a warm
+    /// afternoon, and because the count swung with the weather the cap was
+    /// never actually enforced — a two-year run reached 7.1 open cells per
+    /// bee at home against a nominal ceiling of 2.
+    fn nurse_drive(&self, clock: &Clock) -> f32 {
+        let cap = OPEN_BROOD_PER_NURSE * self.nurse_bees(clock) * REAL_BEES_PER_AGENT
+            / REAL_CELLS_PER_SIM_CELL;
         if cap <= 0.0 {
             return 0.0;
         }
         let open = self.open_brood() as f32;
         ((cap - open) / (NURSE_SOFT_FRAC * cap)).clamp(0.0, 1.0)
+    }
+
+    /// The bees physiologically able to feed larvae, in agents.
+    ///
+    /// Two kinds qualify. A summer worker nurses in the window her brood-food
+    /// glands are up, [`NURSE_AGE_FIRST_DAYS`] to [`NURSE_AGE_LAST_DAYS`] of
+    /// adult life (Winston 1987 ch. 6) — about 30% of a summer colony, since
+    /// that is nine days of a thirty-day life. A *diutinus* winter bee
+    /// qualifies whatever her age: carrying the vitellogenin to rear the first
+    /// spring brood is what she is for (Amdam & Omholt 2002). But her glands
+    /// are regressed while the colony is shut down and take a lengthening day
+    /// to bring back up, so she counts only once the seasonal drive has come
+    /// back past [`LAY_SEASON_DRIVE`] — the exact mirror of the cue that cast
+    /// her as a winter bee in the first place, and keyed off the sun rather
+    /// than off the brood she is being asked to permit, which would be
+    /// circular. Midwinter, when the days are shortest and a Tasmanian
+    /// nucleus should be broodless, is on the wrong side of that line.
+    fn nurse_bees(&self, clock: &Clock) -> f32 {
+        let reactivated = laying_drive(clock) >= LAY_SEASON_DRIVE;
+        let now = self.now;
+        self.bees
+            .iter()
+            .filter(|b| {
+                if b.winter {
+                    reactivated
+                } else {
+                    let age = ticks_to_real_days(now.saturating_sub(b.born));
+                    (NURSE_AGE_FIRST_DAYS..NURSE_AGE_LAST_DAYS).contains(&age)
+                }
+            })
+            .count() as f32
     }
 
     /// Open brood — eggs and larvae — the cells that have to be fed. Capped
@@ -2513,20 +2619,6 @@ impl Hive {
             return 0.0;
         }
         self.open_brood() as f32 * REAL_CELLS_PER_SIM_CELL / bees
-    }
-
-    /// Bees currently inside the hive: the pool that nurses brood, draws comb
-    /// and clusters.
-    fn bees_at_home(&self) -> f32 {
-        self.bees
-            .iter()
-            .filter(|b| {
-                matches!(
-                    b.state,
-                    BeeState::InHive { .. } | BeeState::HoldingWater | BeeState::Unloading { .. }
-                )
-            })
-            .count() as f32
     }
 
     /// How well-stocked the food store (nectar + honey) is, as a multiple of the
