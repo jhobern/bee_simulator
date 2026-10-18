@@ -379,6 +379,9 @@ static DRAWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::n
 pub(super) fn drawn_reset() {
     DRAWN.store(0, std::sync::atomic::Ordering::Relaxed);
     VERTS.store(0, std::sync::atomic::Ordering::Relaxed);
+    for t in &TIERS {
+        t.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -403,6 +406,28 @@ pub(super) fn charge(n: usize) {
 #[cfg(test)]
 pub(super) fn drawn_vertices() -> usize {
     VERTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The same tally split by tier, as `[(bees, vertices); 3]` indexed
+/// `Full`, `Simple`, `Blob`.
+///
+/// A view's total says what the crowd cost; this says which tier it cost it
+/// at, which is the only way to tell a view the sheet cannot help — because
+/// every bee in it is `Full` — from one it has already helped.
+#[cfg(test)]
+static TIERS: [std::sync::atomic::AtomicUsize; 6] = [
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+];
+
+#[cfg(test)]
+pub(super) fn drawn_tiers() -> [(usize, usize); 3] {
+    let at = |i: usize| TIERS[i].load(std::sync::atomic::Ordering::Relaxed);
+    [(at(0), at(1)), (at(2), at(3)), (at(4), at(5))]
 }
 
 /// Draw one bee centred on `p` at scale `s` (an ordinary worker is about
@@ -461,6 +486,16 @@ pub fn add(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee) {
     {
         DRAWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         charge(mesh.vertices.len() - before);
+        let rung = match lod {
+            Lod::Full => 0,
+            Lod::Simple => 1,
+            Lod::Blob => 2,
+        };
+        TIERS[rung * 2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        TIERS[rung * 2 + 1].fetch_add(
+            mesh.vertices.len() - before,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 }
 
@@ -1969,7 +2004,7 @@ mod tests {
     fn sheeted() -> egui::Context {
         let ctx = egui::Context::default();
         // Baking wants a frame's worth of context around it.
-        ctx.run_ui(egui::RawInput::default(), |_| {});
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
         ctx
     }
 
@@ -2024,7 +2059,7 @@ mod tests {
     fn the_sheet_is_baked_once_however_many_frames_are_drawn() {
         let ctx = sheeted();
         for _ in 0..10 {
-            ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
                 for i in 0..20 {
                     let mut mesh = crowd(ui.ctx());
                     add(

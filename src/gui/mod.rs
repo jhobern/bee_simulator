@@ -3475,6 +3475,10 @@ pub(crate) struct Geometry {
     /// Of `vertices`, how many the bees and their shadows accounted for. The
     /// rest is the scene they stand on, which this drawing cannot move.
     pub bee_vertices: usize,
+    /// The same split by tier — `[(bees, vertices); 3]`, `Full`, `Simple`,
+    /// `Blob` — so that a view whose every bee is `Full` can be told from one
+    /// the sprite sheet has already emptied.
+    pub tiers: [(usize, usize); 3],
     /// Leaf shapes handed to the tessellator, counting into nested `Shape::Vec`
     /// rather than calling each of those one shape.
     pub shapes: usize,
@@ -3535,6 +3539,20 @@ pub(crate) fn geometry_at(
     frames: usize,
     warm: bool,
 ) -> Geometry {
+    geometry_drawn(app, view, size, frames, warm, true)
+}
+
+/// [`geometry_at`], with the `bee_sprites` setting under the caller's hand, so
+/// that the diagnostic can measure the same frame both ways.
+#[cfg(test)]
+pub(crate) fn geometry_drawn(
+    app: App,
+    view: &str,
+    size: egui::Vec2,
+    frames: usize,
+    warm: bool,
+    sprites: bool,
+) -> Geometry {
     fn leaves(shape: &egui::Shape, out: &mut usize) {
         match shape {
             egui::Shape::Vec(v) => {
@@ -3547,6 +3565,7 @@ pub(crate) fn geometry_at(
     }
 
     let mut gui = GuiApp::with_app(app);
+    gui.settings.bee_sprites = sprites;
     gui.view = match view {
         "yard" => GuiView::Yard,
         "comb" => GuiView::Comb,
@@ -3589,6 +3608,7 @@ pub(crate) fn geometry_at(
         out.builds = cache_builds(&ctx) - before;
         out.bees = bee::drawn_count();
         out.bee_vertices = bee::drawn_vertices();
+        out.tiers = bee::drawn_tiers();
         let (frame_scans, scanned_cells, work_spot_reads) =
             crate::sim::hive::interior_anim::scans::counts();
         out.frame_scans = frame_scans;
@@ -3621,8 +3641,9 @@ pub(crate) fn geometry_at(
 /// on-screen radius measured at, and the vertices she tessellates to. The
 /// per-bee budget the views are spending, for `gui_geometry_report`.
 #[cfg(test)]
-pub(crate) fn bee_tier_costs() -> Vec<(String, f32, usize)> {
+pub(crate) fn bee_tier_costs(sprites: bool) -> Vec<(String, f32, usize)> {
     let ctx = egui::Context::default();
+    bee::set_sprites(&ctx, sprites);
     let mut out = Vec::new();
     // 14.6 is the comb's own bee on a 1600-wide window, which is the figure
     // the budget is argued over.
@@ -3692,7 +3713,7 @@ pub(crate) fn bee_tier_costs() -> Vec<(String, f32, usize)> {
 /// vertices and 7 ms, so this measures the same crowd rather than arguing from
 /// a per-bee figure.
 #[cfg(test)]
-pub(crate) fn bee_crowd_cost(n: usize, r: f32) -> (String, usize, f32, f32) {
+pub(crate) fn bee_crowd_cost(n: usize, r: f32, sprites: bool) -> (String, usize, f32, f32) {
     let lit = |c: egui::Color32, _: f32| c;
     let bee = bee::Bee {
         lit: &lit,
@@ -3709,18 +3730,12 @@ pub(crate) fn bee_crowd_cost(n: usize, r: f32) -> (String, usize, f32, f32) {
         coat: bee::Coat::WORKER,
         caste: bee::Caste::Worker,
     };
-    let start = std::time::Instant::now();
-    let mut mesh = egui::Mesh::default();
-    for i in 0..n {
-        let x = 20.0 + (i % 40) as f32 * 2.5 * r;
-        let y = 20.0 + (i / 40) as f32 * 2.5 * r;
-        bee::add(&mut mesh, egui::pos2(x, y), bee::scale_for(r), &bee);
-    }
-    let build_ms = start.elapsed().as_secs_f32() * 1000.0;
-    let verts = mesh.vertices.len();
     let ctx = egui::Context::default();
+    bee::set_sprites(&ctx, sprites);
     // The tessellator wants fonts loaded even for a mesh that has no text in
-    // it, and they only arrive on the first pass through the context.
+    // it, and they only arrive on the first pass through the context. Baking
+    // the sheet also wants a context that has been through a frame, and both
+    // happen here so that neither lands inside the timed stretch below.
     let _ = ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -3731,6 +3746,16 @@ pub(crate) fn bee_crowd_cost(n: usize, r: f32) -> (String, usize, f32, f32) {
         },
         |_| {},
     );
+    let empty = bee::crowd(&ctx);
+    let start = std::time::Instant::now();
+    let mut mesh = empty.clone();
+    for i in 0..n {
+        let x = 20.0 + (i % 40) as f32 * 2.5 * r;
+        let y = 20.0 + (i / 40) as f32 * 2.5 * r;
+        bee::add(&mut mesh, egui::pos2(x, y), bee::scale_for(r), &bee);
+    }
+    let build_ms = start.elapsed().as_secs_f32() * 1000.0;
+    let verts = mesh.vertices.len();
     let shapes = vec![egui::epaint::ClippedShape {
         clip_rect: egui::Rect::EVERYTHING,
         shape: egui::Shape::mesh(mesh),
