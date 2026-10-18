@@ -3438,8 +3438,11 @@ pub fn run_web() {
 pub(crate) struct Geometry {
     /// How many bees the frame asked [`bee::add`] for.
     pub bees: usize,
-    /// Of `vertices`, how many the bees and their shadows accounted for. The
-    /// rest is the scene they stand on, which this drawing cannot move.
+    /// Of `vertices`, how many the bees themselves accounted for. The rest is
+    /// the scene they stand on, which this drawing cannot move.
+    ///
+    /// It used to include the shadow discs the comb view dropped under its
+    /// crowd; those are gone, so this is now bees and nothing else.
     pub bee_vertices: usize,
     /// Leaf shapes handed to the tessellator, counting into nested `Shape::Vec`
     /// rather than calling each of those one shape.
