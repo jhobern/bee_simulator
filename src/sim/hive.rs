@@ -8,7 +8,7 @@ use super::interior::*;
 use super::observation::{Observation, Snapshot};
 use super::scale::{
     AGENTS_PER_BROOD_CELL, REAL_BEES_PER_AGENT, REAL_CELLS_PER_SIM_CELL, REAL_DAYS_PER_GAME_DAY,
-    real_days, ticks_to_real_days,
+    comb_cells, real_days, store_units, ticks_to_real_days,
 };
 use super::stats::{DayCounters, DeathCause};
 use super::time::{Clock, REF_LAT, Season, TICKS_PER_DAY, day_length_hours};
@@ -997,12 +997,43 @@ fn default_hive_temp() -> f32 {
 
 // Foraging tuning.
 const FLIGHT_SPEED: f32 = 0.22;
-// Ticks to gather one unit of a CARRY_CAPACITY load. Trimmed so a round trip
-// (travel + gathering + unload) fits comfortably several times into a spring or
-// summer day, giving foragers ~5 trips daily and making house-bee unloading
-// capacity worth having.
-const GATHER_TIME: u32 = 26;
-const CARRY_CAPACITY: f32 = 5.0;
+/// Ticks a forager spends working blossoms to fill **one whole load**.
+///
+/// Trimmed so a round trip (travel + gathering + unload) fits comfortably
+/// several times into a spring or summer day, giving foragers ~5 trips daily
+/// and making house-bee unloading capacity worth having.
+///
+/// Stated per *load* rather than per unit (L1). It used to be per unit, with a
+/// load being five of them, which meant a bigger [`CARRY_CAPACITY`] made every
+/// trip proportionally slower — so at a finer comb scale, where a load is more
+/// units for the same nectar, foraging income would never have scaled and the
+/// colony would simply have starved. A bee's working day is a fact about the
+/// bee, not about how the model chops her crop up.
+const GATHER_TIME_PER_LOAD: f32 = 130.0;
+/// Visits to blossoms a forager makes before her crop is full.
+///
+/// Scale-free: five stops is five stops however much nectar the model thinks
+/// is in each of them. It is what turns [`GATHER_TIME_PER_LOAD`] into a tick
+/// cost per visit and [`CARRY_CAPACITY`] into a mouthful per visit.
+const GATHERS_PER_LOAD: f32 = 5.0;
+/// Ticks one visit to a blossom takes (26 — unchanged at any scale).
+const GATHER_TIME: u32 = (GATHER_TIME_PER_LOAD / GATHERS_PER_LOAD) as u32;
+/// Nectar, pollen or water a forager carries home in one full crop, in units.
+///
+/// Scaled (L1): a unit is `0.83 / S` grams, and a bee's crop holds what a
+/// bee's crop holds — ~40 mg of nectar for a real forager, 4.2 g for an agent
+/// standing for ten of them, which is what five of today's units come to.
+const CARRY_CAPACITY: f32 = store_units(5.0);
+/// What a forager takes from a patch at one visit, in units — a fifth of a
+/// crop.
+///
+/// This is also the smallest amount of forage worth a flight, and so the floor
+/// under "does this patch have anything on it?" everywhere a bee asks (see
+/// [`FlowerMemory::has_nectar`] and [`crate::sim::world::FlowerPatch`]). Those
+/// tests used to be a bare `>= 1.0`, which quietly meant "a fifth of a crop"
+/// only while a crop was five units; written this way they go on meaning a
+/// mouthful at any scale.
+pub const GATHER_BITE: f32 = CARRY_CAPACITY / GATHERS_PER_LOAD;
 /// How long a forager spends visibly flying into or out of the resource
 /// side-view near a tile, in ticks. Purely cosmetic: it sets the window over
 /// which arriving bees descend to the flowers and departing bees climb away.
@@ -1055,11 +1086,13 @@ pub struct FlowerMemory {
 }
 
 impl FlowerMemory {
+    /// Whether the patch, as last seen, held a mouthful worth flying to — see
+    /// [`GATHER_BITE`].
     pub fn has_nectar(&self) -> bool {
-        self.nectar >= 1.0
+        self.nectar >= GATHER_BITE
     }
     pub fn has_pollen(&self) -> bool {
-        self.pollen >= 1.0
+        self.pollen >= GATHER_BITE
     }
     /// Whichever of the two the forager is after.
     pub fn of(&self, pollen: bool) -> f32 {
@@ -1102,6 +1135,13 @@ const ECON_INTERVAL: u64 = 25;
 /// This is a *yardstick*, not a cap: it is what "a full colony" means for
 /// crowding and swarm thresholds. Nothing is discarded at it. The hard limit
 /// is [`POP_SAFETY_CAP`].
+///
+/// **Not scaled by the comb scale factor** (L1), despite the work package's
+/// table marking it so. A bee agent stands for
+/// [`REAL_BEES_PER_AGENT`] real bees, which is an abstraction of the *colony*,
+/// not of the comb; chopping the grid finer does not add bees. L2's own table
+/// agrees — it keeps the starter colony, the nucleus and the per-box crowding
+/// threshold at the same agent counts at S = 4.
 const MAX_POP: usize = 5000;
 /// The one real ceiling on the bee list, and a performance guard rather than a
 /// biological statement.
@@ -1203,7 +1243,13 @@ const WINTER_BEE_LIFESPAN_MULT_LEGACY: f32 = 3.5;
 /// getting through to spring, so taking the honey is a decision with a real
 /// cost on the other side of it. Scaled with the cap so a colony as a whole
 /// eats what it did when it had fewer, hungrier bees.
-pub(crate) const FEED_PER_BEE_DAY: f32 = 0.11;
+///
+/// Written through [`store_units`] (L1): the 0.11 was measured in units of the
+/// 560-cell grid, where a unit is 0.83 g, so it is 91 mg of honey a day for an
+/// agent standing for ten bees — about 9 mg a bee. A finer comb makes a unit
+/// lighter without making a bee hungrier, so the count has to grow with the
+/// scale factor to buy the same breakfast.
+pub(crate) const FEED_PER_BEE_DAY: f32 = store_units(0.11);
 /// How long a bee lasts on an empty larder before it dies, in days.
 ///
 /// Honey is not a comfort the colony can simply go without. A cluster with
@@ -1367,11 +1413,26 @@ const LAY_REACH: f32 = 0.3;
 /// only orders nearby cells and never stretches the brood ball out of shape.
 const LAY_REACH_MAX: f32 = 8.0;
 /// Comb cells each house bee on building duty draws per day.
-const BUILD_PER_BUILDER_DAY: f32 = 5.0;
+///
+/// A count of *sim* cells, so it moves with the comb scale (L1): a bee that
+/// drew five of the old 12.5-real-cell squares a day was drawing ~62 real
+/// cells, and it has to go on drawing ~62 of them however finely the grid
+/// chops them up. (The real figure behind it is a practitioner's one — a
+/// strong colony on a flow draws a deep frame in a day or two — rather than a
+/// measured per-bee rate.)
+const BUILD_PER_BUILDER_DAY: f32 = comb_cells(5.0);
 /// Nurse rations fed to each open larva per day. Pollen is the protein source
 /// and honey the carbohydrate, so a spell of larvae puts a real, ongoing draw
 /// on the pollen stores (the colony's usual pollen bottleneck) as well as the
 /// honey. Eggs and capped brood aren't fed — only larvae eat.
+///
+/// These two do **not** move with the comb scale, and that is not an
+/// oversight. A larva here is one sim *cell* of larvae, worth
+/// [`REAL_CELLS_PER_SIM_CELL`] real grubs, while a unit is worth
+/// `0.83 / S` grams: a finer comb puts fewer grubs behind each ration and
+/// fewer grams behind each unit by exactly the same factor, and the two
+/// cancel. Every per-real-cell and per-real-bee cost in the model is of this
+/// kind (see [`crate::sim::scale::S`]).
 const NURSE_POLLEN_PER_LARVA_DAY: f32 = 0.54;
 const NURSE_HONEY_PER_LARVA_DAY: f32 = 0.36;
 /// Pollen eaten by each adult bee per day as its own protein upkeep. Far
@@ -1380,7 +1441,11 @@ const NURSE_HONEY_PER_LARVA_DAY: f32 = 0.36;
 /// pollen from piling up without bound. Non-fatal: if the pollen runs out the
 /// adults simply go without (they can coast on honey), so this never starves
 /// the colony the way a broodless pollen famine never kills bees in reality.
-const ADULT_POLLEN_PER_BEE_DAY: f32 = 0.017;
+///
+/// Unlike the nurse rations above this *is* scaled (L1): its denominator is a
+/// bee agent, not a comb cell, so there is nothing to cancel the shrinking
+/// unit. 0.017 pollen units is ≈2.2 mg of bee bread a day for ten bees.
+const ADULT_POLLEN_PER_BEE_DAY: f32 = store_units(0.017);
 /// Demand-driven forage steering. The player's "forage aim" slider sets the
 /// resting pollen/nectar bias, but the colony pulls the *effective* split
 /// toward whichever store is emptier relative to its target buffer — matching
@@ -1410,6 +1475,14 @@ const FORAGE_AUTO_STRENGTH: f32 = 0.5;
 /// mass ratio would impose (a comb cell is reused for years and holds far more
 /// than its own wax in honey over its life), which starved the colony faster
 /// than it could build up.
+///
+/// Per *cell built*, so it does not move with the comb scale, for the same
+/// reason the nurse rations above don't: a finer sim cell is less wax and a
+/// unit is less honey, in the same proportion. **The review holds this value
+/// itself to be wrong** — it argues for ≈1.8 units, i.e. a cell's wax costing
+/// about 0.3 of a cell of honey rather than 0.67 — but correcting it is S6's
+/// job, not L1's, and S6 has not merged. Left at today's figure so that S = 1
+/// stays a strict no-op.
 const FOOD_PER_COMB: f32 = 4.0;
 /// Days of the colony's adult ration that builders leave in the comb. Wax is
 /// made from a nectar flow or plentiful stores; bees don't draw comb out of
@@ -1496,9 +1569,15 @@ const SWARM_CROWD_FRAC: f32 = 0.9;
 /// free laying room on her brood frames drops to this fraction of their cells.
 const SWARM_LAY_ROOM_FRAC: f32 = 0.10;
 /// Minimum honey+nectar stores before a colony will risk splitting off a swarm,
-/// in store units. Scaled by `CELL_UNITS` so it still represents the same
-/// physical amount of food now that a cell holds several units.
-const SWARM_FOOD_FLOOR: u32 = 180 * CELL_UNITS as u32;
+/// in store units.
+///
+/// 180 cells of the baseline grid filled to `CELL_UNITS` — about a third of a
+/// deep frame, ≈0.9 kg of honey, which is the few days' food a prime swarm
+/// leaves behind it and carries in its own crops. Stated as a count of cells
+/// of honey and converted through [`comb_cells`] so it goes on meaning 0.9 kg
+/// when the grid is chopped finer; the half is there so the truncation back to
+/// a whole unit rounds rather than floors.
+const SWARM_FOOD_FLOOR: u32 = (comb_cells(180.0) * CELL_UNITS + 0.5) as u32;
 /// Fraction of the colony that leaves with the old queen when it swarms.
 const SWARM_LEAVE_FRAC: f32 = 0.5;
 
@@ -2295,9 +2374,22 @@ impl Hive {
         self.recount();
         units.round() as u32
     }
-    /// changed), so loading such a save can't panic on out-of-range cell
-    /// indexing. A mismatched frame is reset to bare comb of the right size.
-    pub fn normalize_frames(&mut self) {
+    /// A **safety net, never a migration.** Make every frame's cell grid the
+    /// size this build's box depths say it should be, so that loading a save
+    /// whose shape is wrong (a frame moved between a deep and a shallow box,
+    /// or a file from a build with other dimensions) can't panic on an
+    /// out-of-range cell index.
+    ///
+    /// It does that by throwing the frame away: a mismatched frame is reset to
+    /// bare comb of the right size, losing every cell of brood and stores on
+    /// it. **Nothing may rely on this to change the comb scale.** The grid is
+    /// converted on the way in by [`Hive::migrate_comb_scale`], driven by the
+    /// grid the save records it was written on; by the time this runs there
+    /// should be nothing left for it to find, which
+    /// [`Hive::frames_are_the_right_shape`] asserts on the load path.
+    ///
+    /// Returns whether it had to fix anything.
+    pub fn normalize_frames(&mut self) -> bool {
         self.sync_box_material();
         let mut changed = false;
         for f in &mut self.frames {
@@ -2320,6 +2412,102 @@ impl Hive {
             self.recount();
             self.reset_interior_anim();
         }
+        changed
+    }
+
+    /// Whether every frame is already the shape this build expects — the
+    /// post-condition of a successful [`Hive::migrate_comb_scale`], and the
+    /// thing [`Hive::normalize_frames`] would otherwise paper over.
+    pub fn frames_are_the_right_shape(&self) -> bool {
+        self.frames
+            .iter()
+            .all(|f| f.cells.len() == f.rows * FRAME_COLS)
+    }
+
+    /// Put a colony saved on another comb grid onto this one.
+    ///
+    /// The comb scale is the one abstraction in the model that is free to
+    /// change between builds (L1 → L2 → L3): the frame stays a Langstroth
+    /// frame, but how finely the simulation chops it up does not. A save
+    /// records the grid it was written on, so when that differs from
+    /// [`FRAME_COLS`] × [`FRAME_ROWS`] every frame in it has to be resampled
+    /// rather than discarded.
+    ///
+    /// What is preserved, and why:
+    ///
+    /// * **The picture.** Cells are resampled nearest-neighbour, so a brood
+    ///   nest stays one contiguous ball and a honey arch stays an arch. Any
+    ///   scheme that interleaved or redistributed cells would hand the player
+    ///   back a checkerboard.
+    /// * **Mass, not counts.** A unit of stores is worth `0.83 / S` grams, so
+    ///   subdividing a cell into `k` finer cells that each hold what it held
+    ///   multiplies the unit count by `k` and leaves the *grams* alone. That
+    ///   falls out of the resampling for free and is what the round-trip test
+    ///   asserts.
+    /// * **Ages in ticks.** A brood stage is a duration and durations do not
+    ///   scale, so ages are copied across untouched.
+    /// * **Bee counts.** The agent scale ([`REAL_BEES_PER_AGENT`]) is separate
+    ///   from the comb scale, so the bee list is left exactly as it was; only
+    ///   what the bees are *carrying* — which is counted in units — is
+    ///   converted.
+    ///
+    /// Going the other way (a finer save onto a coarser grid) merges cells by
+    /// dropping the ones that have no representative, which keeps the picture
+    /// and the mass right on average but is not exact. It exists so that a
+    /// save from a later build is not simply destroyed.
+    pub fn migrate_comb_scale(&mut self, old_cols: usize, old_deep_rows: usize) {
+        if old_cols == 0 || old_deep_rows == 0 {
+            return;
+        }
+        if old_cols == FRAME_COLS && old_deep_rows == FRAME_ROWS {
+            return;
+        }
+        // Shallow frames are half a deep one at every scale, so a save's
+        // shallow row count follows from its deep one.
+        let old_shallow_rows = (old_deep_rows / 2).max(1);
+        for f in &mut self.frames {
+            let old_rows = if f.rows == old_shallow_rows && old_shallow_rows != old_deep_rows {
+                old_shallow_rows
+            } else {
+                old_deep_rows
+            };
+            let new_rows = if old_rows == old_deep_rows {
+                FRAME_ROWS
+            } else {
+                FRAME_ROWS_SHALLOW
+            };
+            f.resample(old_cols, old_rows, new_rows);
+        }
+        // Units in flight and units remembered are units like any other.
+        let unit_ratio = (FRAME_COLS * FRAME_ROWS) as f32 / (old_cols * old_deep_rows) as f32;
+        for b in &mut self.bees {
+            b.carry *= unit_ratio;
+        }
+        for m in &mut self.known_flowers {
+            m.nectar *= unit_ratio;
+            m.pollen *= unit_ratio;
+        }
+        // Part-paid rations: each is a fraction of a unit owed, so each is a
+        // smaller fraction of a smaller unit on a finer grid.
+        for debt in [
+            &mut self.lay_debt,
+            &mut self.feed_debt,
+            &mut self.build_debt,
+            &mut self.build_food,
+            &mut self.nurse_pollen_debt,
+            &mut self.nurse_food_debt,
+            &mut self.starve_debt,
+            &mut self.adult_pollen_debt,
+        ] {
+            *debt *= unit_ratio;
+        }
+        // The queen stands where she stood, in the new grid's coordinates.
+        self.queen_cell = (
+            (self.queen_cell.0 * FRAME_COLS / old_cols).min(FRAME_COLS - 1),
+            (self.queen_cell.1 * FRAME_ROWS / old_deep_rows).min(FRAME_ROWS - 1),
+        );
+        self.recount();
+        self.reset_interior_anim();
     }
 
     /// Put a pre-S2 colony onto the real time scale.

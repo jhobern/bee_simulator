@@ -1,6 +1,7 @@
 use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
 
+use crate::sim::scale::{comb_cells, per_store_unit, store_units};
 use crate::sim::{Hive, Region, Weather, region_of};
 
 /// The most hives a single apiary can hold (design §2 / §6.4).
@@ -84,8 +85,11 @@ pub const EXTRACTOR_COST: u64 = 200;
 ///
 /// Sized against the colony's own target buffer (`FOOD_TARGET_DAYS` of burn),
 /// so a feed is a meaningful top-up for a hive going into a dearth rather than
-/// a rounding error on its stores.
-pub const FEED_PACK: u32 = 500;
+/// a rounding error on its stores. 500 units of the baseline grid is ≈415 g of
+/// sugar as syrup — a small bag, which is about what a single feed of a nuc
+/// is — and it is the *mass* that has to stay put, so the count is converted
+/// through [`store_units`] (L1).
+pub const FEED_PACK: u32 = store_units(500.0) as u32;
 
 /// What that syrup costs.
 ///
@@ -103,7 +107,10 @@ pub const FEED_COST: u64 = 30;
 /// raised without it, and syrup is only sugar. A patty is the beekeeper's
 /// answer — a few days' protein for a modest brood nest, well under a day's
 /// for a colony at full stretch, so carrying a dearth costs a run of them.
-pub const PATTY_PACK: u32 = 600;
+/// 600 pollen units of the baseline grid is ≈78 g of substitute, which is the
+/// small end of a real patty; scaled through [`store_units`] (L1) so it goes
+/// on being 78 g.
+pub const PATTY_PACK: u32 = store_units(600.0) as u32;
 /// What one pollen patty costs.
 pub const PATTY_COST: u64 = 20;
 
@@ -114,7 +121,13 @@ pub const JAR_PACK_COST: u64 = 15;
 /// How much bulk honey (in honey units, i.e. `CELL_UNITS` per comb cell) fills a
 /// single jar. Sized so a jar still holds roughly one deep frame-row's worth of
 /// honey now that each cell carries several units rather than one.
-pub const HONEY_PER_JAR: u32 = 40 * crate::sim::interior::CELL_UNITS as u32;
+///
+/// Forty cells of the baseline grid, which works out at ≈199 g — a 200 g jar,
+/// the small retail size. (The L1 work package expected ~500 g here; it is
+/// ~200 g in the code and correcting the jar size is a pricing decision, not a
+/// scale one, so the figure is left alone and reported.) Converted through
+/// [`comb_cells`] so it stays 199 g at any comb scale.
+pub const HONEY_PER_JAR: u32 = (comb_cells(40.0) * crate::sim::interior::CELL_UNITS + 0.5) as u32;
 /// Jars a day the operation can sell before it has any reputation: gate sales
 /// and the odd box to a neighbour.
 ///
@@ -145,8 +158,13 @@ pub const RETAIL_DECAY: f32 = 0.99;
 /// Comb/bulk are priced per honey *unit*; since a comb cell now holds
 /// `CELL_UNITS` units, the per-cell rates are divided down so a full frame is
 /// worth the same as before the cell-payload change. (Placeholder values.)
-pub const COMB_BASE: f32 = 0.60 / crate::sim::interior::CELL_UNITS; // $ per honey unit as cut comb
-pub const BULK_BASE: f32 = 0.25 / crate::sim::interior::CELL_UNITS; // $ per honey unit as liquid bulk
+///
+/// Per-unit prices are the one family of constants that scales *down* with the
+/// comb (L1): a finer grid means more, lighter units in the same crop, so the
+/// dollars each unit fetches have to shrink with it or the harvest would gain
+/// value for nothing. [`per_store_unit`] is that conversion.
+pub const COMB_BASE: f32 = per_store_unit(0.60 / crate::sim::interior::CELL_UNITS); // $ per honey unit as cut comb
+pub const BULK_BASE: f32 = per_store_unit(0.25 / crate::sim::interior::CELL_UNITS); // $ per honey unit as liquid bulk
 pub const JAR_BASE: f32 = 20.0; // $ per packed jar sold
 
 /// How far each price may drift from its base, and the size of one day's step.

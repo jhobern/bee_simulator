@@ -748,6 +748,7 @@ impl FrameBits {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(from = "FrameSave", into = "FrameSave")]
 pub struct Frame {
     pub cells: Vec<Cell>,
     /// Cell rows in this frame (full-depth frames have `FRAME_ROWS`, shallow
@@ -850,6 +851,266 @@ fn default_frame_rows() -> usize {
     FRAME_ROWS
 }
 
+// --- the compact cell encoding ---------------------------------------------
+//
+// A frame used to go into a save as `cells: Vec<Cell>`, one MessagePack enum
+// value per cell: `"Bare"` costs five bytes, `{"Honey": 3.0}` costs twelve.
+// That was affordable while a deep frame was 560 cells; it is not at the
+// scales L2 and L3 are aiming for, where a hive is tens of thousands of cells
+// and the comb alone would be a megabyte or two.
+//
+// The replacement is a byte string: one byte of kind, then the payload the
+// kind needs. Bare and drawn comb — the great majority of a hive's cells —
+// cost one byte each, a store cell three, a brood cell three. That is inside
+// the work package's two-bytes-a-cell budget on any realistic frame while
+// being, for brood, exactly lossless.
+//
+// **The numbers below are a storage format.** They are written into the
+// player's save files, so they may be added to but never reordered or reused,
+// and they are deliberately not [`Cell::category`] — that one exists for
+// change detection and is free to be renumbered.
+
+/// Store amounts are written as a fraction of the cell's own capacity in
+/// 1/65 535ths, so the round-trip error is at most 0.00009 of a unit on a
+/// honey cell. The thresholds the simulation tests a cell's fill against —
+/// capped at [`CELL_UNITS`], ripe, packed full — are all coarser than that by
+/// four orders of magnitude, so no cell can come back from a save on the other
+/// side of a decision from the one it went in on. A full cell is written as
+/// the top code and decodes back to exactly its capacity.
+const PACKED_AMOUNT_STEPS: f32 = u16::MAX as f32;
+
+/// `Cell` kinds as they appear in a save. Never renumber these.
+mod cell_code {
+    pub const BARE: u8 = 0;
+    pub const COMB: u8 = 1;
+    pub const HONEY: u8 = 2;
+    pub const CAPPED_HONEY: u8 = 3;
+    pub const NECTAR: u8 = 4;
+    pub const POLLEN: u8 = 5;
+    pub const SYRUP: u8 = 6;
+    pub const BEE_BREAD: u8 = 7;
+    pub const EGG: u8 = 8;
+    pub const LARVA: u8 = 9;
+    pub const CAPPED: u8 = 10;
+}
+
+/// A frame's cells as a byte string — see the module comment above.
+///
+/// A newtype with hand-written `serde` impls rather than a `Vec<u8>`, because
+/// MessagePack writes a plain `Vec<u8>` as an *array of integers* (one to two
+/// bytes an element plus the array overhead) and only writes a compact binary
+/// blob when the serializer is asked for one. The hand-written
+/// `Deserialize` accepts a sequence as well as a blob so that nothing depends
+/// on which of the two a future format chooses.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct PackedCells(Vec<u8>);
+
+impl PackedCells {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Pack `cells` into the byte string.
+    fn pack(cells: &[Cell]) -> Self {
+        let mut out = Vec::with_capacity(cells.len() * 2);
+        for c in cells {
+            let amount = |out: &mut Vec<u8>, kind: u8, a: f32, cap: f32| {
+                out.push(kind);
+                let q = (a / cap * PACKED_AMOUNT_STEPS)
+                    .round()
+                    .clamp(0.0, PACKED_AMOUNT_STEPS) as u16;
+                out.extend_from_slice(&q.to_le_bytes());
+            };
+            // Brood ages go in whole ticks: they are already small (the
+            // longest stage is a fortnight, ~3 150 ticks) and quantising a
+            // development clock would shift an emergence date, which is the
+            // one thing a save must not do.
+            let age = |out: &mut Vec<u8>, kind: u8, a: u32| {
+                out.push(kind);
+                out.extend_from_slice(&(a.min(u16::MAX as u32) as u16).to_le_bytes());
+            };
+            match *c {
+                Cell::Bare => out.push(cell_code::BARE),
+                Cell::Comb => out.push(cell_code::COMB),
+                Cell::Honey(a) => amount(&mut out, cell_code::HONEY, a, CELL_UNITS),
+                Cell::CappedHoney(a) => amount(&mut out, cell_code::CAPPED_HONEY, a, CELL_UNITS),
+                Cell::Nectar(a) => amount(&mut out, cell_code::NECTAR, a, CELL_UNITS),
+                Cell::Syrup(a) => amount(&mut out, cell_code::SYRUP, a, CELL_UNITS),
+                Cell::Pollen(a) => amount(&mut out, cell_code::POLLEN, a, POLLEN_CELL_UNITS),
+                Cell::BeeBread(a) => amount(&mut out, cell_code::BEE_BREAD, a, POLLEN_CELL_UNITS),
+                Cell::Egg { age: a } => age(&mut out, cell_code::EGG, a),
+                Cell::Larva { age: a } => age(&mut out, cell_code::LARVA, a),
+                Cell::Capped { age: a } => age(&mut out, cell_code::CAPPED, a),
+            }
+        }
+        PackedCells(out)
+    }
+
+    /// Unpack the byte string. A truncated or unrecognised stream stops the
+    /// decode where it goes wrong and returns what was read so far; the caller
+    /// (`From<FrameSave> for Frame`) pads the frame back to size with bare
+    /// comb, which is what a corrupt save could do before this existed too.
+    fn unpack(&self) -> Vec<Cell> {
+        let bytes = &self.0;
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let kind = bytes[i];
+            i += 1;
+            let mut payload = || {
+                let v = bytes
+                    .get(i..i + 2)
+                    .map(|b| u16::from_le_bytes([b[0], b[1]]));
+                i += 2;
+                v
+            };
+            let cell = match kind {
+                cell_code::BARE => Cell::Bare,
+                cell_code::COMB => Cell::Comb,
+                cell_code::EGG | cell_code::LARVA | cell_code::CAPPED => {
+                    let Some(age) = payload() else { break };
+                    let age = age as u32;
+                    match kind {
+                        cell_code::EGG => Cell::Egg { age },
+                        cell_code::LARVA => Cell::Larva { age },
+                        _ => Cell::Capped { age },
+                    }
+                }
+                cell_code::HONEY
+                | cell_code::CAPPED_HONEY
+                | cell_code::NECTAR
+                | cell_code::SYRUP
+                | cell_code::POLLEN
+                | cell_code::BEE_BREAD => {
+                    let Some(q) = payload() else { break };
+                    let cap = if kind == cell_code::POLLEN || kind == cell_code::BEE_BREAD {
+                        POLLEN_CELL_UNITS
+                    } else {
+                        CELL_UNITS
+                    };
+                    // The top code is the full cell exactly, so a capped cell
+                    // comes back capped rather than a hair under.
+                    let a = if q == u16::MAX {
+                        cap
+                    } else {
+                        q as f32 / PACKED_AMOUNT_STEPS * cap
+                    };
+                    match kind {
+                        cell_code::HONEY => Cell::Honey(a),
+                        cell_code::CAPPED_HONEY => Cell::CappedHoney(a),
+                        cell_code::NECTAR => Cell::Nectar(a),
+                        cell_code::SYRUP => Cell::Syrup(a),
+                        cell_code::POLLEN => Cell::Pollen(a),
+                        _ => Cell::BeeBread(a),
+                    }
+                }
+                _ => break,
+            };
+            out.push(cell);
+        }
+        out
+    }
+}
+
+impl Serialize for PackedCells {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        ser.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for PackedCells {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = PackedCells;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a frame's packed cells")
+            }
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(PackedCells(v.to_vec()))
+            }
+            fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(PackedCells(v))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(PackedCells(out))
+            }
+        }
+        de.deserialize_byte_buf(V)
+    }
+}
+
+/// A frame as it is written to, and read from, a save file.
+///
+/// Both cell encodings are fields here: this build writes `cells_packed` and
+/// leaves `cells` out, while a save written before the compact encoding has
+/// only `cells`. Whichever is present is the one used, so the player's
+/// existing games load without [`SAVE_VERSION`](crate::app) moving.
+#[derive(Serialize, Deserialize)]
+struct FrameSave {
+    /// The pre-L1 encoding: one MessagePack enum value per cell. Read, never
+    /// written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cells: Vec<Cell>,
+    /// The compact encoding. Written by this build; absent from older saves.
+    #[serde(default, skip_serializing_if = "PackedCells::is_empty")]
+    cells_packed: PackedCells,
+    #[serde(default = "default_frame_rows")]
+    rows: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cocoons: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pollen: Vec<u8>,
+}
+
+impl From<Frame> for FrameSave {
+    fn from(f: Frame) -> Self {
+        FrameSave {
+            cells: Vec::new(),
+            cells_packed: PackedCells::pack(&f.cells),
+            rows: f.rows,
+            cocoons: f.cocoons,
+            pollen: f.pollen,
+        }
+    }
+}
+
+impl From<FrameSave> for Frame {
+    fn from(s: FrameSave) -> Self {
+        let mut cells = if s.cells_packed.is_empty() {
+            s.cells
+        } else {
+            s.cells_packed.unpack()
+        };
+        // A frame is always a whole grid, whatever the file said. Sizing it
+        // here rather than leaving it to `Hive::normalize_frames` matters:
+        // that one throws the *whole frame* away when the length is wrong,
+        // where this keeps every cell it could read.
+        cells.resize(s.rows * FRAME_COLS, Cell::Bare);
+        Frame {
+            cells,
+            rows: s.rows,
+            cocoons: s.cocoons,
+            pollen: s.pollen,
+            // Left empty, exactly as `#[serde(skip)]` left it before this
+            // conversion existed: the planes are derived state and every load
+            // path rebuilds them through `Hive::recount`. Building them here
+            // would be harmless but would quietly make a frame off the wire
+            // indistinguishable from a live one, and the test that holds the
+            // load path to calling `recount` would stop testing anything.
+            bits: FrameBits::default(),
+            generation: next_generation(),
+        }
+    }
+}
+
 impl Default for Frame {
     fn default() -> Self {
         Self::new()
@@ -878,6 +1139,55 @@ impl Frame {
     /// This frame's render-state stamp. See [`Frame::generation`].
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Resample this frame from an `old_cols` × `old_rows` grid onto this
+    /// build's [`FRAME_COLS`] × `new_rows` one.
+    ///
+    /// Nearest-neighbour, in both directions: each new cell takes whatever the
+    /// old cell covering the same place on the comb held. Subdividing a cell
+    /// into `k` finer ones that each hold what it held is what keeps the
+    /// *mass* of stores constant while the unit count rises with the scale
+    /// (see [`Hive::migrate_comb_scale`](crate::sim::Hive::migrate_comb_scale)),
+    /// and copying rather than redistributing is what keeps a brood nest a
+    /// nest. The cocoon and pollen-source records travel with their cells.
+    pub fn resample(&mut self, old_cols: usize, old_rows: usize, new_rows: usize) {
+        if old_cols == 0 || old_rows == 0 {
+            return;
+        }
+        // A frame whose stored length doesn't match the grid it claims to be
+        // on is unreadable; leave it for `normalize_frames` to make safe.
+        if self.cells.len() != old_cols * old_rows {
+            return;
+        }
+        let had_cocoons = !self.cocoons.is_empty();
+        let had_pollen = !self.pollen.is_empty();
+        let mut cells = Vec::with_capacity(FRAME_COLS * new_rows);
+        let mut cocoons = Vec::with_capacity(if had_cocoons {
+            FRAME_COLS * new_rows
+        } else {
+            0
+        });
+        let mut pollen = Vec::with_capacity(if had_pollen { FRAME_COLS * new_rows } else { 0 });
+        for y in 0..new_rows {
+            let sy = (y * old_rows / new_rows).min(old_rows - 1);
+            for x in 0..FRAME_COLS {
+                let sx = (x * old_cols / FRAME_COLS).min(old_cols - 1);
+                let src = sy * old_cols + sx;
+                cells.push(self.cells[src]);
+                if had_cocoons {
+                    cocoons.push(self.cocoons.get(src).copied().unwrap_or(0));
+                }
+                if had_pollen {
+                    pollen.push(self.pollen.get(src).copied().unwrap_or(0));
+                }
+            }
+        }
+        self.cells = cells;
+        self.cocoons = cocoons;
+        self.pollen = pollen;
+        self.rows = new_rows;
+        self.rebuild_bits();
     }
 
     /// Record that this frame no longer looks the way it did.

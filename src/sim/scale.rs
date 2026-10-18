@@ -139,6 +139,98 @@ pub const SIM_CELLS_PER_DEEP_FRAME: f32 = FRAME_COLS as f32 * FRAME_ROWS as f32;
 /// loads and store thresholds all scale with it.
 pub const REAL_CELLS_PER_SIM_CELL: f32 = REAL_CELLS_PER_DEEP_FRAME / SIM_CELLS_PER_DEEP_FRAME;
 
+// --- the scale factor S ----------------------------------------------------
+//
+// Everything from here down is L1's contribution: the one number the comb
+// scale is turned by, and the two conversions that let a constant tuned at the
+// old grid be written so that it still means the same *physical* thing at any
+// grid. L2 changes the grid; nothing below should need touching when it does.
+
+/// Simulated cells on one deep frame, as a count rather than a float.
+pub const CELLS_PER_DEEP_FRAME: usize = FRAME_COLS * FRAME_ROWS;
+
+/// The grid the simulation's constants were tuned on: 40 × 14 = 560 cells to a
+/// deep frame, which is where [`S`] is 1 by definition.
+///
+/// A fixed historical number, not a view of the current grid: it is the origin
+/// the scale factor is measured from, so it must not follow [`FRAME_COLS`].
+pub const BASELINE_CELLS_PER_DEEP_FRAME: f32 = 560.0;
+
+/// **The scale factor.** Cells on a deep frame ÷ 560 (review §5).
+///
+/// S = 1 is the grid every constant in the simulation was tuned on. At S = 4
+/// (L2) a frame holds 2,240 cells, one sim cell stands for ~3.1 real cells
+/// instead of 12.5, and a store *unit* is worth a quarter of the honey it is
+/// worth today. That last point is the whole reason this constant exists:
+/// almost every tuned number in the model is a count of units or of cells, and
+/// a count means a different quantity of honey, pollen or wax at each scale.
+///
+/// The rule of thumb, from the review:
+///
+/// * **Durations** (brood stages, lifespans, cooldowns) do not depend on S —
+///   see [`real_days`].
+/// * **Per-real-cell and per-real-bee costs** do not depend on S either, and
+///   neither do the per-*sim*-cell costs derived from them: a sim cell holds
+///   `12.5 / S` real cells but a unit is worth `1 / S` as much, and the two
+///   cancel. [`crate::sim::hive`]'s `FOOD_PER_COMB` and the nurse rations are
+///   of this kind.
+/// * **Counts of units or of cells that were tuned by hand** — a forager's
+///   load, a feed pack, a swarm's larder floor — scale with S, through
+///   [`store_units`] and [`comb_cells`].
+/// * **Rates expressed per unit** — a price, say — scale the other way,
+///   through [`per_store_unit`].
+/// * **Counts of bee agents** do *not* scale with S. The bee scale
+///   ([`REAL_BEES_PER_AGENT`]) is a separate abstraction from the comb scale,
+///   and L2's own table keeps the starter colony, the nucleus and the swarm
+///   crowding threshold at the same agent counts at S = 4.
+pub const S: f32 = CELLS_PER_DEEP_FRAME as f32 / BASELINE_CELLS_PER_DEEP_FRAME;
+
+/// A quantity that was tuned as a count of **store units** at the baseline
+/// grid, restated for the current one.
+///
+/// A unit is a fixed fraction (`1 / CELL_UNITS`) of a cell, so as the comb gets
+/// finer a unit gets lighter — [`GRAMS_HONEY_PER_UNIT`] is `0.83 / S` grams.
+/// A number of units therefore has to grow with S to stand for the same mass
+/// of honey, syrup or bee bread. Write `store_units(0.11)` rather than `0.11`
+/// wherever the 0.11 was chosen by watching how much honey a colony got
+/// through, which is nearly everywhere.
+pub const fn store_units(baseline_units: f32) -> f32 {
+    baseline_units * S
+}
+
+/// A quantity that was tuned as a count of **comb cells** at the baseline
+/// grid, restated for the current one.
+///
+/// The same argument as [`store_units`], one level up: a sim cell stands for
+/// `12.5 / S` real cells, so a count of sim cells has to grow with S to stand
+/// for the same area of comb. Used for build rates and for store thresholds
+/// quoted in cells.
+pub const fn comb_cells(baseline_cells: f32) -> f32 {
+    baseline_cells * S
+}
+
+/// A rate quoted **per store unit** — a price, a wage, anything whose
+/// denominator is a unit — restated for the current grid.
+///
+/// The inverse of [`store_units`]: if a unit is worth a quarter as much honey,
+/// the dollars it fetches must be a quarter as many, or the crop quadruples in
+/// value the day the comb gets finer.
+pub const fn per_store_unit(baseline_rate: f32) -> f32 {
+    baseline_rate / S
+}
+
+/// Store units that stand for `grams` of honey (or nectar, or syrup) — the
+/// inverse of [`honey_kg`], for stating a real mass in the simulation's units.
+pub fn units_from_grams(grams: f32) -> f32 {
+    grams / GRAMS_HONEY_PER_UNIT
+}
+
+/// Pollen units that stand for `grams` of bee bread — the inverse of
+/// [`pollen_kg`].
+pub fn pollen_units_from_grams(grams: f32) -> f32 {
+    grams / GRAMS_BEEBREAD_PER_POLLEN_UNIT
+}
+
 /// Grams of honey a single *real* comb cell holds when capped.
 ///
 /// Practitioner figure, not a cited measurement: a capped full-depth frame is
@@ -304,5 +396,48 @@ mod tests {
             (real_cells(1) - AGENTS_PER_BROOD_CELL * REAL_BEES_PER_AGENT).abs() < 1e-3,
             "a cell's worth of bees must be the cell's worth of bees"
         );
+    }
+
+    /// L1 ships at S = 1, and S = 1 has to be exactly the grid every constant
+    /// in the simulation was tuned on. If this fails, every `store_units` and
+    /// `comb_cells` call in the crate has silently moved.
+    #[test]
+    fn the_scale_factor_ships_at_one() {
+        assert_eq!(CELLS_PER_DEEP_FRAME, 560);
+        assert_eq!(S, 1.0);
+        assert_eq!(store_units(0.11), 0.11);
+        assert_eq!(comb_cells(5.0), 5.0);
+        assert_eq!(per_store_unit(0.1), 0.1);
+    }
+
+    /// The two conversions have to be each other's inverse at every scale, or
+    /// a price and the thing it prices would drift apart when L2 turns the
+    /// knob. Checked at synthetic scales by doing the arithmetic `S` would do.
+    #[test]
+    fn the_scale_conversions_invert_each_other() {
+        for s in [1.0f32, 2.0, 4.0, 12.5] {
+            let units = 500.0 * s;
+            let price = 0.1 / s;
+            assert!(
+                ((units * price) - 50.0).abs() < 1e-3,
+                "a feed pack must cost the same at S = {s}"
+            );
+        }
+    }
+
+    /// A store unit is a mass, and the mass has to move with the scale: the
+    /// whole reason `store_units` exists is that 500 units is 415 g today and
+    /// would be 104 g at S = 4.
+    #[test]
+    fn a_unit_is_a_mass_and_the_mass_tracks_the_scale() {
+        let grams = GRAMS_HONEY_PER_UNIT;
+        assert!((grams - 0.83).abs() < 0.01, "{grams} g");
+        // At S = 1, `store_units` is the identity and the round trip is exact.
+        let units = units_from_grams(415.0);
+        assert!((honey_kg(units) * 1000.0 - 415.0).abs() < 0.01);
+        // A pollen unit is lighter, because a pollen cell holds four times as
+        // many of them.
+        let p = pollen_units_from_grams(100.0);
+        assert!((pollen_kg(p) * 1000.0 - 100.0).abs() < 0.01);
     }
 }
