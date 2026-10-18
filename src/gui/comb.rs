@@ -158,9 +158,9 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
     // one, kept in `f64`. See [`beat_phase`] for why it cannot be `f32`.
     let time = tick as f64 + sub_tick as f64;
 
-    // The whole crowd goes into one pair of meshes, emitted together once the
-    // last of them has been placed. See [`Swarm`].
-    let mut swarm = Swarm::default();
+    // The whole crowd goes into one mesh, emitted once the last of them has
+    // been placed. See [`Swarm`].
+    let mut swarm = Swarm::new(painter.ctx());
 
     // Drones: the fat, dark males loaf on drawn comb through the warm months,
     // most numerous in high summer and gone by winter. Each sits on a cell for
@@ -702,33 +702,40 @@ impl Look {
     }
 }
 
-/// Every bee on the frame, gathered into two meshes rather than drawn one at a
+/// Every bee on the frame, gathered into one mesh rather than drawn one at a
 /// time.
 ///
 /// A busy frame carries a few hundred of them, and each used to be about fifty
 /// separate shapes — several thousand buffers to build, tessellate and (in the
-/// browser, every frame) upload. Accumulated instead, the whole crowd is two.
+/// browser, every frame) upload. Accumulated instead, the whole crowd is one.
 ///
-/// Two and not one because of what a shadow is *on*. Every bee casts hers on
-/// the wax, so all the shadows go down first and the bees stand on top of the
-/// lot of them. Drawn bee by bee the crowd came out with each bee's shadow over
-/// the back of whichever sister she happened to overlap, which is a shadow
-/// falling on a bee rather than on comb — invisible on an uncrowded frame and
-/// a mess of dark smears on a brood nest in June, which is exactly the frame
-/// the player spends time looking at.
+/// It used to be two meshes, because the crowd also cast shadows and a shadow
+/// is *on* the wax: all the shadows went down first so that none of them landed
+/// on a sister's back. The shadows are gone (see [`creature`]), so the split
+/// they existed for is gone with them and the crowd is a single batch again.
 #[derive(Default)]
 struct Swarm {
-    shadows: egui::Mesh,
     bees: egui::Mesh,
 }
 
 impl Swarm {
-    /// Put the crowd on the comb: shadows, then the bees that cast them.
+    /// An empty crowd whose bee mesh is already pointed at the sprite sheet.
+    ///
+    /// A constructor and not a `Default` because the seeding is not optional:
+    /// a bee mesh that has not been through [`bee::crowd`] carries no texture,
+    /// so every small bee in it would be drawn by the vector path instead.
+    /// `Swarm::default()` let the tests build a crowd that silently took the
+    /// other path, which is why this is the only way in.
+    fn new(ctx: &egui::Context) -> Self {
+        Self {
+            bees: bee::crowd(ctx),
+        }
+    }
+
+    /// Put the crowd on the comb.
     fn emit(self, painter: &egui::Painter) {
-        for mesh in [self.shadows, self.bees] {
-            if !mesh.is_empty() {
-                painter.add(egui::Shape::mesh(mesh));
-            }
+        if !self.bees.is_empty() {
+            painter.add(egui::Shape::mesh(self.bees));
         }
     }
 }
@@ -740,6 +747,17 @@ impl Swarm {
 /// real work — it says what each bee is carrying or doing — so it is kept, but
 /// it is now worn by an animal rather than by a dot. `r` is the radius of room
 /// the creature has, and `vis` fades it out as it walks off the frame's edge.
+///
+/// No shadow. Each bee used to drop a small dark disc on the wax, offset along
+/// the comb's light, on the argument that a warm bee on warm wax needs a hard
+/// edge put under her somewhere. It has been tried twice and removed twice, and
+/// [`super::bee::Bee`] had already written down why: at this size an offset
+/// disc does not read as a shadow, it reads as a second grey blob following the
+/// bee around. The owner, shown it, said the same thing unprompted. If the
+/// crowd ever again seems to sink into the comb, the fix belongs to the bee's
+/// own silhouette — a darker rim, more value between body and wings, a hue
+/// pulled off the wax's amber — and not to a disc behind her. Removing it also
+/// took 13 vertices and 12 triangles per bee per frame off the frame.
 #[allow(clippy::too_many_arguments)]
 fn creature(swarm: &mut Swarm, c: Pos2, r: f32, heading: f32, beat: f32, vis: f32, look: Look) {
     let Look {
@@ -752,12 +770,6 @@ fn creature(swarm: &mut Swarm, c: Pos2, r: f32, heading: f32, beat: f32, vis: f3
         caste,
         pollen_color,
     } = look;
-    // A bee standing on comb casts a shadow on it. Without one the crowd floats
-    // over the wax instead of standing on it, which is exactly the complaint
-    // that the shaded comb would otherwise make worse: the better the surface
-    // underneath looks, the more obviously anything not touching it is pasted
-    // on. The light is the comb's own, so the shadow falls the same way.
-    super::wax::bee_shadow(&mut swarm.shadows, c, r * 0.58, vis);
     // Inside the hive there is no sun to model by, so a surface is simply
     // darkened by how far it is turned away from the viewer.
     // There is barely any shading to do: these bees are a few pixels across and
@@ -1498,11 +1510,23 @@ mod tests {
         assert_eq!(held, super::super::cache::CAPACITY);
     }
 
-    /// The crowd on a frame is two shapes however many bees are on it, and the
-    /// shadows go down before the bees so that no bee's shadow lands on her
-    /// sister's back.
+    /// The crowd on a frame is one shape however many bees are on it.
+    ///
+    /// This used to assert two shapes — shadows first, bees on top — because
+    /// every bee dropped a disc on the wax and a shadow has to go under the
+    /// whole crowd rather than over a sister's back. The shadows are gone (see
+    /// [`creature`]), and what is worth protecting is what was worth protecting
+    /// then: that a crowd of any size is *batched*, not drawn bee by bee. A
+    /// frame of sixty bees that comes out as sixty shapes is the regression
+    /// this guards, on a view the browser build re-uploads every frame.
+    ///
+    /// Both the crowd and the bare bees it is measured against are built
+    /// through [`Swarm::new`]/[`bee::crowd`], the same way `draw_comb` does, so
+    /// that they go down the path the view actually uses. Built from a bare
+    /// `Mesh` they would take the vector path instead, and the test would both
+    /// measure the wrong drawing and compare two different ones.
     #[test]
-    fn the_crowd_is_two_meshes_shadows_first() {
+    fn the_crowd_is_one_batched_mesh() {
         let ctx = egui::Context::default();
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -1511,9 +1535,10 @@ mod tests {
             )),
             ..Default::default()
         };
+        const BEES: usize = 60;
         let out = ctx.run_ui(input, |ui| {
-            let mut swarm = Swarm::default();
-            for i in 0..60 {
+            let mut swarm = Swarm::new(ui.ctx());
+            for i in 0..BEES {
                 creature(
                     &mut swarm,
                     pos2(20.0 + (i % 10) as f32 * 30.0, 20.0 + (i / 10) as f32 * 40.0),
@@ -1524,23 +1549,62 @@ mod tests {
                     Look::worker(Color32::from_rgb(200, 170, 60)),
                 );
             }
-            let shadows = swarm.shadows.vertices.len();
             let bees = swarm.bees.vertices.len();
             assert!(
-                shadows > 0 && bees > shadows,
-                "{shadows} shadows, {bees} bees"
+                bees > BEES,
+                "sixty bees should be more than {bees} vertices"
             );
             swarm.emit(ui.painter());
         });
         let shapes: Vec<egui::Shape> = out.shapes.into_iter().map(|c| c.shape).collect();
-        assert_eq!(shapes.len(), 2, "sixty bees should be two shapes");
-        let n = |s: &egui::Shape| match s {
-            egui::Shape::Mesh(m) => m.vertices.len(),
-            _ => panic!("the crowd should be meshes"),
+        assert_eq!(shapes.len(), 1, "sixty bees should be one shape");
+        let egui::Shape::Mesh(mesh) = &shapes[0] else {
+            panic!("the crowd should be a mesh");
         };
-        assert!(
-            n(&shapes[0]) < n(&shapes[1]),
-            "the shadows are the smaller mesh and must be laid down first"
+        assert_ne!(
+            mesh.texture_id,
+            egui::TextureId::default(),
+            "the comb's bees should come off the sprite sheet, not the vector path"
+        );
+        // Every bee in the one mesh and nothing else in it. The crowd is
+        // measured against sixty bare bees drawn straight through `bee::add`,
+        // so any per-bee extra the comb view adds under or behind them — a
+        // shadow disc, a backing plate — shows up as a surplus of vertices
+        // here rather than only on the owner's screen. The bare mesh is seeded
+        // from `bee::crowd` for the same reason the swarm is: an untextured
+        // mesh would send these bees down the vector path and compare a
+        // drawing against a different drawing.
+        let mut bare = bee::crowd(&ctx);
+        let lit = |col: Color32, n: f32| {
+            crate::gui::palette::lerp(RING, col, 0.74 + 0.26 * n.clamp(0.0, 1.0))
+                .gamma_multiply(1.0)
+        };
+        for i in 0..BEES {
+            bee::add(
+                &mut bare,
+                pos2(20.0 + (i % 10) as f32 * 30.0, 20.0 + (i / 10) as f32 * 40.0),
+                bee::scale_for(9.0),
+                &bee::Bee {
+                    lit: &lit,
+                    light: 0.8,
+                    key_side: 0.0,
+                    pose: bee::Pose::Top { heading: 0.3 },
+                    beat: 0.0,
+                    pollen: 0.0,
+                    pollen_color: bee::POLLEN_UNKNOWN,
+                    walk: 0.0,
+                    gait: 0.0,
+                    tongue: 0.0,
+                    wing: 0.0,
+                    coat: bee::Coat::banded(Color32::from_rgb(200, 170, 60)),
+                    caste: bee::Caste::Worker,
+                },
+            );
+        }
+        assert_eq!(
+            mesh.vertices.len(),
+            bare.vertices.len(),
+            "the crowd carries geometry that is not bee"
         );
     }
 
