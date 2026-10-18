@@ -935,6 +935,7 @@ mod tests {
                     max_pollen: 10.0,
                     color: (240, 240, 230),
                     regrowing: false,
+                    forced_bloom: false,
                 },
             );
         }

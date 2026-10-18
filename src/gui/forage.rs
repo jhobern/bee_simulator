@@ -2760,6 +2760,7 @@ mod tests {
             max_pollen: 50.0,
             color: (240, 230, 240),
             regrowing: false,
+            forced_bloom: false,
         };
         let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(400.0, 300.0));
         let bees_at = |elevation: f32| -> Vec<Pos2> {
@@ -2835,6 +2836,7 @@ mod tests {
             max_pollen: 50.0,
             color: (240, 230, 240),
             regrowing: false,
+            forced_bloom: false,
         };
         let anchors_at = |time_of_day: f32, elevation: f32, seed: u32| -> Vec<Pos2> {
             let air = Air::new(1.0, time_of_day, elevation);
@@ -2900,6 +2902,7 @@ mod tests {
             max_pollen: 50.0,
             color: (240, 230, 240),
             regrowing: false,
+            forced_bloom: false,
         };
         for seed in [1u32, 7, 23, 99, 512] {
             let tree = |blooming: bool, anchors: &mut Vec<Perch>| {

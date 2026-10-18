@@ -559,6 +559,7 @@ fn advertised_patches_recruit_more_foragers() {
         max_pollen: 0.0,
         color: (240, 220, 90),
         regrowing: true,
+        forced_bloom: false,
     };
     let mut world = World::flat(11, 11, Terrain::Grass, 0.5);
     world.hive_pos = (5, 5);
@@ -1335,6 +1336,7 @@ fn a_forager_hops_to_a_nearby_patch_when_its_blossom_runs_dry() {
                 max_pollen: 5.0,
                 color: (255, 200, 0),
                 regrowing: true,
+                forced_bloom: false,
             })
         } else {
             None
@@ -1411,6 +1413,7 @@ fn a_forager_heads_home_when_no_nearby_patch_has_forage() {
                 max_pollen: 5.0,
                 color: (255, 200, 0),
                 regrowing: true,
+                forced_bloom: false,
             })
         } else {
             None
@@ -2551,6 +2554,7 @@ fn clover_with(nectar: f32) -> crate::sim::world::FlowerPatch {
         max_pollen: 0.0,
         color: (240, 220, 90),
         regrowing: true,
+        forced_bloom: false,
     }
 }
 
@@ -2705,6 +2709,7 @@ fn one_patch_world(patch: (i32, i32), nectar: f32) -> crate::sim::world::World {
                 max_pollen: 20.0,
                 color: (255, 200, 0),
                 regrowing: true,
+                forced_bloom: false,
             })
         } else {
             None
@@ -2940,6 +2945,7 @@ fn landing_on_a_flower_opens_up_the_ground_around_it() {
                 max_pollen: 20.0,
                 color: (255, 200, 0),
                 regrowing: true,
+                forced_bloom: false,
             },
         );
     }

@@ -1189,6 +1189,7 @@ fn foragers_fan_out_across_patches_weighted_by_distance() {
         max_pollen: 0.0,
         color: (200, 60, 60),
         regrowing: false,
+        forced_bloom: false,
     };
     // Five patches at increasing distance from the hive, all richly stocked.
     // Laid out towards whichever side of the hive has room for the farthest of
