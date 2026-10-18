@@ -466,9 +466,28 @@ pub(super) struct StackOpts {
     pub show_labels: bool,
     pub show_selection: bool,
     pub show_queen: bool,
+    /// Which frame the queen marker goes on when `show_queen` is set: the
+    /// frame she is actually drawn on, not her logical `queen_frame`. She is
+    /// moved to a new frame logically the moment a hop is *planned*, while the
+    /// animation still has to walk her off the frame she is on, so a marker
+    /// read from the logical frame sits on one frame while the comb view draws
+    /// her on another.
+    pub queen_frame: usize,
     pub scroll_to_sel: bool,
     pub sel_frame: usize,
     pub held_frame: Option<usize>,
+}
+
+/// Which frame the queen marker belongs on: the one she is being drawn on at
+/// `tick`, falling back to her logical frame.
+///
+/// The fallback is needed, not decorative: `queen_anim` is interior-view only
+/// and is never saved, so a freshly loaded game — or a hive nobody has opened
+/// — has no animation at all and the logical frame is the only answer.
+fn queen_marker_frame(hive: &Hive, tick: u64) -> usize {
+    hive.queen_anim
+        .at(tick as f64)
+        .map_or(hive.queen_frame, |(f, _)| f)
 }
 
 impl StackOpts {
@@ -486,6 +505,7 @@ impl StackOpts {
             show_labels: true,
             show_selection: true,
             show_queen: true,
+            queen_frame: queen_marker_frame(app.current_hive(), app.clock.tick),
             scroll_to_sel: true,
             sel_frame: app.current_hive().selected_frame,
             held_frame: app.frame_swap,
@@ -507,6 +527,7 @@ impl StackOpts {
             show_labels: false,
             show_selection: false,
             show_queen: false,
+            queen_frame: 0,
             scroll_to_sel: false,
             sel_frame: 0,
             held_frame: None,
@@ -847,7 +868,7 @@ fn draw_frame_strip(
     }
 
     // Queen marker on her current frame.
-    if o.show_queen && hive.queen_frame == fi {
+    if o.show_queen && o.queen_frame == fi {
         let qx = sx + bar_w / 2;
         let qy = band_top + box_h as i32 / 2;
         vset(buf, area, qx, qy, '\u{265B}', QUEEN, Color::Reset);
