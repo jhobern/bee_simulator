@@ -93,7 +93,7 @@ pub fn rasterise(size: [usize; 2], layers: &[Layer]) -> ColorImage {
     // between layers rather than reallocated: sixty-odd cells each with a
     // handful of layers is otherwise a few hundred allocations for nothing.
     let mut mask = vec![0u16; w * h];
-    debug_assert!(SUB * SUB <= 16, "the coverage mask holds SUB*SUB bits");
+    const { assert!(SUB * SUB <= 16, "the coverage mask holds SUB*SUB bits") };
 
     for layer in layers {
         let mut touched: Option<(usize, usize, usize, usize)> = None;
@@ -125,8 +125,8 @@ pub fn rasterise(size: [usize; 2], layers: &[Layer]) -> ColorImage {
                 let cov = bits.count_ones() as f32 / (SUB * SUB) as f32;
                 let keep = 1.0 - cov * if layer.erase { 1.0 } else { sa };
                 let d = &mut acc[i];
-                for k in 0..4 {
-                    d[k] *= keep;
+                for c in d.iter_mut() {
+                    *c *= keep;
                 }
                 if !layer.erase {
                     d[0] += sr * cov;
