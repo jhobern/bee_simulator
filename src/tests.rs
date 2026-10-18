@@ -4576,9 +4576,17 @@ fn gui_geometry_report() {
     // island at once — which is where the lattice costs most, because a merged
     // cell stands for `lod²` tiles and so the window stays full of hexagons
     // however far out you go.
-    for view in ["overworld", "overworld-far", "yard"] {
+    for view in ["overworld", "yard"] {
         both(view, new, view, size, 4);
     }
+
+    // The far map on the map the game actually ships: Tasmania, pulled back to
+    // its zoom floor. A procedural 60x40 is no use here — it fits on screen at
+    // one hexagon per tile, so the merged-cell path the cache lives on never
+    // runs. The island is hundreds of tiles across, which is where the lattice
+    // costs what it costs.
+    let island = || App::with_seed_map(7, MapKind::Tasmania);
+    both("overworld-far", island, "overworld-far", size, 4);
 
     // A busy comb: a colony run into high summer with the hive open, so the
     // interior animation has stocked the hall with its full crowd and the
