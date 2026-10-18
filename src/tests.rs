@@ -4713,8 +4713,16 @@ fn units_readout_report() {
 /// What the graphical front-end actually hands the GPU, view by view.
 ///
 /// The browser build (egui_glow) re-uploads every mesh every frame and shares
-/// one thread with the simulation, so the figure that decides whether the game
-/// runs in a tab is *vertices per frame*. The working budget is about 150k.
+/// one thread with the simulation, so vertices per frame is one of the two
+/// figures that decide whether the game runs in a tab. The working budget of
+/// about 150k that the rest of the tree measures against is not a measured
+/// number: it was written down as an engineering judgement in
+/// `plans/P1-bee-lod-batching.md` and has no probe behind it. Treat it as a
+/// guess until somebody measures a real one.
+///
+/// The other figure is `overdraw` — how many times over a frame paints the
+/// panel, which is the fill bill a vertex count says nothing about. See
+/// [`crate::gui::overdraw`] for what it does and does not count.
 ///
 /// The baseline this replaces is the table in the code review's performance
 /// section, taken with an out-of-tree `egui_kittest` probe that no longer
@@ -4753,7 +4761,7 @@ fn gui_geometry_report() {
         };
         println!(
             "view={label} cache={cache} builds={} bees={} shapes={} vertices={} \
-             bee_vertices={} scene_vertices={} build_ms={:.2} tess_ms={:.2} \
+             bee_vertices={} scene_vertices={} overdraw={:.2} build_ms={:.2} tess_ms={:.2} \
              full={} simple={} blob={}",
             g.builds,
             g.bees,
@@ -4761,6 +4769,7 @@ fn gui_geometry_report() {
             g.vertices,
             g.bee_vertices,
             g.vertices - g.bee_vertices.min(g.vertices),
+            g.overdraw,
             g.build_ms,
             g.tess_ms,
             per(g.tiers[0]),
@@ -4965,6 +4974,140 @@ fn gui_geometry_report() {
             );
         }
     }
+}
+
+/// The panel the overdraw tests measure against, and a tessellator warmed up
+/// enough to turn shapes into the primitives [`crate::gui::overdraw`] reads.
+///
+/// A context has no fonts until it has run a frame, and `Context::tessellate`
+/// wants them whether or not the shapes handed to it carry any text, so an
+/// empty frame is run first.
+#[cfg(feature = "gui")]
+fn overdraw_of(shapes: Vec<egui::epaint::ClippedShape>) -> f32 {
+    let panel = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+    let ctx = egui::Context::default();
+    let _ = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(panel),
+            ..Default::default()
+        },
+        |_| {},
+    );
+    let prims = ctx.tessellate(shapes, 1.0);
+    crate::gui::overdraw(&prims, panel)
+}
+
+/// How close an overdraw figure has to be, and why it is not closer.
+///
+/// egui feathers every filled edge, carrying the fill about a pixel past the
+/// geometric edge and fading it, and it fans the corners of rounded shapes.
+/// Both move the counted area a little. The panel these tests use is
+/// 1600x1000 — the size the geometry report measures at — so an edge running
+/// the full height of it is 1000 px of fringe against 1,600,000 px² of panel,
+/// which is 0.06%. Measured, the five cases below land within 0.0005 of their
+/// ideal figures (1, 2, 0.5003, 0.2504, 0.25).
+///
+/// 0.01 is twenty times that drift and still far tighter than any real
+/// mistake: dropping the clip reads the mostly-outside triangle as 5.0
+/// instead of 0.25 and the scissored primitive as 1.0 instead of 0.25, a
+/// signed area turns every figure negative, and a half-screen rect differs
+/// from a full-screen one by 0.5.
+#[cfg(feature = "gui")]
+const OVERDRAW_TOL: f32 = 0.01;
+
+/// One rectangle over the whole panel is the unit the meter is defined in.
+#[test]
+#[cfg(feature = "gui")]
+fn one_full_screen_rect_is_one_overdraw() {
+    let panel = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+    let od = overdraw_of(vec![egui::epaint::ClippedShape {
+        clip_rect: panel,
+        shape: egui::Shape::rect_filled(panel, 0.0, egui::Color32::RED),
+    }]);
+    assert!(
+        (od - 1.0).abs() < OVERDRAW_TOL,
+        "a full-screen rect should paint the panel once, got {od}"
+    );
+}
+
+/// Two of them stacked is two, which is the whole point: the vertex count of
+/// this frame says nothing about the fact that every pixel is painted twice.
+#[test]
+#[cfg(feature = "gui")]
+fn two_stacked_rects_are_two_overdraw() {
+    let panel = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+    let rect = |c| egui::epaint::ClippedShape {
+        clip_rect: panel,
+        shape: egui::Shape::rect_filled(panel, 0.0, c),
+    };
+    let od = overdraw_of(vec![rect(egui::Color32::RED), rect(egui::Color32::BLUE)]);
+    assert!(
+        (od - 2.0).abs() < OVERDRAW_TOL,
+        "two stacked full-screen rects should paint the panel twice, got {od}"
+    );
+}
+
+/// Half the panel is half the figure — the divisor is the panel's area, not
+/// the painted shape's.
+#[test]
+#[cfg(feature = "gui")]
+fn a_half_screen_rect_is_half_overdraw() {
+    let panel = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+    let half = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 1000.0));
+    let od = overdraw_of(vec![egui::epaint::ClippedShape {
+        clip_rect: panel,
+        shape: egui::Shape::rect_filled(half, 0.0, egui::Color32::RED),
+    }]);
+    assert!(
+        (od - 0.5).abs() < OVERDRAW_TOL,
+        "a half-screen rect should paint half the panel, got {od}"
+    );
+}
+
+/// A shape mostly off the panel costs only the part of it on the panel.
+///
+/// The triangle here has legs of 4000 and an area of 8,000,000 — five panels'
+/// worth — but the only part of it over the panel is the 800x500 rectangle
+/// from (800,500) to (1600,1000), a quarter of the panel. Without the clip
+/// the figure reads 5.0 rather than 0.25, which is why the shape is drawn
+/// mostly outside rather than merely overhanging.
+#[test]
+#[cfg(feature = "gui")]
+fn a_shape_off_the_panel_counts_only_what_is_on_it() {
+    let tri = vec![
+        egui::pos2(800.0, 500.0),
+        egui::pos2(4800.0, 500.0),
+        egui::pos2(800.0, 4500.0),
+    ];
+    let od = overdraw_of(vec![egui::epaint::ClippedShape {
+        // A generous clip rect, so that it is the panel doing the cutting.
+        clip_rect: egui::Rect::EVERYTHING,
+        shape: egui::Shape::convex_polygon(tri, egui::Color32::RED, egui::Stroke::NONE),
+    }]);
+    assert!(
+        (od - 0.25).abs() < OVERDRAW_TOL,
+        "only the quarter-panel corner of the triangle should count, got {od}"
+    );
+}
+
+/// A primitive scissored to a sub-rect cannot paint outside it.
+///
+/// Anything in a scroll area or a sub-panel arrives this way, and a meter that
+/// ignored the scissor would over-report every one of them — here by four
+/// times over.
+#[test]
+#[cfg(feature = "gui")]
+fn a_clip_rect_bounds_what_a_primitive_can_paint() {
+    let panel = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+    let quarter = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 1000.0));
+    let od = overdraw_of(vec![egui::epaint::ClippedShape {
+        clip_rect: quarter,
+        shape: egui::Shape::rect_filled(panel, 0.0, egui::Color32::RED),
+    }]);
+    assert!(
+        (od - 0.25).abs() < OVERDRAW_TOL,
+        "a primitive scissored to a quarter of the panel should count a quarter, got {od}"
+    );
 }
 
 /// Buying one was never a decision: without it the only way to take a crop

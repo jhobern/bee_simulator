@@ -3511,6 +3511,153 @@ pub(crate) struct Geometry {
     /// How many times the view's geometry caches had to build the frame that
     /// was measured. Zero on a warm frame is the whole point of them.
     pub builds: usize,
+    /// How many times over the frame painted the panel: see [`overdraw`].
+    pub overdraw: f32,
+}
+
+/// How many times, on average, each pixel of `panel` was painted.
+///
+/// Vertices are what the browser build re-uploads, so they are what the rest
+/// of [`Geometry`] counts — but a GPU's other bill is fill, and a scene that
+/// stacks sky, hills, ground, plants and bees over one another pays it however
+/// few vertices it names. This is the sum of the areas of every tessellated
+/// triangle, each clipped to both `panel` and its own primitive's `clip_rect`,
+/// over the area of `panel`. One full-screen rectangle is 1.0; two stacked are
+/// 2.0.
+///
+/// Clipping is Sutherland–Hodgman against the four edges of the rect — a
+/// triangle so clipped is a convex polygon of up to seven corners — and the
+/// area is the shoelace formula, taken absolute because egui does not promise
+/// a winding.
+///
+/// What it does **not** capture:
+///
+/// * **Blending cost.** A triangle the eye cannot see counts the same as an
+///   opaque one, because this measures coverage and nothing about the colour
+///   written. A pane of 5%-alpha haze over the whole scene reads as a full
+///   1.0 here. That is the honest cheap version of the number.
+/// * **Inked glyph pixels.** Text arrives as one quad per glyph, so a line of
+///   type counts its quads' whole area, blank paper and all.
+///
+/// What it leaves out on purpose: depth and occlusion. There is no depth
+/// buffer in this renderer — egui paints in order, back to front, and a
+/// covered pixel is still a pixel the GPU wrote — so coverage genuinely *is*
+/// the cost, and a figure that discounted hidden triangles would be the wrong
+/// one.
+///
+/// This runs only where the report asks for it. A playing frame never calls
+/// it, and nothing in [`geometry_drawn`] outside the measured frame does
+/// either.
+#[cfg(test)]
+pub(crate) fn overdraw(prims: &[egui::epaint::ClippedPrimitive], panel: egui::Rect) -> f32 {
+    /// The polygon cut back to the side of `keep` — one Sutherland–Hodgman
+    /// pass. `inside` says which side of the edge a corner is on, and `cut`
+    /// finds where a straddling edge crosses it.
+    fn clip_edge(
+        poly: &mut Vec<egui::Pos2>,
+        scratch: &mut Vec<egui::Pos2>,
+        inside: impl Fn(egui::Pos2) -> bool,
+        cut: impl Fn(egui::Pos2, egui::Pos2) -> egui::Pos2,
+    ) {
+        scratch.clear();
+        for i in 0..poly.len() {
+            let cur = poly[i];
+            let prev = poly[(i + poly.len() - 1) % poly.len()];
+            let (cur_in, prev_in) = (inside(cur), inside(prev));
+            if cur_in {
+                if !prev_in {
+                    scratch.push(cut(prev, cur));
+                }
+                scratch.push(cur);
+            } else if prev_in {
+                scratch.push(cut(prev, cur));
+            }
+        }
+        std::mem::swap(poly, scratch);
+    }
+
+    let panel_area = panel.width() * panel.height();
+    if panel_area <= 0.0 {
+        return 0.0;
+    }
+    let mut covered = 0.0f64;
+    let mut poly: Vec<egui::Pos2> = Vec::with_capacity(8);
+    let mut scratch: Vec<egui::Pos2> = Vec::with_capacity(8);
+    for cp in prims {
+        let egui::epaint::Primitive::Mesh(mesh) = &cp.primitive else {
+            // A paint callback draws outside the tessellator, so there is no
+            // geometry here to measure. The views this report covers use none.
+            continue;
+        };
+        // A primitive scissored to a sub-rect cannot paint a pixel outside it,
+        // so the window a triangle is cut to is the narrower of the two.
+        let clip = cp.clip_rect.intersect(panel);
+        if !clip.is_positive() {
+            continue;
+        }
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            let (a, b, c) = (
+                mesh.vertices[tri[0] as usize].pos,
+                mesh.vertices[tri[1] as usize].pos,
+                mesh.vertices[tri[2] as usize].pos,
+            );
+            poly.clear();
+            poly.extend_from_slice(&[a, b, c]);
+            let (l, r, t, bm) = (clip.min.x, clip.max.x, clip.min.y, clip.max.y);
+            let lerp_x = |p: egui::Pos2, q: egui::Pos2, x: f32| {
+                let s = (x - p.x) / (q.x - p.x);
+                egui::pos2(x, p.y + (q.y - p.y) * s)
+            };
+            let lerp_y = |p: egui::Pos2, q: egui::Pos2, y: f32| {
+                let s = (y - p.y) / (q.y - p.y);
+                egui::pos2(p.x + (q.x - p.x) * s, y)
+            };
+            clip_edge(
+                &mut poly,
+                &mut scratch,
+                |p| p.x >= l,
+                |p, q| lerp_x(p, q, l),
+            );
+            if poly.is_empty() {
+                continue;
+            }
+            clip_edge(
+                &mut poly,
+                &mut scratch,
+                |p| p.x <= r,
+                |p, q| lerp_x(p, q, r),
+            );
+            if poly.is_empty() {
+                continue;
+            }
+            clip_edge(
+                &mut poly,
+                &mut scratch,
+                |p| p.y >= t,
+                |p, q| lerp_y(p, q, t),
+            );
+            if poly.is_empty() {
+                continue;
+            }
+            clip_edge(
+                &mut poly,
+                &mut scratch,
+                |p| p.y <= bm,
+                |p, q| lerp_y(p, q, bm),
+            );
+            if poly.len() < 3 {
+                continue;
+            }
+            let mut twice = 0.0f64;
+            for i in 0..poly.len() {
+                let p = poly[i];
+                let q = poly[(i + 1) % poly.len()];
+                twice += p.x as f64 * q.y as f64 - q.x as f64 * p.y as f64;
+            }
+            covered += twice.abs() / 2.0;
+        }
+    }
+    (covered / panel_area as f64) as f32
 }
 
 /// Measure one frame of `view` drawn at `size` into a headless context.
@@ -3649,6 +3796,9 @@ pub(crate) fn geometry_drawn(
                 egui::epaint::Primitive::Callback(_) => 0,
             })
             .sum();
+        // Tessellated vertices and clip rects are both in points, which is
+        // what `size` is given in, so no scaling by `ppp` belongs here.
+        out.overdraw = overdraw(&prims, egui::Rect::from_min_size(egui::Pos2::ZERO, size));
     }
     out
 }
