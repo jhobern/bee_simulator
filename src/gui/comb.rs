@@ -48,8 +48,15 @@ const NECTAR: Color32 = Color32::from_rgb(240, 138, 40);
 /// the comb, said she had been made to look like a long bee, and she had.
 ///
 /// She is now a *ligustica* queen's real colouring: a bare chestnut abdomen
-/// with a sheen on it under a pale furry thorax, which is 23.9 from a worker
-/// and still 18.5 from the comb she stands on.
+/// with a sheen on it under a pale furry thorax, ΔE₀₀ 18.0 from a worker and
+/// no closer than 10.5 to any comb surface she stands on.
+///
+/// The first attempt at that was too saturated — 0.851 where the owner's
+/// reference photograph of a real queen averages 0.587 — and he read it as
+/// red. The chroma is now the photograph's, which cost 23.9 → 18.0 against a
+/// worker and bought back the accuracy; what it nearly cost was the wax,
+/// since a less saturated orange is a browner one. See
+/// [`super::bee::Coat::QUEEN`] for the sweep that settled it.
 ///
 /// She does not carry a keeper's paint mark. One was tried: it was drawn at a
 /// fixed screen offset from her centre rather than in her own body frame, so
