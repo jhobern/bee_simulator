@@ -1676,10 +1676,21 @@ fn draw_one_tree(
         Stroke::NONE,
     ));
     if bw > 2.5 {
-        let edge = cx + slant.signum() * (bw - tw * 0.4);
+        // The highlight slides across the trunk with the sun and fades as it
+        // reaches the middle, rather than jumping from one side to the other
+        // the moment the sun crosses the frame's centre. `slant` is the
+        // horizontal part of the light, so at zero the sun is behind the
+        // viewer, the trunk is lit face-on and there is no edge to pick out —
+        // which is why the highlight fades to the bark's own tone exactly as it
+        // arrives at the trunk's centre and its position stops mattering. At
+        // full slant both the offset and the tone are what they always were.
+        let edge = cx + slant * (bw - tw * 0.4);
         painter.line_segment(
             [pos2(edge, ground), pos2(edge + lean, trunk_top)],
-            Stroke::new((bw * 0.4).max(1.0), back(air.lit(bark, 0.85))),
+            Stroke::new(
+                (bw * 0.4).max(1.0),
+                back(air.lit(bark, 0.15 + 0.7 * slant.abs())),
+            ),
         );
     }
     // A couple of limbs reaching up into the canopy.
