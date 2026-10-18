@@ -1492,4 +1492,267 @@ mod generation_tests {
         }
         assert_eq!(encode(&g), bytes, "the stamp changed the encoded frame");
     }
+
+    /// Every kind of cell, across its whole range of payloads, has to come
+    /// back off the wire as the same cell.
+    ///
+    /// Brood ages are exact — a development clock is a date, and a save may
+    /// not move one. Store amounts are quantised, so what is asserted of them
+    /// is that the error is far below anything the simulation can notice.
+    #[test]
+    fn the_compact_encoding_round_trips_every_cell() {
+        let mut cells = vec![Cell::Bare, Cell::Comb];
+        for step in 0..=40u32 {
+            let honey = step as f32 / 40.0 * CELL_UNITS;
+            let pollen = step as f32 / 40.0 * POLLEN_CELL_UNITS;
+            cells.extend_from_slice(&[
+                Cell::Honey(honey),
+                Cell::CappedHoney(honey),
+                Cell::Nectar(honey),
+                Cell::Syrup(honey),
+                Cell::Pollen(pollen),
+                Cell::BeeBread(pollen),
+            ]);
+        }
+        for age in [0u32, 1, 7, EGG_TICKS, LARVA_TICKS, CAPPED_TICKS, 60_000] {
+            cells.extend_from_slice(&[
+                Cell::Egg { age },
+                Cell::Larva { age },
+                Cell::Capped { age },
+            ]);
+        }
+
+        let back = PackedCells::pack(&cells).unpack();
+        assert_eq!(back.len(), cells.len(), "a cell went missing");
+        for (before, after) in cells.iter().zip(&back) {
+            assert_eq!(
+                before.category(),
+                after.category(),
+                "{before:?} came back as {after:?}"
+            );
+            match (*before, *after) {
+                (Cell::Egg { age: a }, Cell::Egg { age: b })
+                | (Cell::Larva { age: a }, Cell::Larva { age: b })
+                | (Cell::Capped { age: a }, Cell::Capped { age: b }) => {
+                    assert_eq!(a.min(u16::MAX as u32), b, "a brood age moved");
+                }
+                _ => {
+                    let step = after.capacity() / u16::MAX as f32;
+                    assert!(
+                        (before.amount() - after.amount()).abs() <= step,
+                        "{before:?} came back as {after:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The quantisation must not put a cell on the other side of a decision
+    /// from the one it went in on.
+    ///
+    /// The thresholds the simulation tests a store cell against are whole
+    /// units (it fills and empties a unit at a time) and the cell's own
+    /// capacity. Rounding to the nearest of 65,535 steps can of course flip
+    /// an amount that sits *within half a step* of a threshold — a tenth of a
+    /// milligram of honey — and no caller can tell those two apart, so the
+    /// sweep stays a step clear of each one. Empty and full are the two
+    /// amounts that must be exact, because a cell that came back a hair under
+    /// full would be topped up again for ever.
+    #[test]
+    fn a_round_trip_never_moves_a_cell_across_a_threshold() {
+        let step = CELL_UNITS / PACKED_AMOUNT_STEPS;
+        let thresholds: Vec<f32> = (0..=CELL_UNITS as u32).map(|u| u as f32).collect();
+        let mut amounts = vec![0.0f32, CELL_UNITS];
+        for t in &thresholds {
+            for d in [-0.25f32, -0.01, -2.0 * step, 2.0 * step, 0.01, 0.25] {
+                amounts.push((t + d).clamp(0.0, CELL_UNITS));
+            }
+        }
+        for a in amounts {
+            let cell = Cell::Honey(a);
+            let back = PackedCells::pack(&[cell]).unpack()[0];
+            for t in &thresholds {
+                assert_eq!(
+                    cell.amount() >= *t,
+                    back.amount() >= *t,
+                    "{a} crossed the {t}-unit threshold on the way through"
+                );
+            }
+            assert_eq!(
+                cell.fill_frac() >= 1.0,
+                back.fill_frac() >= 1.0,
+                "{a} changed whether the cell reads as full"
+            );
+        }
+        assert_eq!(
+            PackedCells::pack(&[Cell::Honey(CELL_UNITS)]).unpack()[0].amount(),
+            CELL_UNITS
+        );
+        assert_eq!(
+            PackedCells::pack(&[Cell::Honey(0.0)]).unpack()[0].amount(),
+            0.0
+        );
+        assert_eq!(
+            PackedCells::pack(&[Cell::BeeBread(POLLEN_CELL_UNITS)]).unpack()[0].amount(),
+            POLLEN_CELL_UNITS
+        );
+    }
+
+    /// A save written before the compact encoding holds `cells` as one
+    /// MessagePack enum value apiece. Those files are the player's games, and
+    /// they still have to open.
+    #[test]
+    fn a_frame_from_before_the_compact_encoding_still_loads() {
+        #[derive(Serialize)]
+        struct OldFrame {
+            cells: Vec<Cell>,
+            rows: usize,
+            cocoons: Vec<u8>,
+            pollen: Vec<u8>,
+        }
+
+        let mut cells = vec![Cell::Bare; FRAME_ROWS * FRAME_COLS];
+        cells[0] = Cell::CappedHoney(CELL_UNITS);
+        cells[1] = Cell::Larva { age: 123 };
+        cells[2] = Cell::BeeBread(7.5);
+        let mut cocoons = vec![0u8; cells.len()];
+        cocoons[1] = 3;
+        let old = OldFrame {
+            cells: cells.clone(),
+            rows: FRAME_ROWS,
+            cocoons,
+            pollen: Vec::new(),
+        };
+
+        let mut bytes = Vec::new();
+        let mut ser = rmp_serde::Serializer::new(&mut bytes).with_struct_map();
+        old.serialize(&mut ser).unwrap();
+        let f: Frame = rmp_serde::from_slice(&bytes).expect("an old frame should still decode");
+
+        assert_eq!(f.rows, FRAME_ROWS);
+        assert_eq!(f.cells, cells, "the old encoding came back changed");
+        assert_eq!(f.cocoons_at(1), 3, "the cocoon record came back with it");
+    }
+
+    /// Resampling onto a finer grid is a picture operation: every cell keeps
+    /// what it held and each one becomes `k` of them, so the *count* of units
+    /// rises by `k` while the honey it stands for does not, and a brood nest
+    /// stays a nest rather than becoming a checkerboard.
+    #[test]
+    fn a_frame_resampled_finer_keeps_its_picture_and_its_mass() {
+        // A quarter-scale frame: 20 x 7, the grid a half-sized build would
+        // have used.
+        let (old_cols, old_rows) = (FRAME_COLS / 2, FRAME_ROWS / 2);
+        let mut f = Frame::with_rows(FRAME_ROWS);
+        f.cells = vec![Cell::Comb; old_cols * old_rows];
+        f.rows = old_rows;
+        // A brood ball in the middle, a honey arch along the top.
+        for y in 0..old_rows {
+            for x in 0..old_cols {
+                let i = y * old_cols + x;
+                let dx = x as f32 - old_cols as f32 / 2.0;
+                let dy = (y as f32 - old_rows as f32 / 2.0) * 1.8;
+                if dx * dx + dy * dy < 16.0 {
+                    f.cells[i] = Cell::Capped { age: 500 };
+                } else if y == 0 {
+                    f.cells[i] = Cell::CappedHoney(CELL_UNITS);
+                }
+            }
+        }
+        f.rebuild_bits();
+        let bbox = |cells: &[Cell], cols: usize, rows: usize| {
+            let (mut x0, mut y0, mut x1, mut y1) = (1.0f32, 1.0f32, 0.0f32, 0.0f32);
+            for (i, c) in cells.iter().enumerate() {
+                if !c.is_brood() {
+                    continue;
+                }
+                let (fx, fy) = (
+                    (i % cols) as f32 / cols as f32,
+                    (i / cols) as f32 / rows as f32,
+                );
+                x0 = x0.min(fx);
+                y0 = y0.min(fy);
+                x1 = x1.max(fx);
+                y1 = y1.max(fy);
+            }
+            [x0, y0, x1, y1]
+        };
+        let brood_before = f.cells.iter().filter(|c| c.is_brood()).count();
+        let units_before: f32 = f.cells.iter().map(|c| c.amount()).sum();
+        let before_box = bbox(&f.cells, old_cols, old_rows);
+
+        f.resample(old_cols, old_rows, FRAME_ROWS);
+
+        assert_eq!(f.cells.len(), FRAME_COLS * FRAME_ROWS, "wrong size after");
+        assert_eq!(f.rows, FRAME_ROWS);
+        let k = (FRAME_COLS * FRAME_ROWS) as f32 / (old_cols * old_rows) as f32;
+        let brood_after = f.cells.iter().filter(|c| c.is_brood()).count();
+        assert_eq!(
+            brood_after,
+            (brood_before as f32 * k) as usize,
+            "the brood nest changed size"
+        );
+        let units_after: f32 = f.cells.iter().map(|c| c.amount()).sum();
+        assert!(
+            (units_after - units_before * k).abs() < 0.01,
+            "{units_before} units became {units_after}, wanted {}",
+            units_before * k
+        );
+        // Ages are durations and must not have been touched.
+        assert!(
+            f.cells
+                .iter()
+                .all(|c| !c.is_brood() || matches!(c, Cell::Capped { age: 500 })),
+            "a brood age moved"
+        );
+        // The nest is still in the same place and the same shape: its
+        // bounding box, measured as a fraction of the frame, has to survive
+        // the resample to within a cell. A picture that got tiled, mirrored
+        // or smeared across the frame fails here.
+        let after_box = bbox(&f.cells, FRAME_COLS, FRAME_ROWS);
+        // One source cell of slack per axis: nearest-neighbour turns each old
+        // cell into a block of new ones, so an edge can move out by that much
+        // and no further.
+        let slack = [
+            1.0 / old_cols as f32,
+            1.0 / old_rows as f32,
+            1.0 / old_cols as f32,
+            1.0 / old_rows as f32,
+        ];
+        for ((b, a), s) in before_box.iter().zip(&after_box).zip(&slack) {
+            assert!(
+                (b - a).abs() <= *s,
+                "the brood nest moved: {before_box:?} -> {after_box:?}"
+            );
+        }
+        // The honey arch was one row along the top and must still be at the
+        // top, not spread down the frame.
+        assert!(
+            f.cells
+                .iter()
+                .enumerate()
+                .all(|(i, c)| c.amount() == 0.0 || i / FRAME_COLS < FRAME_ROWS / old_rows),
+            "the honey arch slid down the frame"
+        );
+        // And the nest is still one blob: every brood cell has a brood
+        // neighbour, which a checkerboard would not manage.
+        for y in 0..FRAME_ROWS {
+            for x in 0..FRAME_COLS {
+                if !f.get(x, y).is_brood() {
+                    continue;
+                }
+                let neighbours = [
+                    (x.wrapping_sub(1), y),
+                    (x + 1, y),
+                    (x, y.wrapping_sub(1)),
+                    (x, y + 1),
+                ]
+                .into_iter()
+                .filter(|&(nx, ny)| nx < FRAME_COLS && ny < FRAME_ROWS)
+                .filter(|&(nx, ny)| f.get(nx, ny).is_brood())
+                .count();
+                assert!(neighbours > 0, "brood at {x},{y} is on its own");
+            }
+        }
+    }
 }
