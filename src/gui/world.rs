@@ -406,6 +406,153 @@ fn sample_patch(
     Some(Patch { fill, bloom, slope })
 }
 
+/// Everything the far-out lattice mesh is made of, as one comparable value.
+///
+/// Zoomed out, every cell comes from [`MapSummary`] and nothing else: the
+/// pyramid's own version covers the ground colour, the relief, the bloom wash
+/// and the month, including the fog of war lifting as bees fly, because all of
+/// those reach the drawing only by being summarised first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LatticeKey {
+    /// Which state of the pyramid. See [`MapSummary::version`].
+    summary: u64,
+    /// The hour's light, quantised to below one level of colour. See
+    /// [`Sun::key`].
+    sun: (u32, i32, i32),
+    /// Where the camera is, how far out, and how the window is shaped —
+    /// together, exactly which hexes land on which pixels.
+    cam: (u32, u32),
+    size: u32,
+    rect: (u32, u32, u32, u32),
+    /// Follows from `size` and the window today, but they are separate inputs
+    /// to the mesh, so they are separate parts of the key.
+    lod: i32,
+    draw_size: u32,
+    /// The month, which the pyramid is built for but which also reaches the
+    /// drawing through `sample_patch`'s own bloom test.
+    month: Month,
+    /// The map's extent, which clamps the drawn window.
+    dims: (i32, i32),
+}
+
+impl LatticeKey {
+    #[allow(clippy::too_many_arguments)]
+    fn of(
+        summary: &MapSummary,
+        rect: Rect,
+        cam: Vec2,
+        size: f32,
+        lod: i32,
+        month: Month,
+        sun: &Sun,
+        world: &World,
+        draw_size: f32,
+    ) -> Self {
+        Self {
+            summary: summary.version(),
+            sun: sun.key(),
+            cam: (cam.x.to_bits(), cam.y.to_bits()),
+            size: size.to_bits(),
+            rect: (
+                rect.left().to_bits(),
+                rect.top().to_bits(),
+                rect.right().to_bits(),
+                rect.bottom().to_bits(),
+            ),
+            lod,
+            draw_size: draw_size.to_bits(),
+            month,
+            dims: (world.w, world.h),
+        }
+    }
+}
+
+type LatticeCache = super::cache::Cache<LatticeKey, Mesh>;
+
+/// Where the far-out lattice mesh lives between frames.
+fn lattice_cache_id() -> egui::Id {
+    egui::Id::new("overworld_lattice_cache")
+}
+
+/// One cell of the drawn lattice, worked out but not yet drawn: where it is on
+/// screen, the colour its ground and blossom wash come to, the shading
+/// gradient across it, and the stand (if any) standing on it.
+///
+/// `None` for a cell that is off the map or off the screen.
+///
+/// Shared between the two draw paths rather than written twice. Close in, each
+/// cell also earns an outline and a blossom mark; zoomed out it earns neither
+/// (see [`Detail`]), so the far lattice is nothing but these fills — which is
+/// what lets the far view be cached whole.
+#[allow(clippy::too_many_arguments)]
+fn lattice_cell(
+    world: &World,
+    summary: &MapSummary,
+    view: &HexView,
+    cull: Rect,
+    relief: &Relief,
+    cx: i32,
+    cy: i32,
+    lod: i32,
+    month: Month,
+) -> Option<(Pos2, Color32, Vec2, Option<(flower::Stand, Color32)>)> {
+    let patch = sample_patch(world, summary, cx, cy, lod, month)?;
+    let mut fill = patch.fill;
+    let petals = patch.bloom;
+    // The land is the stand, so the land carries the species'
+    // colour — at every zoom, not only once the tiles are too small
+    // to mark. A flowering tile is washed toward its blossom colour
+    // and the blossom glyph is then drawn on top of it. This used to
+    // be an either/or, with close zooms instead stamping a filled
+    // canopy silhouette under the flower; on a hexagonal map that
+    // read as a second, smaller tile drawn inside the first.
+    //
+    // How hard it washes has to follow how much of the block is
+    // actually in blossom, or the map changes colour as you zoom: a
+    // block holding one flowering tile in 256 was being tinted
+    // exactly as strongly as a field in full bloom, so country that
+    // read green tile-by-tile turned cream the moment the tiles
+    // merged. The square root keeps a small patch visible from a
+    // distance — the point of showing it at all — while letting a
+    // full field reach the same strength it has close up.
+    //
+    // The wash is toward the species' own colour, not toward a pale
+    // blossom white: washing to white bleached a whole island of
+    // mixed country to one shade of cream at the far zoom, which
+    // hid the very terrain the relief is there to show.
+    if let Some((stand, col)) = petals {
+        let wash = stand.vigour.clamp(0.0, 1.0).powf(0.75) * BLOOM_WASH;
+        fill = lerp(fill, col, wash);
+    }
+    // The coarse lattice is a hex grid in its own right — columns
+    // `lod · COL_STEP` apart, odd ones half a coarse row lower — so
+    // its hexes tile exactly as the fine ones do.
+    let wx = cx as f32 * lod as f32 * hex::COL_STEP;
+    let wy = (cy as f32 + 0.5 * (cx & 1) as f32) * lod as f32;
+    let c = view.to_screen(vec2(wx, wy));
+    if !cull.contains(c) {
+        return None;
+    }
+    // Light the ground: shade it for the lie of the land, then
+    // give it the hour's own colour.
+    let (dzdx, dzdy) = patch.slope;
+    // Shaded for the lie of the land. The hour's own light is laid
+    // on afterwards — over the blossoms too, in one pass across the
+    // finished meshes, so a field and the flowers standing in it
+    // are lit by the same sun instead of only the ground dimming
+    // at dusk.
+    let fill = scale(fill, relief.shade(dzdx, dzdy));
+    // The same slope, as a shading gradient *across* the hexagon,
+    // so neighbouring tiles blend into one hillside instead of
+    // reading as a staircase of flat chips. Capped, or a cliff
+    // turns one tile into a black-and-white wedge.
+    let tilt = vec2(
+        (-dzdx * TILT).clamp(-0.14, 0.14),
+        (-dzdy * TILT).clamp(-0.14, 0.14),
+    );
+    Some((c, fill, tilt, petals))
+}
+
 /// Draw the overworld. `cam` is the world-space point shown at screen centre,
 /// `size` is the hex radius in pixels (the zoom level) and `sub_tick` is how far
 /// (0..1) the wall clock has advanced toward the next simulation tick, used to
@@ -549,100 +696,118 @@ pub fn draw_overworld(
         // cover the half-cell stagger and partly-visible edge cells).
         let (cx0, cy0) = (x0 / lod - 1, y0 / lod - 1);
         let (cx1, cy1) = ((x1 / lod) + 1, (y1 / lod) + 1);
-        for cy in cy0..=cy1 {
-            for cx in cx0..=cx1 {
-                let Some(patch) = sample_patch(world, summary, cx, cy, lod, month) else {
-                    continue;
-                };
-                let mut fill = patch.fill;
-                let petals = patch.bloom;
-                // The land is the stand, so the land carries the species'
-                // colour — at every zoom, not only once the tiles are too small
-                // to mark. A flowering tile is washed toward its blossom colour
-                // and the blossom glyph is then drawn on top of it. This used to
-                // be an either/or, with close zooms instead stamping a filled
-                // canopy silhouette under the flower; on a hexagonal map that
-                // read as a second, smaller tile drawn inside the first.
-                //
-                // How hard it washes has to follow how much of the block is
-                // actually in blossom, or the map changes colour as you zoom: a
-                // block holding one flowering tile in 256 was being tinted
-                // exactly as strongly as a field in full bloom, so country that
-                // read green tile-by-tile turned cream the moment the tiles
-                // merged. The square root keeps a small patch visible from a
-                // distance — the point of showing it at all — while letting a
-                // full field reach the same strength it has close up.
-                //
-                // The wash is toward the species' own colour, not toward a pale
-                // blossom white: washing to white bleached a whole island of
-                // mixed country to one shade of cream at the far zoom, which
-                // hid the very terrain the relief is there to show.
-                if let Some((stand, col)) = petals {
-                    let wash = stand.vigour.clamp(0.0, 1.0).powf(0.75) * BLOOM_WASH;
-                    fill = lerp(fill, col, wash);
+        // Zoomed out, the lattice is the whole of what this loop produces:
+        // `Detail` withholds every per-tile cue the moment tiles merge, so
+        // there are no outlines and no blossom marks, only fills. That is what
+        // makes the far view cacheable whole — and it is the view that costs
+        // most, because a merged cell covers `lod²` tiles and so the window
+        // holds as many hexagons as the budget allows however far out you go.
+        //
+        // Close in it is not cached, deliberately. At `lod == 1` each tile's
+        // fill is washed toward its species' colour by how much forage is
+        // standing on it, and that moves every tick as bees work the patch and
+        // it regrows. `World`'s own row stamps cannot help: they are stamped
+        // for a patch's *look* — which blossom, and whether it reads as in
+        // flower at all — precisely because the levels underneath move
+        // constantly. A cache keyed on them would freeze a flow.
+        let coarse = if lod > 1 {
+            let key = LatticeKey::of(summary, rect, cam, size, lod, month, &sun, world, draw_size);
+            let mut cache: LatticeCache =
+                ui.data_mut(|d| std::mem::take(d.get_temp_mut_or_default(lattice_cache_id())));
+            let mesh = cache.get_or_build(&key, || {
+                let mut mesh = Mesh::default();
+                for cy in cy0..=cy1 {
+                    for cx in cx0..=cx1 {
+                        if let Some((c, fill, tilt, _)) = lattice_cell(
+                            world,
+                            summary,
+                            &view,
+                            terrain_cull,
+                            &relief,
+                            cx,
+                            cy,
+                            lod,
+                            month,
+                        ) {
+                            super::hex::hex_mesh_tilted(&mut mesh, c, draw_size, fill, tilt);
+                        }
+                    }
                 }
-                // The coarse lattice is a hex grid in its own right — columns
-                // `lod · COL_STEP` apart, odd ones half a coarse row lower — so
-                // its hexes tile exactly as the fine ones do.
-                let wx = cx as f32 * lod as f32 * hex::COL_STEP;
-                let wy = (cy as f32 + 0.5 * (cx & 1) as f32) * lod as f32;
-                let c = view.to_screen(vec2(wx, wy));
-                if !terrain_cull.contains(c) {
-                    continue;
+                // The hour's light, laid over the finished lattice in one pass
+                // — and baked into what is cached, because the sun's own state
+                // is part of the key.
+                for v in &mut mesh.vertices {
+                    v.color = sun.apply(v.color);
                 }
-                // Light the ground: shade it for the lie of the land, then
-                // give it the hour's own colour.
-                let (dzdx, dzdy) = patch.slope;
-                // Shaded for the lie of the land. The hour's own light is laid
-                // on afterwards — over the blossoms too, in one pass across the
-                // finished meshes, so a field and the flowers standing in it
-                // are lit by the same sun instead of only the ground dimming
-                // at dusk.
-                let fill = scale(fill, relief.shade(dzdx, dzdy));
-                // The same slope, as a shading gradient *across* the hexagon,
-                // so neighbouring tiles blend into one hillside instead of
-                // reading as a staircase of flat chips. Capped, or a cliff
-                // turns one tile into a black-and-white wedge.
-                let tilt = vec2(
-                    (-dzdx * TILT).clamp(-0.14, 0.14),
-                    (-dzdy * TILT).clamp(-0.14, 0.14),
-                );
-                super::hex::hex_mesh_tilted(&mut fills, c, draw_size, fill, tilt);
-                if edge != Stroke::NONE {
-                    edges.push(super::hex::hex_outline_flat(c, draw_size, edge));
-                }
-                if let Some((stand, col)) = petals.filter(|_| detail.mark) {
-                    if detail.flower {
-                        // Room for petals: draw the species' own blossom in the
-                        // middle of its tile, sized to sit inside it with
-                        // ground showing around it, and softened onto the
-                        // terrain it stands on.
-                        //
-                        // Centred, deliberately. The blossom used to be nudged
-                        // off-centre so that a field did not read as a decal
-                        // sheet of identical stamps — which was the right call
-                        // while a canopy silhouette filled the tile and the
-                        // blossom only had to sit somewhere within it. With the
-                        // canopy gone the glyph is the only thing in the tile,
-                        // and a lone mark set off-centre does not read as a
-                        // flower that happened to come up there; it reads as a
-                        // mark that has slipped. The variety now comes from
-                        // size and from `tile_rot`, neither of which can look
-                        // like a mistake.
-                        let jr = super::terrain::jitter(cx, cy, 0x01EA_F1E5);
-                        let r = cell * (0.33 + 0.12 * jr);
-                        flower::add(&mut blossoms, c, r, stand, flower::tile_rot(cx, cy), fill);
-                    } else {
-                        // Too small for petals, but the dot can still carry how
-                        // much is on offer: a thin or worked-over patch makes a
-                        // smaller mark than a field in full flow.
-                        let weight = (0.55 + 0.45 * stand.vigour) * (0.7 + 0.3 * stand.standing);
-                        painter.circle_filled(c, (cell * 0.22 * weight).max(1.0), sun.apply(col));
+                mesh
+            });
+            ui.data_mut(|d| d.insert_temp(lattice_cache_id(), cache));
+            Some(mesh)
+        } else {
+            None
+        };
+        // Close in, each cell is built and drawn here. Zoomed out the whole
+        // lattice came out of the cache above and this loop does not run at all.
+        if coarse.is_none() {
+            for cy in cy0..=cy1 {
+                for cx in cx0..=cx1 {
+                    let Some((c, fill, tilt, petals)) = lattice_cell(
+                        world,
+                        summary,
+                        &view,
+                        terrain_cull,
+                        &relief,
+                        cx,
+                        cy,
+                        lod,
+                        month,
+                    ) else {
+                        continue;
+                    };
+                    super::hex::hex_mesh_tilted(&mut fills, c, draw_size, fill, tilt);
+                    if edge != Stroke::NONE {
+                        edges.push(super::hex::hex_outline_flat(c, draw_size, edge));
+                    }
+                    if let Some((stand, col)) = petals.filter(|_| detail.mark) {
+                        if detail.flower {
+                            // Room for petals: draw the species' own blossom in the
+                            // middle of its tile, sized to sit inside it with
+                            // ground showing around it, and softened onto the
+                            // terrain it stands on.
+                            //
+                            // Centred, deliberately. The blossom used to be nudged
+                            // off-centre so that a field did not read as a decal
+                            // sheet of identical stamps — which was the right call
+                            // while a canopy silhouette filled the tile and the
+                            // blossom only had to sit somewhere within it. With the
+                            // canopy gone the glyph is the only thing in the tile,
+                            // and a lone mark set off-centre does not read as a
+                            // flower that happened to come up there; it reads as a
+                            // mark that has slipped. The variety now comes from
+                            // size and from `tile_rot`, neither of which can look
+                            // like a mistake.
+                            let jr = super::terrain::jitter(cx, cy, 0x01EA_F1E5);
+                            let r = cell * (0.33 + 0.12 * jr);
+                            flower::add(&mut blossoms, c, r, stand, flower::tile_rot(cx, cy), fill);
+                        } else {
+                            // Too small for petals, but the dot can still carry how
+                            // much is on offer: a thin or worked-over patch makes a
+                            // smaller mark than a field in full flow.
+                            let weight =
+                                (0.55 + 0.45 * stand.vigour) * (0.7 + 0.3 * stand.standing);
+                            painter.circle_filled(
+                                c,
+                                (cell * 0.22 * weight).max(1.0),
+                                sun.apply(col),
+                            );
+                        }
                     }
                 }
             }
         }
-        if !fills.is_empty() {
+        if let Some(mesh) = coarse {
+            painter.add(Shape::mesh(mesh));
+        } else if !fills.is_empty() {
             for v in &mut fills.vertices {
                 v.color = sun.apply(v.color);
             }
@@ -1178,5 +1343,222 @@ mod tests {
             let c = hex::center(x, y);
             assert!((wx - c.x).abs() < 1e-5 && (wy - c.y).abs() < 1e-5);
         }
+    }
+}
+
+#[cfg(test)]
+mod lattice_cache_tests {
+    use super::*;
+    use crate::sim::MapKind;
+
+    const RECT: egui::Rect = egui::Rect {
+        min: egui::Pos2 { x: 0.0, y: 0.0 },
+        max: egui::Pos2 {
+            x: 1200.0,
+            y: 800.0,
+        },
+    };
+
+    /// A world big enough that a whole-island view has to merge tiles, with
+    /// some of it explored so the summary has something to say.
+    fn world_app() -> crate::App {
+        let mut app = crate::App::with_seed_map(11, MapKind::Procedural { w: 220, h: 160 });
+        for _ in 0..200 {
+            app.tick();
+        }
+        app
+    }
+
+    /// One headless frame of the overworld, with the shapes it drew and how
+    /// many times the far lattice has been built since `ctx` was made.
+    fn draw(
+        ctx: &egui::Context,
+        app: &crate::App,
+        overview: &mut MapOverview,
+        summary: &mut MapSummary,
+        cam: Vec2,
+        size: f32,
+    ) -> (Vec<egui::Shape>, usize) {
+        let input = egui::RawInput {
+            screen_rect: Some(RECT),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| {
+            draw_overworld(ui, app, overview, summary, cam, size, 0.0);
+        });
+        let builds = ctx.data_mut(|d| {
+            d.get_temp::<LatticeCache>(lattice_cache_id())
+                .map(|c| c.stats().0)
+                .unwrap_or(0)
+        });
+        (out.shapes.into_iter().map(|c| c.shape).collect(), builds)
+    }
+
+    /// The lattice out of a frame's shapes: the ground goes down as one mesh,
+    /// and it is far the largest thing drawn.
+    fn lattice(shapes: &[egui::Shape]) -> egui::epaint::Mesh {
+        shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Mesh(m) => Some((**m).clone()),
+                _ => None,
+            })
+            .max_by_key(|m| m.vertices.len())
+            .expect("the overworld draws a mesh")
+    }
+
+    /// A mesh's geometry as one number: how many vertices, where they are and
+    /// what colour they are.
+    fn digest(m: &egui::epaint::Mesh) -> (usize, usize, u64) {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        for v in &m.vertices {
+            mix(v.pos.x.to_bits() as u64);
+            mix(v.pos.y.to_bits() as u64);
+            mix(v
+                .color
+                .to_array()
+                .iter()
+                .fold(0u64, |a, &c| a << 8 | c as u64));
+        }
+        for i in &m.indices {
+            mix(*i as u64);
+        }
+        (m.vertices.len(), m.indices.len(), h)
+    }
+
+    /// A zoom that merges tiles without crossing into the raster overview, so
+    /// the lattice really is the cached path.
+    fn far() -> f32 {
+        let size = 1.6;
+        assert!(
+            (2..=MAX_LOD).contains(&lod_for(size, 220 * 160)),
+            "pick a zoom that merges tiles but still draws hexes"
+        );
+        size
+    }
+
+    /// **The load-bearing test of this cache.** Ground served out of the cache
+    /// is the same ground, vertex for vertex and colour for colour, as ground
+    /// built from scratch. There is no display to check this on.
+    #[test]
+    fn cached_ground_is_the_ground_that_would_have_been_built() {
+        let app = world_app();
+        let (mut ov, mut sm) = (MapOverview::default(), MapSummary::default());
+        let ctx = egui::Context::default();
+
+        let (shapes, builds) = draw(&ctx, &app, &mut ov, &mut sm, Vec2::ZERO, far());
+        assert_eq!(builds, 1, "the first draw must build");
+        let fresh = digest(&lattice(&shapes));
+        assert!(fresh.0 > 1000, "a far frame is thousands of vertices");
+
+        let (shapes, builds) = draw(&ctx, &app, &mut ov, &mut sm, Vec2::ZERO, far());
+        assert_eq!(builds, 1, "the second draw must not build");
+        assert_eq!(
+            digest(&lattice(&shapes)),
+            fresh,
+            "the cached ground differs"
+        );
+
+        // A context that has never seen it agrees with both.
+        let other = egui::Context::default();
+        let (mut ov2, mut sm2) = (MapOverview::default(), MapSummary::default());
+        let (shapes, _) = draw(&other, &app, &mut ov2, &mut sm2, Vec2::ZERO, far());
+        assert_eq!(digest(&lattice(&shapes)), fresh);
+    }
+
+    /// Nothing moved, so nothing is rebuilt, however many frames go by.
+    #[test]
+    fn a_still_map_is_built_once() {
+        let app = world_app();
+        let (mut ov, mut sm) = (MapOverview::default(), MapSummary::default());
+        let ctx = egui::Context::default();
+        for _ in 0..40 {
+            draw(&ctx, &app, &mut ov, &mut sm, Vec2::ZERO, far());
+        }
+        let (_, builds) = draw(&ctx, &app, &mut ov, &mut sm, Vec2::ZERO, far());
+        assert_eq!(builds, 1, "a map nothing touched was rebuilt");
+    }
+
+    /// Everything that changes the picture has to change the key.
+    #[test]
+    fn every_change_to_the_picture_rebuilds_it() {
+        let app = world_app();
+        let (mut ov, mut sm) = (MapOverview::default(), MapSummary::default());
+        let ctx = egui::Context::default();
+        let base = draw(&ctx, &app, &mut ov, &mut sm, Vec2::ZERO, far()).1;
+
+        // Panning.
+        let n = draw(&ctx, &app, &mut ov, &mut sm, vec2(9.0, 4.0), far()).1;
+        assert!(n > base, "a pan did not rebuild");
+
+        // Zooming.
+        let m = draw(&ctx, &app, &mut ov, &mut sm, vec2(9.0, 4.0), far() * 1.3).1;
+        assert!(m > n, "a zoom did not rebuild");
+
+        // The sun moving. Running the clock on also reveals world and refreshes
+        // the summary, so this covers the data side too; what it proves is that
+        // a map drawn an hour later is not the map drawn now.
+        let mut later = world_app();
+        for _ in 0..4000 {
+            later.tick();
+        }
+        let before = draw(&ctx, &later, &mut ov, &mut sm, vec2(9.0, 4.0), far() * 1.3).1;
+        assert!(before > m, "an hour's light and reveal did not rebuild");
+    }
+
+    /// Re-deriving the pyramid is a new version, and a new version is a new
+    /// mesh — the summary refreshes lazily, so "the world changed" and "the
+    /// summary says something different" are not the same moment.
+    #[test]
+    fn resummarising_is_a_new_key() {
+        let app = world_app();
+        let mut sm = MapSummary::default();
+        let mut ov = MapOverview::default();
+        let ctx = egui::Context::default();
+        draw(&ctx, &app, &mut ov, &mut sm, Vec2::ZERO, far());
+        let v = sm.version();
+        assert!(v > 0, "drawing the map builds the pyramid");
+
+        // A fresh summary for the same world: same picture, but it cannot be
+        // assumed to be, so it must be a different key.
+        let mut other = MapSummary::default();
+        let builds = draw(&ctx, &app, &mut ov, &mut other, Vec2::ZERO, far()).1;
+        assert!(builds > 1, "a rebuilt pyramid did not rebuild the mesh");
+    }
+
+    /// Close in the ground is not cached at all: the fill follows standing
+    /// forage, which moves every tick.
+    #[test]
+    fn the_near_map_is_never_cached() {
+        let app = world_app();
+        let (mut ov, mut sm) = (MapOverview::default(), MapSummary::default());
+        let ctx = egui::Context::default();
+        let size = 14.0;
+        assert_eq!(lod_for(size, 220 * 160), 1, "this zoom should be tile-wise");
+        for _ in 0..5 {
+            let (_, builds) = draw(&ctx, &app, &mut ov, &mut sm, Vec2::ZERO, size);
+            assert_eq!(builds, 0, "the near map went through the cache");
+        }
+    }
+
+    /// The cache holds a bounded number of maps however far you roam.
+    #[test]
+    fn the_lattice_cache_stays_bounded() {
+        let app = world_app();
+        let (mut ov, mut sm) = (MapOverview::default(), MapSummary::default());
+        let ctx = egui::Context::default();
+        for i in 0..40 {
+            draw(&ctx, &app, &mut ov, &mut sm, vec2(i as f32, 0.0), far());
+        }
+        let held = ctx.data_mut(|d| {
+            d.get_temp::<LatticeCache>(lattice_cache_id())
+                .map(|c| c.len())
+                .unwrap_or(0)
+        });
+        assert!(held <= super::super::cache::CAPACITY, "{held} held");
     }
 }

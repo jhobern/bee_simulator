@@ -117,6 +117,13 @@ pub struct Block {
 /// The pyramid itself. Cheap to hold: every level together is a third again the
 /// size of the finest, and the finest is a quarter of the map's tile count at
 /// six bytes a cell.
+/// The next pyramid stamp. See [`MapSummary::version`].
+fn next_version() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 pub struct MapSummary {
     levels: Vec<Level>,
     /// World dimensions the pyramid was built for.
@@ -132,6 +139,19 @@ pub struct MapSummary {
     /// World row the next search for changed rows starts at, so the work is
     /// shared round the map rather than always restarting at the top.
     cursor: i32,
+    /// A fresh stamp every time any of the pyramid is re-derived.
+    ///
+    /// The far-out map is drawn entirely out of this pyramid, so a renderer
+    /// holding on to the mesh it built from it needs to know when the pyramid
+    /// has moved under it. The refresh is deliberately lazy — a band of rows
+    /// at a time, on a timer — so "has the world changed?" is not the same
+    /// question as "does the summary say something different?", and it is the
+    /// latter that decides what gets drawn.
+    ///
+    /// Drawn from a counter shared by every summary in the process rather than
+    /// counted per summary, so that two summaries can never offer the same
+    /// stamp for different pyramids. Zero means nothing has been derived yet.
+    version: u64,
 }
 
 impl Default for MapSummary {
@@ -148,7 +168,13 @@ impl MapSummary {
             seen: Vec::new(),
             built_month: None,
             cursor: 0,
+            version: 0,
         }
+    }
+
+    /// How many times the pyramid has been re-derived. See [`MapSummary::version`].
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     /// Bring the pyramid up to date, to be called once before sampling a frame.
@@ -318,6 +344,7 @@ impl MapSummary {
 
     /// Size the levels for a world, discarding whatever was there before.
     fn allocate(&mut self, world: &World) {
+        self.version = next_version();
         self.levels.clear();
         self.seen = vec![0; world.h.max(0) as usize];
         let (mut w, mut h) = (div_up(world.w, 2), div_up(world.h, 2));
@@ -344,6 +371,7 @@ impl MapSummary {
     /// sweep of the whole map would have — no seam where a rebuilt row meets
     /// its neighbour.
     fn resummarise(&mut self, world: &World, month: Month, rows: &[i32]) {
+        self.version = next_version();
         let (w, h) = (self.levels[0].w, self.levels[0].h);
         for &ry in rows {
             if ry < 0 || ry >= h {

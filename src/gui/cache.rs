@@ -98,33 +98,19 @@ impl<K: Eq + Clone, V> Cache<K, V> {
 
     /// How many times this cache has had to build, and how many times it has
     /// not.
+    ///
+    /// Only the tests and the standing geometry diagnostic ask; the views
+    /// themselves have no use for it.
+    #[cfg(test)]
     pub fn stats(&self) -> (usize, usize) {
         (self.builds, self.hits)
     }
 
     /// How many results are held. Bounded by [`CAPACITY`].
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
-}
-
-/// Quantise a float for use in a cache key, to `step`.
-///
-/// Returns an integer so that the key compares exactly — two floats that are
-/// "nearly equal" are not a cache hit unless they round to the same step, and
-/// `NaN` would never equal itself.
-///
-/// **The caller must then draw at the quantised value**, not at the one it
-/// started with, or the cached geometry is not what the view would have drawn.
-/// That is the whole reason this returns the step index rather than a rounded
-/// float: it is awkward to use it as a key without also using it as the value.
-pub fn quantise(v: f32, step: f32) -> i32 {
-    (v / step).round() as i32
-}
-
-/// The value [`quantise`] stands for.
-pub fn dequantise(q: i32, step: f32) -> f32 {
-    q as f32 * step
 }
 
 #[cfg(test)]
@@ -176,13 +162,5 @@ mod tests {
         // Pushing one more now evicts 1, not the freshened 0.
         c.get_or_build(&100, || 100);
         c.get_or_build(&0, || panic!("0 should have survived"));
-    }
-
-    #[test]
-    fn quantising_round_trips_to_the_step() {
-        for (v, step) in [(13.74_f32, 0.25_f32), (-2.1, 0.5), (0.0, 1.0 / 64.0)] {
-            let q = dequantise(quantise(v, step), step);
-            assert!((q - v).abs() <= step * 0.5 + 1e-6, "{v} -> {q}");
-        }
     }
 }
