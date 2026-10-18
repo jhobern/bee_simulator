@@ -129,96 +129,16 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
 
     bars.draw(&painter, sel);
 
-    // How dark each cell's wax is, from the cocoons the simulation has recorded
-    // in it: the nest goes from gold to near-black as it raises brood, while
-    // the honey arch above it stays pale however long it is worked over.
-    let stain = stain_map(frame, cols, rows);
-
-    // The whole comb goes into one vertex-coloured mesh: a frame is hundreds of
-    // cells and each is several shaded polygons, which is far too much to hand
-    // the tessellator as separate shapes every frame.
-    let mut mesh = egui::epaint::Mesh::default();
-
-    // Comb is one sheet of wax welded to the bars, not a tray of loose cells.
-    // Hexagons tessellate perfectly in the middle of the grid, but at its
-    // boundary they leave triangular notches along the top and bottom and a
-    // half-cell step down each side, where the odd rows are staggered across;
-    // with nothing behind them those read as holes punched through to the dark
-    // of the hive body. Each border cell therefore lays down a patch of its own
-    // wax first, stretched out to the timber, so the comb meets the frame in
-    // solid wax the way a drawn frame does. Only the border needs it, and the
-    // patch takes the neighbouring cell's stain, so a dark nest runs to the
-    // bars dark and the pale honey arch above it runs to them pale.
-    let w = SQRT3 * size;
-    for y in 0..rows {
-        for x in 0..cols {
-            if x > 0 && x + 1 < cols && y > 0 && y + 1 < rows {
-                continue;
-            }
-            let c = offset_center(origin, size, x, y);
-            // The half-pixel overlap keeps neighbouring patches from leaving a
-            // seam of background between them after rounding.
-            let patch = Rect::from_min_max(
-                pos2(
-                    if x == 0 {
-                        combed.left()
-                    } else {
-                        c.x - w * 0.5 - 0.5
-                    },
-                    if y == 0 {
-                        combed.top()
-                    } else {
-                        c.y - size - 0.5
-                    },
-                ),
-                pos2(
-                    if x + 1 == cols {
-                        combed.right()
-                    } else {
-                        c.x + w * 0.5 + 0.5
-                    },
-                    if y + 1 == rows {
-                        combed.bottom()
-                    } else {
-                        c.y + size + 0.5
-                    },
-                ),
-            );
-            // A shade under the cell itself: the wax between and around the
-            // cell mouths lies below their rims and is in their shadow.
-            let tone = wax::wax(stain[y * cols + x], wax::cell_seed(sel, x, y));
-            mesh.add_colored_rect(patch, tone.gamma_multiply(0.80));
-        }
-    }
-
-    // A cell being built, filled or laid keeps its old look until the bee (or,
-    // for a new egg, the queen) working it has walked over and settled —
-    // mirroring the terminal view — so nothing pops into place. The holds are
-    // read once for the frame rather than searched for per cell.
-    let shown = hive.shown_frame(sel, tick);
-    for y in 0..rows {
-        for x in 0..cols {
-            let cell = shown.get(x, y);
-            let center = offset_center(origin, size, x, y);
-            // The flower this cell's pollen was actually packed from, so the
-            // stores read as a record of what the colony has been working.
-            // Cured cells take the same hue, darkened by the ferment and the
-            // honey glaze over it.
-            let raw = crate::pollen::hue(frame.pollen_at(Frame::idx(x, y)), sel, x, y);
-            let (pr, pg, pb) = if cell.is_bee_bread() {
-                crate::pollen::cured(raw)
-            } else {
-                raw
-            };
-            let style = wax::Style {
-                stain: stain[y * cols + x],
-                seed: wax::cell_seed(sel, x, y),
-                pollen: Color32::from_rgb(pr, pg, pb),
-                patch: wax::cell_seed(sel, x / 6, y / 4),
-            };
-            wax::draw_cell(&mut mesh, center, size, cell, &style);
-        }
-    }
+    // The comb itself is built once per *change*, not once per frame. See
+    // [`CombKey`] for what counts as a change and [`build_comb_mesh`] for what
+    // is in the mesh.
+    let key = CombKey::of(hive, sel, tick, origin, size, combed);
+    let mut cache: CombCache =
+        ui.data_mut(|d| std::mem::take(d.get_temp_mut_or_default(comb_cache_id())));
+    let mesh = cache.get_or_build(&key, || {
+        build_comb_mesh(hive, sel, tick, origin, size, combed)
+    });
+    ui.data_mut(|d| d.insert_temp(comb_cache_id(), cache));
     painter.add(egui::Shape::mesh(mesh));
 
     // The light inside a hive falls away fast from the one small door, so the
@@ -1048,6 +968,202 @@ fn bar(painter: &egui::Painter, r: Rect, along_x: bool, seed: u32) {
     painter.line_segment([r.right_top(), r.right_bottom()], Stroke::new(1.0, dark));
 }
 
+/// Everything the drawn comb is made of, as one comparable value.
+///
+/// A missed input here is the worst bug this caching can have: the comb would
+/// go on showing an old picture while the colony worked, which reads as the
+/// game having frozen rather than as anything being wrong with the drawing. So
+/// the parts are listed out with what each of them covers.
+///
+/// **Not** in the key, deliberately:
+///
+/// * **The light.** The comb is inside a hive. There is no sun in here: the
+///   wax is lit by a fixed convention in [`wax`] (upper-left lip, lower-right
+///   inner wall) and the body behind it by the constant `HIVE_DARK`. Nothing
+///   in the comb's colour reads [`crate::sim::time::Clock::light`], so keying
+///   on it would cost hit rate and buy nothing.
+/// * **The tick**, except through the holds below. The comb changes when a
+///   cell changes, which `generation` says exactly; a tick on its own means
+///   only that time passed.
+/// * **The crowd.** Bees, drones, the queen and the vignette are drawn over
+///   this mesh every frame and are not in it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CombKey {
+    /// Which frame, and which state of it: cells, cocoons and the pollen
+    /// record, all three of which the drawing reads. Stamps are unique across
+    /// frames as well as across one frame's history, so this also covers a
+    /// frame being moved between boxes or cloned into a nucleus — see
+    /// `Frame::generation`.
+    generation: u64,
+    /// The display overrides a cell is being held under while a bee walks over
+    /// to it, and their expiry. See `Hive::shown_frame_key`.
+    holds: u64,
+    /// The slot the frame is in. Not implied by `generation`: every per-cell
+    /// wobble in the wax is seeded off the frame index, so the same comb in a
+    /// different slot is a different picture.
+    slot: usize,
+    /// Where it is drawn and how big, to the bit.
+    ///
+    /// Deliberately *not* quantised. A quantised size would have to be the
+    /// size actually drawn at — otherwise the cached mesh is not the picture
+    /// the view would have produced — and the comb is about 70 hex radii wide,
+    /// so the 0.25 pt step the plan suggested would snap its width in jumps of
+    /// ~17 pt and its height in jumps of ~4 pt. That is plainly visible, and it
+    /// buys nothing: unlike a light level or a clock, the hex size is a step
+    /// function of the window layout, not a continuously moving quantity. It
+    /// holds perfectly still until the player drags a window edge, and while
+    /// they are dragging it, rebuilding every frame is the correct behaviour
+    /// and is what happens today.
+    origin: (u32, u32),
+    size: u32,
+    /// The opening in the woodwork, which the border cells' wax is stretched
+    /// out to. Follows from `origin` and `size` today, but it is an input to
+    /// the mesh, so it is in the key.
+    combed: (u32, u32, u32, u32),
+}
+
+impl CombKey {
+    fn of(
+        hive: &crate::sim::Hive,
+        sel: usize,
+        tick: u64,
+        origin: Pos2,
+        size: f32,
+        combed: Rect,
+    ) -> Self {
+        Self {
+            generation: hive.frames[sel].generation(),
+            holds: hive.shown_frame_key(sel, tick),
+            slot: sel,
+            origin: (origin.x.to_bits(), origin.y.to_bits()),
+            size: size.to_bits(),
+            combed: (
+                combed.left().to_bits(),
+                combed.top().to_bits(),
+                combed.right().to_bits(),
+                combed.bottom().to_bits(),
+            ),
+        }
+    }
+}
+
+type CombCache = super::cache::Cache<CombKey, egui::epaint::Mesh>;
+
+/// Where the comb cache lives between frames. All three views that draw comb —
+/// the hive, the frame bench and the split preview — share it, which is why it
+/// is in egui's data store rather than threaded through their signatures.
+fn comb_cache_id() -> egui::Id {
+    egui::Id::new("comb_mesh_cache")
+}
+
+/// Build the static comb: the border wax that welds the sheet to the timber,
+/// and every cell's lit socket and contents.
+///
+/// The whole thing goes into one vertex-coloured mesh. A frame is hundreds of
+/// cells and each is several shaded polygons, which is far too much to hand
+/// the tessellator as separate shapes — and, now, far too much to rebuild
+/// between one bee's step and the next.
+fn build_comb_mesh(
+    hive: &crate::sim::Hive,
+    sel: usize,
+    tick: u64,
+    origin: Pos2,
+    size: f32,
+    combed: Rect,
+) -> egui::epaint::Mesh {
+    let frame = &hive.frames[sel];
+    let cols = FRAME_COLS;
+    let rows = frame.rows;
+    let mut mesh = egui::epaint::Mesh::default();
+
+    // How dark each cell's wax is, from the cocoons the simulation has recorded
+    // in it: the nest goes from gold to near-black as it raises brood, while
+    // the honey arch above it stays pale however long it is worked over.
+    let stain = stain_map(frame, cols, rows);
+
+    // Comb is one sheet of wax welded to the bars, not a tray of loose cells.
+    // Hexagons tessellate perfectly in the middle of the grid, but at its
+    // boundary they leave triangular notches along the top and bottom and a
+    // half-cell step down each side, where the odd rows are staggered across;
+    // with nothing behind them those read as holes punched through to the dark
+    // of the hive body. Each border cell therefore lays down a patch of its own
+    // wax first, stretched out to the timber, so the comb meets the frame in
+    // solid wax the way a drawn frame does. Only the border needs it, and the
+    // patch takes the neighbouring cell's stain, so a dark nest runs to the
+    // bars dark and the pale honey arch above it runs to them pale.
+    let w = SQRT3 * size;
+    for y in 0..rows {
+        for x in 0..cols {
+            if x > 0 && x + 1 < cols && y > 0 && y + 1 < rows {
+                continue;
+            }
+            let c = offset_center(origin, size, x, y);
+            // The half-pixel overlap keeps neighbouring patches from leaving a
+            // seam of background between them after rounding.
+            let patch = Rect::from_min_max(
+                pos2(
+                    if x == 0 {
+                        combed.left()
+                    } else {
+                        c.x - w * 0.5 - 0.5
+                    },
+                    if y == 0 {
+                        combed.top()
+                    } else {
+                        c.y - size - 0.5
+                    },
+                ),
+                pos2(
+                    if x + 1 == cols {
+                        combed.right()
+                    } else {
+                        c.x + w * 0.5 + 0.5
+                    },
+                    if y + 1 == rows {
+                        combed.bottom()
+                    } else {
+                        c.y + size + 0.5
+                    },
+                ),
+            );
+            // A shade under the cell itself: the wax between and around the
+            // cell mouths lies below their rims and is in their shadow.
+            let tone = wax::wax(stain[y * cols + x], wax::cell_seed(sel, x, y));
+            mesh.add_colored_rect(patch, tone.gamma_multiply(0.80));
+        }
+    }
+
+    // A cell being built, filled or laid keeps its old look until the bee (or,
+    // for a new egg, the queen) working it has walked over and settled —
+    // mirroring the terminal view — so nothing pops into place. The holds are
+    // read once for the frame rather than searched for per cell.
+    let shown = hive.shown_frame(sel, tick);
+    for y in 0..rows {
+        for x in 0..cols {
+            let cell = shown.get(x, y);
+            let center = offset_center(origin, size, x, y);
+            // The flower this cell's pollen was actually packed from, so the
+            // stores read as a record of what the colony has been working.
+            // Cured cells take the same hue, darkened by the ferment and the
+            // honey glaze over it.
+            let raw = crate::pollen::hue(frame.pollen_at(Frame::idx(x, y)), sel, x, y);
+            let (pr, pg, pb) = if cell.is_bee_bread() {
+                crate::pollen::cured(raw)
+            } else {
+                raw
+            };
+            let style = wax::Style {
+                stain: stain[y * cols + x],
+                seed: wax::cell_seed(sel, x, y),
+                pollen: Color32::from_rgb(pr, pg, pb),
+                patch: wax::cell_seed(sel, x / 6, y / 4),
+            };
+            wax::draw_cell(&mut mesh, center, size, cell, &style);
+        }
+    }
+    mesh
+}
+
 /// How dark the wax is across a frame, cell by cell, in 0..=1.
 ///
 /// Comb darkens from what has been *raised* in it, not from being walked on.
@@ -1188,6 +1304,197 @@ fn brood_line(label: &str, age: u32, stage_ticks: u32, next: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::sim::MapKind;
+
+    /// A colony with comb worth drawing, and the hive open.
+    fn hive_app() -> crate::App {
+        let mut app = crate::App::with_seed_map(7, MapKind::Procedural { w: 24, h: 16 });
+        app.view = crate::app::ViewMode::Hive;
+        for _ in 0..600 {
+            app.tick();
+        }
+        app
+    }
+
+    const RECT: egui::Rect = egui::Rect {
+        min: egui::Pos2 { x: 0.0, y: 0.0 },
+        max: egui::Pos2 { x: 900.0, y: 500.0 },
+    };
+
+    /// Draw one headless frame of the comb into `ctx`, returning the shapes it
+    /// produced and how many times the comb mesh has been built since `ctx`
+    /// was made.
+    fn draw(ctx: &egui::Context, app: &crate::App, rect: egui::Rect) -> (Vec<egui::Shape>, usize) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, rect.max.to_vec2())),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| draw_comb(ui, app, 0.0, rect));
+        let builds = ctx.data_mut(|d| {
+            d.get_temp::<CombCache>(comb_cache_id())
+                .map(|c| c.stats().0)
+                .unwrap_or(0)
+        });
+        (out.shapes.into_iter().map(|c| c.shape).collect(), builds)
+    }
+
+    /// The comb mesh out of a frame's shapes: everything the comb lays down
+    /// goes into one mesh, and it is far the largest thing on the frame.
+    fn comb_mesh(shapes: &[egui::Shape]) -> egui::epaint::Mesh {
+        shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Mesh(m) => Some((**m).clone()),
+                _ => None,
+            })
+            .max_by_key(|m| m.vertices.len())
+            .expect("the comb draws a mesh")
+    }
+
+    /// A mesh's geometry as one number: how many vertices, where they are and
+    /// what colour they are. Two meshes with the same digest draw the same
+    /// picture.
+    fn digest(m: &egui::epaint::Mesh) -> (usize, usize, u64) {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        for v in &m.vertices {
+            mix(v.pos.x.to_bits() as u64);
+            mix(v.pos.y.to_bits() as u64);
+            mix(v
+                .color
+                .to_array()
+                .iter()
+                .fold(0u64, |a, &c| a << 8 | c as u64));
+        }
+        for i in &m.indices {
+            mix(*i as u64);
+        }
+        (m.vertices.len(), m.indices.len(), h)
+    }
+
+    /// **The load-bearing test of this cache.** A comb served out of the cache
+    /// is the same comb, vertex for vertex and colour for colour, as one built
+    /// from scratch.
+    ///
+    /// There is no display to check this on, so this is the only thing between
+    /// a keying mistake and a player looking at a frozen frame.
+    #[test]
+    fn a_cached_comb_is_the_comb_that_would_have_been_built() {
+        let app = hive_app();
+
+        // Cold: a context that has never drawn this comb.
+        let cold = egui::Context::default();
+        let (shapes, builds) = draw(&cold, &app, RECT);
+        assert_eq!(builds, 1, "the first draw must build");
+        let fresh = digest(&comb_mesh(&shapes));
+
+        // Warm: the same comb again, served out of the cache.
+        let (shapes, builds) = draw(&cold, &app, RECT);
+        assert_eq!(builds, 1, "the second draw must not build");
+        assert_eq!(
+            digest(&comb_mesh(&shapes)),
+            fresh,
+            "the cached comb differs"
+        );
+
+        // And a context that has never seen it agrees with both.
+        let other = egui::Context::default();
+        let (shapes, _) = draw(&other, &app, RECT);
+        assert_eq!(digest(&comb_mesh(&shapes)), fresh);
+        assert!(fresh.0 > 1000, "a frame of comb is thousands of vertices");
+    }
+
+    /// Nothing changed, so nothing is rebuilt — however many frames go by.
+    #[test]
+    fn a_still_comb_is_built_once() {
+        let app = hive_app();
+        let ctx = egui::Context::default();
+        for _ in 0..30 {
+            draw(&ctx, &app, RECT);
+        }
+        let (_, builds) = draw(&ctx, &app, RECT);
+        assert_eq!(builds, 1, "a comb that nothing touched was rebuilt");
+    }
+
+    /// Each of the four things that change the picture forces a rebuild. A
+    /// missed one here is a comb that stops updating.
+    #[test]
+    fn every_change_to_the_picture_rebuilds_it() {
+        let ctx = egui::Context::default();
+        let mut app = hive_app();
+        let (_, mut builds) = draw(&ctx, &app, RECT);
+        assert_eq!(builds, 1);
+
+        let mut step = |app: &crate::App, rect, why: &str| {
+            let (_, b) = draw(&ctx, app, rect);
+            assert_eq!(b, builds + 1, "{why} did not rebuild the comb");
+            builds = b;
+        };
+
+        // A cell.
+        let sel = app.current_hive().selected_frame;
+        app.current_hive_mut().frames[sel].set(5, 5, Cell::CappedHoney(6.0));
+        step(&app, RECT, "a changed cell");
+
+        // Cocoons: the wax darkens, but no cell's contents move.
+        app.current_hive_mut().frames[sel].add_cocoon(Frame::idx(6, 5));
+        step(&app, RECT, "a new cocoon");
+
+        // The pollen record: the cell's colour, with the cell unchanged.
+        app.current_hive_mut().frames[sel]
+            .set_pollen(Frame::idx(7, 5), crate::pollen::Source::from_code(1));
+        step(&app, RECT, "a changed pollen record");
+
+        // A size change.
+        let smaller = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(700.0, 420.0));
+        step(&app, smaller, "a resized view");
+
+        // A work spot: the cell is unchanged, but a bee is walking over to it
+        // and the frame must show its old look until she arrives.
+        let tick = app.clock.tick;
+        app.current_hive_mut()
+            .work_spots
+            .push(crate::sim::WorkSpot {
+                frame: sel,
+                idx: Frame::idx(9, 5),
+                display: Cell::Bare,
+                reveal_at: tick + 50,
+            });
+        step(&app, RECT, "a new work spot");
+
+        // ...and the hold expiring, which mutates nothing at all: the spot is
+        // still in the list, the clock has simply passed it.
+        app.clock.tick = tick + 60;
+        step(&app, RECT, "a work spot expiring");
+    }
+
+    /// Drawing more distinct combs than the cache holds keeps it at the bound
+    /// rather than growing it. Done by resizing, which is the key component
+    /// that can take unboundedly many values — a box only has so many frames.
+    #[test]
+    fn the_comb_cache_stays_bounded() {
+        let ctx = egui::Context::default();
+        let mut app = hive_app();
+        let n = app.current_hive().frames.len();
+        for f in 0..n {
+            app.current_hive_mut().selected_frame = f;
+            draw(&ctx, &app, RECT);
+        }
+        for i in 0..40 {
+            let w = 700.0 + i as f32 * 3.0;
+            draw(
+                &ctx,
+                &app,
+                egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(w, 420.0)),
+            );
+        }
+        let held = ctx.data_mut(|d| d.get_temp::<CombCache>(comb_cache_id()).unwrap().len());
+        assert_eq!(held, super::super::cache::CAPACITY);
+    }
 
     /// The crowd on a frame is two shapes however many bees are on it, and the
     /// shadows go down before the bees so that no bee's shadow lands on her
