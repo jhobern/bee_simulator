@@ -434,10 +434,18 @@ impl Clock {
     pub fn ticks_until_dusk(&self) -> f32 {
         let t = self.time_of_day();
         let (sr, ss) = self.sun_times();
-        let usable = if t < sr {
-            self.photoperiod() // a full day's light is still ahead
+        let usable = if t < sr || t > ss {
+            // Dark, either side of midnight. There is no daylight to spend on a
+            // trip starting now. This used to hand back a whole photoperiod
+            // before sunrise — "a full day's light is still ahead" — which is
+            // true of the day but not of the moment, and it licensed foragers
+            // to set out at 3 a.m. on full-length trips. Nothing acted on it
+            // only because `App::forage_factor` independently scales to zero in
+            // the dark; this function's own contract, one line above, is that
+            // it reads 0 once it is dark.
+            0.0
         } else {
-            (ss - t).max(0.0)
+            ss - t
         };
         usable * TICKS_PER_DAY as f32
     }
@@ -814,6 +822,34 @@ mod tests {
         let day = season_index * DAYS_PER_SEASON;
         let tick = day * TICKS_PER_DAY + (frac * TICKS_PER_DAY as f32) as u64;
         Clock { tick }
+    }
+
+    #[test]
+    fn there_is_no_daylight_left_to_spend_once_it_is_dark() {
+        // The contract is that this reads 0 once it is dark. Before sunrise it
+        // used to hand back a whole photoperiod — true of the day ahead, but
+        // not of a trip setting out now — which would have let foragers launch
+        // full-length trips at 3 a.m.
+        for season in 0..4 {
+            let noon = clock_at(season, 0.5);
+            assert!(
+                noon.ticks_until_dusk() > 0.0,
+                "season {season}: midday should have daylight left"
+            );
+            for frac in [0.0, 0.05, 0.1, 0.9, 0.95, 0.999] {
+                let c = clock_at(season, frac);
+                if c.light() > 0.0 {
+                    continue; // long summer days reach into these hours
+                }
+                assert_eq!(
+                    c.ticks_until_dusk(),
+                    0.0,
+                    "season {season} at {frac} of the day is dark (light {}), \
+                     so no daylight remains to spend",
+                    c.light()
+                );
+            }
+        }
     }
 
     #[test]
@@ -1416,11 +1452,15 @@ mod tests {
         let winter = clock_at(3, 0.5); // noon
         assert!(summer.season() == Season::Summer);
         assert!(winter.season() == Season::Winter);
-        // Full daylight budget at dawn is larger in summer than winter.
-        let summer_dawn = clock_at(1, 0.0);
-        let winter_dawn = clock_at(3, 0.0);
+        // Daylight still to come at noon is half the photoperiod, so summer
+        // offers more of it than winter.
+        //
+        // This used to be asserted at `clock_at(season, 0.0)`, called "dawn" —
+        // but 0.0 is midnight. It passed only because `ticks_until_dusk` then
+        // handed back a whole photoperiod in the dark, which is the bug
+        // `there_is_no_daylight_left_to_spend_once_it_is_dark` now forbids.
         assert!(
-            summer_dawn.ticks_until_dusk() > winter_dawn.ticks_until_dusk(),
+            summer.ticks_until_dusk() > winter.ticks_until_dusk(),
             "summer should offer more foraging daylight than winter"
         );
     }
