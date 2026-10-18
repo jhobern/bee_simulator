@@ -45,11 +45,13 @@ mod pollinators;
 
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
+use std::time::Duration;
 
 use egui::epaint::Mesh;
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, Vec2, pos2, vec2};
 
 use crate::App;
+use crate::app::Speed;
 use crate::sim::flora::{GrowthForm, Species};
 use crate::sim::world::{FlowerPatch, Terrain};
 
@@ -762,7 +764,9 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
         // cool the nest and dilute stores — so they too get their busy crowd.
         if blooming || water {
             // The flights in and out are timed on the wall clock by a tracker
-            // kept between frames, not by the simulation's legs.
+            // kept between frames, not by the simulation's legs — but how much
+            // wall clock that is comes from the game speed, so a bee's visit
+            // occupies the same slice of the game's day at any speed.
             let id = egui::Id::new("forage_flights");
             let mut flights: Flights =
                 ui.data_mut(|d| std::mem::take(d.get_temp_mut_or_default(id)));
@@ -772,6 +776,7 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
                 &super::bees_resting(app, (tx, ty)),
                 &super::bees_inbound(app, (tx, ty), sub_tick),
                 &super::pollen_loads(app, (tx, ty)),
+                Pace::new(app.speed.tick_interval()),
             );
             let stage = Stage::new(rect, horizon, &anchors, time, air);
             // Native visitors only work flowers — the watering hole is left to
@@ -3706,36 +3711,119 @@ const HONEYBEE_GAIT: Gait = Gait {
     fly_buzz: 3.0,
 };
 
-/// Seconds one honeybee takes to fly into or out of the scene, on the wall
-/// clock — the same at every game speed and however short the sim's leg.
+/// Game ticks one honeybee takes to fly into or out of the scene.
 ///
-/// Deliberately slower than a real bee, which would cross a patch this size in
-/// a fraction of a second. This is the one place the scene trades life for
-/// legibility: an arrival is a thing the player is meant to *see* happen, and
-/// at a bee's true speed it is a streak that is over before the eye finds it.
-/// She is decelerating, circling and choosing a flower over this stretch, all
-/// of which real bees do — it is the whole glide that is stretched, not her
-/// cruising speed misreported.
-const FLIGHT_SECS: f32 = 6.0;
+/// The flight is deliberately slower than a real bee, which would cross a patch
+/// this size in a fraction of a second. This is the one place the scene trades
+/// life for legibility: an arrival is a thing the player is meant to *see*
+/// happen, and at a bee's true speed it is a streak that is over before the eye
+/// finds it. She is decelerating, circling and choosing a flower over this
+/// stretch, all of which real bees do — it is the whole glide that is
+/// stretched, not her cruising speed misreported.
+///
+/// It is counted in *ticks* rather than wall seconds so that the glide occupies
+/// the same slice of the game's day whatever speed the game is running at. At
+/// 1x a tick is 0.2 s, so thirty of them are the six wall seconds this flight
+/// has always taken, and nothing about the scene at the speeds a player watches
+/// it at has changed. See [`Pace`] for why it could not stay wall-timed.
+const FLIGHT_TICKS: u32 = 30;
 
-/// Seconds a bee keeps working the blossom after it has finished landing,
+/// Game ticks a bee keeps working the blossom after it has finished landing,
 /// before the scene will start flying it out again.
 ///
-/// The simulation and the scene keep different clocks. A forager's real stay is
-/// counted in game ticks — typically about one load of nectar, after which the
-/// blossom runs dry and it heads home — while the flight in and out is a fixed
-/// stretch of wall time. At 1x a typical stay is around five seconds, already
-/// shorter than the twelve the two flights can want, and every faster speed
-/// divides it again until at 16x it is a third of a second. Left alone the
-/// scene is told to fly a bee out before it has finished flying in, so nothing
-/// ever settles and the patch flickers.
+/// The simulation and the scene used to keep different clocks. A forager's real
+/// stay is counted in game ticks — typically about one load of nectar, after
+/// which the blossom runs dry and it heads home — while the flight in and out
+/// was a fixed stretch of *wall* time. At 1x a typical stay is around five
+/// seconds, already shorter than the twelve the two flights can want, and every
+/// faster speed divided it again until at 16x it was a third of a second. Left
+/// alone the scene is told to fly a bee out before it has finished flying in,
+/// so nothing ever settles and the patch flickers.
 ///
 /// So the scene lets a bee linger: once the simulation is done with it, it
 /// stays on its blossom until it has had this long settled, and only then
-/// leaves. Arrivals and departures become occasional and unhurried at any game
+/// leaves. Arrivals and departures are occasional and unhurried at any game
 /// speed, and because the wait is measured from the moment it touches down, a
 /// bee is always fully landed before it departs.
-const MIN_STAY: f32 = 10.0;
+///
+/// Counting that wait in ticks rather than seconds is the principled answer to
+/// the very mismatch described above: the scene now keeps the simulation's
+/// clock instead of racing it. Fifty ticks are the ten wall seconds this stay
+/// has always taken at 1x.
+const STAY_TICKS: u32 = 50;
+
+/// How long a flight and a stay last in wall seconds at the current game pace.
+///
+/// [`FLIGHT_TICKS`] and [`STAY_TICKS`] are game time; the scene animates on the
+/// wall clock, so once a frame they are converted at the speed the game is
+/// actually running at.
+///
+/// # Why this exists
+///
+/// Holding the two durations at a fixed wall-clock length was a real defect,
+/// not a nicety. A game-day is [`TICKS_PER_DAY`](crate::sim::time::TICKS_PER_DAY)
+/// = 2000 ticks, which at 32x is 12.5 wall seconds, and a summer night is only
+/// about a third of that. The old six-second flight and ten-second stay meant a
+/// bee the simulation finished with at dusk needed at least sixteen seconds to
+/// get off the screen — longer than the whole game-day it was flying in. The
+/// dusk cohort therefore physically could not leave before the next morning,
+/// and a player watching one patch at speed saw a crowd pour in at sunset, sit
+/// out the night, and stream away at dawn. The simulation dispatched nobody;
+/// the scene was simply days behind.
+///
+/// # The floors
+///
+/// Scaling alone would make the animation illegible at the top speeds, where a
+/// thirty-tick glide is under half a second. So each duration has a floor,
+/// which binds at 16x and 32x and nowhere below. The floors are chosen against
+/// the shortest night of the year (≈ 8.76 h at [`REF_LAT`](crate::sim::time::REF_LAT),
+/// so ≈ 4.56 wall seconds at 32x): a floored residency is 0.5 + 0.8 + 0.5 = 1.8
+/// seconds, which fits inside that night two and a half times over, so the bug
+/// the scaling fixes cannot creep back in through the floors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pace {
+    flight: f32,
+    stay: f32,
+}
+
+impl Pace {
+    /// Shortest a flight and a stay may be drawn in, however fast the game runs.
+    ///
+    /// Below about half a second a glide across the whole scene is a flicker
+    /// rather than an arrival, and a stay shorter than the flights around it
+    /// reads as a bee bouncing off the flower. The stay's floor is the larger
+    /// of the two so that a landing still visibly *settles* before it leaves.
+    const MIN_FLIGHT: f32 = 0.5;
+    const MIN_STAY: f32 = 0.8;
+
+    /// The pace at a given tick interval, as [`Speed::tick_interval`] reports
+    /// it.
+    ///
+    /// Paused there is no interval at all, and the scene falls back to the 1x
+    /// pace. It must not treat a pause as an infinitely long tick: a bee caught
+    /// mid-glide would hang in the air for ever and the progress along its
+    /// flight would be a division by infinity. Nothing arrives or departs while
+    /// the simulation is stopped anyway, so this only governs finishing an
+    /// animation that was already under way when the player hit pause.
+    fn new(tick: Option<Duration>) -> Self {
+        // `Speed::X1` always reports an interval, so the last arm never fires.
+        let secs = tick
+            .or(Speed::X1.tick_interval())
+            .map_or(0.0, |d| d.as_secs_f32());
+        Pace {
+            flight: (FLIGHT_TICKS as f32 * secs).max(Self::MIN_FLIGHT),
+            stay: (STAY_TICKS as f32 * secs).max(Self::MIN_STAY),
+        }
+    }
+}
+
+impl Default for Pace {
+    /// The 1x pace, which is the one a scene that has not been told a speed
+    /// yet — and a paused one — animates at.
+    fn default() -> Self {
+        Pace::new(None)
+    }
+}
 
 /// Most foragers drawn at once. Whether a forager is shown is settled when it
 /// first appears and never changes, so the cap can't make bees pop in or out.
@@ -3755,7 +3843,7 @@ struct Visit {
     arrive_at: Option<f64>,
     /// Wall time it began flying out, once the simulation has it gone.
     leave_at: Option<f64>,
-    /// Wall time it touches down, after which [`MIN_STAY`] has to pass before
+    /// Wall time it touches down, after which [`Pace::stay`] has to pass before
     /// it may leave.
     settled_at: f64,
     shown: bool,
@@ -3771,13 +3859,17 @@ struct Visit {
 /// The honeybee visits on the scene's tile, kept between frames (in egui's temp
 /// data) so flights run on the wall clock rather than the simulation's legs —
 /// a sim hop to the next patch can be over in a tick, but the bee still takes
-/// its time climbing out of view.
+/// its time climbing out of view. How much wall time that is comes from
+/// [`Pace`], so the scene's clock and the simulation's keep step.
 #[derive(Clone, Default)]
 struct Flights {
     tile: Option<(i32, i32)>,
     last: f64,
     visits: HashMap<u64, Visit>,
     shown: usize,
+    /// This frame's conversion from the two tick counts to wall seconds, kept
+    /// here so drawing can read it without being handed the speed as well.
+    pace: Pace,
 }
 
 impl Flights {
@@ -3791,6 +3883,7 @@ impl Flights {
         resting: &[u64],
         inbound: &[(f32, u64)],
         pollen: &HashMap<u64, (f32, Option<Species>)>,
+        pace: Pace,
     ) {
         // A fresh look at the tile (switched tile, or reopened the scene) seats
         // the bees already working it rather than flying them all in.
@@ -3801,8 +3894,10 @@ impl Flights {
                 ..Default::default()
             };
         }
+        // After the reset above, which would otherwise put the pace back to 1x.
+        self.pace = pace;
         self.last = now;
-        let total = FLIGHT_SECS;
+        let total = pace.flight;
 
         let mut here = HashSet::new();
         let mut add = |this: &mut Self, seed: u64, arrive_at: Option<f64>| {
@@ -3840,12 +3935,8 @@ impl Flights {
         // Begin the glide in so that it ends about when the simulation lands
         // the bee; opening the scene catches flights already under way.
         for &(secs, seed) in inbound {
-            if secs <= FLIGHT_SECS {
-                let behind = if fresh {
-                    (FLIGHT_SECS - secs) as f64
-                } else {
-                    0.0
-                };
+            if secs <= total {
+                let behind = if fresh { (total - secs) as f64 } else { 0.0 };
                 add(self, seed, Some(now - behind));
             }
         }
@@ -3854,7 +3945,7 @@ impl Flights {
             // The simulation is done with it, but it lingers on the blossom
             // until it has had its stay — which also means it has landed.
             let settled_for = now - v.settled_at;
-            if !here.contains(seed) && v.leave_at.is_none() && settled_for >= MIN_STAY as f64 {
+            if !here.contains(seed) && v.leave_at.is_none() && settled_for >= pace.stay as f64 {
                 v.leave_at = Some(now);
             }
             let done = v.leave_at.is_some_and(|l| now - l > total as f64);
@@ -3890,7 +3981,7 @@ fn draw_bees(painter: &Painter, stage: &Stage, flights: &Flights) {
     // crowded patch used to cost hundreds.
     let mut mesh = egui::Mesh::default();
     for (&seed, v) in flights.visits.iter().filter(|(_, v)| v.shown) {
-        let progress = |start: f64| ((now - start) as f32 / FLIGHT_SECS).clamp(0.0, 1.0);
+        let progress = |start: f64| ((now - start) as f32 / flights.pace.flight).clamp(0.0, 1.0);
         let arrived = v.arrive_at.map_or(1.0, progress);
         let spot = stage.wander(seed, &HONEYBEE_GAIT);
         let pollen = v.pollen;
@@ -3905,7 +3996,7 @@ fn draw_bees(painter: &Painter, stage: &Stage, flights: &Flights) {
                 }
                 let away = seed ^ 0x5151_5151;
                 let sky = stage.sky_pt(away);
-                // She is down before she may leave (see `MIN_STAY`), so a
+                // She is down before she may leave (see [`Pace::stay`]), so a
                 // departure always begins on the blossom rather than
                 // snapping there from mid-air.
                 let t = 1.0 - gone;
@@ -4048,11 +4139,21 @@ fn cubic(p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, u: f32) -> Pos2 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::sim::time::{REF_LAT, TICKS_PER_DAY, day_length_hours};
 
     const TILE: (i32, i32) = (3, 4);
 
     fn update(f: &mut Flights, now: f64, resting: &[u64], inbound: &[(f32, u64)]) {
-        f.update(TILE, now, resting, inbound, &HashMap::new());
+        // The tests all run the scene at 1x, the pace the behaviour they assert
+        // was written against.
+        f.update(
+            TILE,
+            now,
+            resting,
+            inbound,
+            &HashMap::new(),
+            Pace::default(),
+        );
     }
 
     /// Paint one frame headlessly and hand back the shapes it produced.
@@ -4783,7 +4884,7 @@ pub(crate) mod tests {
         let mut f = Flights::default();
         let mut loads = HashMap::new();
         loads.insert(5u64, (0.8f32, Some(Species::WhiteClover)));
-        f.update(TILE, 0.0, &[5], &[], &loads);
+        f.update(TILE, 0.0, &[5], &[], &loads, Pace::default());
         assert_eq!(f.visits[&5].pollen_from, Some(Species::WhiteClover));
         let (r, g, b) = crate::pollen::species_hue(Species::WhiteClover);
         assert_eq!(
@@ -4793,7 +4894,7 @@ pub(crate) mod tests {
         );
         // The flow is remembered while she sits, so she does not change colour
         // on the blossom when the simulation stops reporting her load.
-        f.update(TILE, 0.1, &[5], &[], &HashMap::new());
+        f.update(TILE, 0.1, &[5], &[], &HashMap::new(), Pace::default());
         assert_eq!(f.visits[&5].pollen_from, Some(Species::WhiteClover));
     }
 
@@ -4857,14 +4958,15 @@ pub(crate) mod tests {
                 update(f, *now, &[], &[]);
             }
         };
-        step_to(&mut f, MIN_STAY as f64 - 0.2, &mut now);
+        let stay = Pace::default().stay as f64;
+        step_to(&mut f, stay - 0.2, &mut now);
         assert_eq!(f.visits[&7].leave_at, None);
-        step_to(&mut f, MIN_STAY as f64 + 0.2, &mut now);
+        step_to(&mut f, stay + 0.2, &mut now);
         let left = f.visits[&7]
             .leave_at
             .expect("the stay is over, so it flies out");
         // Only then does it spend the wall clock flying out.
-        let total = FLIGHT_SECS as f64;
+        let total = Pace::default().flight as f64;
         step_to(&mut f, left + total - 0.2, &mut now);
         assert!(f.visits.contains_key(&7));
         step_to(&mut f, left + total + 0.2, &mut now);
@@ -4888,7 +4990,7 @@ pub(crate) mod tests {
                 if let Some(left) = v.leave_at {
                     // Departing mid-descent would snap it onto the blossom from
                     // mid-air; it has to be fully down first.
-                    let landed = arrived + FLIGHT_SECS as f64;
+                    let landed = arrived + Pace::default().flight as f64;
                     assert!(left >= landed, "left at {left} but only lands at {landed}");
                     return;
                 }
@@ -4908,6 +5010,67 @@ pub(crate) mod tests {
         // Landing in the simulation doesn't restart or cut short the flight.
         update(&mut f, 0.3, &[9], &[]);
         assert_eq!(f.visits[&9].arrive_at, Some(0.2));
+    }
+
+    #[test]
+    fn one_times_pace_is_exactly_what_the_scene_has_always_done() {
+        // The owner's constraint: at the speeds a player actually watches a
+        // patch at, nothing may feel different. 1x is the anchor — six seconds
+        // of flight and ten of stay, the wall-clock constants this scene used
+        // before the two became tick counts — and the floors must not touch it.
+        let pace = Pace::new(Speed::X1.tick_interval());
+        assert_eq!(
+            pace,
+            Pace {
+                flight: 6.0,
+                stay: 10.0
+            }
+        );
+        // Paused there is no tick interval; the scene finishes an animation
+        // already under way at the 1x pace rather than at an infinite one.
+        assert_eq!(Pace::new(None), pace);
+        assert_eq!(Pace::default(), pace);
+        // And every step down from 1x is the same picture half as long again,
+        // until the floors take over at the top two speeds.
+        for (speed, floored) in [
+            (Speed::X2, false),
+            (Speed::X4, false),
+            (Speed::X8, false),
+            (Speed::X16, true),
+            (Speed::X32, true),
+        ] {
+            let p = Pace::new(speed.tick_interval());
+            assert_eq!(
+                p.flight <= Pace::MIN_FLIGHT || p.stay <= Pace::MIN_STAY,
+                floored,
+                "{} floors",
+                speed.label()
+            );
+            assert!(p.flight >= Pace::MIN_FLIGHT && p.stay >= Pace::MIN_STAY);
+        }
+    }
+
+    #[test]
+    fn a_bee_at_dusk_is_off_the_screen_before_dawn_at_32x() {
+        // The bug this pacing exists to fix. The scene used to hold a bee for
+        // a fixed sixteen wall seconds — fly in, stay, fly out — while a whole
+        // game-day at 32x is 12.5 s and a summer night only a third of that.
+        // The dusk cohort could not physically leave before the next morning,
+        // so a player watching one patch at speed saw a crowd arrive at sunset,
+        // sit out the night and stream off at dawn.
+        let day_secs = TICKS_PER_DAY as f32 * Speed::X32.tick_interval().unwrap().as_secs_f32();
+        // The shortest night of the year, from the clock's own photoperiod
+        // rather than a guess: the longest day at the reference latitude.
+        let longest_day_h = (0..366)
+            .map(|d| day_length_hours(REF_LAT, d as f32))
+            .fold(f32::MIN, f32::max);
+        let night = day_secs * (24.0 - longest_day_h) / 24.0;
+        let pace = Pace::new(Speed::X32.tick_interval());
+        let residency = pace.flight + pace.stay + pace.flight;
+        assert!(
+            residency * 2.0 < night,
+            "a {residency}s visit does not comfortably fit the {night}s shortest night"
+        );
     }
 
     #[test]
