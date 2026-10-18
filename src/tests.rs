@@ -4542,11 +4542,12 @@ fn gui_geometry_report() {
 
     println!("size={}x{}", size.x, size.y);
 
-    // The overworld and the yard, which draw few bees or none, for context.
-    for view in ["overworld", "yard"] {
-        let g = crate::gui::geometry(new(), view, size, 4);
+    /// One measured frame as a line of the report.
+    fn line(label: &str, cache: &str, g: &crate::gui::Geometry) {
         println!(
-            "view={view} bees={} shapes={} vertices={} bee_vertices={} scene_vertices={} build_ms={:.2} tess_ms={:.2}",
+            "view={label} cache={cache} builds={} bees={} shapes={} vertices={} \
+             bee_vertices={} scene_vertices={} build_ms={:.2} tess_ms={:.2}",
+            g.builds,
             g.bees,
             g.shapes,
             g.vertices,
@@ -4556,6 +4557,36 @@ fn gui_geometry_report() {
             g.tess_ms
         );
     }
+
+    /// A view measured twice over: once with its caches emptied immediately
+    /// before the measured frame, which is what is paid on the frame something
+    /// changes, and once in the steady state a player sitting still is in.
+    ///
+    /// Both runs share the same warm-up, so the only difference between them
+    /// is what the caches were holding.
+    fn both(label: &str, app: impl Fn() -> App, view: &str, size: egui::Vec2, frames: usize) {
+        let cold = crate::gui::geometry_at(app(), view, size, frames, false);
+        line(label, "miss", &cold);
+        let warm = crate::gui::geometry_at(app(), view, size, frames, true);
+        line(label, "hit", &warm);
+    }
+
+    // The overworld and the yard, which draw few bees or none, for context.
+    // The far overworld is the map pulled back to its zoom floor — the whole
+    // island at once — which is where the lattice costs most, because a merged
+    // cell stands for `lod²` tiles and so the window stays full of hexagons
+    // however far out you go.
+    for view in ["overworld", "yard"] {
+        both(view, new, view, size, 4);
+    }
+
+    // The far map on the map the game actually ships: Tasmania, pulled back to
+    // its zoom floor. A procedural 60x40 is no use here — it fits on screen at
+    // one hexagon per tile, so the merged-cell path the cache lives on never
+    // runs. The island is hundreds of tiles across, which is where the lattice
+    // costs what it costs.
+    let island = || App::with_seed_map(7, MapKind::Tasmania);
+    both("overworld-far", island, "overworld-far", size, 4);
 
     // A busy comb: a colony run into high summer with the hive open, so the
     // interior animation has stocked the hall with its full crowd and the
@@ -4571,17 +4602,16 @@ fn gui_geometry_report() {
         app.current_hive().population(),
         app.current_hive().hall_bees.len()
     );
+    let comb = || {
+        let mut app = new();
+        app.view = crate::app::ViewMode::Hive;
+        for _ in 0..(120 * TICKS_PER_DAY) {
+            app.tick();
+        }
+        app
+    };
+    both("comb", comb, "comb", size, 4);
     let g = crate::gui::geometry(app, "comb", size, 4);
-    println!(
-        "view=comb bees={} shapes={} vertices={} bee_vertices={} scene_vertices={} build_ms={:.2} tess_ms={:.2}",
-        g.bees,
-        g.shapes,
-        g.vertices,
-        g.bee_vertices,
-        g.vertices - g.bee_vertices.min(g.vertices),
-        g.build_ms,
-        g.tess_ms
-    );
     // What the frame's searches cost, per drawn frame. The drones' loafing
     // spots are the frame searches; the work-spot walks are the held cells.
     // Both used to scale with the comb rather than with the crowd on it.
@@ -4638,23 +4668,16 @@ fn gui_geometry_report() {
             crowd(tile),
             app.world.flowers(tile.0, tile.1).map(|p| p.species.name())
         );
-        let mut scene = grown();
-        scene.cursor = tile;
-        scene.resource_tile = Some(tile);
-        scene.view = crate::app::ViewMode::Resource;
         // The flight animation fills over a few seconds of wall clock, so the
         // scene is given a run of frames to put its crowd in the air.
-        let g = crate::gui::geometry(scene, "forage", size, 240);
-        println!(
-            "view=forage({label}) bees={} shapes={} vertices={} bee_vertices={} scene_vertices={} build_ms={:.2} tess_ms={:.2}",
-            g.bees,
-            g.shapes,
-            g.vertices,
-            g.bee_vertices,
-            g.vertices - g.bee_vertices.min(g.vertices),
-            g.build_ms,
-            g.tess_ms
-        );
+        let scene = || {
+            let mut scene = grown();
+            scene.cursor = tile;
+            scene.resource_tile = Some(tile);
+            scene.view = crate::app::ViewMode::Resource;
+            scene
+        };
+        both(&format!("forage({label})"), scene, "forage", size, 240);
     }
 
     // One bee at each tier of the detail ladder, which is the per-bee budget
@@ -4831,4 +4854,213 @@ fn a_game_runs_on_the_test_map() {
         app.world.flora_sites.len() == crate::sim::flora::Species::ALL.len(),
         "the test map should still hold exactly one patch per species"
     );
+}
+
+/// The audit of the comb's render stamp: **one stamp never names two different
+/// pictures.**
+///
+/// A cache keyed on `Frame::generation` is only as good as that claim. If any
+/// path in the game can change what a frame looks like without moving its
+/// stamp, a player sees a comb that has stopped updating — a correctness bug,
+/// not a performance one — and no amount of looking at the code proves the
+/// absence of such a path.
+///
+/// So this asserts the property directly rather than enumerating the callers.
+/// Every frame seen is boiled down to exactly what the renderer draws from —
+/// its cells, its cocoons, its pollen records and its row count — and filed
+/// under its stamp; a stamp that turns up again with a different picture is a
+/// missed bump, wherever it came from.
+///
+/// Keying the ledger on the stamp rather than on a frame's index is what makes
+/// it survive frames being moved between boxes, cloned into a nucleus or
+/// restored from a save: those are exactly the cases where an index means a
+/// different frame than it did, and a stamp does not.
+mod render_stamp_audit {
+    use std::collections::HashMap;
+
+    use crate::App;
+    use crate::sim::MapKind;
+    use crate::sim::hive::Hive;
+    use crate::sim::interior::{Cell, Frame};
+
+    /// Everything the comb is drawn from, as one number.
+    fn picture(f: &Frame) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        mix(f.rows as u64);
+        mix(f.capacity() as u64);
+        for ci in 0..f.capacity() {
+            let (tag, a, b) = match f.cells[ci] {
+                Cell::Bare => (0u64, 0u32, 0f32),
+                Cell::Comb => (1, 0, 0.0),
+                Cell::Honey(u) => (2, 0, u),
+                Cell::CappedHoney(u) => (3, 0, u),
+                Cell::Nectar(u) => (4, 0, u),
+                Cell::Pollen(u) => (5, 0, u),
+                Cell::Egg { age } => (6, age, 0.0),
+                Cell::Larva { age } => (7, age, 0.0),
+                Cell::Capped { age } => (8, age, 0.0),
+                Cell::Syrup(u) => (9, 0, u),
+                Cell::BeeBread(u) => (10, 0, u),
+            };
+            mix(tag);
+            mix(a as u64);
+            mix(b.to_bits() as u64);
+            mix(f.cocoons_at(ci) as u64);
+            mix(f.pollen_at(ci).map(|s| s.code()).unwrap_or(0) as u64);
+        }
+        h
+    }
+
+    /// Stamps seen so far, and the picture each was wearing.
+    #[derive(Default)]
+    struct Ledger(HashMap<u64, u64>);
+
+    impl Ledger {
+        /// File every frame of `hive`, and shout if a stamp has changed its
+        /// mind about what it looks like.
+        fn file(&mut self, hive: &Hive, what: &str) {
+            for (fi, f) in hive.frames.iter().enumerate() {
+                let now = picture(f);
+                match self.0.get(&f.generation()) {
+                    Some(&was) => assert_eq!(
+                        was,
+                        now,
+                        "{what}: frame {fi} changed without moving its render stamp \
+                         ({}) — a cache keyed on it would show a frozen comb",
+                        f.generation()
+                    ),
+                    None => {
+                        self.0.insert(f.generation(), now);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A living colony, ticked, with every frame of it checked after every
+    /// tick. This is the bulk of the audit: everything the simulation does to
+    /// comb in the ordinary course of a season goes through here — eggs laid,
+    /// brood aged and capped, bees emerging and leaving cocoons, nectar
+    /// arriving, honey ripening and being capped, pollen packed and cured into
+    /// bee bread, stores eaten, comb drawn — without the test having to know
+    /// the name of a single one of those paths.
+    #[test]
+    fn a_running_colony_never_changes_a_frame_without_moving_its_stamp() {
+        let mut app = App::with_seed_map(7, MapKind::Procedural { w: 24, h: 16 });
+        let mut ledger = Ledger::default();
+        ledger.file(app.current_hive(), "a new colony");
+        for t in 0..1200 {
+            app.tick();
+            for (hi, hive) in app.apiaries[0].hives.iter().enumerate() {
+                ledger.file(hive, &format!("tick {t}, hive {hi}"));
+            }
+        }
+    }
+
+    /// The paths that are **not** a tick: the bulk writes that go round
+    /// `Hive::set_cell` and lean on `Hive::recount` to put the derived state —
+    /// stamp included — back together.
+    ///
+    /// Each is driven for real rather than imitated, so a path that stops
+    /// calling `recount` fails here.
+    #[test]
+    fn the_bulk_paths_move_the_stamp_too() {
+        let mut app = App::with_seed_map(11, MapKind::Procedural { w: 24, h: 16 });
+        let mut ledger = Ledger::default();
+        ledger.file(app.current_hive(), "seeded");
+
+        // Run the colony up until it has honey worth taking and comb worth
+        // moving, checking as it goes.
+        // Filed every so often rather than every tick: the tick-by-tick case
+        // is the test above, and this one is here for what comes after.
+        for t in 0..(crate::sim::time::TICKS_PER_DAY * 12) {
+            app.tick();
+            if t % 200 == 0 {
+                ledger.file(app.current_hive(), "running up");
+            }
+        }
+
+        // A bought nucleus: `cells.fill`, `paint_brood_frame`, `paint_food_frame`
+        // and `seed_stored_pollen`, none of which go near `set_cell`.
+        let mut rng = <rand::rngs::SmallRng as rand::SeedableRng>::seed_from_u64(99);
+        let nuc = Hive::new_nucleus((1, 1), app.clock.tick, &mut rng);
+        ledger.file(&nuc, "a bought nucleus");
+
+        // Harvest and extraction, which write `cells` through `iter_mut`.
+        let hive = &mut app.apiaries[0].hives[0];
+        for fi in 0..hive.frames.len() {
+            hive.sell_comb_frame(fi);
+        }
+        ledger.file(&app.apiaries[0].hives[0], "comb cut out");
+        let hive = &mut app.apiaries[0].hives[0];
+        for fi in 0..hive.frames.len() {
+            hive.extract_frame(fi);
+        }
+        ledger.file(&app.apiaries[0].hives[0], "honey spun out");
+
+        // Boxes on and off, which add and drop whole runs of frames.
+        let hive = &mut app.apiaries[0].hives[0];
+        hive.add_box();
+        ledger.file(&app.apiaries[0].hives[0], "a box added");
+        let hive = &mut app.apiaries[0].hives[0];
+        hive.remove_box();
+        ledger.file(&app.apiaries[0].hives[0], "a box taken off");
+
+        // A split, which moves a frame's cells bodily into another colony and
+        // leaves bare foundation behind.
+        let take: Vec<usize> = app.apiaries[0].hives[0].splittable_frames();
+        if !take.is_empty() {
+            let child = app.apiaries[0].hives[0].split_into((2, 2), app.clock.tick, &take[..1]);
+            ledger.file(&child, "the nucleus taken");
+            ledger.file(&app.apiaries[0].hives[0], "the parent split");
+        }
+
+        // A frame resized to a box of another depth, which `normalize_frames`
+        // wipes back to bare comb of the right size.
+        let hive = &mut app.apiaries[0].hives[0];
+        let fi = hive.frames.len() - 1;
+        let rows = hive.frames[fi].rows;
+        hive.frames[fi].rows = rows / 2;
+        hive.normalize_frames();
+        ledger.file(&app.apiaries[0].hives[0], "a frame resized");
+
+        // A save round trip: every frame comes off the wire with a fresh stamp
+        // and `apply_snapshot` recounts.
+        let save = app.save_snapshot();
+        let mut loaded = App::with_seed_map(11, MapKind::Procedural { w: 24, h: 16 });
+        loaded.apply_snapshot(save);
+        for hive in &loaded.apiaries[0].hives {
+            ledger.file(hive, "a loaded save");
+        }
+        // And it goes on being true once it is running again.
+        for _ in 0..200 {
+            loaded.tick();
+            ledger.file(&loaded.apiaries[0].hives[0], "running a loaded save");
+        }
+        assert!(ledger.0.len() > 100, "the audit hardly saw anything");
+    }
+
+    /// Cloning a frame — into a nucleus, or for the split preview — gives the
+    /// copy a stamp of its own, so a cache cannot mistake one for the other.
+    #[test]
+    fn a_cloned_frame_does_not_borrow_its_parents_stamp() {
+        let mut app = App::with_seed_map(3, MapKind::Procedural { w: 24, h: 16 });
+        for _ in 0..600 {
+            app.tick();
+        }
+        let hive = app.current_hive();
+        for f in &hive.frames {
+            let copy = f.clone();
+            assert_eq!(picture(&copy), picture(f), "the clone is a different comb");
+            assert_ne!(
+                copy.generation(),
+                f.generation(),
+                "a cloned frame kept its parent's stamp"
+            );
+        }
+    }
 }

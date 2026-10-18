@@ -6,6 +6,7 @@
 //! No simulation logic lives here.
 
 mod bee;
+mod cache;
 mod comb;
 mod flower;
 mod forage;
@@ -2447,6 +2448,12 @@ impl GuiApp {
                     && slot < nuc.frames.len()
                 {
                     nuc.frames[slot].cells = p.frames[fi].cells.clone();
+                    // Writing `cells` directly goes round `Frame::set_at`, so
+                    // the frame's search index and its render stamp are both
+                    // out of date until this puts them back. The preview is
+                    // drawn from, so it has to hold to the same rule as the
+                    // comb proper.
+                    nuc.frames[slot].rebuild_bits();
                 }
             }
             nuc.queen_frame = usize::MAX;
@@ -3427,10 +3434,16 @@ pub(crate) struct Geometry {
     pub work_spot_reads: usize,
     pub build_ms: f32,
     pub tess_ms: f32,
+    /// How many times the view's geometry caches had to build the frame that
+    /// was measured. Zero on a warm frame is the whole point of them.
+    pub builds: usize,
 }
 
-/// Measure one frame of `view` (`"overworld"`, `"yard"`, `"comb"` or
-/// `"forage"`) drawn at `size` into a headless context.
+/// Measure one frame of `view` drawn at `size` into a headless context.
+///
+/// `view` is `"overworld"`, `"overworld-far"` (the same map pulled back as far
+/// as the zoom floor allows, which is where the lattice is dearest), `"yard"`,
+/// `"comb"` or `"forage"`.
 ///
 /// `app` arrives already in whatever state the view is to be measured in —
 /// which day it is, which hive is open, which tile the forage scene is of —
@@ -3439,8 +3452,35 @@ pub(crate) struct Geometry {
 /// and panel widths over its first couple of frames, and the forage scene's
 /// flight animation only has bees in the air once its clock has run on a
 /// little.
+///
+/// `warm` says which of the two numbers that matter is wanted. Warm is the
+/// steady state: the caches hold the frame already and the measurement is what
+/// a player sitting still is paying. Cold empties them immediately before the
+/// measured frame — after the same warm-up, so fonts and panel widths are
+/// settled either way — and measures the rebuild, which is what is paid on the
+/// frame something changes.
 #[cfg(test)]
 pub(crate) fn geometry(app: App, view: &str, size: egui::Vec2, frames: usize) -> Geometry {
+    geometry_at(app, view, size, frames, true)
+}
+
+/// How many times the view's geometry caches have built, across all three of
+/// them. Only one is ever in play in a given view, so a sum is as good as a
+/// breakdown and does not need the caller to know which view uses which.
+#[cfg(test)]
+fn cache_builds(ctx: &egui::Context) -> usize {
+    comb::cache_builds(ctx) + world::cache_builds(ctx) + forage::cache_builds(ctx)
+}
+
+/// [`geometry`], with the choice of a cold or a warm measured frame.
+#[cfg(test)]
+pub(crate) fn geometry_at(
+    app: App,
+    view: &str,
+    size: egui::Vec2,
+    frames: usize,
+    warm: bool,
+) -> Geometry {
     fn leaves(shape: &egui::Shape, out: &mut usize) {
         match shape {
             egui::Shape::Vec(v) => {
@@ -3459,6 +3499,7 @@ pub(crate) fn geometry(app: App, view: &str, size: egui::Vec2, frames: usize) ->
         "forage" => GuiView::Forage,
         _ => GuiView::Overworld,
     };
+    let far = view == "overworld-far";
     // The status panel is a chunk of a small window and nothing to do with the
     // view being measured; fold it away so the figures are the view's own.
     gui.status_open = false;
@@ -3474,11 +3515,24 @@ pub(crate) fn geometry(app: App, view: &str, size: egui::Vec2, frames: usize) ->
         };
         bee::drawn_reset();
         crate::sim::hive::interior_anim::scans::reset();
+        // The zoom floor is only known once a frame has been drawn and the
+        // window measured, so the pull-back happens from the second frame on.
+        if far {
+            gui.world_size = gui.min_zoom;
+        }
+        let measured = f + 1 == frames.max(1);
+        if measured && !warm {
+            comb::forget_cache(&ctx);
+            world::forget_cache(&ctx);
+            forage::forget_cache(&ctx);
+        }
+        let before = cache_builds(&ctx);
         let start = std::time::Instant::now();
         let frame = ctx.run_ui(input, |ui| {
             let _ = gui.draw(ui);
         });
         out.build_ms = start.elapsed().as_secs_f32() * 1000.0;
+        out.builds = cache_builds(&ctx) - before;
         out.bees = bee::drawn_count();
         out.bee_vertices = bee::drawn_vertices();
         let (frame_scans, scanned_cells, work_spot_reads) =

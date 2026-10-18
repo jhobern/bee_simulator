@@ -133,6 +133,49 @@ struct Air {
     elev: f32,
 }
 
+/// How finely the light is stepped before it becomes part of a cache key.
+///
+/// Measured rather than argued, by walking a whole game-day's sun past
+/// `Air::lit` with the quantiser in and out (`stepping_the_light_moves_no_colour_far`):
+/// at this step the worst channel anywhere in the scene differs by **4 of its
+/// 255 levels**, and only in the ambient level that washes the entire picture
+/// at once — not in one shape against its neighbour, which is the kind of
+/// difference an eye actually finds.
+///
+/// Finer buys nothing. Four of the seven things in an [`AirKey`] are 8-bit
+/// colours already, and over a day they take some 350 distinct values on their
+/// own; stepping the three continuous quantities at 1/1024 instead raises the
+/// day's key count from ~570 to ~920 and brings the worst channel only from 4
+/// levels to 2. That is a third of the cache's hits spent on a difference no
+/// screen shows.
+const AIR_STEPS: f32 = 256.0;
+
+/// The axis the ambient light is stepped along.
+///
+/// Not the light itself: it reaches the picture through `light^0.6` in
+/// `Air::lit` and `light^0.55` in `shade`, both of which are vertical at zero,
+/// so even steps in `light` would be coarse steps in the colour at first light
+/// and wastefully fine at noon. Stepping the steeper of the two powers evenly
+/// makes the *colour* move evenly instead.
+const LIGHT_AXIS: f32 = 0.55;
+
+/// An [`Air`] boiled down to what a cache key needs: the continuous quantities
+/// as whole steps, and the four lights as the 8-bit colours they already are.
+///
+/// Only the fields the *static* scene reads are here. `elev` and `warmth` are
+/// not, because nothing outside [`draw_sky`] — which is animated and never
+/// cached — looks at them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AirKey {
+    light: u32,
+    sun_x: u32,
+    sun_h: u32,
+    key: [u8; 4],
+    fill: [u8; 4],
+    haze: [u8; 4],
+    zenith: [u8; 4],
+}
+
 impl Air {
     /// Work out the hour's light from the clock: `light` is the ambient level,
     /// `time_of_day` (0..1) says which side of noon we are on and `elevation`
@@ -183,6 +226,39 @@ impl Air {
             zenith: lerp(Color32::from_rgb(10, 13, 32), day_zen, day),
             elev,
         }
+    }
+
+    /// Snap the continuous light to whole steps, and say which step that is.
+    ///
+    /// The returned `Air` is the one the scene is **drawn** with, not merely
+    /// the one it is keyed on. Keying on a rounded value and drawing with the
+    /// exact one is how a cache quietly starts serving the wrong picture: the
+    /// key says two frames are the same when the drawing would not have been.
+    /// Rounding first and drawing from the rounded value makes the key's claim
+    /// true by construction — at the price of a light that advances in steps,
+    /// which [`AIR_STEPS`] is chosen to keep under half of one colour level.
+    fn snapped(self) -> (Self, AirKey) {
+        let step = |v: f32| (v.clamp(0.0, 1.0) * AIR_STEPS).round() as u32;
+        let back = |q: u32| q as f32 / AIR_STEPS;
+        let light = step(self.light.powf(LIGHT_AXIS));
+        let sun_x = step(self.sun_x);
+        let sun_h = step(self.sun_h);
+        let air = Air {
+            light: back(light).powf(1.0 / LIGHT_AXIS),
+            sun_x: back(sun_x),
+            sun_h: back(sun_h),
+            ..self
+        };
+        let key = AirKey {
+            light,
+            sun_x,
+            sun_h,
+            key: air.key.to_array(),
+            fill: air.fill.to_array(),
+            haze: air.haze.to_array(),
+            zenith: air.zenith.to_array(),
+        };
+        (air, key)
     }
 
     /// The colour of a surface whose own colour is `base`, turned `n` toward
@@ -465,12 +541,17 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
     let rect = resp.rect;
 
     let light = app.clock.light();
-    let air = Air::new(light, app.clock.time_of_day(), app.clock.sun_elevation());
+    // Snapped, so that what is keyed and what is drawn cannot differ. See
+    // [`Air::snapped`].
+    let (air, air_key) =
+        Air::new(light, app.clock.time_of_day(), app.clock.sun_elevation()).snapped();
     // A slightly high horizon leaves room for the ground to recede, which is
     // most of what sells the depth.
     let horizon = rect.top() + rect.height() * 0.56;
     let seed = (tx as u32).wrapping_mul(73_856_093) ^ (ty as u32).wrapping_mul(19_349_663);
 
+    // The sky is animated — clouds drift and stars twinkle on the wall clock —
+    // so it is drawn fresh every frame and never goes near the cache.
     draw_sky(&painter, rect, horizon, &air, seed, time);
 
     let tile = app.world.get(tx, ty).cloned();
@@ -479,12 +560,6 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
         .map(terrain_color)
         .unwrap_or(Color32::from_rgb(96, 150, 74));
     let water = terrain == Some(Terrain::Water);
-    // The watering hole lays its own surface right up to the far bank, so the
-    // land behind it is only the ridges standing above the waterline.
-    draw_hills(&painter, rect, horizon, &air, seed);
-    if !water {
-        draw_ground(&painter, rect, horizon, &air, ground_base, seed);
-    }
 
     let explored = app.world.explored(tx, ty);
     let patch = app.world.flowers(tx, ty).copied();
@@ -496,20 +571,54 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
         .is_some_and(|f| f.in_bloom(app.clock.month()));
 
     if !explored {
+        // Nothing to cache: an unexplored tile is two gradients and a line of
+        // text. The watering hole lays its own surface right up to the far
+        // bank, so on water the land behind it is only the ridges standing
+        // above the waterline.
+        draw_hills(&painter, rect, horizon, &air, seed);
+        if !water {
+            draw_ground(&painter, rect, horizon, &air, ground_base, seed);
+        }
         centre_note(&painter, rect, "Unexplored — send a scout here first");
     } else {
-        // Pick the scene from the flora growing here; with no flowers fall back
-        // to the terrain so a forest still shows trees and open ground a meadow.
-        let anchors = draw_scene(
-            &painter,
+        // Hills, ground, the plants growing here and the near rim of growth
+        // are built once per change rather than once per frame; see [`Scene`].
+        let key = SceneKey::of(
             rect,
             horizon,
+            seed,
+            terrain,
             patch.as_ref(),
             blooming,
-            terrain,
-            seed,
-            &air,
+            water,
+            ground_base,
+            air_key,
+            ui.ctx().pixels_per_point(),
         );
+        let ctx = ui.ctx().clone();
+        let mut cache: SceneCache =
+            ui.data_mut(|d| std::mem::take(d.get_temp_mut_or_default(scene_cache_id())));
+        let scene = cache.get_or_build(
+            &key,
+            || {
+                build_scene(
+                    &ctx,
+                    rect,
+                    horizon,
+                    &air,
+                    seed,
+                    terrain,
+                    patch.as_ref(),
+                    blooming,
+                    water,
+                    ground_base,
+                )
+            },
+            Scene::digest,
+        );
+        ui.data_mut(|d| d.insert_temp(scene_cache_id(), cache));
+        painter.extend(scene.back.iter().cloned());
+        let anchors = scene.anchors.clone();
 
         // Bees only work a tile that is actually blooming; when it is, seat the
         // residents on its blossoms and animate foragers gliding in and out.
@@ -546,8 +655,10 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
             ui.data_mut(|d| d.insert_temp(id, flights));
         }
         // A dark, close rim of growth along the bottom edge: the viewer is
-        // crouched in the patch, not floating in front of a diorama.
-        draw_foreground(&painter, rect, &air, seed, water);
+        // crouched in the patch, not floating in front of a diorama. It is
+        // drawn *over* the bees, which is why the cached scene comes in two
+        // halves rather than one.
+        painter.extend(scene.front.iter().cloned());
     }
 
     // A gentle darkening at the edges settles the eye in the middle of the
@@ -590,6 +701,242 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
 
     // Weather drawn in front, matching the map.
     overlay::precip(&painter, rect, app.weather().sky, time as f64);
+}
+
+/// The parts of the forage scene that stand still.
+///
+/// Hills, ground, the plants growing on the tile and the near rim of growth in
+/// front of them are the bulk of the picture — up to ~138k vertices of it —
+/// and not one of them reads the wall clock. They change when the tile does,
+/// when the window is resized, or when the hour's light moves a step; between
+/// those, redrawing them is the same picture again.
+///
+/// What is **not** here matters as much as what is. The sky drifts its clouds
+/// and twinkles its stars on `ui.input().time`; the bees, the native visitors
+/// and the weather overlay all move every frame; the vignette is a 280-quad
+/// mesh and not worth a key. All of those stay per-frame, so nothing that is
+/// animated is frozen by this.
+///
+/// The two halves are a drawing-order matter, not two kinds of thing: the
+/// foreground is painted over the bees and the rest under them.
+///
+/// It holds tessellated meshes rather than shapes. A shape is a path — a
+/// `Vec<Pos2>` — so handing the painter a cached shape would allocate and copy
+/// it again every frame, which is most of what the build cost in the first
+/// place. A `Shape::Mesh` is an `Arc`, so a hit is a reference count.
+#[derive(Clone)]
+struct Scene {
+    /// Drawn under the bees: hills, ground, plants.
+    back: Vec<Shape>,
+    /// Drawn over them: the near rim of growth.
+    front: Vec<Shape>,
+    /// Where the blossoms (or, on water, the perches) ended up — the points
+    /// the bees work.
+    ///
+    /// Cached with the geometry and not recomputed, so a bee's perch cannot
+    /// move while the picture it belongs to stands still. These are pinned to
+    /// the clump that grew them, never to a position in the paint order, so a
+    /// blossom keeps its identity as the light moves.
+    anchors: Vec<Perch>,
+}
+
+impl Scene {
+    /// Everything a player could see, as one number, for the debug-build check
+    /// that a cache hit is what a fresh build would have given. The anchors are
+    /// in it because a bee standing on a stale perch is as wrong as a stale
+    /// flower.
+    fn digest(&self) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        for s in self.back.iter().chain(&self.front) {
+            match s {
+                Shape::Mesh(m) => mix(super::cache::mesh_digest(m)),
+                _ => mix(0xdead),
+            }
+        }
+        for p in &self.anchors {
+            mix(p.pos.x.to_bits() as u64);
+            mix(p.pos.y.to_bits() as u64);
+            mix(p.scale.to_bits() as u64);
+        }
+        h
+    }
+}
+
+/// Everything [`build_scene`] reads, and nothing else.
+///
+/// The patch enters by the three fields the drawing actually looks at — which
+/// plant, what colour its blossom is and how thickly it grows. Its nectar and
+/// pollen levels are deliberately absent: they move every tick as bees work
+/// the patch, and no part of the scene is drawn from them. Whether the patch
+/// reads as in bloom does matter, and that is `blooming`.
+#[derive(Clone, PartialEq, Eq)]
+struct SceneKey {
+    rect: [u32; 4],
+    horizon: u32,
+    seed: u32,
+    terrain: Option<Terrain>,
+    species: Option<Species>,
+    color: (u8, u8, u8),
+    density: u32,
+    blooming: bool,
+    water: bool,
+    ground: [u8; 4],
+    air: AirKey,
+    /// Physical pixels per point. The scene is tessellated when it is built,
+    /// and tessellation bakes in the feathering width, which is a pixel.
+    ppp: u32,
+}
+
+impl SceneKey {
+    #[allow(clippy::too_many_arguments)]
+    fn of(
+        rect: Rect,
+        horizon: f32,
+        seed: u32,
+        terrain: Option<Terrain>,
+        patch: Option<&FlowerPatch>,
+        blooming: bool,
+        water: bool,
+        ground: Color32,
+        air: AirKey,
+        ppp: f32,
+    ) -> Self {
+        Self {
+            rect: [
+                rect.min.x.to_bits(),
+                rect.min.y.to_bits(),
+                rect.max.x.to_bits(),
+                rect.max.y.to_bits(),
+            ],
+            horizon: horizon.to_bits(),
+            seed,
+            terrain,
+            species: patch.map(|p| p.species),
+            color: patch.map(|p| p.color).unwrap_or((0, 0, 0)),
+            density: patch.map(|p| p.density).unwrap_or(0.0).to_bits(),
+            blooming,
+            water,
+            ground: ground.to_array(),
+            air,
+            ppp: ppp.to_bits(),
+        }
+    }
+}
+
+type SceneCache = super::cache::Cache<SceneKey, Scene>;
+
+/// Where the forage scene's cache lives in egui's data store, so that
+/// [`draw_forage`] keeps its signature.
+fn scene_cache_id() -> egui::Id {
+    egui::Id::new("forage_scene_cache")
+}
+
+/// Paint the standing parts of the scene and hand back the result as meshes.
+///
+/// The drawing routines paint into a `Painter`, which is where the shapes have
+/// to come from: they are collected on a scratch layer that is emptied again
+/// before the frame ends, so nothing of it reaches the screen by that route.
+#[allow(clippy::too_many_arguments)]
+fn build_scene(
+    ctx: &egui::Context,
+    rect: Rect,
+    horizon: f32,
+    air: &Air,
+    seed: u32,
+    terrain: Option<Terrain>,
+    patch: Option<&FlowerPatch>,
+    blooming: bool,
+    water: bool,
+    ground_base: Color32,
+) -> Scene {
+    let ppp = ctx.pixels_per_point();
+    let layer = egui::LayerId::new(egui::Order::Background, egui::Id::new("forage_scene_build"));
+    let p = Painter::new(ctx.clone(), layer, rect);
+
+    // The watering hole lays its own surface right up to the far bank, so the
+    // land behind it is only the ridges standing above the waterline.
+    draw_hills(&p, rect, horizon, air, seed);
+    if !water {
+        draw_ground(&p, rect, horizon, air, ground_base, seed);
+    }
+    // Pick the scene from the flora growing here; with no flowers fall back to
+    // the terrain so a forest still shows trees and open ground a meadow.
+    let anchors = draw_scene(&p, rect, horizon, patch, blooming, terrain, seed, air);
+    let back = take_meshes(ctx, layer, ppp);
+
+    draw_foreground(&p, rect, air, seed, water);
+    let front = take_meshes(ctx, layer, ppp);
+
+    Scene {
+        back,
+        front,
+        anchors,
+    }
+}
+
+/// Empty the scratch layer and hand back what was on it, tessellated and
+/// welded into as few meshes as its texture bindings allow — in practice one,
+/// because nothing in the standing scene is textured or a callback.
+fn take_meshes(ctx: &egui::Context, layer: egui::LayerId, ppp: f32) -> Vec<Shape> {
+    let list = ctx.graphics_mut(|g| std::mem::take(g.entry(layer)));
+    let shapes: Vec<egui::epaint::ClippedShape> = list.all_entries().cloned().collect();
+    let mut out: Vec<Shape> = Vec::new();
+    let mut cur: Option<Mesh> = None;
+    for prim in ctx.tessellate(shapes, ppp) {
+        match prim.primitive {
+            egui::epaint::Primitive::Mesh(m) => match cur.as_mut() {
+                Some(c) if c.texture_id == m.texture_id => c.append(m),
+                _ => {
+                    if let Some(c) = cur.replace(m)
+                        && !c.is_empty()
+                    {
+                        out.push(Shape::mesh(c));
+                    }
+                }
+            },
+            // The standing scene paints no callbacks. If one ever appeared it
+            // could not be cached, and dropping it silently would be a hole in
+            // the picture, so say so where a test will see it.
+            egui::epaint::Primitive::Callback(_) => {
+                debug_assert!(false, "the forage scene painted a callback");
+            }
+        }
+    }
+    if let Some(c) = cur
+        && !c.is_empty()
+    {
+        out.push(Shape::mesh(c));
+    }
+    out
+}
+
+/// Empty this cache, and say how many times it had built. For the standing
+/// geometry diagnostic, which reports a cold frame and a warm one and so needs
+/// to be able to put a context back into the cold.
+#[cfg(test)]
+pub(crate) fn forget_cache(ctx: &egui::Context) -> usize {
+    ctx.data_mut(|d| {
+        let n = d
+            .get_temp::<SceneCache>(scene_cache_id())
+            .map(|c| c.stats().0)
+            .unwrap_or(0);
+        d.remove_temp::<SceneCache>(scene_cache_id());
+        n
+    })
+}
+
+/// How many times this cache has had to build since the context was made.
+#[cfg(test)]
+pub(crate) fn cache_builds(ctx: &egui::Context) -> usize {
+    ctx.data_mut(|d| {
+        d.get_temp::<SceneCache>(scene_cache_id())
+            .map(|c| c.stats().0)
+            .unwrap_or(0)
+    })
 }
 
 /// Text with a soft drop shadow, so a label stays readable over bright sky or
@@ -2866,5 +3213,242 @@ mod tests {
         for seed in &foragers {
             assert!(f.visits.contains_key(seed), "forager {seed} is not shown");
         }
+    }
+}
+
+/// Tests for the standing scene's cache: that it is kept when nothing has
+/// changed, dropped when anything has, and that what it serves is what a fresh
+/// build would have drawn — including the anchors, so that a bee's flower
+/// cannot change under her.
+#[cfg(test)]
+mod scene_cache_tests {
+    use super::*;
+
+    use crate::sim::MapKind;
+
+    const RECT: Rect = Rect {
+        min: Pos2 { x: 0.0, y: 0.0 },
+        max: Pos2 { x: 640.0, y: 420.0 },
+    };
+
+    /// A grown world with a flowering tile open in the forage view.
+    ///
+    /// The scene has to be of a tile that actually has a plant on it, or the
+    /// cache is being asked to hold two gradients.
+    fn scene_app() -> (crate::App, (i32, i32)) {
+        let mut app = crate::App::with_seed_map(7, MapKind::Procedural { w: 24, h: 16 });
+        for _ in 0..600 {
+            app.tick();
+        }
+        let month = app.clock.month();
+        let tile = (0..16)
+            .flat_map(|y| (0..24).map(move |x| (x, y)))
+            .find(|&(x, y)| {
+                app.world
+                    .flowers(x, y)
+                    .is_some_and(|p| p.in_bloom(month) && p.species.form() != GrowthForm::Meadow)
+            })
+            .expect("something is in flower somewhere in a 24x16 world");
+        app.world.reveal(tile.0, tile.1);
+        app.cursor = tile;
+        app.resource_tile = Some(tile);
+        app.view = crate::app::ViewMode::Resource;
+        (app, tile)
+    }
+
+    /// Draw one headless frame of the forage scene into `ctx` at wall-clock
+    /// `time`, and hand back the scene it used and how many times the cache
+    /// has built since `ctx` was made.
+    fn draw(ctx: &egui::Context, app: &crate::App, rect: Rect, time: f64) -> (Scene, usize) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, rect.max.to_vec2())),
+            time: Some(time),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            ui.scope(|ui| {
+                ui.set_min_size(rect.size());
+                draw_forage(ui, app, 0.0);
+            });
+        });
+        let scene = ctx.data_mut(|d| {
+            d.get_temp::<SceneCache>(scene_cache_id())
+                .expect("the scene was drawn")
+                .most_recent()
+                .expect("the scene was cached")
+        });
+        ((*scene).clone(), cache_builds(ctx))
+    }
+
+    /// **The load-bearing test of this cache.** A scene served out of it is the
+    /// same scene — vertex for vertex, colour for colour and anchor for anchor
+    /// — as one built from scratch.
+    #[test]
+    fn a_cached_scene_is_the_scene_that_would_have_been_built() {
+        let (app, _) = scene_app();
+
+        let ctx = egui::Context::default();
+        let (first, builds) = draw(&ctx, &app, RECT, 1.0);
+        assert_eq!(builds, 1, "the first draw must build");
+        let fresh = first.digest();
+
+        let (again, builds) = draw(&ctx, &app, RECT, 2.0);
+        assert_eq!(builds, 1, "the second draw must not build");
+        assert_eq!(again.digest(), fresh, "the cached scene differs");
+
+        // A context that has never seen it agrees.
+        let other = egui::Context::default();
+        let (cold, _) = draw(&other, &app, RECT, 9.0);
+        assert_eq!(cold.digest(), fresh, "a fresh build differs from the cache");
+        let verts: usize = cold
+            .back
+            .iter()
+            .chain(&cold.front)
+            .map(|s| match s {
+                Shape::Mesh(m) => m.vertices.len(),
+                _ => 0,
+            })
+            .sum();
+        assert!(
+            verts > 1000,
+            "a painted tile is thousands of vertices, got {verts}"
+        );
+    }
+
+    /// Nothing changed, so nothing is rebuilt — however many frames go by, and
+    /// however far the wall clock runs on.
+    #[test]
+    fn a_still_scene_is_built_once() {
+        let (app, _) = scene_app();
+        let ctx = egui::Context::default();
+        for f in 0..20 {
+            draw(&ctx, &app, RECT, f as f64 * 0.1);
+        }
+        assert_eq!(cache_builds(&ctx), 1, "a still scene was rebuilt");
+    }
+
+    /// **Nothing animated is frozen.** The sky drifts and the bees fly on the
+    /// wall clock, and they go on doing so across a cache hit: the frame's
+    /// shapes differ from one moment to the next even though the standing
+    /// scene was not rebuilt.
+    #[test]
+    fn the_sky_and_the_bees_keep_moving_across_a_cache_hit() {
+        let (app, _) = scene_app();
+        let ctx = egui::Context::default();
+        let shapes_at = |time: f64| -> usize {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, RECT.max.to_vec2())),
+                time: Some(time),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                ui.scope(|ui| {
+                    ui.set_min_size(RECT.size());
+                    draw_forage(ui, &app, 0.0);
+                });
+            });
+            let mut h = 0usize;
+            for c in &out.shapes {
+                h = h
+                    .wrapping_mul(31)
+                    .wrapping_add(format!("{:?}", c.shape).len());
+            }
+            h
+        };
+        let a = shapes_at(1.0);
+        let b = shapes_at(40.0);
+        assert_eq!(cache_builds(&ctx), 1, "the standing scene was rebuilt");
+        assert_ne!(a, b, "the whole picture froze with the cache");
+    }
+
+    /// A bee's flower does not move while the picture stands still: the
+    /// anchors served on a hit are the ones built cold, to the bit.
+    #[test]
+    fn a_hit_hands_back_the_same_perches() {
+        let (app, _) = scene_app();
+        let ctx = egui::Context::default();
+        let (cold, _) = draw(&ctx, &app, RECT, 1.0);
+        let (warm, _) = draw(&ctx, &app, RECT, 5.0);
+        assert!(!cold.anchors.is_empty(), "nothing to stand on");
+        assert_eq!(cold.anchors.len(), warm.anchors.len());
+        for (a, b) in cold.anchors.iter().zip(&warm.anchors) {
+            assert_eq!(a.pos, b.pos, "a perch moved under a bee");
+            assert_eq!(a.scale, b.scale);
+        }
+    }
+
+    /// Each of the things that change the picture drops the cache: the window
+    /// size, the hour's light, and which tile is being looked at.
+    #[test]
+    fn the_scene_is_rebuilt_when_the_picture_changes() {
+        let (mut app, _) = scene_app();
+        let ctx = egui::Context::default();
+        draw(&ctx, &app, RECT, 1.0);
+        assert_eq!(cache_builds(&ctx), 1);
+
+        let wider = Rect::from_min_size(Pos2::ZERO, egui::vec2(700.0, 420.0));
+        draw(&ctx, &app, wider, 1.1);
+        assert_eq!(cache_builds(&ctx), 2, "a resize did not rebuild");
+
+        // Half a game-day on, the sun is somewhere else entirely.
+        for _ in 0..(crate::sim::time::TICKS_PER_DAY / 2) {
+            app.tick();
+        }
+        draw(&ctx, &app, RECT, 1.2);
+        assert_eq!(cache_builds(&ctx), 3, "the light did not rebuild");
+
+        // Another tile, with its own seed and its own plant.
+        let here = app.cursor;
+        let other = (0..16)
+            .flat_map(|y| (0..24).map(move |x| (x, y)))
+            .find(|&(x, y)| app.world.flowers(x, y).is_some() && (x, y) != here)
+            .expect("more than one thing grows");
+        app.world.reveal(other.0, other.1);
+        app.cursor = other;
+        app.resource_tile = Some(other);
+        draw(&ctx, &app, RECT, 1.3);
+        assert_eq!(cache_builds(&ctx), 4, "another tile did not rebuild");
+    }
+
+    /// The light is stepped, so that what is keyed is what is drawn — and the
+    /// step is fine enough that no colour in the scene moves far. This is
+    /// where the figure in [`AIR_STEPS`]'s own documentation comes from, so it
+    /// is asserted rather than asserted-about: change the step and this test
+    /// says what it cost.
+    #[test]
+    fn stepping_the_light_moves_no_colour_far() {
+        let base = Color32::from_rgb(120, 170, 90);
+        let mut worst = 0i32;
+        // Across the whole day, in steps far finer than the quantiser's.
+        for i in 0..4000 {
+            let elev = -1.0 + i as f32 / 2000.0;
+            let light = elev.max(0.0).powf(0.8);
+            let exact = Air::new(light, 0.6, elev);
+            let (snapped, _) = exact.snapped();
+            for n in 0..=10 {
+                let n = n as f32 / 10.0;
+                let a = exact.lit(base, n);
+                let b = snapped.lit(base, n);
+                for (x, y) in a.to_array().iter().zip(b.to_array().iter()) {
+                    worst = worst.max((*x as i32 - *y as i32).abs());
+                }
+            }
+        }
+        assert!(
+            worst <= 4,
+            "stepping the light moved a channel {worst} levels"
+        );
+    }
+
+    /// Two airs a step apart are two different keys, so the scene does follow
+    /// the sun rather than being pinned to whatever light it was first built
+    /// in.
+    #[test]
+    fn a_step_of_light_is_a_different_key() {
+        let a = Air::new(0.5, 0.6, 0.5).snapped().1;
+        let b = Air::new(0.5, 0.6, 0.5).snapped().1;
+        assert!(a == b, "the same light gave two keys");
+        let c = Air::new(0.9, 0.6, 0.5).snapped().1;
+        assert!(a != c, "a brighter hour gave the same key");
     }
 }

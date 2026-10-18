@@ -747,7 +747,7 @@ impl FrameBits {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Frame {
     pub cells: Vec<Cell>,
     /// Cell rows in this frame (full-depth frames have `FRAME_ROWS`, shallow
@@ -795,6 +795,55 @@ pub struct Frame {
     /// stale until [`Frame::rebuild_bits`] (or `Hive::recount`) is called.
     #[serde(skip)]
     pub bits: FrameBits,
+    /// A stamp that changes whenever anything a drawn frame is made of
+    /// changes: its cells, its cocoons, its pollen record or its size.
+    ///
+    /// **Render-only state, and never saved.** It exists so a front-end can
+    /// tell at a glance whether the comb mesh it built last frame is still the
+    /// right picture, which is the difference between rebuilding a few hundred
+    /// shaded hexagons sixty times a second and rebuilding them when a bee
+    /// actually does something. Nothing in the simulation may read it: it is
+    /// not a tick, not an age and not a count of anything.
+    ///
+    /// Values are drawn from one process-wide counter rather than being per
+    /// frame, so a stamp identifies *which* frame's *which* state, not merely
+    /// how many times something changed. That is what makes it safe as a cache
+    /// key when frames are moved between boxes, cloned into a nucleus or
+    /// restored from a save: a clone takes a stamp of its own (see the manual
+    /// `Clone`), and a frame off the wire is stamped fresh by serde's
+    /// `default`, so no two live frames can ever share one.
+    #[serde(skip, default = "next_generation")]
+    generation: u64,
+}
+
+/// Hand out the next render-state stamp. See [`Frame::generation`].
+///
+/// Wrapping is not a concern: at one bump per cell change and a hundred
+/// million a second, a `u64` lasts some thousands of years.
+fn next_generation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    /// Starts at 1 so that zero is never a live stamp.
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Cloned frames get a stamp of their own.
+///
+/// A derived `Clone` would copy the stamp, and then a frame cloned into a
+/// nucleus — or a box's frames cloned for a preview — would claim to be the
+/// same picture as the frame it came from. Everything else is copied as
+/// normal; this is the one field that may not be.
+impl Clone for Frame {
+    fn clone(&self) -> Self {
+        Frame {
+            cells: self.cells.clone(),
+            rows: self.rows,
+            cocoons: self.cocoons.clone(),
+            pollen: self.pollen.clone(),
+            bits: self.bits.clone(),
+            generation: next_generation(),
+        }
+    }
 }
 
 fn default_frame_rows() -> usize {
@@ -822,7 +871,26 @@ impl Frame {
             cocoons: Vec::new(),
             pollen: Vec::new(),
             bits,
+            generation: next_generation(),
         }
+    }
+
+    /// This frame's render-state stamp. See [`Frame::generation`].
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Record that this frame no longer looks the way it did.
+    ///
+    /// Private, and called from every method here that writes `cells`,
+    /// `cocoons` or `pollen` — which is the whole of what a drawn frame is
+    /// made of. Keeping it private is the point: a caller cannot bump the
+    /// stamp without changing the frame, and (because the writes are all
+    /// behind accessors on this type) cannot change the frame without bumping
+    /// the stamp.
+    #[inline]
+    fn touch(&mut self) {
+        self.generation = next_generation();
     }
 
     /// Rebuild the derived search index from `cells`.
@@ -831,6 +899,12 @@ impl Frame {
     /// being loaded, a frame being resized, a test poking `cells` directly.
     pub fn rebuild_bits(&mut self) {
         self.bits = FrameBits::build(&self.cells);
+        // This is the recovery point after a write that went round `set_at`,
+        // so it is also where such a write's effect on the picture is
+        // declared. `Hive::recount` calls it for every frame, which is what
+        // makes the bulk paths — a loaded save, a resized frame, a harvested
+        // box — safe without each of them remembering to say so.
+        self.touch();
     }
 
     pub fn idx(x: usize, y: usize) -> usize {
@@ -854,6 +928,15 @@ impl Frame {
         let old = self.cells[ci];
         self.cells[ci] = c;
         self.bits.update(ci, old, c);
+        // Unconditional, including for a set that puts back what was already
+        // there. A cell is a `Cell`, not a picture of one: `Honey(3.0)` and
+        // `Honey(3.0)` are the same cell and the same drawing, so skipping the
+        // bump would be correct — but it would also mean the stamp's guarantee
+        // depended on `Cell`'s `PartialEq` agreeing with the renderer about
+        // what is visible, for every variant anyone ever adds. A redundant
+        // rebuild is a dropped cache entry; a missed one is a comb that
+        // silently stops updating.
+        self.touch();
     }
 
     /// Total comb cells this frame can hold.
@@ -880,6 +963,8 @@ impl Frame {
             self.cocoons.resize(self.cells.len(), 0);
         }
         self.cocoons[ci] = self.cocoons[ci].saturating_add(1);
+        // Cocoons are what darken the wax, so they are part of the picture.
+        self.touch();
     }
 
     /// What the pollen in cell `ci` was packed from, if it is known.
@@ -904,6 +989,8 @@ impl Frame {
             self.pollen.resize(self.cells.len(), 0);
         }
         self.pollen[ci] = code;
+        // The pollen record is the colour of the bee bread in the cell.
+        self.touch();
     }
 
     /// Put `n` cocoons into cell `ci` outright, for comb that arrives already
@@ -913,6 +1000,7 @@ impl Frame {
             self.cocoons.resize(self.cells.len(), 0);
         }
         self.cocoons[ci] = n;
+        self.touch();
     }
 }
 
@@ -961,5 +1049,137 @@ impl CombCounts {
     /// it, but not fed syrup.
     pub fn crop(&self) -> u32 {
         self.honey + self.nectar
+    }
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::*;
+
+    /// Every accessor that changes what a frame looks like moves its stamp, and
+    /// every accessor that only reads leaves it alone.
+    ///
+    /// This is the test that stands between the comb cache and a comb that
+    /// silently stops updating, so it walks the whole mutating surface of
+    /// `Frame` rather than sampling it.
+    #[test]
+    fn the_render_stamp_moves_for_every_change_to_the_picture() {
+        let mut f = Frame::new();
+
+        let g = f.generation();
+        assert_eq!(f.get(0, 0), Cell::Bare, "reading must not change anything");
+        assert_eq!(f.capacity(), f.cells.len());
+        assert_eq!(f.count(|c| c.is_bare()), f.cells.len());
+        let _ = f.cocoons_at(0);
+        let _ = f.pollen_at(0);
+        assert_eq!(f.generation(), g, "reads moved the stamp");
+
+        let g = f.generation();
+        f.set(3, 2, Cell::Comb);
+        assert_ne!(f.generation(), g, "`set` did not move the stamp");
+
+        let g = f.generation();
+        f.set_at(Frame::idx(4, 2), Cell::Honey(3.0));
+        assert_ne!(f.generation(), g, "`set_at` did not move the stamp");
+
+        // A set that writes back what was already there still moves it: see the
+        // note on `Frame::set_at` for why that is deliberate.
+        let g = f.generation();
+        f.set_at(Frame::idx(4, 2), Cell::Honey(3.0));
+        assert_ne!(f.generation(), g, "a redundant `set_at` must still bump");
+
+        let g = f.generation();
+        f.add_cocoon(7);
+        assert_ne!(f.generation(), g, "a cocoon darkens the wax");
+
+        let g = f.generation();
+        f.seed_cocoons(8, 4);
+        assert_ne!(f.generation(), g, "seeded cocoons darken the wax");
+
+        let g = f.generation();
+        f.set_pollen(9, crate::pollen::Source::from_code(1));
+        assert_ne!(f.generation(), g, "pollen colours the cell");
+
+        let g = f.generation();
+        f.rebuild_bits();
+        assert_ne!(
+            f.generation(),
+            g,
+            "rebuilding is the recovery point for bulk writes and must bump"
+        );
+    }
+
+    /// Stamps are unique across *frames*, not merely across one frame's
+    /// history. A frame cloned into a nucleus, or swapped between two boxes,
+    /// must never be able to pass for the frame a cache last drew.
+    #[test]
+    fn no_two_frames_ever_share_a_stamp() {
+        let a = Frame::new();
+        let b = Frame::new();
+        assert_ne!(a.generation(), b.generation(), "two fresh frames collided");
+
+        let c = a.clone();
+        assert_ne!(
+            a.generation(),
+            c.generation(),
+            "a clone kept the original's stamp"
+        );
+        assert_eq!(a.cells, c.cells, "the clone must still be the same comb");
+
+        // A frame that has come off the wire is stamped fresh too, so a save
+        // full of frames cannot restore them all as the same picture.
+        let bytes = encode(&a);
+        let x: Frame = rmp_serde::from_slice(&bytes).unwrap();
+        let y: Frame = rmp_serde::from_slice(&bytes).unwrap();
+        assert_ne!(x.generation(), y.generation());
+        assert_ne!(x.generation(), a.generation());
+        assert_ne!(x.generation(), 0, "zero is reserved for 'no such frame'");
+    }
+
+    /// A frame as the save writer encodes one: an rmp-serde struct *map*, the
+    /// same `with_struct_map` setting `App::save` uses, so field names are in
+    /// the bytes and can be looked for.
+    fn encode(f: &Frame) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut ser = rmp_serde::Serializer::new(&mut out).with_struct_map();
+        serde::Serialize::serialize(f, &mut ser).unwrap();
+        out
+    }
+
+    /// The stamp is render-only state and must not reach a save file.
+    ///
+    /// Checked on the bytes rather than on the struct, because what matters is
+    /// the file the player's game is in: a frame encodes as a map of named
+    /// fields, and the names in it are exactly the four that were there before
+    /// this existed.
+    #[test]
+    fn the_render_stamp_is_not_in_the_save() {
+        let mut f = Frame::new();
+        f.set(1, 1, Cell::Honey(2.0));
+        f.add_cocoon(3);
+        f.set_pollen(3, crate::pollen::Source::from_code(1));
+
+        let bytes = encode(&f);
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains("generation"), "the stamp reached the save");
+        for field in ["cells", "rows", "cocoons", "pollen"] {
+            assert!(text.contains(field), "{field} went missing from the save");
+        }
+        // The derived bit planes are skipped too, and were before this change;
+        // the pair of them is the whole of a frame's render-only state.
+        assert!(!text.contains("bits"));
+
+        // And the same bytes an untouched frame of the same comb produces, so
+        // the encoding is not merely missing the name but identical to what a
+        // save held before.
+        let mut g = Frame::new();
+        g.set(1, 1, Cell::Honey(2.0));
+        g.add_cocoon(3);
+        g.set_pollen(3, crate::pollen::Source::from_code(1));
+        for _ in 0..50 {
+            g.set(2, 2, Cell::Comb);
+            g.set(2, 2, Cell::Bare);
+        }
+        assert_eq!(encode(&g), bytes, "the stamp changed the encoded frame");
     }
 }

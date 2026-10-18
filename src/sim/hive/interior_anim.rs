@@ -745,6 +745,62 @@ impl Hive {
         }
     }
 
+    /// A stamp over the display overrides in force on frame `fi` at `tick`:
+    /// everything [`Hive::shown_frame`] would lay over the frame's own cells.
+    ///
+    /// Paired with [`crate::sim::interior::Frame::generation`], this is the
+    /// whole of what the drawn comb is made of, and a renderer caching its mesh
+    /// needs both.
+    ///
+    /// A *counter* would not do here, which is the one thing worth saying about
+    /// this. The other derived state in the hive changes only when something
+    /// writes to it, so a bump at the write site covers it. A work spot instead
+    /// expires on its own: the cell goes back to its real contents the moment
+    /// `tick` passes `reveal_at`, with nothing mutated and nothing to bump. So
+    /// the stamp is taken from the holds *as they stand at this tick* — which
+    /// also covers spots being added, pruned or revealed, and costs one pass
+    /// over a list that is at most a few spots long.
+    pub fn shown_frame_key(&self, fi: usize, tick: u64) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        for w in self
+            .work_spots
+            .iter()
+            .filter(|w| w.frame == fi && tick < w.reveal_at)
+        {
+            mix(w.idx as u64);
+            // The held *look*, not the spot's identity: two spots holding the
+            // same cell at the same contents draw the same comb.
+            mix(Self::cell_fingerprint(w.display));
+        }
+        h
+    }
+
+    /// Everything about a cell that the drawing can see, as one number.
+    ///
+    /// `Cell` carries `f32` amounts and so cannot derive `Hash`; the bit
+    /// pattern is used instead, which is exactly right here because two
+    /// amounts that are bitwise equal draw identically.
+    fn cell_fingerprint(c: Cell) -> u64 {
+        let (tag, payload) = match c {
+            Cell::Bare => (0u64, 0u64),
+            Cell::Comb => (1, 0),
+            Cell::Honey(a) => (2, a.to_bits() as u64),
+            Cell::CappedHoney(a) => (10, a.to_bits() as u64),
+            Cell::Nectar(a) => (3, a.to_bits() as u64),
+            Cell::Pollen(a) => (4, a.to_bits() as u64),
+            Cell::BeeBread(a) => (5, a.to_bits() as u64),
+            Cell::Syrup(a) => (6, a.to_bits() as u64),
+            Cell::Egg { age } => (7, age as u64),
+            Cell::Larva { age } => (8, age as u64),
+            Cell::Capped { age } => (9, age as u64),
+        };
+        tag << 32 ^ payload
+    }
+
     /// What the interior view shows for cell `(x, y)` of frame `fi` at `tick`:
     /// the held look of a pending [`WorkSpot`] there, else the cell itself.
     ///
