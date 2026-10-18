@@ -623,47 +623,18 @@ fn brood_capping(mesh: &mut Mesh, c: Pos2, cup: Socket, st: &Style) {
     glint(mesh, c, r, 0.12);
 }
 
-/// A soft shadow cast on the comb by a bee standing on it, so the crowd sits on
-/// the wax instead of floating over a picture of it.
-///
-/// It does a second job that matters more than the first. A bee is a warm
-/// amber-and-brown thing standing on warm amber-and-brown wax, and at this
-/// size the two tones are close enough that a still frame can read as an empty
-/// one. A dark pool under each bee puts a hard edge between her and the comb
-/// wherever her own colour does not, which is how you pick the bees out of a
-/// photograph of a frame too.
-pub fn bee_shadow(top: &mut Mesh, c: Pos2, r: f32, vis: f32) {
-    // A flat disc, cut into twelve, rather than a `Shape::circle_filled`: every
-    // bee on the frame casts one, and they go into a mesh the whole crowd
-    // shares rather than becoming hundreds of separate shapes to tessellate.
-    let fill = Color32::from_rgba_unmultiplied(14, 9, 3, (90.0 * vis) as u8);
-    if fill.a() == 0 {
-        return;
-    }
-    const N: u32 = 12;
-    let c = c + LIGHT * r * 0.26;
-    let r = r * 0.84;
-    #[cfg(test)]
-    super::bee::charge(1 + N as usize);
-    let base = top.vertices.len() as u32;
-    top.vertices.push(Vertex {
-        pos: c,
-        uv: WHITE_UV,
-        color: fill,
-    });
-    for i in 0..N {
-        let a = i as f32 * std::f32::consts::TAU / N as f32;
-        let (sin, cos) = a.sin_cos();
-        top.vertices.push(Vertex {
-            pos: c + vec2(cos, sin) * r,
-            uv: WHITE_UV,
-            color: fill,
-        });
-    }
-    for i in 0..N {
-        top.add_triangle(base, base + 1 + i, base + 1 + (i + 1) % N);
-    }
-}
+// No `bee_shadow` here any more. There used to be one: a flat twelve-segment
+// disc dropped under every bee on the comb and offset along [`LIGHT`], argued
+// for on the grounds that a warm amber bee on warm amber wax is close enough in
+// tone that a still frame can read as an empty one, and that a dark pool under
+// her puts a hard edge between bee and comb wherever her own colour does not.
+// That argument was always in direct contradiction with `bee::Bee`'s own doc
+// comment, which records having tried both a backing disc and an offset shadow
+// and rejected both: the disc reads as a grey plate on pale wax, the shadow as
+// a second blob following the bee around. The owner, looking at the comb view
+// with no knowledge of either comment, reported exactly the second of those.
+// So the contradiction is settled against the shadow, and the separation it was
+// trying to buy belongs to the bee's own drawing — see `comb::creature`.
 
 /// A slow darkening toward the corners of the frame. A hive is a box with one
 /// small door, and the light in it falls away fast; without this the comb is
