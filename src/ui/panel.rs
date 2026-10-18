@@ -340,9 +340,9 @@ fn selected_frame_section(lines: &mut Vec<Line>, app: &App) {
         label("Brood "),
         value(format!(
             "{}e {}l {}c cells",
-            units::real_cells(c(|x| matches!(x, Cell::Egg { .. })) as f32),
-            units::real_cells(c(|x| matches!(x, Cell::Larva { .. })) as f32),
-            units::real_cells(c(|x| matches!(x, Cell::Capped { .. })) as f32)
+            units::brood_cells(c(|x| matches!(x, Cell::Egg { .. })) as f32),
+            units::brood_cells(c(|x| matches!(x, Cell::Larva { .. })) as f32),
+            units::brood_cells(c(|x| matches!(x, Cell::Capped { .. })) as f32)
         )),
     ]));
     if app.current_hive().queen_frame == fi {
@@ -461,9 +461,9 @@ fn stores_section(lines: &mut Vec<Line>, app: &App) {
         value(format!(
             "{} \u{2014} {} eggs  {} larvae  {} capped cells",
             units::frames_of_brood((c.eggs + c.larvae + c.capped) as f32),
-            units::real_cells(c.eggs as f32),
-            units::real_cells(c.larvae as f32),
-            units::real_cells(c.capped as f32)
+            units::brood_cells(c.eggs as f32),
+            units::brood_cells(c.larvae as f32),
+            units::brood_cells(c.capped as f32)
         )),
     ]));
     lines.push(Line::from(vec![
@@ -672,4 +672,55 @@ fn settings_section(lines: &mut Vec<Line>, app: &App) {
         hint,
         Style::default().fg(Color::Rgb(120, 120, 130)),
     )));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The brood line reports the cells the comb actually draws, so a player
+    /// who sits and counts hexagons across the frames arrives at the panel's
+    /// number.
+    ///
+    /// This pins the *wiring* rather than the formatter: routing the line back
+    /// through [`units::real_cells`] multiplies it by 12.5 and both assertions
+    /// below fail. See [`units::brood_cells`] for the owner's ruling and for
+    /// why the comb build-out figures on this same panel keep the multiplier.
+    #[test]
+    fn the_brood_line_counts_the_cells_the_comb_draws() {
+        const EGGS: usize = 100;
+        let mut app = App::new();
+        {
+            let hive = app.current_hive_mut();
+            hive.clear_brood_for_test();
+            assert!(
+                hive.frames[0].cells.len() >= EGGS,
+                "frame too small to seed"
+            );
+            for ci in 0..EGGS {
+                hive.frames[0].cells[ci] = Cell::Egg { age: 0 };
+            }
+            hive.recount();
+            assert_eq!(hive.counts.eggs, EGGS as u32, "seeding did not take");
+        }
+
+        let mut lines = Vec::new();
+        stores_section(&mut lines, &app);
+        let brood = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .find(|l| l.contains("Brood"))
+            .expect("the stores section draws a brood line");
+
+        assert!(brood.contains("100 eggs"), "brood line read {brood:?}");
+        assert!(
+            !brood.contains("1,250"),
+            "the 12.5x multiplier is back: {brood:?}"
+        );
+    }
 }

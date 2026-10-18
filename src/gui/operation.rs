@@ -236,7 +236,7 @@ pub fn draw(ui: &mut egui::Ui, app: &App) -> Option<OpAction> {
                         Some(v) => format!(
                             "{} of brood — {} cells",
                             units::frames_of_brood(v),
-                            units::real_cells(v)
+                            units::brood_cells(v)
                         ),
                         None => {
                             "Brood goes dark first: it turns over faster than anything else".into()

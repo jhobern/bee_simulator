@@ -165,9 +165,33 @@ pub fn honey_kg_short(units: f32) -> String {
     format!("{:.1}", scale::honey_kg(units))
 }
 
-/// Real comb cells `cells` simulated cells stand for, grouped — brood counts
-/// belong on the 20,000–30,000-cells scale the literature uses, not on the
-/// grid's own.
+/// Brood cells, counted exactly as the comb holds them — no scaling.
+///
+/// Brood is the one tally a player can check by eye: the comb view draws one
+/// hexagon per simulated cell, so a brood count put through
+/// [`scale::REAL_CELLS_PER_SIM_CELL`] reads 12.5× larger than the hexagons
+/// anyone can sit and count, and the readout stops being believable. Owner's
+/// ruling (2026-10-18): "if we can't simulate more bees then it should show a
+/// smaller number. Just multiplying the number by 12.5 doesn't really make the
+/// simulation more accurate."
+///
+/// So this reports the grid's own count. It is deliberately *not* the
+/// literature's 30,000–40,000-at-peak scale — closing that gap means
+/// simulating more cells (L1 → L2 → L3), not multiplying fewer. Stats keep
+/// [`crate::sim::stats`]'s `real_brood_cells` for comparison against published
+/// figures, which is a different job from telling the player what is on the
+/// comb.
+///
+/// Masses are untouched: a frame of honey weighs what it weighs whatever the
+/// grid, so stores stay in real units. Only countable things are counted.
+pub fn brood_cells(cells: f32) -> String {
+    grouped(cells.max(0.0).round() as i64)
+}
+
+/// Real comb cells `cells` simulated cells stand for, grouped. Used for the
+/// comb build-out figures, which are an estimate of wax drawn rather than
+/// something the player counts one by one; see [`brood_cells`] for why brood
+/// does not go through here.
 pub fn real_cells(cells: f32) -> String {
     grouped((cells.max(0.0) * scale::REAL_CELLS_PER_SIM_CELL).round() as i64)
 }
@@ -252,14 +276,27 @@ mod tests {
         assert_eq!(bee_count(2_345.0), "23,000");
     }
 
-    /// One full frame of sim cells of brood is one frame of brood, and real
-    /// cell counts come out on the literature's scale.
+    /// One full frame of sim cells of brood is one frame of brood, and the
+    /// comb build-out figures still come out on the literature's scale.
     #[test]
     fn brood_reads_in_frames_and_real_cells() {
         let frame = scale::SIM_CELLS_PER_DEEP_FRAME;
         assert_eq!(frames_of_brood(frame), "1 frame");
         assert_eq!(frames_of_brood(frame * 2.5), "2\u{00bd} frames");
         assert_eq!(real_cells(frame), "7,000");
+    }
+
+    /// The brood readout counts the hexagons the comb actually draws, so a
+    /// player who sits and counts them gets the number the panel shows.
+    #[test]
+    fn brood_cells_are_the_cells_the_comb_draws() {
+        let frame = scale::SIM_CELLS_PER_DEEP_FRAME;
+        assert_eq!(brood_cells(frame), "560");
+        assert_ne!(brood_cells(frame), real_cells(frame));
+        // The hive that prompted this: 284 eggs + 4 larvae + 341 capped, shown
+        // as 7,862 before the multiplier came off.
+        assert_eq!(brood_cells(629.0), "629");
+        assert_eq!(brood_cells(-5.0), "0");
     }
 
     #[test]
