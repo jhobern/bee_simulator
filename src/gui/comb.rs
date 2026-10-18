@@ -135,9 +135,11 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
     let key = CombKey::of(hive, sel, tick, origin, size, combed);
     let mut cache: CombCache =
         ui.data_mut(|d| std::mem::take(d.get_temp_mut_or_default(comb_cache_id())));
-    let mesh = cache.get_or_build(&key, || {
-        build_comb_mesh(hive, sel, tick, origin, size, combed)
-    });
+    let mesh = cache.get_or_build(
+        &key,
+        || build_comb_mesh(hive, sel, tick, origin, size, combed),
+        super::cache::mesh_digest,
+    );
     ui.data_mut(|d| d.insert_temp(comb_cache_id(), cache));
     painter.add(egui::Shape::mesh(mesh));
 

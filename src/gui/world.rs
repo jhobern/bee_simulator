@@ -477,8 +477,10 @@ fn lattice_cache_id() -> egui::Id {
 /// One cell of the drawn lattice, worked out but not yet drawn: where it is on
 /// screen, the colour its ground and blossom wash come to, the shading
 /// gradient across it, and the stand (if any) standing on it.
-///
-/// `None` for a cell that is off the map or off the screen.
+type LatticeCell = (Pos2, Color32, Vec2, Option<(flower::Stand, Color32)>);
+
+/// One cell of the drawn lattice, or `None` for a cell that is off the map or
+/// off the screen. See [`LatticeCell`].
 ///
 /// Shared between the two draw paths rather than written twice. Close in, each
 /// cell also earns an outline and a blossom mark; zoomed out it earns neither
@@ -495,7 +497,7 @@ fn lattice_cell(
     cy: i32,
     lod: i32,
     month: Month,
-) -> Option<(Pos2, Color32, Vec2, Option<(flower::Stand, Color32)>)> {
+) -> Option<LatticeCell> {
     let patch = sample_patch(world, summary, cx, cy, lod, month)?;
     let mut fill = patch.fill;
     let petals = patch.bloom;
@@ -714,7 +716,7 @@ pub fn draw_overworld(
             let key = LatticeKey::of(summary, rect, cam, size, lod, month, &sun, world, draw_size);
             let mut cache: LatticeCache =
                 ui.data_mut(|d| std::mem::take(d.get_temp_mut_or_default(lattice_cache_id())));
-            let mesh = cache.get_or_build(&key, || {
+            let build = || {
                 let mut mesh = Mesh::default();
                 for cy in cy0..=cy1 {
                     for cx in cx0..=cx1 {
@@ -740,7 +742,8 @@ pub fn draw_overworld(
                     v.color = sun.apply(v.color);
                 }
                 mesh
-            });
+            };
+            let mesh = cache.get_or_build(&key, build, super::cache::mesh_digest);
             ui.data_mut(|d| d.insert_temp(lattice_cache_id(), cache));
             Some(mesh)
         } else {
