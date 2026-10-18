@@ -53,6 +53,7 @@ use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, V
 use crate::App;
 use crate::app::Speed;
 use crate::sim::flora::{GrowthForm, Species};
+use crate::sim::time::{Clock, TICKS_PER_DAY};
 use crate::sim::world::{FlowerPatch, Terrain};
 
 use super::bee;
@@ -260,13 +261,32 @@ impl Air {
 
     /// Snap the continuous light to whole steps, and say which step that is.
     ///
-    /// The returned `Air` is the one the scene is **drawn** with, not merely
-    /// the one it is keyed on. Keying on a rounded value and drawing with the
-    /// exact one is how a cache quietly starts serving the wrong picture: the
-    /// key says two frames are the same when the drawing would not have been.
-    /// Rounding first and drawing from the rounded value makes the key's claim
-    /// true by construction — at the price of a light that advances in steps,
-    /// which [`AIR_STEPS`] is chosen to keep under half of one colour level.
+    /// The returned `Air` is the one the **cached** scene is drawn with, not
+    /// merely the one it is keyed on. Keying on a rounded value and drawing
+    /// with the exact one is how a cache quietly starts serving the wrong
+    /// picture: the key says two frames are the same when the drawing would not
+    /// have been. Rounding first and drawing from the rounded value makes the
+    /// key's claim true by construction.
+    ///
+    /// # What the stepping costs, and where it must not be paid
+    ///
+    /// The price is a light that advances in steps, and [`AIR_STEPS`] is chosen
+    /// so that those steps are under half of one colour level. That reasoning
+    /// holds for *colour*, which is all this was ever measured against, and it
+    /// does not carry over to anything that reads `sun_x` or `sun_h` as a
+    /// **position**. A step invisible in colour is plainly visible in geometry,
+    /// because a position step is counted in pixels rather than in colour
+    /// levels: `sun_x` spans 0.88 of the frame in about half a game-day, so it
+    /// crosses some 225 of the 256 buckets in ~1000 ticks — a jump every ~4.4
+    /// ticks, each of 1/256 of the width, which is ~4.7 px on a 1200 px scene.
+    /// That is exactly what was reported as the sun and moon stepping across
+    /// the sky.
+    ///
+    /// The answer is not a finer [`AIR_STEPS`] — that doc comment has already
+    /// measured what finer buys for colour, which is nothing — but to keep this
+    /// for the cached colour work and the key, and to draw the discs from the
+    /// continuous light instead. [`sky_air`] is that light, and [`draw_sky`],
+    /// which is never cached, is the only thing that gets it.
     fn snapped(self) -> (Self, AirKey) {
         let step = |v: f32| (v.clamp(0.0, 1.0) * AIR_STEPS).round() as u32;
         let back = |q: u32| q as f32 / AIR_STEPS;
@@ -674,7 +694,9 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
 
     let light = app.clock.light();
     // Snapped, so that what is keyed and what is drawn cannot differ. See
-    // [`Air::snapped`].
+    // [`Air::snapped`]. This is the light the *cached* scene is built and lit
+    // by, so it is taken on whole ticks: feeding it a sub-tick clock would move
+    // the cache key every frame and the cache would never hit.
     let (air, air_key) =
         Air::new(light, app.clock.time_of_day(), app.clock.sun_elevation()).snapped();
     // A slightly high horizon leaves room for the ground to recede, which is
@@ -683,8 +705,10 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
     let seed = (tx as u32).wrapping_mul(73_856_093) ^ (ty as u32).wrapping_mul(19_349_663);
 
     // The sky is animated — clouds drift and stars twinkle on the wall clock —
-    // so it is drawn fresh every frame and never goes near the cache.
-    draw_sky(&painter, rect, horizon, &air, seed, time);
+    // so it is drawn fresh every frame and never goes near the cache. It is
+    // also the one place the sun's position is a *position*, so it gets its own
+    // light: unrounded, and interpolated between ticks. See [`sky_air`].
+    draw_sky(&painter, rect, horizon, &app.clock, sub_tick, seed, time);
 
     let tile = app.world.get(tx, ty).cloned();
     let terrain = tile.as_ref().map(|t| t.terrain);
@@ -1153,7 +1177,23 @@ fn crescent(painter: &Painter, c: Pos2, r: f32, off: Vec2, rs: f32, fill: Color3
     painter.add(Shape::mesh(mesh));
 }
 
-fn draw_sky(painter: &Painter, rect: Rect, horizon: f32, air: &Air, seed: u32, time: f32) {
+/// Paint the sky: the gradient, the stars, the sun or moon on its arc, and the
+/// clouds.
+///
+/// It takes the clock rather than an [`Air`] because it is the one part of the
+/// scene whose light has to be the *continuous* one — see [`sky_air`], and
+/// `the_sun_and_moon_slide_rather_than_step`. Handing it an `Air` would let a
+/// caller hand it the snapped one, which is the bug this is the fix for.
+fn draw_sky(
+    painter: &Painter,
+    rect: Rect,
+    horizon: f32,
+    clock: &Clock,
+    sub_tick: f32,
+    seed: u32,
+    time: f32,
+) {
+    let air = &sky_air(clock, sub_tick);
     // The sky holds its deep colour overhead and brightens only near the
     // horizon, as a real one does.
     let top = rect.top();
@@ -4154,6 +4194,45 @@ fn nearby_blossoms(perches: &[Perch], home: usize) -> Vec<usize> {
     route
 }
 
+/// The light the sky is drawn with: continuous in both the senses the sun's
+/// disc needs, where [`Air::snapped`] is continuous in neither.
+///
+/// The sky is the only part of the scene that draws the sun and the moon, and
+/// there their `sun_x` and `sun_h` are not a lighting input but a pair of
+/// screen coordinates. Two separate quantisations were showing up in them as
+/// visible jumps of the disc:
+///
+/// * [`AIR_STEPS`], which rounds the light to 1/256 before it becomes a cache
+///   key. On a 1200 px scene that is a ~4.7 px step, taken about every 4.4
+///   ticks. The sky is never cached, so it simply does not need the rounding;
+///   it takes the light unrounded and leaves the snapped one to the cache.
+/// * The simulation clock, which advances in whole ticks. Even unrounded, the
+///   sun would move once per tick — 0.2 s at 1x — in steps of up to ~1.7 px on
+///   the same scene, which is still a visible twitch in a small bright disc.
+///   The renderer already knows how far the wall clock has carried the frame
+///   toward the next tick, so the hour is read between the two.
+///
+/// `light` and the sun's elevation are interpolated between this tick and the
+/// next rather than recomputed from a fractional tick, so the clock stays the
+/// one source of both and this cannot drift away from it if the astronomy
+/// changes. Over 1/2000 of a day the curves are straight to well under a pixel.
+/// The time of day is built from the tick count directly instead, because it
+/// wraps from 1 back to 0 at midnight and interpolating across that seam would
+/// put the sun on the wrong side of the sky for one frame a night.
+fn sky_air(clock: &Clock, sub_tick: f32) -> Air {
+    let f = sub_tick.clamp(0.0, 1.0);
+    let next = Clock {
+        tick: clock.tick + 1,
+    };
+    let tween = |a: f32, b: f32| a + (b - a) * f;
+    let day = ((clock.tick % TICKS_PER_DAY) as f32 + f) / TICKS_PER_DAY as f32;
+    Air::new(
+        tween(clock.light(), next.light()),
+        day,
+        tween(clock.sun_elevation(), next.sun_elevation()),
+    )
+}
+
 /// A stable `0.0..1.0` for visitor `seed`, one independent stream per `salt`.
 fn h(seed: u64, salt: u64) -> f32 {
     let x = seed
@@ -5247,6 +5326,64 @@ pub(crate) mod tests {
                 peak_bl < 60.0,
                 "seed {seed} peaks at {peak_bl:.0} body-lengths a second"
             );
+        }
+    }
+
+    /// The sun and the moon slide across the sky rather than stepping.
+    ///
+    /// Their discs are drawn at `air.sun_x` across the frame, which is a
+    /// *position* and not only a lighting term. Two quantisations used to show
+    /// in it, both measured here on a 1200 px scene over whole game-days at 1x
+    /// and 60 fps:
+    ///
+    /// * [`Air::snapped`] rounds `sun_x` to 1/256 for the cache key, which is a
+    ///   **4.69 px** jump about every 4.4 ticks;
+    /// * the sim clock advances in whole ticks, which even unrounded is a
+    ///   **1.69 px** jump five times a second.
+    ///
+    /// [`sky_air`] removes both and leaves **0.48 px** — under half a pixel per
+    /// frame, and the disc is never seen to move backwards by more than 0.01 px
+    /// of float noise.
+    ///
+    /// This is deliberately not a claim about colour. The stepping is right for
+    /// colour and [`AIR_STEPS`] has its own measurement saying so, which
+    /// `stepping_the_light_moves_no_colour_far` guards; the claim here is only
+    /// about geometry, where the same step was never acceptable.
+    #[test]
+    fn the_sun_and_moon_slide_rather_than_step() {
+        const W: f32 = 1200.0;
+        /// The sun's disc is drawn above this elevation, the moon below its own.
+        const SUN_UP: f32 = -0.04;
+        const MOON_UP: f32 = 0.0186;
+        // One day a season, since how fast the sun crosses depends on the
+        // length of the day.
+        for day in [0u64, 12, 24, 36] {
+            let mut prev: Option<(f32, f32)> = None;
+            // Twelve render frames to a tick is 1x at 60 fps.
+            for i in 0..TICKS_PER_DAY * 12 {
+                let clock = Clock {
+                    tick: day * TICKS_PER_DAY + i / 12,
+                };
+                let air = sky_air(&clock, (i % 12) as f32 / 12.0);
+                // The moon rides the mirror of the sun's arc.
+                let (sun, moon) = (W * air.sun_x, W * (1.0 - air.sun_x));
+                if let Some((ps, pm)) = prev {
+                    for (what, d, up) in [
+                        ("sun", sun - ps, air.elev > SUN_UP),
+                        ("moon", moon - pm, air.elev < MOON_UP),
+                    ] {
+                        if !up {
+                            continue;
+                        }
+                        assert!(
+                            d < 1.0,
+                            "day {day}: the {what} jumps {d:.2} px in one frame"
+                        );
+                        assert!(d > -0.1, "day {day}: the {what} slides {d:.2} px backwards");
+                    }
+                }
+                prev = Some((sun, moon));
+            }
         }
     }
 
