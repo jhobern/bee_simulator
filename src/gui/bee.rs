@@ -280,9 +280,9 @@ const WING_HALF: f32 = 3.7;
 /// stamping an oval costs the drawing nothing.
 const ABDOMEN_STEPS: usize = 10;
 /// How far the front of the head reaches ahead of the thorax, in body units:
-/// the head's centre plus its own half-length. Only the tests need it spelled
-/// out; the drawing places the head directly.
-#[cfg(test)]
+/// the head's centre plus its own half-length. The drawing places the head
+/// directly; this is for the things that need to know how far forward she
+/// goes — the tests, and the cell the sprite sheet has to fit her into.
 const HEAD_FRONT: f32 = -3.1 - 1.0;
 
 /// How long a bee of this caste is drawn, nose to abdomen tip, in body units.
