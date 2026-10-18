@@ -33,20 +33,30 @@ const BEE: Color32 = Color32::from_rgb(238, 180, 72);
 /// carrying a message or a load still pick out of the crowd at a glance.
 const WAGGLE: Color32 = Color32::from_rgb(250, 88, 26);
 const NECTAR: Color32 = Color32::from_rgb(240, 138, 40);
-/// The queen's own colour: a bright, nearly unbroken amber. She used to be
-/// pink, which no bee is — it was a flat disc's only way of saying "this one
-/// matters" — and then a deep tawny, which made her the *darkest* bee on the
-/// frame and sank her into the wax. In the reference photographs she is the
-/// opposite: a long glossy gold back among daughters whose hard dark banding
-/// keeps breaking theirs up. So she is barely a different colour from a worker,
-/// and what actually picks her out is that her bands are faint enough to leave
-/// that gold whole while theirs is cut into stripes.
+/// The queen's own colour, which is not a job colour at all: it is the colour
+/// she *is*. [`super::bee::Coat::QUEEN`] holds it, along with the race it is
+/// taken from and the measurements against her daughters and against the wax.
 ///
-/// She also used to carry a keeper's paint mark. It was drawn at a fixed screen
-/// offset from her centre rather than in her own body frame, so it took no
-/// notice of which way she was facing: instead of sitting on her thorax it slid
-/// around her as she turned, and mostly read as a stray dot floating beside her.
-const QUEEN: Color32 = Color32::from_rgb(246, 180, 82);
+/// She used to be pink, which no bee is — it was a flat disc's only way of
+/// saying "this one matters" — and then a deep tawny, which made her the
+/// *darkest* bee on the frame and sank her into the wax. Then she was a near
+/// worker's amber (246, 180, 82), on the argument that what picks a queen out
+/// of a frame is her unbroken back rather than her hue. That mechanism is
+/// real and is still here — her bands are faint where her daughters' are hard
+/// — but it was carrying the whole load on its own, and ΔE₀₀ 3.05 from a
+/// worker (1.05 to a deuteranope) is not a difference. The owner, looking at
+/// the comb, said she had been made to look like a long bee, and she had.
+///
+/// She is now a *ligustica* queen's real colouring: a bare chestnut abdomen
+/// with a sheen on it under a pale furry thorax, which is 23.9 from a worker
+/// and still 18.5 from the comb she stands on.
+///
+/// She does not carry a keeper's paint mark. One was tried: it was drawn at a
+/// fixed screen offset from her centre rather than in her own body frame, so
+/// it took no notice of which way she was facing — instead of sitting on her
+/// thorax it slid around her as she turned, and mostly read as a stray dot
+/// floating beside her. If it comes back it belongs in her body frame.
+const QUEEN: Color32 = bee::Caste::Queen.coat().band;
 const DRONE: Color32 = Color32::from_rgb(70, 58, 44);
 /// The dark ring drawn behind every creature so it stays legible on any comb.
 const RING: Color32 = Color32::from_rgb(24, 18, 8);
@@ -793,7 +803,7 @@ fn creature(swarm: &mut Swarm, c: Pos2, r: f32, heading: f32, beat: f32, vis: f3
             gait,
             tongue,
             wing,
-            coat: bee::Coat::banded(body),
+            coat: bee::Coat::banded(caste, body),
             caste,
         },
     );
@@ -1596,7 +1606,7 @@ mod tests {
                     gait: 0.0,
                     tongue: 0.0,
                     wing: 0.0,
-                    coat: bee::Coat::banded(Color32::from_rgb(200, 170, 60)),
+                    coat: bee::Coat::banded(bee::Caste::Worker, Color32::from_rgb(200, 170, 60)),
                     caste: bee::Caste::Worker,
                 },
             );
