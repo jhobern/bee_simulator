@@ -4681,6 +4681,38 @@ fn gui_geometry_report() {
         both(&format!("forage({label})"), scene, "forage", size, 240);
     }
 
+    // Every plant form, on the test map, which holds one tile of every kind
+    // and keeps them all in blossom. The two scenes above are whatever the
+    // colony happened to be working, and on a procedural map in this month
+    // that is a meadow both times — so without this the bushes and the rows,
+    // which are the most expensive plants in the game and the ones most
+    // recently rewritten, were never measured at all.
+    let fixture = || App::with_seed_map(7, MapKind::TestMap);
+    let probe = fixture();
+    let mut forms: Vec<(String, (i32, i32))> = Vec::new();
+    for y in 0..probe.world.h {
+        for x in 0..probe.world.w {
+            let Some(f) = probe.world.flowers(x, y) else {
+                continue;
+            };
+            forms.push((
+                format!("{:?}/{}", f.species.form(), f.species.name()),
+                (x, y),
+            ));
+        }
+    }
+    forms.sort();
+    for (label, tile) in forms {
+        let scene = move || {
+            let mut scene = fixture();
+            scene.cursor = tile;
+            scene.resource_tile = Some(tile);
+            scene.view = crate::app::ViewMode::Resource;
+            scene
+        };
+        both(&format!("plant({label})"), scene, "forage", size, 240);
+    }
+
     // One bee at each tier of the detail ladder, which is the per-bee budget
     // the views are spending.
     for (tier, r, verts) in crate::gui::bee_tier_costs() {
