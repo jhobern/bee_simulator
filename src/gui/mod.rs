@@ -1013,6 +1013,13 @@ impl GuiApp {
         // opens the game menu, the way Escape does in most games. F10 opens it
         // from anywhere.
         if open_menu || (close_forage && self.view == GuiView::Overworld) {
+            // `Menu::show` runs later in this same frame and backs out of the
+            // menu on Escape. Without taking the press off the queue, the very
+            // keystroke that opened the menu closed it again at the end of the
+            // same frame, so it flashed up for exactly one frame and vanished.
+            if close_forage {
+                ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+            }
             self.menu.open();
             return;
         }
