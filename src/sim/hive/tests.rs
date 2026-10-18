@@ -3336,6 +3336,9 @@ fn comb_is_stained_by_brood_emerging_and_not_by_holding_honey() {
         },
     );
     hive.frames[sel].set(hx, hy, Cell::CappedHoney(CELL_UNITS));
+    // Poking cells straight into the frame goes round `Hive::set_cell`, so the
+    // tallies have to be rebuilt before the economy trusts them.
+    hive.recount();
     let brood = Frame::idx(bx, by);
     let honey = Frame::idx(hx, hy);
     assert_eq!(hive.frames[sel].cocoons_at(brood), 0);
@@ -3367,6 +3370,7 @@ fn comb_is_stained_by_brood_emerging_and_not_by_holding_honey() {
             age: CAPPED_TICKS - 1,
         },
     );
+    hive.recount();
     clock.tick += ECON_INTERVAL;
     hive.economy_step(&clock, 20.0, &mut rng);
     assert_eq!(hive.frames[sel].cocoons_at(brood), 2);
