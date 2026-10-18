@@ -4542,11 +4542,12 @@ fn gui_geometry_report() {
 
     println!("size={}x{}", size.x, size.y);
 
-    // The overworld and the yard, which draw few bees or none, for context.
-    for view in ["overworld", "yard"] {
-        let g = crate::gui::geometry(new(), view, size, 4);
+    /// One measured frame as a line of the report.
+    fn line(label: &str, cache: &str, g: &crate::gui::Geometry) {
         println!(
-            "view={view} bees={} shapes={} vertices={} bee_vertices={} scene_vertices={} build_ms={:.2} tess_ms={:.2}",
+            "view={label} cache={cache} builds={} bees={} shapes={} vertices={} \
+             bee_vertices={} scene_vertices={} build_ms={:.2} tess_ms={:.2}",
+            g.builds,
             g.bees,
             g.shapes,
             g.vertices,
@@ -4555,6 +4556,28 @@ fn gui_geometry_report() {
             g.build_ms,
             g.tess_ms
         );
+    }
+
+    /// A view measured twice over: once with its caches emptied immediately
+    /// before the measured frame, which is what is paid on the frame something
+    /// changes, and once in the steady state a player sitting still is in.
+    ///
+    /// Both runs share the same warm-up, so the only difference between them
+    /// is what the caches were holding.
+    fn both(label: &str, app: impl Fn() -> App, view: &str, size: egui::Vec2, frames: usize) {
+        let cold = crate::gui::geometry_at(app(), view, size, frames, false);
+        line(label, "miss", &cold);
+        let warm = crate::gui::geometry_at(app(), view, size, frames, true);
+        line(label, "hit", &warm);
+    }
+
+    // The overworld and the yard, which draw few bees or none, for context.
+    // The far overworld is the map pulled back to its zoom floor — the whole
+    // island at once — which is where the lattice costs most, because a merged
+    // cell stands for `lod²` tiles and so the window stays full of hexagons
+    // however far out you go.
+    for view in ["overworld", "overworld-far", "yard"] {
+        both(view, new, view, size, 4);
     }
 
     // A busy comb: a colony run into high summer with the hive open, so the
@@ -4571,17 +4594,16 @@ fn gui_geometry_report() {
         app.current_hive().population(),
         app.current_hive().hall_bees.len()
     );
+    let comb = || {
+        let mut app = new();
+        app.view = crate::app::ViewMode::Hive;
+        for _ in 0..(120 * TICKS_PER_DAY) {
+            app.tick();
+        }
+        app
+    };
+    both("comb", comb, "comb", size, 4);
     let g = crate::gui::geometry(app, "comb", size, 4);
-    println!(
-        "view=comb bees={} shapes={} vertices={} bee_vertices={} scene_vertices={} build_ms={:.2} tess_ms={:.2}",
-        g.bees,
-        g.shapes,
-        g.vertices,
-        g.bee_vertices,
-        g.vertices - g.bee_vertices.min(g.vertices),
-        g.build_ms,
-        g.tess_ms
-    );
     // What the frame's searches cost, per drawn frame. The drones' loafing
     // spots are the frame searches; the work-spot walks are the held cells.
     // Both used to scale with the comb rather than with the crowd on it.
@@ -4638,23 +4660,16 @@ fn gui_geometry_report() {
             crowd(tile),
             app.world.flowers(tile.0, tile.1).map(|p| p.species.name())
         );
-        let mut scene = grown();
-        scene.cursor = tile;
-        scene.resource_tile = Some(tile);
-        scene.view = crate::app::ViewMode::Resource;
         // The flight animation fills over a few seconds of wall clock, so the
         // scene is given a run of frames to put its crowd in the air.
-        let g = crate::gui::geometry(scene, "forage", size, 240);
-        println!(
-            "view=forage({label}) bees={} shapes={} vertices={} bee_vertices={} scene_vertices={} build_ms={:.2} tess_ms={:.2}",
-            g.bees,
-            g.shapes,
-            g.vertices,
-            g.bee_vertices,
-            g.vertices - g.bee_vertices.min(g.vertices),
-            g.build_ms,
-            g.tess_ms
-        );
+        let scene = || {
+            let mut scene = grown();
+            scene.cursor = tile;
+            scene.resource_tile = Some(tile);
+            scene.view = crate::app::ViewMode::Resource;
+            scene
+        };
+        both(&format!("forage({label})"), scene, "forage", size, 240);
     }
 
     // One bee at each tier of the detail ladder, which is the per-bee budget
