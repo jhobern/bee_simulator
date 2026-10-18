@@ -456,12 +456,17 @@ impl Drop for ForageMut<'_> {
 /// from a seed. Saves store this (plus the seed and the fog-of-war overlay)
 /// instead of the whole tile grid — the terrain and forage are regenerated
 /// deterministically on load (see [`World::from_seed`] and `App::apply_snapshot`).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum MapKind {
     /// The baked real map of Tasmania (the default).
+    #[default]
     Tasmania,
     /// The old procedural noise island, at the given grid size.
     Procedural { w: i32, h: i32 },
+    /// A tiny hand-laid sampler holding one tile of every kind, for checking
+    /// every scene quickly without hunting across Tasmania. See
+    /// [`World::test_map`].
+    TestMap,
 }
 
 /// Global scale on every patch's pollen capacity. Flowers offer far more nectar
@@ -1196,6 +1201,131 @@ impl World {
         Self::build(w, h, seed, rng, None, None, (w / 2, h / 2))
     }
 
+    /// A tiny hand-laid sampler map: one tile of every kind, laid out in a
+    /// grid, as a fast alternative to hunting across Tasmania when checking
+    /// how things are drawn.
+    ///
+    /// It holds one patch of **every** [`Species`] — so every forage scene and
+    /// every blossom is one click away — plus one bare tile of every
+    /// [`Terrain`], which is what reaches the scenes that have no flowers in
+    /// them at all (open water, and the empty-ground fallbacks). Each species
+    /// sits on the terrain that suits its growth form, so the map view is
+    /// readable and `gui::forage::draw_scene` is driven through all of its
+    /// branches.
+    ///
+    /// Two things make it a *fixture* rather than a small world:
+    ///
+    /// * [`World::flora_plan`] is filled in here rather than left for
+    ///   [`World::plan_flora`] to derive. The monthly reseat re-picks each
+    ///   tile's plants from its region menu, which would scramble a hand-laid
+    ///   layout within a game-month; a pre-filled plan is already in step with
+    ///   the flowering index, so the derivation is skipped and every tile keeps
+    ///   the species it was given. Each plan entry has no secondary, so
+    ///   [`TilePlants::presented`] can only ever return the one species.
+    /// * The whole map starts explored. There is no fog to walk off, because
+    ///   the point is to reach a scene in one click.
+    ///
+    /// Bloom windows are **not** faked: a species out of season stands bare,
+    /// exactly as it would on Tasmania. That is deliberate — a scene has to
+    /// look right out of bloom too — so sweep the year at speed to see
+    /// everything flower.
+    pub fn test_map(seed: u32, rng: &mut impl Rng) -> World {
+        use super::flora::GrowthForm;
+
+        // Three rows of seven hold the 21 species; then a row of bare ground,
+        // one tile per terrain; then the row the hive sits on.
+        const W: i32 = 7;
+        const H: i32 = 5;
+        let bare_row = H - 2;
+        let hive_row = H - 1;
+
+        let mut world = World::flat(W, H, Terrain::Grass, Self::TEST_ELEVATION[0]);
+        world.seed = seed;
+
+        // Every species, on the terrain its growth form belongs to, so the
+        // overworld reads sensibly and each scene is entered the way the game
+        // would enter it.
+        let mut planted: Vec<(u32, Species)> = Vec::with_capacity(Species::ALL.len());
+        for (n, &species) in Species::ALL.iter().enumerate() {
+            let (x, y) = (n as i32 % W, n as i32 / W);
+            debug_assert!(y < bare_row, "the species rows must not reach the bare row");
+            let terrain = match species.form() {
+                GrowthForm::Tree => Terrain::Forest,
+                GrowthForm::Bush => Terrain::Hill,
+                GrowthForm::Rows => Terrain::Grass,
+                GrowthForm::Meadow => Terrain::Meadow,
+            };
+            world.set_terrain(x, y, terrain);
+            // A generous, near-uniform density: the tiles are here to be            // looked at, and a sparse draw would hide the very differences
+            // between species this map exists to show.
+            world.set_flowers(x, y, make_patch(rng, species, 0.75, 0.85));
+            if let Some(i) = world.idx(x, y) {
+                planted.push((i as u32, species));
+            }
+        }
+
+        // One bare tile of each terrain. These are the only way to reach the
+        // scenes that are drawn from terrain alone -- open water above all,
+        // which short-circuits ahead of any flowers.
+        for (x, terrain) in Self::TEST_TERRAINS.iter().enumerate() {
+            world.set_terrain(x as i32, bare_row, *terrain);
+        }
+
+        // The hive goes on plain ground with the bare water tile directly
+        // above it, so the foragers have somewhere to drink.
+        let hive = (W / 2, hive_row);
+        debug_assert_eq!(
+            Self::TEST_TERRAINS[(W / 2) as usize],
+            Terrain::Water,
+            "the hive must sit under the bare water tile"
+        );
+        world.hive_pos = hive;
+
+        // Pin the layout against the monthly reseat. `flora_sites` is sorted
+        // by tile index and `flora_plan` is parallel to it, so the plan is
+        // built by looking each site's species back up rather than by assuming
+        // the planting order survived.
+        let species_at: HashMap<u32, Species> = planted.into_iter().collect();
+        world.flora_plan = world
+            .flora_sites
+            .iter()
+            .map(|i| TilePlants {
+                primary: species_at.get(i).copied().unwrap_or(Species::Wildflower),
+                secondary: None,
+            })
+            .collect();
+
+        world.set_all_explored(true);
+        world
+    }
+
+    /// Elevation per [`Terrain`] on the test map, in the same order as
+    /// [`World::TEST_TERRAINS`]. Hills stand up and water lies low so the
+    /// overworld's relief shading has something true to draw.
+    const TEST_ELEVATION: [f32; 5] = [0.36, 0.40, 0.52, 0.12, 0.84];
+    /// The bare terrains the test map lays out, one per tile, in grid order.
+    const TEST_TERRAINS: [Terrain; 5] = [
+        Terrain::Grass,
+        Terrain::Meadow,
+        Terrain::Forest,
+        Terrain::Water,
+        Terrain::Hill,
+    ];
+
+    /// Paint one test-map tile, giving it the elevation that goes with its
+    /// terrain so the overworld's relief is not flat where a hill is drawn.
+    fn set_terrain(&mut self, x: i32, y: i32, terrain: Terrain) {
+        let n = Self::TEST_TERRAINS
+            .iter()
+            .position(|t| *t == terrain)
+            .unwrap_or(0);
+        if let Some(tile) = self.get_mut(x, y) {
+            tile.terrain = terrain;
+            tile.elevation = Self::TEST_ELEVATION[n];
+        }
+        self.touch_row(y);
+    }
+
     /// Rebuild a world purely from its seed + [`MapKind`], reproducing exactly
     /// the terrain and forage that `App::with_seed` first generated (world-gen
     /// is the first consumer of a `seed`-seeded RNG, so a fresh one replays the
@@ -1206,6 +1336,7 @@ impl World {
         match map {
             MapKind::Tasmania => World::tasmania(seed, &mut rng),
             MapKind::Procedural { w, h } => World::generate(w, h, seed, &mut rng),
+            MapKind::TestMap => World::test_map(seed, &mut rng),
         }
     }
 
@@ -1975,6 +2106,93 @@ mod tests {
             w.species.bloom(Month::July),
             w.nectar,
             w.pollen,
+        );
+    }
+
+    /// The point of the test map: every scene is one click away. That means
+    /// one tile of every terrain (which is what reaches the scenes drawn from
+    /// terrain alone) and one patch of every species (which is what reaches
+    /// every growth form and every blossom).
+    #[test]
+    fn the_test_map_holds_one_tile_of_every_kind() {
+        let mut rng = StdRng::seed_from_u64(4);
+        let w = World::test_map(4, &mut rng);
+
+        for t in World::TEST_TERRAINS {
+            assert!(
+                w.tiles_in(0, 0, w.w, w.h)
+                    .any(|(_, _, tile)| tile.terrain == t),
+                "the test map is missing {t:?}, so its scene cannot be reached"
+            );
+        }
+        let grown: Vec<Species> = w.flora.iter().flatten().map(|f| f.species).collect();
+        for s in Species::ALL {
+            assert!(
+                grown.contains(&s),
+                "the test map is missing {s:?}, so its blossom cannot be checked"
+            );
+        }
+        assert_eq!(
+            grown.len(),
+            Species::ALL.len(),
+            "the test map should hold exactly one patch per species"
+        );
+        // A bare tile of each terrain, with no flowers on it, is the only way
+        // to reach the no-flower scenes -- open water above all.
+        assert!(
+            w.flowers(w.w / 2, w.h - 2).is_none(),
+            "the bare water tile must stay bare"
+        );
+    }
+
+    /// The layout has to survive the calendar. The monthly reseat re-picks
+    /// each tile's plants from its region menu, which would scramble a
+    /// hand-laid map within a game-month; `test_map` pre-fills the plan to
+    /// stop it. Walk a full year and check nothing moved.
+    #[test]
+    fn the_test_map_keeps_its_species_all_year() {
+        let mut rng = StdRng::seed_from_u64(4);
+        let mut w = World::test_map(4, &mut rng);
+        let before: Vec<(u32, Species)> = w
+            .flora_sites
+            .iter()
+            .zip(w.flora.iter())
+            .filter_map(|(i, f)| f.as_ref().map(|f| (*i, f.species)))
+            .collect();
+
+        for day in 0..=370 {
+            w.settle_flora(day);
+        }
+
+        let after: Vec<(u32, Species)> = w
+            .flora_sites
+            .iter()
+            .zip(w.flora.iter())
+            .filter_map(|(i, f)| f.as_ref().map(|f| (*i, f.species)))
+            .collect();
+        assert_eq!(
+            before, after,
+            "a year of reseating moved the test map's species around"
+        );
+    }
+
+    /// Saves store the map kind and seed rather than the grid, so the test map
+    /// has to come back byte-for-byte from `from_seed` like any other.
+    #[test]
+    fn the_test_map_rebuilds_from_its_seed() {
+        let a = World::from_seed(11, MapKind::TestMap);
+        let b = World::from_seed(11, MapKind::TestMap);
+        assert_eq!(a.hive_pos, b.hive_pos);
+        let species =
+            |w: &World| -> Vec<Species> { w.flora.iter().flatten().map(|f| f.species).collect() };
+        assert_eq!(species(&a), species(&b));
+        assert!(
+            a.explored(a.hive_pos.0, a.hive_pos.1),
+            "the test map should start explored, so a scene is one click away"
+        );
+        assert!(
+            a.nearest_water(a.hive_pos).is_some(),
+            "the hive needs water within reach"
         );
     }
 

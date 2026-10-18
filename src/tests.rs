@@ -4802,3 +4802,33 @@ fn sim_cost_report() {
         worst.1,
     );
 }
+
+/// The test map is a fixture, but it is also a map the player can actually
+/// play: a hand-laid grid of 35 tiles is small enough that a careless
+/// assumption about map size (or about there being land in every direction)
+/// would show up as a panic rather than a wrong number. Run a month on it.
+#[test]
+fn a_game_runs_on_the_test_map() {
+    use crate::sim::{MapKind, TICKS_PER_DAY};
+
+    let mut app = App::with_seed_map(3, MapKind::TestMap);
+    assert!(
+        app.current_hive().population() > 0,
+        "the test map should start with a live colony"
+    );
+
+    for _ in 0..TICKS_PER_DAY * 30 {
+        app.tick();
+    }
+
+    assert!(
+        app.current_hive().population() > 0,
+        "the colony died inside a month on the test map"
+    );
+    // Every tile is inside the foragers' reach on a map this small, so a month
+    // of flying should have drawn something in from somewhere.
+    assert!(
+        app.world.flora_sites.len() == crate::sim::flora::Species::ALL.len(),
+        "the test map should still hold exactly one patch per species"
+    );
+}
