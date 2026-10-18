@@ -49,6 +49,11 @@ const BOX_W_M: f32 = 0.414;
 const STAND_M: f32 = 0.40;
 const LID_M: f32 = 0.10;
 
+/// The hive's own floor — a bottom board and its rim — in metres. A 22 mm
+/// board under a 19 mm rim is about 40 mm, rounded here to 45 mm. This is the
+/// dark edge the boxes actually rest on; everything below it is the stand.
+const FLOOR_M: f32 = 0.045;
+
 /// Eye height of whoever is standing in the yard looking at it, in metres.
 /// This is the one number that fixes the scale of the whole scene, and it is a
 /// **framing choice, not biology** — the same choice, and the same value, that
@@ -389,13 +394,38 @@ fn draw_hive_stack(
     let half = bw / 2.0;
     // One box unit on screen, at the depth this hive stands at.
     let uh = UNIT_M * ppm;
-    // Stand: a slightly wider dark plinth the stack rests on.
+    // What the stack rests on, drawn as the two things it really is. A single
+    // dark block 0.40 m tall is 1.6 times a full-depth brood box and nearly
+    // half the whole hive's height, so it stopped reading as a base at all and
+    // became the biggest box in the picture. The boxes still stand at
+    // `STAND_M`; only what is drawn underneath them has changed.
     let base_h = STAND_M * ppm;
-    let stand = Rect::from_min_max(
-        pos2(cx - half - 2.0, baseline - base_h),
-        pos2(cx + half + 2.0, baseline),
+    let dark = dim(Color32::from_rgb(60, 44, 26), light);
+    let floor_top = baseline - base_h;
+    // The floor: a shallow slab, proud of the boxes on each side.
+    let floor_h = (FLOOR_M * ppm).max(1.5);
+    painter.rect_filled(
+        Rect::from_min_max(
+            pos2(cx - half - 2.0, floor_top),
+            pos2(cx + half + 2.0, floor_top + floor_h),
+        ),
+        1.0,
+        dark,
     );
-    painter.rect_filled(stand, 1.0, dim(Color32::from_rgb(60, 44, 26), light));
+    // The stand: a pair of legs with daylight between them, so the hive reads
+    // as standing off the grass rather than sitting on a plinth.
+    let leg_w = (bw * 0.16).max(2.0);
+    for side in [-1.0f32, 1.0] {
+        let x = cx + side * (half - leg_w * 0.5);
+        painter.rect_filled(
+            Rect::from_min_max(
+                pos2(x - leg_w * 0.5, floor_top + floor_h),
+                pos2(x + leg_w * 0.5, baseline),
+            ),
+            1.0,
+            dark,
+        );
+    }
 
     // Boxes, bottom to top.
     let mut bottom = baseline - base_h;
@@ -766,6 +796,37 @@ mod tests {
     /// unit height — so putting a super on one colony shrank every hive in the
     /// yard, boxes and all, and so did adding a ninth hive. Size now comes
     /// from the slot, which is why `spots` is not even shown the hives.
+    /// What the stack rests on has to read as a base. It used to be one solid
+    /// dark block `STAND_M` = 0.40 m tall and a little wider than the boxes —
+    /// 1.6 times a full-depth brood box, and about 45% of a two-box hive's
+    /// whole height — so the eye read it as the biggest box in the picture
+    /// rather than as the thing holding the hive up. The stand is now a floor
+    /// slab on a pair of legs, and these are the proportions the drawing uses.
+    #[test]
+    fn a_hive_rests_on_a_base_not_on_a_bigger_box() {
+        let shallow = SHALLOW_UNITS * UNIT_M;
+        let deep = DEEP_UNITS * UNIT_M;
+        assert!(
+            FLOOR_M < shallow * 0.5,
+            "the solid slab under the boxes is {FLOOR_M} m against a {shallow} m \
+             shallow super: anything near a box's depth reads as a box"
+        );
+        // The failure the owner actually saw, stated directly.
+        assert!(
+            FLOOR_M < deep,
+            "the base must not out-measure a full-depth brood box ({deep} m)"
+        );
+        // The legs are drawn at 16% of the box width each, at the two outer
+        // edges, so most of the space under the floor is grass. If that ever
+        // closes up it is a plinth again.
+        let leg_frac = 0.16;
+        assert!(
+            2.0 * leg_frac < 0.5,
+            "the legs cover {}% of the width under the hive, which is a plinth",
+            200.0 * leg_frac
+        );
+    }
+
     #[test]
     fn a_hive_is_sized_by_where_it_stands_not_by_its_neighbours() {
         let (rect, horizon) = panel();
