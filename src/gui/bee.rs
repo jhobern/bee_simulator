@@ -1343,6 +1343,21 @@ pub enum Tier {
 /// fits-the-room test allows a fifth; a twentieth over that is the margin.
 const SPREAD: f32 = 1.25;
 
+/// The same, for a caste whose body alone already reaches further than that.
+///
+/// `scale_for` fits a *worker* in the room it is given, and the extra length
+/// of a drone or a queen is all added behind the waist rather than scaled out
+/// of the drawing — so a queen's sting ends about twice her radius from her
+/// centre. The vector drawing is content to let her overhang the circle she
+/// was given; a cell is not, because what hangs over its edge is either cut
+/// off or is the neighbour's. So her cell is cut to her own reach, and the
+/// quad that carries it is cut to match: a queen among her daughters comes out
+/// the size the vector drawing made her, which is the point of her.
+fn reach_of(caste: Caste) -> f32 {
+    let tip = ABDOMEN_FRONT + 2.0 * ABDOMEN_HALF * caste.build().long;
+    SPREAD.max(tip.max(-HEAD_FRONT) / REACH)
+}
+
 /// Transparent texels left inside every cell, so that the sampler blending
 /// across a cell boundary finds nothing rather than finding the neighbour.
 ///
@@ -1383,9 +1398,11 @@ impl Tier {
         }
     }
 
-    /// The on-screen radius the cell's bee is drawn at while baking.
-    fn baked(self) -> f32 {
-        (self.cell() as f32 / 2.0 - gutter(self.cell())) / SPREAD
+    /// The on-screen radius this caste's bee is drawn at while baking: as
+    /// large as her own reach lets her be inside the cell, because every texel
+    /// of the cell she does not fill is resolution thrown away.
+    fn baked(self, caste: Caste) -> f32 {
+        (self.cell() as f32 / 2.0 - gutter(self.cell())) / reach_of(caste)
     }
 
     /// The scale the cell's *detail* decisions are taken at: the middle of the
@@ -1655,7 +1672,7 @@ fn bake_cells() -> Vec<Vec<super::sprite::Layer>> {
 fn cell_layers(key: SpriteKey) -> Vec<super::sprite::Layer> {
     let cell = key.tier.cell() as f32;
     let centre = pos2(cell / 2.0, cell / 2.0);
-    let s = scale_for(key.tier.baked());
+    let s = scale_for(key.tier.baked(key.caste));
     let lod = match key.tier {
         Tier::Simple => Lod::Simple,
         Tier::Blob => Lod::Blob,
@@ -1795,7 +1812,7 @@ fn sprites(mesh: &mut Mesh, p: Pos2, s: f32, bee: &Bee, tier: Tier) {
     let col = |c: Color32| lit(c, n);
     // A cell covers `cell` texels and the bee inside it is `baked` points of
     // radius, so a bee of radius `s * REACH` wants a quad this much across.
-    let half = s * REACH * tier.cell() as f32 / (2.0 * tier.baked());
+    let half = s * REACH * tier.cell() as f32 / (2.0 * tier.baked(*caste));
     let mut lay = |part: Part, color: Color32| {
         let key = SpriteKey {
             tier,
@@ -2053,6 +2070,81 @@ mod tests {
         );
     }
 
+    /// Nobody on this project can see the screen, so the only evidence that a
+    /// cell holds a bee rather than a blank, a smear or something pressed up
+    /// against its own edge is a look at the texels.
+    ///
+    /// Three things are checked of every cell: the gutter is clear, so that
+    /// the sampler blending across a boundary cannot find the neighbour; there
+    /// is real ink in it, with enough opaque texels to be a drawing; and the
+    /// ink is centred, because the quad is drawn about the bee's own centre
+    /// and a cell whose bee sat off to one side would read as a crowd that had
+    /// slipped sideways.
+    #[test]
+    fn every_baked_cell_holds_a_centred_bee_clear_of_its_edges() {
+        // Where a whole bee's ink ends up, gathered across the layers she is
+        // drawn in: a single layer is a part of her and is off-centre by
+        // design, but the stack of them is the animal, and the quad is drawn
+        // about her centre.
+        let mut whole: std::collections::HashMap<(usize, bool, usize), egui::Rect> =
+            std::collections::HashMap::new();
+        for (key, layers) in keys().into_iter().zip(bake_cells()) {
+            let cell = key.tier.cell();
+            let img = sprite::rasterise([cell, cell], &layers);
+            let gut = gutter(cell).floor() as usize;
+            let mut ink = egui::Rect::NOTHING;
+            let mut solid = 0;
+            let mut lit = 0;
+            for y in 0..cell {
+                for x in 0..cell {
+                    let a = img.pixels[y * cell + x].a();
+                    if a == 0 {
+                        continue;
+                    }
+                    lit += 1;
+                    if a >= 200 {
+                        solid += 1;
+                    }
+                    ink.extend_with(pos2(x as f32, y as f32));
+                    assert!(
+                        x >= gut && y >= gut && x < cell - gut && y < cell - gut,
+                        "{key:?} has ink at ({x}, {y}) in a {cell}-texel cell's {gut}-texel gutter"
+                    );
+                }
+            }
+            assert!(lit >= 4, "{key:?} came out all but empty: {lit} texels");
+            assert!(
+                solid >= 1,
+                "{key:?} is a smear: not one of its {lit} texels is opaque"
+            );
+            // The baskets hang off her hind legs and the wings reach behind
+            // her; what has to sit in the middle of the cell is the bee.
+            if !matches!(key.part, Part::Pollen) {
+                let slot = (key.tier.cell(), key.top, key.caste as usize);
+                let box_ = whole.entry(slot).or_insert(egui::Rect::NOTHING);
+                *box_ = box_.union(ink);
+            }
+        }
+        assert_eq!(whole.len(), Tier::each().len() * VIEWS * CASTES);
+        for ((cell, top, caste), ink) in whole {
+            let cell = cell as f32;
+            let mid = cell / 2.0 - 0.5;
+            let off = (ink.center() - pos2(mid, mid)).length();
+            assert!(
+                off <= cell / 6.0,
+                "a {cell}-texel top={top} caste {caste} is baked {off} texels \
+                 off the centre of her cell"
+            );
+            // And she fills it: a bee rattling around in a cell is resolution
+            // thrown away, which is the only thing the sheet has to spend.
+            let fill = ink.width().max(ink.height()) / cell;
+            assert!(
+                (0.55..=1.0).contains(&fill),
+                "a {cell}-texel top={top} caste {caste} fills {fill} of her cell"
+            );
+        }
+    }
+
     /// The sheet is baked once and kept. Rebaking it would be worse than the
     /// drawing it replaced: it rasterises sixty-six cells by hand.
     #[test]
@@ -2287,6 +2379,62 @@ mod tests {
                 "{:?} at radius {r} is drawn off its own centre",
                 lod_for(r)
             );
+        }
+    }
+
+    /// The quad is a square with transparent margin in it, so its size says
+    /// nothing about the bee's. This is the one that does: the ink in the cell
+    /// is found, put through the same arithmetic the drawing puts the cell
+    /// through, and measured against the vector bee it stands in for.
+    ///
+    /// It matters most for the queen. Her extra length is added behind the
+    /// waist rather than scaled out of the drawing, so she overhangs the
+    /// circle `scale_for` gave her by about half again — and she is the one
+    /// bee a player is scanning a frame for. A queen quietly baked at her
+    /// daughters' size would be the sheet's worst failure and the hardest to
+    /// see.
+    #[test]
+    fn a_sprite_bee_is_the_size_of_the_bee_she_replaces() {
+        let r = 7.0;
+        for caste in [Caste::Worker, Caste::Drone, Caste::Queen] {
+            let tier = Tier::Simple;
+            let cell = tier.cell();
+            let key = SpriteKey {
+                tier,
+                top: false,
+                caste,
+                part: Part::Trim(Wings::Folded),
+            };
+            let mut ink = egui::Rect::NOTHING;
+            // Every layer she is drawn in, baskets included: the vector bee
+            // measured against her is carrying a load too, and it is what
+            // sticks out furthest sideways.
+            for part in [Part::Coat, Part::Pollen, Part::Trim(Wings::Folded)] {
+                let k = SpriteKey { part, ..key };
+                let img = sprite::rasterise([cell, cell], &cell_layers(k));
+                for y in 0..cell {
+                    for x in 0..cell {
+                        if img.pixels[y * cell + x].a() > 0 {
+                            ink.extend_with(pos2(x as f32, y as f32));
+                        }
+                    }
+                }
+            }
+            // A texel's centre, through the quad the drawing lays the cell on.
+            let half = r * reach_of(caste) * cell as f32 / (cell as f32 - 2.0 * gutter(cell));
+            let to_points = |t: f32| (t + 0.5) / cell as f32 * 2.0 * half - half;
+            let w = to_points(ink.max.x) - to_points(ink.min.x);
+            let h = to_points(ink.max.y) - to_points(ink.min.y);
+
+            let b = Shape::mesh(bee_mesh(r, caste, 0.0, POLLEN_UNKNOWN)).visual_bounding_rect();
+            for (what, drawn, want) in [("long", w, b.width()), ("wide", h, b.height())] {
+                let ratio = drawn / want;
+                assert!(
+                    (0.85..=1.15).contains(&ratio),
+                    "a {caste:?} sprite is drawn {drawn} {what} against the \
+                     vector bee's {want} — {ratio} times"
+                );
+            }
         }
     }
 
