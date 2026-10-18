@@ -16,6 +16,7 @@ mod operation;
 mod overlay;
 mod overview;
 mod palette;
+mod sprite;
 mod stack;
 mod summary;
 mod terrain;
