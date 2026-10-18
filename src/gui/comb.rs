@@ -160,10 +160,7 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
 
     // The whole crowd goes into one pair of meshes, emitted together once the
     // last of them has been placed. See [`Swarm`].
-    let mut swarm = Swarm {
-        bees: bee::crowd(painter.ctx()),
-        ..Default::default()
-    };
+    let mut swarm = Swarm::new(painter.ctx());
 
     // Drones: the fat, dark males loaf on drawn comb through the warm months,
     // most numerous in high summer and gone by winter. Each sits on a cell for
@@ -726,6 +723,20 @@ struct Swarm {
 }
 
 impl Swarm {
+    /// An empty crowd whose bee mesh is already pointed at the sprite sheet.
+    ///
+    /// A constructor and not a `Default` because the seeding is not optional:
+    /// a bee mesh that has not been through [`bee::crowd`] carries no texture,
+    /// so every small bee in it would be drawn by the vector path instead. The
+    /// `..Default::default()` it replaces let the tests build a crowd that
+    /// silently took the other path, which is why this is the only way in.
+    fn new(ctx: &egui::Context) -> Self {
+        Self {
+            bees: bee::crowd(ctx),
+            ..Default::default()
+        }
+    }
+
     /// Put the crowd on the comb: shadows, then the bees that cast them.
     fn emit(self, painter: &egui::Painter) {
         for mesh in [self.shadows, self.bees] {
@@ -1504,6 +1515,11 @@ mod tests {
     /// The crowd on a frame is two shapes however many bees are on it, and the
     /// shadows go down before the bees so that no bee's shadow lands on her
     /// sister's back.
+    ///
+    /// Builds its crowd through [`Swarm::new`], the same way `draw_comb` does,
+    /// so that the bees here go down the path the view actually uses. Built
+    /// from a bare `Swarm` it measured the vector path instead and would have
+    /// stayed green with the sheet unplugged altogether.
     #[test]
     fn the_crowd_is_two_meshes_shadows_first() {
         let ctx = egui::Context::default();
@@ -1515,7 +1531,7 @@ mod tests {
             ..Default::default()
         };
         let out = ctx.run_ui(input, |ui| {
-            let mut swarm = Swarm::default();
+            let mut swarm = Swarm::new(ui.ctx());
             for i in 0..60 {
                 creature(
                     &mut swarm,
@@ -1529,21 +1545,29 @@ mod tests {
             }
             let shadows = swarm.shadows.vertices.len();
             let bees = swarm.bees.vertices.len();
-            assert!(
-                shadows > 0 && bees > shadows,
-                "{shadows} shadows, {bees} bees"
-            );
+            assert!(shadows > 0 && bees > 0, "{shadows} shadows, {bees} bees");
             swarm.emit(ui.painter());
         });
         let shapes: Vec<egui::Shape> = out.shapes.into_iter().map(|c| c.shape).collect();
         assert_eq!(shapes.len(), 2, "sixty bees should be two shapes");
-        let n = |s: &egui::Shape| match s {
-            egui::Shape::Mesh(m) => m.vertices.len(),
+        let skin = |s: &egui::Shape| match s {
+            egui::Shape::Mesh(m) => m.texture_id,
             _ => panic!("the crowd should be meshes"),
         };
-        assert!(
-            n(&shapes[0]) < n(&shapes[1]),
-            "the shadows are the smaller mesh and must be laid down first"
+        // Which mesh is which, by the only thing that tells them apart from
+        // outside: the bees wear the sheet and their shadows wear nothing.
+        // Counting vertices used to stand in for this and no longer can — at
+        // the radius here a bee is `Simple`, so she is twelve vertices against
+        // her shadow's thirteen, and the shadows are now the *larger* mesh.
+        assert_ne!(
+            skin(&shapes[0]),
+            skin(&shapes[1]),
+            "the shadows and the bees are not the same mesh"
+        );
+        assert_eq!(
+            skin(&shapes[0]),
+            egui::TextureId::default(),
+            "the shadows are untextured and must be laid down first"
         );
     }
 
