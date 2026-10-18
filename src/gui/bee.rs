@@ -89,32 +89,56 @@ impl Coat {
     ///    naked cuticle, which is why it has a sheen on it (`gloss`) and why
     ///    it is this much more saturated — fur scatters, cuticle does not.
     /// 2. **Her thorax is pale.** (232, 215, 160) against a worker's
-    ///    (212, 172, 108) is ΔE₀₀ 12.1 — 11.2 as the drawing paints it, which
+    ///    (212, 172, 108) is ΔE₀₀ 12.1 — 11.7 as the drawing paints it, which
     ///    is `mix(fuzz, dark, 0.18)` — and it sits against that bare abdomen
     ///    rather than against more fur of the same colour. A worker is furry
     ///    and hard-banded end to end; the queen is furry only at the front.
-    ///    Her thorax is within ΔE₀₀ 5.3 of fresh wax, which sounds alarming
+    ///    Her thorax is within ΔE₀₀ 5.8 of fresh wax, which sounds alarming
     ///    and is not new: a worker's is 6.0 from the same wax. A thorax is a
     ///    small, round, shaded part of a bee whose abdomen is doing the
     ///    reading, and this one has that abdomen right behind it.
-    /// 3. **Her banding is faint.** `dark` is (92, 44, 18) — a deep chestnut,
+    /// 3. **Her banding is faint.** `dark` is (104, 56, 28) — a mid chestnut,
     ///    not the worker's near-black (44, 30, 16) — so the chevrons at her
     ///    plate edges are a tonal step on her own colour rather than stripes
-    ///    cut across it, which is what the reference shows.
+    ///    cut across it, which is what the reference shows. The step is
+    ///    ΔE₀₀ 21.2 from her band where a worker's is 63.5 from hers: a third
+    ///    of the contrast, which is the difference between a chevron and a
+    ///    stripe. `dark` was lightened from (92, 44, 18) when the band was
+    ///    desaturated below, because the same `dark` under a paler band is a
+    ///    *harder* edge — it would have gone to 24.5 — and faintness is the
+    ///    mechanism this whole design rests on.
     ///
-    /// (201, 104, 30) against the worker's (238, 180, 72) is ΔE₀₀ 23.9 — 21.4
-    /// protan, 16.8 deutan — where G14 asks 10 and 6. That is a long way past
-    /// the bar and it is not pushed there: it is simply where a *ligustica*
-    /// queen's leather-orange abdomen sits against a worker's pale amber
-    /// bands, and the old queen colour (246, 180, 82) was ΔE₀₀ 3.05 from a
-    /// worker — 1.05 to a deuteranope — which is to say she was a long bee.
-    /// She stays clear of the comb she stands on, too: 21.6 from new wax,
-    /// 18.5 from two-season comb, 28.7 from black brood comb, 36.8 from bare
-    /// foundation and 21.9 from bee bread, all measured in
-    /// `a_queen_reads_as_a_queen_and_not_as_a_long_worker`.
+    /// (219, 138, 88) against the worker's (238, 180, 72) is ΔE₀₀ 18.0 — 13.3
+    /// protan, 10.3 deutan — where G14 asks 10 and 6, and the old queen gold
+    /// (246, 180, 82) managed 3.05 and 1.05, which is to say she was a long
+    /// bee.
+    ///
+    /// **The saturation is the photograph's, not a chosen one.** The first
+    /// version of this coat was (201, 104, 30): hue 26.0, saturation 0.851.
+    /// The owner read it as red, and sampling his reference directly said why
+    /// — over 32,500 pixels of her abdomen the photographed queen averages
+    /// (172, 110, 71), hue 23.2, saturation **0.587**. Her hue was nearly
+    /// right and her saturation was half again what a real *ligustica* queen
+    /// wears: a muted leather-tan, not a traffic cone. This band is hue 22.9,
+    /// saturation 0.598 — the photograph's chroma at the palette's
+    /// brightness, value 0.859 against the photograph's 0.675, lifted for the
+    /// same reason [`Coat::WORKER`]'s was and no further.
+    ///
+    /// Desaturating cost nothing against a worker (23.9 → 18.0, still most of
+    /// the way past the bar) but nearly everything against the comb, because
+    /// a less saturated orange *is* browner and she stands on brown wax. The
+    /// binding constraints are two-season comb and a brood capping, and the
+    /// pair (band, dark) was chosen by sweeping 65 combinations for the one
+    /// closest to the photograph's saturation that still clears ΔE₀₀ 10 on
+    /// every ground she is drawn over. She clears it by: 10.6 on new wax,
+    /// 10.7 on two-season comb, 29.5 on black brood comb, 39.9 on bare
+    /// foundation, 10.5 on a brood capping, 19.7 on bee bread and 15.7 on
+    /// honey — all measured in
+    /// `a_queen_still_stands_out_from_the_comb_she_walks_on`, and the margin
+    /// on a capping is where any further desaturation would go.
     pub const QUEEN: Coat = Coat {
-        band: Color32::from_rgb(201, 104, 30),
-        dark: Color32::from_rgb(92, 44, 18),
+        band: Color32::from_rgb(219, 138, 88),
+        dark: Color32::from_rgb(104, 56, 28),
         fuzz: Color32::from_rgb(232, 215, 160),
         gloss: 1.0,
     };
