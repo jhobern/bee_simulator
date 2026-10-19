@@ -179,6 +179,13 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
     // been placed. See [`Swarm`].
     let mut swarm = Swarm::new(painter.ctx());
 
+    // Which way each of them was facing last frame, so none of them can change
+    // orientation in one. See [`Facings`].
+    let mut facings: Facings =
+        ui.data_mut(|d| std::mem::take(d.get_temp_mut_or_default(comb_facings_id())));
+    facings.open((app.sel_apiary, app.sel_hive, sel), time);
+    let dt = facings.dt;
+
     // Drones: the fat, dark males loaf on drawn comb through the warm months,
     // most numerous in high summer and gone by winter. Each sits on a cell for
     // a spell, then lumbers a few cells to the next (see `Hive::drone_pos`).
@@ -194,12 +201,26 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
         // Where he is and where he is about to be, in one ask: the step ahead
         // gives both his heading and his gait, and working it out separately
         // for each searched the frame for his loafing spot all over again.
-        if let Some(m) = hive.drone_motion(sel, i, time, 0.3) {
+        if let Some(m) = hive.drone_motion(sel, i, time, LOOK) {
             let (dx, dy) = m.at;
             let c = comb_creature_point(origin, size, dx, dy);
             // Which way he is ambling, taken from where he is about to be.
-            let n = comb_creature_point(origin, size, m.next.0, m.next.1);
-            let heading = (n.y - c.y).atan2(n.x - c.x);
+            //
+            // Parked, that is nothing but his fidget: the two slow waves he
+            // shifts his weight on move him about 2e-3 of a cell over the
+            // `LOOK` window, so below `STILL` the direction read off him is
+            // noise and he keeps the heading he already had rather than
+            // slowly windmilling round on it.
+            let step = (m.next.0 - dx, m.next.1 - dy);
+            let covered = step.0.hypot(step.1);
+            let want = screen_heading(step.1.atan2(step.0));
+            let heading = face(
+                facings.drone(i),
+                dt,
+                m.at,
+                (covered > STILL).then_some(want),
+                want,
+            );
             // A drone spends most of his day sitting still, so his legs only
             // step over the stretches where he actually lumbers somewhere.
             let speed = m.speed();
@@ -229,7 +250,7 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
 
     // Hall bees crawling over this frame. A waggle dancer runs her figure-eight
     // over its dance-floor cell instead of holding still.
-    for b in &hive.hall_bees {
+    for (bi, b) in hive.hall_bees.iter().enumerate() {
         if b.frame != sel {
             continue;
         }
@@ -316,7 +337,6 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
         // way the sim is walking her: her round of cells moves her too, and
         // facing her along the sim's leg had her stepping sideways and
         // backwards across the comb.
-        const LOOK: f64 = 0.3;
         let (ax, ay) = b.pos(time + LOOK);
         let ((ox2, oy2), _, _) = visit(time + LOOK);
         let (vx, vy) = (ax + ox2 - bx, ay + oy2 - by);
@@ -366,29 +386,36 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
             _ => 0.0,
         };
         let c = comb_creature_point(origin, size, bx, by);
+        // Where she is *trying* to face, which is not the same thing as where
+        // she is drawn facing: three different formulae answer this depending
+        // on what she is doing, and she turns toward whichever of them is
+        // currently speaking rather than being handed its answer outright.
+        // See [`face`].
+        let want = dance_face.unwrap_or_else(|| {
+            // Standing still she keeps the heading she came in on rather
+            // than snapping round to face east.
+            screen_heading(if covered > 1e-3 {
+                vy.atan2(vx)
+            } else if visit_n > 0 {
+                // Stood over a cell, working it. She keeps the way she
+                // walked onto it — head over the cell, tail out — rather
+                // than reverting to the heading of the leg that brought her
+                // to this patch, which may be minutes old and point
+                // anywhere. That reversion is what made a nurse look like
+                // she was stepping sideways between cells.
+                let (px, py) = cell_offset(seed, visit_n - 1);
+                let (qx, qy) = cell_offset(seed, visit_n);
+                (qy - py).atan2(qx - px)
+            } else {
+                b.heading
+            })
+        });
+        let heading = face(facings.bee(bi), dt, (bx, by), Some(want), want);
         creature(
             &mut swarm,
             c,
             size * 0.95,
-            dance_face.unwrap_or_else(|| {
-                // Standing still she keeps the heading she came in on rather
-                // than snapping round to face east.
-                screen_heading(if covered > 1e-3 {
-                    vy.atan2(vx)
-                } else if visit_n > 0 {
-                    // Stood over a cell, working it. She keeps the way she
-                    // walked onto it — head over the cell, tail out — rather
-                    // than reverting to the heading of the leg that brought her
-                    // to this patch, which may be minutes old and point
-                    // anywhere. That reversion is what made a nurse look like
-                    // she was stepping sideways between cells.
-                    let (px, py) = cell_offset(seed, visit_n - 1);
-                    let (qx, qy) = cell_offset(seed, visit_n);
-                    (qy - py).atan2(qx - px)
-                } else {
-                    b.heading
-                })
-            }),
+            heading,
             beat_phase(time + (b.depart % 64) as f64),
             vis,
             Look {
@@ -442,21 +469,31 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
             // longer one. The old pink body dates from when every bee on this
             // comb was a flat disc and colour was the only thing a disc had;
             // now that she is drawn as an animal, her shape says it instead.
-            let heading = hive
+            //
+            // Which way she is walking, and how fast, out of one lookahead.
+            // Hers used to fall back on `0.0` — due east — whenever the look
+            // ahead landed on another frame face, and `atan2(0, 0)` is `0.0`
+            // as well, so a queen merely *standing still* was pointed east
+            // too. Her daughters were given the fix for this and she was not,
+            // which is why it was the queen the owner saw flipping her whole
+            // body round in a single frame. She now does what they do:
+            // nothing to read means she keeps the heading she already had,
+            // and a queen who has only just come into view takes the sim's own
+            // idle stroll heading rather than a compass point.
+            let step = hive
                 .queen_anim
-                .at(time + 0.3)
+                .at(time + LOOK)
                 .filter(|&(qf, _)| qf == sel)
-                .map(|(_, (nx, ny))| {
-                    let n = comb_creature_point(origin, size, nx, ny);
-                    (n.y - c.y).atan2(n.x - c.x)
-                })
-                .unwrap_or(0.0);
-            let speed = hive
-                .queen_anim
-                .at(time + 0.3)
-                .filter(|&(qf, _)| qf == sel)
-                .map(|(_, (nx, ny))| (nx - qx).hypot(ny - qy) / 0.3)
-                .unwrap_or(0.0);
+                .map_or((0.0, 0.0), |(_, (nx, ny))| (nx - qx, ny - qy));
+            let covered = step.0.hypot(step.1);
+            let speed = covered / LOOK as f32;
+            let heading = face(
+                &mut facings.queen,
+                dt,
+                (qx, qy),
+                (covered > STILL).then(|| screen_heading(step.1.atan2(step.0))),
+                screen_heading(hive.queen_anim.heading),
+            );
             creature(
                 &mut swarm,
                 c,
@@ -484,6 +521,7 @@ pub fn draw_comb(ui: &mut egui::Ui, app: &App, sub_tick: f32, rect: egui::Rect) 
     // The crowd, over the comb and under everything written on top of it, which
     // is where its shapes stood before they were gathered up.
     swarm.emit(&painter);
+    ui.data_mut(|d| d.insert_temp(comb_facings_id(), facings));
 
     // Title / frame indicator.
     let title = format!(
@@ -823,6 +861,177 @@ fn creature(swarm: &mut Swarm, c: Pos2, r: f32, heading: f32, beat: f32, vis: f3
 /// is pointing.
 fn screen_heading(h: f32) -> f32 {
     (h.sin() * 1.5).atan2(h.cos() * SQRT3)
+}
+
+/// How far ahead of herself a creature on the comb is read to find out which
+/// way she is going, in ticks. Short enough that it is still the direction she
+/// is travelling *now*, long enough that a bee easing out of a leg at a few
+/// thousandths of a cell a tick still has a direction at all.
+const LOOK: f64 = 0.3;
+
+/// How fast a bee on the comb may turn her body, in radians per tick.
+///
+/// A tick is 0.2 s at 1× (see `Speed::X1`), so this is half a turn in 0.4 s,
+/// which is about what a worker takes to spin on the spot. It is a *bound*,
+/// not a rate: nothing here is made to rotate that has not been asked to.
+///
+/// It is per *tick* and not per second of wall clock, so the turn runs at the
+/// same rate on a 30 Hz machine and a 144 Hz one, speeds up with the clock
+/// along with everything else she does, and stops dead when the game is
+/// paused. Keyed to frames instead, a fast machine would spin the whole crowd
+/// round five times faster than a slow one.
+///
+/// It also has a floor it must clear: a waggle dancer turns a full `τ` through
+/// her return loop in `WAGGLE_RETURN` = 7 ticks, which is 0.90 rad/tick, so
+/// anything under that would have her visibly trailing her own dance.
+const PIVOT: f32 = std::f32::consts::FRAC_PI_2;
+
+/// Past this many ticks between two drawn frames there is nothing worth
+/// carrying across: [`PIVOT`] can turn a creature a full `τ` in `τ/PIVOT` = 4
+/// ticks, so a longer gap than that lets every bee reach any heading anyway,
+/// and the gap is far more likely to be a reopened hive than a slow frame.
+const SETTLE: f64 = 4.0;
+
+/// How fast anything on this comb can possibly travel, in cells per tick —
+/// the queen hurrying a lay, at `QUEEN_SPEED` × `QUEEN_MAX_PACE` ≈ 1.13 — with
+/// a little over for the step a nurse takes between the cells of her round.
+/// A drawn creature that has moved further than this since the last frame is
+/// not the creature that was in this slot last frame, so nothing is carried.
+const CARRY: f32 = 1.2;
+
+/// Below this much ground covered over the [`LOOK`] window, in cells, there is
+/// no direction to be read off a creature and she keeps the one she had. A
+/// loafing drone's fidget alone shifts him about 2e-3 of a cell over that
+/// window, which is enough to point him somewhere arbitrary every frame.
+const STILL: f32 = 4e-3;
+
+/// An angle folded back into `-π..=π`, which is where the shortest way round
+/// between two headings lives. Turning from +179° to −179° is a 2° turn and
+/// not a 358° one, and the difference between those two readings is a bee
+/// spinning her whole body the long way round in front of the player.
+fn shortest(d: f32) -> f32 {
+    d.sin().atan2(d.cos())
+}
+
+/// One creature's drawn facing, carried from frame to frame.
+///
+/// Both halves are needed. The heading is the thing being smoothed; the
+/// position is how the slot knows it still holds the same animal, since the
+/// crowd is a plain `Vec` that bees are pushed onto and retired out of, so an
+/// index is only an identity for as long as nobody in front of it leaves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Turn {
+    /// Frame-space (column, row) she was drawn at.
+    at: (f32, f32),
+    /// Screen-space heading she was drawn facing, in `-π..=π`.
+    heading: f32,
+}
+
+/// Which way every creature on the comb is facing, carried between frames in
+/// egui's temp store (the same house pattern as the yard's `Traffic`).
+///
+/// A heading used to be worked out afresh every frame from whatever direction
+/// vector was to hand, so the instant that vector changed — the queen losing
+/// her lookahead, a nurse crossing the threshold between "walking" and "stood
+/// over a cell", a bee reaching the end of a leg — her whole body changed
+/// orientation between one frame and the next. A real bee pivots. Keeping the
+/// drawn heading and walking it toward the wanted one at [`PIVOT`] is the only
+/// way to say that, because "she has turned a little since last frame" needs a
+/// last frame to have happened.
+///
+/// The cost is 12 bytes a creature (two `f32` of position, one of heading) for
+/// as long as the comb view is open: a busy frame draws a few dozen bees, and
+/// the slots are indexed by position in `Hive::hall_bees`, so the whole thing
+/// is a few kilobytes at worst and no allocation at all after the first frame.
+#[derive(Clone, Default)]
+struct Facings {
+    /// Which comb these were taken on: apiary, hive, frame face. Turning the
+    /// page is a different crowd, not the same crowd having turned round.
+    on: Option<(usize, usize, usize)>,
+    /// The animation time they were taken at, in ticks.
+    at: f64,
+    /// Ticks since the frame that took them, which is what the slew is paid in.
+    dt: f32,
+    /// Indexed by position in `Hive::hall_bees`.
+    bees: Vec<Option<Turn>>,
+    /// Indexed by drone number.
+    drones: Vec<Option<Turn>>,
+    queen: Option<Turn>,
+}
+
+impl Facings {
+    /// Start a frame: work out how much time the crowd has had to turn in, and
+    /// throw the lot away if what was remembered cannot be about this picture.
+    fn open(&mut self, on: (usize, usize, usize), time: f64) {
+        let dt = time - self.at;
+        if self.on != Some(on) || !(0.0..=SETTLE).contains(&dt) {
+            self.bees.clear();
+            self.drones.clear();
+            self.queen = None;
+            self.dt = 0.0;
+        } else {
+            self.dt = dt as f32;
+        }
+        self.on = Some(on);
+        self.at = time;
+    }
+
+    fn bee(&mut self, i: usize) -> &mut Option<Turn> {
+        if self.bees.len() <= i {
+            self.bees.resize(i + 1, None);
+        }
+        &mut self.bees[i]
+    }
+
+    fn drone(&mut self, i: usize) -> &mut Option<Turn> {
+        if self.drones.len() <= i {
+            self.drones.resize(i + 1, None);
+        }
+        &mut self.drones[i]
+    }
+}
+
+/// Which way to draw a creature now: `slot` is what she was doing last frame,
+/// `at` is where on the comb she is being drawn this one, `want` is the
+/// heading she is trying to face (or `None` when she is too nearly still for
+/// one to be read off her), and `home` is what to face if nothing at all is
+/// known about her yet.
+///
+/// She turns toward `want` at no more than [`PIVOT`] radians a tick, the short
+/// way round, whether or not she is travelling: a bee pivots on the spot, and
+/// the owner's report is of bees that *stop*, snap round and then go.
+///
+/// The slew is applied here, to the finished heading, and deliberately not to
+/// any of the several formulae that produce one. A worker's heading is chosen
+/// from three different sources depending on whether she is walking, stood
+/// over a cell of her round, or neither, and nothing makes those three agree —
+/// so the moment the choice changes under her the answer jumps even though she
+/// has not moved. Downstream of all of them, a change of source is simply a
+/// new heading to turn toward.
+fn face(slot: &mut Option<Turn>, dt: f32, at: (f32, f32), want: Option<f32>, home: f32) -> f32 {
+    // A slot only speaks for this creature if whoever was in it last frame
+    // could plausibly have walked to where this one is standing.
+    let was = slot.filter(|t| (t.at.0 - at.0).hypot(t.at.1 - at.1) <= CARRY * dt + 0.1);
+    let heading = match (was, want) {
+        (None, _) => want.unwrap_or(home),
+        (Some(t), None) => t.heading,
+        (Some(t), Some(want)) => {
+            let d = shortest(want - t.heading);
+            let step = PIVOT * dt;
+            if d.abs() <= step {
+                want
+            } else {
+                shortest(t.heading + step.copysign(d))
+            }
+        }
+    };
+    *slot = Some(Turn { at, heading });
+    heading
+}
+
+/// Where the crowd's facings are kept between frames.
+fn comb_facings_id() -> egui::Id {
+    egui::Id::new("comb_facings")
 }
 
 /// How visible a creature at frame-space `(x, y)` is: fully opaque over the
@@ -1793,6 +2002,429 @@ mod tests {
         assert!(
             (a - 1.0).abs() < 1e-4,
             "phase {a} should be 1 radian into the turn"
+        );
+    }
+}
+
+/// Tests for how the crowd on the comb *turns*, as opposed to where it stands.
+///
+/// Every one of these drives the real [`draw_comb`] and then reads the drawn
+/// headings back out of [`Facings`], which is the same value the painter was
+/// handed — so none of them can pass on a fix that was never wired into the
+/// picture. The sim is held still and the animation clock is moved by hand, so
+/// a sweep is a continuous slice of one moment rather than a stack of
+/// different worlds.
+#[cfg(test)]
+mod facing_tests {
+    use super::*;
+    use crate::sim::MapKind;
+    use crate::sim::hive::{Chore, HallBee, HallJob, QueenLeg};
+
+    const RECT: egui::Rect = egui::Rect {
+        min: egui::Pos2 { x: 0.0, y: 0.0 },
+        max: egui::Pos2 { x: 900.0, y: 500.0 },
+    };
+
+    /// A colony with comb worth drawing and nobody but the creatures a test
+    /// puts on it: the crowd and the queen's plan are both emptied, so each
+    /// fixture below is the only thing moving.
+    fn bare() -> crate::App {
+        let mut app = crate::App::with_seed_map(7, MapKind::Procedural { w: 24, h: 16 });
+        app.view = crate::app::ViewMode::Hive;
+        for _ in 0..600 {
+            app.tick();
+        }
+        let hive = app.current_hive_mut();
+        hive.selected_frame = 0;
+        hive.hall_bees.clear();
+        hive.queen_anim.legs.clear();
+        hive.queen_anim.ready = false;
+        app
+    }
+
+    /// Draw one headless frame of the comb at animation time `time`, and give
+    /// back what every creature on it was drawn facing.
+    ///
+    /// `time` is set on the clock rather than reached by ticking, so the whole
+    /// sweep sees one unchanging world and the only thing moving is the
+    /// renderer's own clock — which is exactly the slice of time the player
+    /// sees between two repaints.
+    fn at(ctx: &egui::Context, app: &mut crate::App, time: f64) -> Facings {
+        app.clock.tick = time.floor() as u64;
+        let sub = (time - time.floor()) as f32;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, RECT.max.to_vec2())),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| draw_comb(ui, &*app, sub, RECT));
+        ctx.data_mut(|d| {
+            d.get_temp::<Facings>(comb_facings_id())
+                .expect("the comb records what its crowd is facing")
+        })
+    }
+
+    /// Draw `(to - from) / step` frames in sequence and collect them.
+    fn sweep(app: &mut crate::App, from: f64, to: f64, step: f64) -> Vec<Facings> {
+        let ctx = egui::Context::default();
+        let n = ((to - from) / step).round() as usize;
+        (0..=n)
+            .map(|i| at(&ctx, app, from + i as f64 * step))
+            .collect()
+    }
+
+    /// The largest single-frame change in one creature's drawn heading over a
+    /// sweep, in degrees, taking the *shortest* way round each time — compared
+    /// raw, a bee who spun 358° the wrong way would read as a 2° correction.
+    fn worst(f: &[Facings], pick: impl Fn(&Facings) -> Option<Turn>) -> f32 {
+        f.windows(2)
+            .filter_map(|w| Some((pick(&w[0])?, pick(&w[1])?)))
+            .map(|(a, b)| shortest(b.heading - a.heading).abs().to_degrees())
+            .fold(0.0, f32::max)
+    }
+
+    /// The largest single-frame jump in a creature's drawn position over a
+    /// sweep, in comb cells.
+    fn worst_step(f: &[Facings], pick: impl Fn(&Facings) -> Option<Turn>) -> f32 {
+        f.windows(2)
+            .filter_map(|w| Some((pick(&w[0])?, pick(&w[1])?)))
+            .map(|(a, b)| (b.at.0 - a.at.0).hypot(b.at.1 - a.at.1))
+            .fold(0.0, f32::max)
+    }
+
+    /// A sweep step fine enough to be a plausible repaint — 1/8 of the [`LOOK`]
+    /// window — and the most a creature may turn across one of them.
+    const STEP: f64 = LOOK / 8.0;
+    fn bound() -> f32 {
+        (PIVOT * STEP as f32).to_degrees() + 0.01
+    }
+
+    fn queen(f: &Facings) -> Option<Turn> {
+        f.queen
+    }
+    fn bee0(f: &Facings) -> Option<Turn> {
+        f.bees.first().copied().flatten()
+    }
+
+    /// Stand the queen on one spot and leave her there.
+    fn parked_queen(app: &mut crate::App, heading: f32) {
+        let hive = app.current_hive_mut();
+        hive.queen_anim.heading = heading;
+        hive.queen_anim.ready = true;
+        hive.queen_anim.legs.push_back(QueenLeg {
+            frame: 0,
+            from: (10.0, 5.0),
+            to: (10.0, 5.0),
+            depart: 0,
+            arrive: 1,
+            until: u64::MAX,
+        });
+    }
+
+    /// **The queen's bug, in its purest form.** A queen who is not walking
+    /// anywhere has no direction to read off her, and `atan2(0, 0)` is `0.0`
+    /// — due east. She used to be pointed there outright.
+    #[test]
+    fn a_queen_standing_still_is_not_turned_to_face_east() {
+        let mut app = bare();
+        parked_queen(&mut app, 2.4);
+        let f = sweep(&mut app, 1_000.0, 1_002.0, STEP);
+        let h = queen(f.last().expect("a swept frame")).expect("the queen is drawn");
+        let want = screen_heading(2.4);
+        assert!(
+            shortest(h.heading - want).abs() < 1e-3,
+            "a standing queen should hold her stroll heading {want:.3}, not face {:.3}",
+            h.heading
+        );
+        assert!(
+            shortest(h.heading).abs() > 0.5,
+            "she should not be facing east ({:.3} rad)",
+            h.heading
+        );
+        assert_eq!(
+            worst(&f, queen),
+            0.0,
+            "a queen who has not moved has not turned"
+        );
+    }
+
+    /// Her other way of snapping east: the 0.3-tick lookahead that gives her a
+    /// heading lands on the frame face she is walking onto next, which is not
+    /// the one being drawn, so there is nothing to read. (The lookahead cannot
+    /// come back empty while she is still being drawn — `leg_at` falls back on
+    /// her last leg — so landing on another face is the whole of this case.)
+    #[test]
+    fn a_queen_stepping_onto_another_frame_keeps_the_heading_she_had() {
+        let mut app = bare();
+        {
+            let hive = app.current_hive_mut();
+            hive.queen_anim.heading = 0.0;
+            hive.queen_anim.ready = true;
+            // North-west across this face, then away onto frame 1.
+            hive.queen_anim.legs.push_back(QueenLeg {
+                frame: 0,
+                from: (14.0, 7.0),
+                to: (10.0, 3.0),
+                depart: 1_000,
+                arrive: 1_020,
+                until: 1_020,
+            });
+            hive.queen_anim.legs.push_back(QueenLeg {
+                frame: 1,
+                from: (10.0, 3.0),
+                to: (6.0, 3.0),
+                depart: 1_020,
+                arrive: 1_040,
+                until: 1_040,
+            });
+        }
+        // Up to 1,020 she is drawn on frame 0; from 1,019.7 her lookahead is
+        // already on frame 1.
+        let f = sweep(&mut app, 1_010.0, 1_019.99, STEP);
+        // The leg is a straight line, so across the whole sweep — including
+        // the last 0.3 ticks of it, where the lookahead has nothing to say —
+        // there is not a degree of turning to be done. The floor is not
+        // exactly zero because her ease-out flattens the step the direction is
+        // read from to a few ten-thousandths of a cell, which costs the angle
+        // its last couple of digits; a slew moving at all would show up at
+        // `PIVOT · STEP` = 3.4° a frame.
+        assert!(
+            worst(&f, queen) < 0.05,
+            "the queen turned {:.3}° as her lookahead left the face",
+            worst(&f, queen)
+        );
+        let h = queen(f.last().expect("a swept frame")).expect("the queen is drawn");
+        assert!(
+            h.heading < -1.0,
+            "she walks up and to the left, so she should still be facing that way, not {:.3}",
+            h.heading
+        );
+    }
+
+    /// She is not drawn askew, and never was: the heading used to be measured
+    /// between two *screen* points, and now it is a frame-space heading put
+    /// through [`screen_heading`]. [`comb_creature_point`] is a plain scaling
+    /// of √3·size across by 1.5·size down, which is exactly the scaling
+    /// `screen_heading` applies, so the two are the same number.
+    #[test]
+    fn the_queen_faces_the_way_she_is_actually_going() {
+        let origin = Pos2::new(13.0, 29.0);
+        let size = 11.0;
+        for (dx, dy) in [(1.0, 0.3), (-0.4, 2.0), (-1.0, -1.0), (0.0, -0.7)] {
+            let a = comb_creature_point(origin, size, 10.0, 5.0);
+            let b = comb_creature_point(origin, size, 10.0 + dx, 5.0 + dy);
+            let screen = (b.y - a.y).atan2(b.x - a.x);
+            let framed = screen_heading(dy.atan2(dx));
+            assert!(
+                shortest(screen - framed).abs() < 1e-5,
+                "({dx}, {dy}): screen {screen:.5} vs frame-space {framed:.5}"
+            );
+        }
+    }
+
+    /// **The workers' bug, in its purest form.** A bee's heading comes from one
+    /// of three formulae depending on what she is doing, and nothing makes them
+    /// agree — a `Chore::Clean` bee stands perfectly still over her cell and her
+    /// round still steps on, so once a visit the second formula hands her a
+    /// fresh direction drawn from an unrelated point on her patch. She was
+    /// pointed straight at it. The owner's words: they "stop, then snap a large
+    /// number of degrees to a new heading and then go".
+    ///
+    /// She must still *get* there — a bee pivots on the spot, so a slew that
+    /// only turned a bee who was travelling would leave the snap in place and
+    /// merely defer it.
+    #[test]
+    fn a_standing_worker_pivots_to_her_new_heading_instead_of_snapping_to_it() {
+        let mut app = bare();
+        app.current_hive_mut().hall_bees.push(
+            HallBee::new(0, (10.0, 5.0), (10.0, 5.0), 900, HallJob::Resident)
+                .doing(Chore::Clean)
+                .holding(u64::MAX),
+        );
+        let f = sweep(&mut app, 1_000.0, 1_120.0, STEP);
+        assert!(
+            worst(&f, bee0) <= bound(),
+            "a standing bee jumped {:.1}° in one frame",
+            worst(&f, bee0)
+        );
+        assert_eq!(
+            worst_step(&f, bee0),
+            0.0,
+            "this fixture does not move her at all"
+        );
+        // Her round steps on several times across 120 ticks, so a bee who
+        // simply froze would pass the bound above without ever turning.
+        let turned = f
+            .windows(2)
+            .filter_map(|w| Some((bee0(&w[0])?, bee0(&w[1])?)))
+            .map(|(a, b)| shortest(b.heading - a.heading).abs())
+            .sum::<f32>();
+        assert!(
+            turned > 1.0,
+            "she should pivot while standing; she turned {turned:.3} rad in all"
+        );
+    }
+
+    /// A nurse through her whole visit — walk across, settle, run the tongue
+    /// out, hold, withdraw, walk on — which is where the heading crosses
+    /// between "read off her velocity" and "read off her round" and back
+    /// again. The sweep is checked to contain both crossings, so this cannot
+    /// quietly stop covering the transition it exists for.
+    #[test]
+    fn a_nurse_through_a_whole_visit_never_jumps() {
+        let mut app = bare();
+        app.current_hive_mut().hall_bees.push(
+            HallBee::new(0, (9.0, 4.0), (10.0, 5.0), 980, HallJob::Resident)
+                .doing(Chore::Nurse)
+                .holding(u64::MAX),
+        );
+        let seed = bee_seed(&app.current_hive().hall_bees[0]);
+        let period = VISIT_TICKS * (0.7 + ((seed >> 16) % 256) as f32 / 256.0 * 0.8);
+        let delay = (seed >> 40) as f32 / (1u64 << 24) as f32 * period;
+        let start = 1_000.0 + delay as f64;
+        let f = sweep(&mut app, start, start + 2.0 * period as f64, STEP);
+        assert!(
+            worst(&f, bee0) <= bound(),
+            "a nurse jumped {:.1}° in one frame",
+            worst(&f, bee0)
+        );
+        // The drawn positions are the sweep's own, so "how far she covers over
+        // the lookahead window" is eight samples apart — no second copy of the
+        // draw's arithmetic to drift out of step with it.
+        let covered: Vec<f32> = (0..f.len().saturating_sub(8))
+            .filter_map(|i| {
+                let (a, b) = (bee0(&f[i])?, bee0(&f[i + 8])?);
+                Some((b.at.0 - a.at.0).hypot(b.at.1 - a.at.1))
+            })
+            .collect();
+        let walking = covered.iter().filter(|&&c| c > 1e-3).count();
+        assert!(
+            walking > 0 && walking < covered.len(),
+            "the sweep must cross the walking/standing threshold both ways \
+             ({walking} of {} samples walking)",
+            covered.len()
+        );
+    }
+
+    /// Nobody slides across the comb either: a fix for how they turn must not
+    /// have introduced a jump in where they stand.
+    #[test]
+    fn nobody_on_the_comb_jumps_across_it() {
+        let mut app = bare();
+        parked_queen(&mut app, 1.0);
+        app.current_hive_mut().hall_bees.push(
+            HallBee::new(0, (6.0, 3.0), (16.0, 9.0), 1_000, HallJob::Resident)
+                .doing(Chore::Nurse)
+                .holding(u64::MAX),
+        );
+        let f = sweep(&mut app, 1_000.0, 1_060.0, STEP);
+        // A bee walks at most `CARRY` cells a tick, so a frame of `STEP` ticks
+        // can carry her this far and no further.
+        let cap = CARRY * STEP as f32;
+        for (who, step) in [
+            ("a worker", worst_step(&f, bee0)),
+            ("the queen", worst_step(&f, queen)),
+        ] {
+            assert!(
+                step <= cap,
+                "{who} moved {step:.4} cells in one frame, past the {cap:.4} a walk allows"
+            );
+        }
+    }
+
+    /// Turning from just under +π to just over −π is a whisker of a turn, not
+    /// very nearly a whole one. Compared raw rather than shortest, this is the
+    /// one mistake that makes a bee spin her entire body the long way round.
+    #[test]
+    fn a_turn_past_the_back_of_the_bee_goes_the_short_way() {
+        use std::f32::consts::PI;
+        let want = -PI + 0.05;
+        let mut slot = Some(Turn {
+            at: (0.0, 0.0),
+            heading: PI - 0.05,
+        });
+        let mut total = 0.0;
+        let mut last = PI - 0.05;
+        for _ in 0..40 {
+            let h = face(&mut slot, 0.01, (0.0, 0.0), Some(want), 0.0);
+            total += shortest(h - last).abs();
+            last = h;
+        }
+        assert!(
+            shortest(last - want).abs() < 1e-4,
+            "she should have arrived at {want:.4}, not {last:.4}"
+        );
+        assert!(
+            total < 0.2,
+            "0.1 radians the short way, not {total:.3} the long way"
+        );
+    }
+
+    /// The slew is paid in elapsed animation time, not in frames. The same
+    /// slice of time split into eight frames and into eighty leaves her facing
+    /// the same way, so the crowd turns at one rate on a 30 Hz machine and a
+    /// 144 Hz one — which is the whole of the browser-tab argument.
+    #[test]
+    fn the_same_elapsed_time_turns_her_the_same_amount() {
+        let run = |frames: usize| {
+            let mut slot = Some(Turn {
+                at: (0.0, 0.0),
+                heading: 0.0,
+            });
+            let dt = 0.8 / frames as f32;
+            let mut h = 0.0;
+            for _ in 0..frames {
+                h = face(&mut slot, dt, (0.0, 0.0), Some(3.0), 0.0);
+            }
+            h
+        };
+        let (slow, fast) = (run(8), run(80));
+        assert!(
+            shortest(slow - fast).abs() < 1e-4,
+            "8 frames left her at {slow:.5}, 80 at {fast:.5}"
+        );
+        // And she really is mid-turn, so this is not two frozen bees agreeing.
+        assert!(
+            (slow - PIVOT * 0.8).abs() < 1e-4,
+            "0.8 ticks at {PIVOT} rad/tick is {:.4}, not {slow:.4}",
+            PIVOT * 0.8
+        );
+    }
+
+    /// Nothing remembered survives a change of comb: turning the page is a
+    /// different crowd standing there, not this one having walked.
+    /// A waggle dancer turns right round through her return loop in
+    /// `WAGGLE_RETURN` = 7 ticks — 0.90 rad a tick — and [`PIVOT`] has to be
+    /// able to follow that, or the one bee on the comb whose whole signal is
+    /// her body's angle would be drawn trailing her own dance.
+    #[test]
+    fn the_slew_can_keep_up_with_a_waggle_dancer() {
+        let rate = std::f32::consts::TAU / 7.0;
+        let dt = 0.1;
+        let mut slot = Some(Turn {
+            at: (0.0, 0.0),
+            heading: 0.0,
+        });
+        let mut lag: f32 = 0.0;
+        for i in 1..=100 {
+            let want = i as f32 * dt * rate;
+            let h = face(&mut slot, dt, (0.0, 0.0), Some(want), 0.0);
+            lag = lag.max(shortest(want - h).abs());
+        }
+        assert!(
+            lag < 1e-4,
+            "the dancer's drawn angle trailed her dance by {lag:.4} rad"
+        );
+    }
+
+    #[test]
+    fn a_creature_newly_in_view_is_not_turned_toward_anything() {
+        let mut slot = None;
+        let h = face(&mut slot, 0.1, (3.0, 4.0), None, 1.23);
+        assert_eq!(h, 1.23, "with nothing to read she takes the heading given");
+        let jumped = face(&mut slot, 0.1, (20.0, 9.0), Some(-2.0), 0.0);
+        assert_eq!(
+            jumped, -2.0,
+            "whoever is in this slot now cannot have walked that far, so nothing carries"
         );
     }
 }
