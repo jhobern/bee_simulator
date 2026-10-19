@@ -11,7 +11,7 @@ use super::flora::{
 use super::hex;
 use super::hive::GATHER_BITE;
 use super::scale::store_units;
-use super::tasmania::{TAS_SCALE, region_of};
+use super::tasmania::{TAS_SCALE, UrbanClass, region_of, urban_at};
 use super::time::{Clock, Month, Season};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,6 +21,11 @@ pub enum Terrain {
     Forest,
     Water,
     Hill,
+    /// Built-up ground: roofs, roads and the gardens between them (see
+    /// [`super::tasmania::urban_at`]). Derived at world-gen from the tile's
+    /// urban class, never saved, and never laid over forest or water — see
+    /// [`TilePlan::urban`] for why that restriction is load-bearing.
+    Town,
 }
 
 impl Terrain {
@@ -31,6 +36,7 @@ impl Terrain {
             Terrain::Forest => "Forest",
             Terrain::Water => "Water",
             Terrain::Hill => "Hill",
+            Terrain::Town => "Town",
         }
     }
 }
@@ -1421,9 +1427,7 @@ impl World {
         water: Option<&[bool]>,
         start: (i32, i32),
     ) -> World {
-        let mut elev_fbm = Fbm::<Perlin>::new(seed);
-        elev_fbm.octaves = 4;
-        elev_fbm.frequency = 1.0;
+        let elev_fbm = elevation_fbm(seed);
         let mut moist_fbm = Fbm::<Perlin>::new(seed.wrapping_add(1000));
         moist_fbm.octaves = 3;
         // Low-frequency "bloom" field: flowers only grow where this rises above
@@ -1433,7 +1437,7 @@ impl World {
         let mut bloom_fbm = Fbm::<Perlin>::new(seed.wrapping_add(2000));
         bloom_fbm.octaves = 2;
 
-        let escale = 0.045_f64;
+        let escale = ELEV_SCALE;
         let mscale = 0.06_f64;
         let bscale = 0.018_f64;
         let mut tiles = TileGrid::new(w, h);
@@ -1501,6 +1505,7 @@ impl World {
                             elevation: 0.0,
                             bloom: 0.0,
                             landmark: None,
+                            urban: None,
                         };
                     }
                     let is_water = water.map(|m| m[idx]).unwrap_or(false);
@@ -1534,6 +1539,7 @@ impl World {
                         elevation: e,
                         bloom,
                         landmark,
+                        urban: urban_at(seed, x, y),
                     }
                 })
                 .collect_into_vec(&mut plans);
@@ -1610,8 +1616,16 @@ impl World {
                 // what `TileGrid::get` synthesises there, so there is nothing
                 // to write.
                 if let Some(t) = tiles.get_mut(x, y) {
+                    // The town is written out only here, after every RNG draw
+                    // has been taken against the base terrain, and only over
+                    // the open ground a town is actually built on. Forest and
+                    // water inside a footprint keep their terrain, which is
+                    // also true to life: the Queens Domain and the Derwent are
+                    // inside Hobart and are not gardens.
+                    let built_up = plan.urban.is_some()
+                        && matches!(terrain, Terrain::Grass | Terrain::Meadow | Terrain::Hill);
                     *t = Tile {
-                        terrain,
+                        terrain: if built_up { Terrain::Town } else { terrain },
                         elevation: plan.elevation,
                     };
                 }
@@ -1774,7 +1788,11 @@ impl World {
                     }
                     let (x, y) = (cx + dx, cy + dy);
                     let Some(t) = self.get(x, y) else { continue };
-                    if !matches!(t.terrain, Terrain::Grass | Terrain::Meadow) {
+                    // Town counts as open ground here because the tiles it is
+                    // laid over are the ones that already did: taking it out
+                    // would move the starter yard off any locality that happens
+                    // to have a village in it.
+                    if !matches!(t.terrain, Terrain::Grass | Terrain::Meadow | Terrain::Town) {
                         continue;
                     }
                     if fallback.is_none() {
@@ -1897,6 +1915,31 @@ fn relax(cur: f32, target: f32, k: f32) -> f32 {
     }
 }
 
+/// How far apart the elevation noise's features are, in tiles per noise unit.
+const ELEV_SCALE: f64 = 0.045;
+
+/// The elevation field a world is cut from. Pulled out so anything that needs
+/// to know how high a tile stands *before* world-gen reaches it — the
+/// procedural island's town placement, which wants low ground — asks the same
+/// field pass 1 does rather than a copy of it that can drift.
+fn elevation_fbm(seed: u32) -> Fbm<Perlin> {
+    let mut fbm = Fbm::<Perlin>::new(seed);
+    fbm.octaves = 4;
+    fbm.frequency = 1.0;
+    fbm
+}
+
+/// Ground height at a tile, 0..=1, as pass 1 would compute it. The noise
+/// sources are built once and captured, because building them is far dearer
+/// than sampling them.
+pub(crate) fn elevation_sampler(seed: u32) -> impl Fn(i32, i32) -> f32 {
+    let fbm = elevation_fbm(seed);
+    move |x: i32, y: i32| {
+        let raw = fbm.get([x as f64 * ELEV_SCALE, y as f64 * ELEV_SCALE]);
+        ((raw + 1.0) * 0.5).clamp(0.0, 1.0) as f32
+    }
+}
+
 /// Positional (RNG-free) result of world-gen's parallel pass 1 for one tile:
 /// its terrain, elevation, bloom-field strength and any named-landmark plot.
 /// Pass 2 walks these in order to add forage, keeping RNG draws deterministic.
@@ -1906,6 +1949,16 @@ struct TilePlan {
     elevation: f32,
     bloom: f32,
     landmark: Option<Plot>,
+    /// How built-up the tile is, if it is built up at all.
+    ///
+    /// Kept beside the terrain rather than folded into it. Pass 2 branches on
+    /// `terrain`, and [`World::site_plants`] reads the *stored* tile back to
+    /// decide whether a site wants a tree; if a town could turn a Forest tile
+    /// into [`Terrain::Town`] the two would disagree and every flowering site
+    /// on the island would move. So the flowering decision is taken on the
+    /// base terrain exactly as it was before towns existed, and the town is
+    /// only written out for display.
+    urban: Option<UrbanClass>,
 }
 
 /// A deterministic per-tile seed for the seasonal flora pass, mixing the world
@@ -2020,6 +2073,141 @@ mod tests {
     use crate::sim::flora::month_day;
     use crate::sim::time::{Clock, DAYS_PER_MONTH, TICKS_PER_DAY};
     use rand::{SeedableRng, rngs::StdRng};
+
+    /// A hash of a world's flowering-site index, which is the positional key a
+    /// save's forage block is written against.
+    fn flora_sites_hash(sites: &[u32]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &i in sites {
+            for b in i.to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        h
+    }
+
+    #[test]
+    fn flora_sites_are_unchanged_by_towns() {
+        // **These are golden values taken at 96f0918, before towns existed.**
+        // `flora_sites` is the positional key every saved forage level is
+        // written against, so a change here does not fail a test so much as
+        // invalidate every player save. If this breaks, the urban overlay has
+        // moved pass 2's RNG draws — which is the one thing it may not do — and
+        // the fix is to put them back, not to re-record the numbers.
+        for (seed, len, hash) in [
+            (3u32, 721_542usize, 0x9e06_9ac7_1f21_06dbu64),
+            (7, 722_274, 0x5735_ab8d_432e_71d3),
+            (42, 729_990, 0x6a31_98c4_05e0_1c79),
+        ] {
+            let world = World::from_seed(seed, MapKind::Tasmania);
+            assert_eq!(world.flora_sites.len(), len, "Tasmania seed {seed}");
+            assert_eq!(
+                flora_sites_hash(&world.flora_sites),
+                hash,
+                "Tasmania seed {seed}"
+            );
+        }
+        for (seed, w, h, len, hash) in [
+            (12u32, 60i32, 40i32, 1_276usize, 0x7bf6_6490_61cb_e7f5u64),
+            (12, 240, 160, 12_619, 0x11c9_a1d0_bac6_3adf),
+            (13, 240, 160, 10_689, 0x9615_2507_023a_4909),
+        ] {
+            let world = World::from_seed(seed, MapKind::Procedural { w, h });
+            assert_eq!(world.flora_sites.len(), len, "procedural seed {seed}");
+            assert_eq!(
+                flora_sites_hash(&world.flora_sites),
+                hash,
+                "procedural seed {seed}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_urban_overlay_never_takes_forest_or_water() {
+        // The invariant the whole seam rests on. `World::site_plants` reads
+        // `want_tree` off the *stored* tile while world-gen read it off the
+        // plan, so a Forest tile that came out as a town would make the two
+        // disagree and shift the island's flowers. Water matters for a
+        // different reason: it is what the colony drinks.
+        let world = World::from_seed(7, MapKind::Tasmania);
+        let (mut forest, mut water, mut town) = (0u32, 0u32, 0u32);
+        for (x, y, tile) in world.tiles() {
+            if urban_at(world.seed, x, y).is_none() {
+                continue;
+            }
+            match tile.terrain {
+                Terrain::Forest => forest += 1,
+                Terrain::Water => water += 1,
+                Terrain::Town => town += 1,
+                // Nothing else can survive inside a footprint: open ground is
+                // what the overlay is for.
+                other => panic!("({x}, {y}) is in a town but reads as {other:?}"),
+            }
+        }
+        assert!(town > 0, "the island has no town tiles at all");
+        assert!(forest > 0, "no bush left standing inside a town");
+        assert!(water > 0, "no water left inside a town");
+        // And the water is exactly the water that was baked, not what is left
+        // of it: every tile the masks call wet is still wet.
+        let land = super::super::tasmania::land_mask();
+        let wet = super::super::tasmania::water_mask();
+        for (x, y, tile) in world.tiles() {
+            let i = (y * world.w + x) as usize;
+            if land[i] && !wet[i] {
+                continue;
+            }
+            assert_eq!(
+                tile.terrain,
+                Terrain::Water,
+                "({x}, {y}) was baked as water and is now {:?}",
+                tile.terrain
+            );
+        }
+    }
+
+    #[test]
+    fn a_tree_still_only_grows_where_the_stored_map_says_forest() {
+        // The other half of the same invariant, caught from the flora side: a
+        // tree is planted when *pass 2* sees Forest, and re-planted each month
+        // when `site_plants` sees Forest on the stored tile. If the overlay had
+        // written a town over woodland, the two would part company here.
+        for (seed, w, h) in [(12u32, 240i32, 160i32), (13, 240, 160)] {
+            let world = World::from_seed(seed, MapKind::Procedural { w, h });
+            for (&i, patch) in world.flora_sites.iter().zip(world.flora.iter()) {
+                let Some(patch) = patch else { continue };
+                let (x, y) = (i as i32 % world.w, i as i32 / world.w);
+                let terrain = world.get(x, y).unwrap().terrain;
+                assert_eq!(
+                    matches!(patch.species.form(), super::super::flora::GrowthForm::Tree),
+                    matches!(terrain, Terrain::Forest),
+                    "({x}, {y}) is {terrain:?} and grows {:?}",
+                    patch.species
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_town_is_laid_over_open_ground_and_is_not_saved() {
+        // Towns are derived at world-gen from the seed and the tile, so a world
+        // rebuilt from its seed has them in the same places without any of it
+        // being written down.
+        let a = World::from_seed(12, MapKind::Procedural { w: 60, h: 40 });
+        let b = World::from_seed(12, MapKind::Procedural { w: 60, h: 40 });
+        let towns = |w: &World| -> Vec<(i32, i32)> {
+            w.tiles()
+                .filter(|(_, _, t)| t.terrain == Terrain::Town)
+                .map(|(x, y, _)| (x, y))
+                .collect()
+        };
+        let built = towns(&a);
+        assert!(!built.is_empty(), "the procedural island has no town");
+        assert_eq!(built, towns(&b), "towns must fall out of the seed alone");
+        for &(x, y) in &built {
+            assert!(urban_at(a.seed, x, y).is_some(), "({x}, {y}) is not urban");
+        }
+    }
 
     #[test]
     fn spreyton_is_apple_country() {

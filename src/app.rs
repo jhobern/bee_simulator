@@ -2130,7 +2130,10 @@ impl App {
                             blossom
                                 || matches!(
                                     t.terrain,
-                                    Terrain::Forest | Terrain::Meadow | Terrain::Grass
+                                    Terrain::Forest
+                                        | Terrain::Meadow
+                                        | Terrain::Grass
+                                        | Terrain::Town
                                 )
                         })
                 {
@@ -2160,12 +2163,12 @@ impl App {
             .map(|t| {
                 matches!(
                     t.terrain,
-                    Terrain::Grass | Terrain::Meadow | Terrain::Forest
+                    Terrain::Grass | Terrain::Meadow | Terrain::Forest | Terrain::Town
                 )
             })
             .unwrap_or(false);
         if !land_ok {
-            self.set_toast("Need open land (grass, meadow or forest) to place an apiary");
+            self.set_toast("Need open land (grass, meadow, forest or town) to place an apiary");
             return;
         }
         let too_close = self
@@ -2243,7 +2246,7 @@ impl App {
             .map(|t| {
                 matches!(
                     t.terrain,
-                    Terrain::Grass | Terrain::Meadow | Terrain::Forest
+                    Terrain::Grass | Terrain::Meadow | Terrain::Forest | Terrain::Town
                 )
             })
             .unwrap_or(false);

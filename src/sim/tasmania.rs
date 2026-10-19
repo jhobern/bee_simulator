@@ -523,6 +523,381 @@ pub fn region_of(x: i32, y: i32) -> Region {
     Region::Midlands
 }
 
+/// How built-up a tile is.
+///
+/// Three steps rather than a flag, because a bee does not experience the
+/// middle of Hobart and a Kingston back garden as the same place: the centre
+/// is roofs and roads with a few street trees in it, the suburb is the
+/// quarter-acre block that makes urban beekeeping worth doing, and the fringe
+/// is the ragged edge where gardens give out into paddock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UrbanClass {
+    Centre,
+    Suburb,
+    Fringe,
+}
+
+impl UrbanClass {
+    /// How built-up this is, as a number, so the resolver can hand a tile two
+    /// towns claim to the one that says it is more built-up.
+    fn rank(self) -> u8 {
+        match self {
+            UrbanClass::Centre => 2,
+            UrbanClass::Suburb => 1,
+            UrbanClass::Fringe => 0,
+        }
+    }
+}
+
+/// A town centre and the three rings around it (see [`TOWNS`]).
+pub struct Town {
+    pub name: &'static str,
+    pub lon: f32,
+    pub lat: f32,
+    /// Radius of the built-up core, in reference-grid tiles (≈340 m).
+    pub core: i32,
+    /// Radius of the suburban ring. Beyond it, `Fringe` out to `fringe`.
+    pub suburb: i32,
+    pub fringe: i32,
+}
+
+/// Tasmania's towns, as centres and footprints.
+///
+/// Centres are standard gazetteer coordinates. The radii are estimates from
+/// each town's built-up extent, in the same reference-grid tiles [`LANDMARKS`]
+/// uses: 18 is about 6 km, 4 about 1.4 km. They are the figures a landcover
+/// layer will one day correct — see [`urban_at`].
+///
+/// Towns deliberately overlap `LANDMARKS` (Devonport sits in the Spreyton
+/// apple country, Huonville in the Huon) and the town wins inside its own
+/// footprint, because a Devonport back garden is not an orchard. They are not
+/// meant to overlap *each other*; the one pair that does, Hobart and Kingston,
+/// really is one continuous run of houses down the Channel Highway, and
+/// [`urban_at`] hands each shared tile to whichever town calls it more
+/// built-up.
+///
+/// [`LANDMARKS`]: super::flora::LANDMARKS
+pub const TOWNS: &[Town] = &[
+    Town {
+        name: "Hobart",
+        lon: 147.33,
+        lat: -42.88,
+        core: 6,
+        suburb: 18,
+        fringe: 26,
+    },
+    Town {
+        name: "Kingston–Blackmans Bay",
+        lon: 147.31,
+        lat: -42.98,
+        core: 3,
+        suburb: 9,
+        fringe: 13,
+    },
+    Town {
+        name: "Launceston",
+        lon: 147.14,
+        lat: -41.43,
+        core: 5,
+        suburb: 14,
+        fringe: 20,
+    },
+    Town {
+        name: "Devonport",
+        lon: 146.35,
+        lat: -41.18,
+        core: 3,
+        suburb: 9,
+        fringe: 13,
+    },
+    Town {
+        name: "Burnie",
+        lon: 145.91,
+        lat: -41.06,
+        core: 3,
+        suburb: 8,
+        fringe: 12,
+    },
+    Town {
+        name: "Ulverstone",
+        lon: 146.18,
+        lat: -41.16,
+        core: 2,
+        suburb: 6,
+        fringe: 9,
+    },
+    Town {
+        name: "New Norfolk",
+        lon: 147.06,
+        lat: -42.78,
+        core: 2,
+        suburb: 5,
+        fringe: 8,
+    },
+    Town {
+        name: "Sorell",
+        lon: 147.57,
+        lat: -42.78,
+        core: 2,
+        suburb: 5,
+        fringe: 8,
+    },
+    Town {
+        name: "George Town",
+        lon: 146.83,
+        lat: -41.11,
+        core: 2,
+        suburb: 5,
+        fringe: 8,
+    },
+    Town {
+        name: "Smithton",
+        lon: 145.12,
+        lat: -40.84,
+        core: 2,
+        suburb: 5,
+        fringe: 8,
+    },
+    Town {
+        name: "Wynyard",
+        lon: 145.73,
+        lat: -40.99,
+        core: 2,
+        suburb: 5,
+        fringe: 8,
+    },
+    Town {
+        name: "Scottsdale",
+        lon: 147.52,
+        lat: -41.17,
+        core: 2,
+        suburb: 4,
+        fringe: 7,
+    },
+    Town {
+        name: "Longford",
+        lon: 147.12,
+        lat: -41.60,
+        core: 2,
+        suburb: 4,
+        fringe: 7,
+    },
+    Town {
+        name: "Deloraine",
+        lon: 146.66,
+        lat: -41.52,
+        core: 2,
+        suburb: 4,
+        fringe: 7,
+    },
+    Town {
+        name: "Huonville",
+        lon: 147.05,
+        lat: -43.03,
+        core: 2,
+        suburb: 4,
+        fringe: 7,
+    },
+    Town {
+        name: "Queenstown",
+        lon: 145.56,
+        lat: -42.08,
+        core: 2,
+        suburb: 5,
+        fringe: 8,
+    },
+];
+
+/// A town placed on the world grid: its centre and rings in **world space**,
+/// where every hex is 1.0 from each of its neighbours.
+///
+/// The rings are held in world units rather than in grid steps because the hex
+/// grid is not square — columns sit [`hex::COL_STEP`] apart (≈150 m) and rows a
+/// full unit (≈173 m), so a circle drawn in `(col, row)` offsets is an ellipse
+/// on the ground, 13% narrow east–west. `LANDMARKS` accepts that distortion and
+/// documents it, which is defensible across a 33 km apple district; it is not
+/// across a town two kilometres wide, where it would shave whole suburbs off
+/// the eastern shore and leave the same ground on the Derwent's western side.
+/// Measuring in world space costs one multiply and makes the footprint a circle
+/// on the ground.
+#[derive(Clone, Copy, Debug)]
+pub struct TownSite {
+    pub name: &'static str,
+    pub centre: Vec2,
+    pub core: f32,
+    pub suburb: f32,
+    pub fringe: f32,
+}
+
+impl TownSite {
+    /// Which ring the world-space point `p` falls in, and how far out it is, or
+    /// `None` beyond the fringe.
+    fn class_at(&self, p: Vec2) -> Option<(UrbanClass, f32)> {
+        let (dx, dy) = (p.x - self.centre.x, p.y - self.centre.y);
+        // Every tile on the map asks every town this, so reject the far ones on
+        // a compare before paying for the distance.
+        if dx.abs() > self.fringe || dy.abs() > self.fringe {
+            return None;
+        }
+        let d2 = dx * dx + dy * dy;
+        if d2 > self.fringe * self.fringe {
+            return None;
+        }
+        let class = if d2 <= self.core * self.core {
+            UrbanClass::Centre
+        } else if d2 <= self.suburb * self.suburb {
+            UrbanClass::Suburb
+        } else {
+            UrbanClass::Fringe
+        };
+        Some((class, d2))
+    }
+}
+
+/// Every [`TOWNS`] entry placed on the Tasmania grid. Radii are scaled from
+/// reference tiles onto the world grid, exactly as a landmark's are, so a town
+/// keeps its real footprint however finely the grid divides the island.
+pub fn town_sites() -> Vec<TownSite> {
+    TOWNS
+        .iter()
+        .map(|town| {
+            let (x, y) = tile_of_lonlat(town.lon, town.lat);
+            let scale = TAS_SCALE as f32;
+            TownSite {
+                name: town.name,
+                centre: hex::center(x, y),
+                core: town.core as f32 * scale,
+                suburb: town.suburb as f32 * scale,
+                fringe: town.fringe as f32 * scale,
+            }
+        })
+        .collect()
+}
+
+/// Radii of a procedural island's towns, in world units — a country town a
+/// couple of kilometres across, the size of Deloraine. Smaller than its
+/// Tasmanian equivalent because the maps it goes on are: a 60×40 island would
+/// be a quarter town otherwise.
+const PROC_TOWN: (f32, f32, f32) = (1.5, 3.5, 6.0);
+
+/// Where a procedural island is looked at for somewhere to put a town, in grid
+/// tiles, and how far out the search can reach.
+///
+/// [`urban_at`] is told a tile and a seed and nothing else — not which map it
+/// is on, nor how big that map is — so the procedural sites have to live
+/// somewhere every procedural island has: its north-west corner, which is also
+/// as far as it is possible to get from the centre tile `World::generate`
+/// starts the player on. On the Tasmania grid the same corner is open Bass
+/// Strait a long way north of King Island, so the table above answers first and
+/// nothing is ever built there (a test holds the mask to it).
+const PROC_CANDIDATES: &[(i32, i32)] = &[(4, 4), (14, 3), (21, 8), (5, 14), (15, 15)];
+
+/// The box [`PROC_CANDIDATES`] and their fringes fit inside, so a tile outside
+/// it can skip the procedural lookup altogether.
+const PROC_BLOCK: (i32, i32) = (30, 24);
+
+/// Lowest elevation a procedural town will stand on. World-gen floods anything
+/// under 0.30 into lake or river, so this is a town on dry land with a margin,
+/// and taking the lowest candidate above it puts the town on the flat the way a
+/// real one sits in a valley rather than on a ridge.
+const PROC_TOWN_FLOOR: f32 = 0.34;
+
+/// The procedural island's towns for `seed`, placed once and remembered.
+///
+/// Placing them reads the elevation field, which means building its noise
+/// sources; doing that per tile would cost more than the rest of world-gen, and
+/// pass 1 asks from several threads at once. Only tiles inside [`PROC_BLOCK`]
+/// ever get here, so the lock is taken a few hundred times per world.
+fn procedural_towns(seed: u32) -> std::sync::Arc<[TownSite]> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<u32, Arc<[TownSite]>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(found) = cache.lock().expect("town cache").get(&seed) {
+        return Arc::clone(found);
+    }
+    let placed = place_procedural_towns(seed);
+    Arc::clone(
+        cache
+            .lock()
+            .expect("town cache")
+            .entry(seed)
+            .or_insert(placed),
+    )
+}
+
+/// One or two towns on the procedural island's low ground, chosen from the
+/// seed: the candidates are ranked by the seed's own elevation field, the
+/// flattest, lowest dry one is built on, and a second joins it if the seed asks
+/// for it and it stands clear of the first.
+fn place_procedural_towns(seed: u32) -> std::sync::Arc<[TownSite]> {
+    let elevation = super::world::elevation_sampler(seed);
+    let (core, suburb, fringe) = PROC_TOWN;
+    let mut ranked: Vec<(f32, (i32, i32))> = PROC_CANDIDATES
+        .iter()
+        .map(|&(x, y)| (elevation(x, y), (x, y)))
+        .filter(|&(e, _)| e >= PROC_TOWN_FLOOR)
+        .collect();
+    ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let wants_two = (seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 63 == 1;
+    let mut sites: Vec<TownSite> = Vec::new();
+    for (_, (x, y)) in ranked {
+        let centre = hex::center(x, y);
+        let clear = sites
+            .iter()
+            .all(|s: &TownSite| s.centre.dist(centre) >= fringe * 2.0);
+        if !clear {
+            continue;
+        }
+        sites.push(TownSite {
+            name: "town",
+            centre,
+            core,
+            suburb,
+            fringe,
+        });
+        if sites.len() == if wants_two { 2 } else { 1 } {
+            break;
+        }
+    }
+    sites.into()
+}
+
+/// Whether `(x, y)` is built-up, and how much.
+///
+/// **This is the seam S12 replaces.** S13 implements it from [`TOWNS`], a
+/// table of real town centres and footprints, for exactly the same reason
+/// `LANDMARKS` is a table: the places are real and the game is set in a real
+/// island. S12 Phase B replaces this body with a TASVEG landcover lookup and
+/// deletes the table. Nothing outside this function may know which it is.
+pub fn urban_at(seed: u32, x: i32, y: i32) -> Option<UrbanClass> {
+    use std::sync::OnceLock;
+    static TAS: OnceLock<Vec<TownSite>> = OnceLock::new();
+    let p = hex::center(x, y);
+    // Hobart and Kingston share a fringe, so a tile can be claimed twice. The
+    // more built-up claim wins, and between equals the nearer centre does, so
+    // every tile belongs to exactly one town and the answer does not depend on
+    // the order of the table.
+    let settle = |best: &mut Option<(UrbanClass, f32)>, site: &TownSite| {
+        let Some((class, d2)) = site.class_at(p) else {
+            return;
+        };
+        if best.is_none_or(|(b, bd2)| (class.rank(), -d2) > (b.rank(), -bd2)) {
+            *best = Some((class, d2));
+        }
+    };
+    let mut best = None;
+    for site in TAS.get_or_init(town_sites) {
+        settle(&mut best, site);
+    }
+    if best.is_none() && x < PROC_BLOCK.0 && y < PROC_BLOCK.1 {
+        for site in procedural_towns(seed).iter() {
+            settle(&mut best, site);
+        }
+    }
+    best.map(|(class, _)| class)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -837,5 +1212,127 @@ mod tests {
             region_of(sx, sy).climate().station,
             "Devonport Airport 091126"
         );
+    }
+    #[test]
+    fn the_towns_stand_where_the_towns_stand() {
+        for (name, lon, lat) in [
+            ("Hobart", 147.33, -42.88),
+            ("Launceston", 147.14, -41.43),
+            ("Devonport", 146.35, -41.18),
+        ] {
+            let (x, y) = tile_of_lonlat(lon, lat);
+            assert_eq!(urban_at(7, x, y), Some(UrbanClass::Centre), "{name} centre");
+            // A kilometre out in each direction is still the town. Columns are
+            // only `COL_STEP` apart, so east and west take more of them to
+            // cover the same ground than north and south take rows.
+            for (dx, dy) in [(7, 0), (-7, 0), (0, 6), (0, -6)] {
+                assert!(
+                    urban_at(7, x + dx, y + dy).is_some(),
+                    "{name} at ({dx}, {dy})"
+                );
+            }
+        }
+        // Hobart's rings, read outward from the GPO up the Derwent — north,
+        // because south is Kingston and the two towns share their fringe.
+        let (hx, hy) = tile_of_lonlat(147.33, -42.88);
+        assert_eq!(urban_at(7, hx, hy - 20), Some(UrbanClass::Suburb));
+        assert_eq!(urban_at(7, hx, hy - 44), Some(UrbanClass::Fringe));
+        assert_eq!(urban_at(7, hx, hy - 70), None, "open country above Hobart");
+    }
+
+    #[test]
+    fn town_footprints_do_not_overlap() {
+        let sites = town_sites();
+        for (i, a) in sites.iter().enumerate() {
+            for b in &sites[i + 1..] {
+                let d = a.centre.dist(b.centre);
+                assert!(
+                    d >= a.suburb + b.suburb,
+                    "{} and {} share built-up ground ({d:.1} apart)",
+                    a.name,
+                    b.name
+                );
+                // Only one pair's outermost ring touches at all, and it is the
+                // pair that touches on the ground: Kingston is one continuous
+                // run of houses down the Channel Highway from Hobart. Every
+                // other town stands clear.
+                let pair = [a.name, b.name];
+                if d < a.fringe + b.fringe {
+                    assert!(
+                        pair.contains(&"Hobart") && pair.contains(&"Kingston–Blackmans Bay"),
+                        "{} and {} share a fringe",
+                        a.name,
+                        b.name
+                    );
+                }
+            }
+        }
+        // Where they do share it, every tile still belongs to exactly one of
+        // them: the more built-up claim wins, and between equals the nearer
+        // centre does.
+        let (kx, ky) = tile_of_lonlat(147.31, -42.98);
+        assert_eq!(urban_at(7, kx, ky), Some(UrbanClass::Centre), "Kingston");
+    }
+
+    #[test]
+    fn the_wilderness_is_not_a_town() {
+        for (name, lon, lat) in [
+            ("Franklin-Gordon", 145.80, -42.40),
+            ("Cradle Mountain", 145.95, -41.68),
+            ("Southwest NP", 146.30, -43.30),
+            ("Central Plateau", 146.67, -41.90),
+            ("Midlands pasture", 147.30, -42.00),
+        ] {
+            let (x, y) = tile_of_lonlat(lon, lat);
+            assert_eq!(urban_at(7, x, y), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_procedural_island_builds_on_its_own_low_ground() {
+        // Towns on the procedural map come from the seed, so two seeds must not
+        // put them in the same place, and both must put them somewhere.
+        let placed = |seed: u32| {
+            let mut tiles: Vec<(i32, i32)> = Vec::new();
+            for y in 0..40 {
+                for x in 0..60 {
+                    if urban_at(seed, x, y).is_some() {
+                        tiles.push((x, y));
+                    }
+                }
+            }
+            tiles
+        };
+        let (a, b) = (placed(12), placed(13));
+        assert!(!a.is_empty() && !b.is_empty(), "every island gets a town");
+        assert_ne!(a, b, "towns must move with the seed");
+        // On the flat, not up a hill, and clear of the centre tile the player
+        // starts on.
+        let elevation = crate::sim::world::elevation_sampler(12);
+        for &(x, y) in &a {
+            assert!(elevation(x, y) < 0.8, "a town on a hilltop at ({x}, {y})");
+            assert!(
+                hex::center(x, y).dist(hex::center(30, 20)) > 6.0,
+                "a town on the player's doorstep at ({x}, {y})"
+            );
+        }
+    }
+
+    #[test]
+    fn the_procedural_towns_corner_is_open_sea_on_tasmania() {
+        // The procedural island's towns are looked for in the grid's north-west
+        // corner, and `urban_at` is not told which map it is answering for. On
+        // the Tasmania grid that corner is Bass Strait well north of King
+        // Island: no land, so nothing is ever built on it and the real table is
+        // the only thing that puts a town on the island.
+        let land = land_mask();
+        for y in 0..PROC_BLOCK.1 {
+            for x in 0..PROC_BLOCK.0 {
+                assert!(
+                    !land[(y * TAS_COLS + x) as usize],
+                    "({x}, {y}) is land on the Tasmania grid"
+                );
+            }
+        }
     }
 }

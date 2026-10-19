@@ -106,6 +106,19 @@ pub fn ground(t: Terrain, elevation: f32, vary: f32) -> Color32 {
             Color32::from_rgb(182, 174, 160),
             ((e - 0.7) / 0.3).clamp(0.0, 1.0),
         ),
+        // Town: roofs and road, from far enough up that no single house is a
+        // colour. A pale cool grey with the faintest lilac in it, and the only
+        // ground on the map that is not warm — which is the whole point. The
+        // obvious choice, a warm grey-ochre, came out 4.9 ΔE₀₀ from bare hill
+        // at the same height (the test below wants 10), because a hilltop is
+        // already a pale warm grey: two unvegetated greys cannot both be warm.
+        // Slate, zincalume and asphalt are cool, so the town takes the cool
+        // side and the hills keep the warm one.
+        Terrain::Town => lerp(
+            Color32::from_rgb(190, 188, 194),
+            Color32::from_rgb(216, 214, 220),
+            ((e - 0.3) / 0.5).clamp(0.0, 1.0),
+        ),
     };
     // Water varies far less: a lake stippled like a field looks like static.
     let spread = if t == Terrain::Water { 0.04 } else { 0.075 };
@@ -290,5 +303,60 @@ mod tests {
         let sum = lit.r() as u16 + lit.g() as u16 + lit.b() as u16;
         assert!(sum > 40, "night map must stay readable: {lit:?}");
         assert!(sum < 260, "night map must still read as night: {lit:?}");
+    }
+    #[test]
+    fn every_ground_reads_apart_from_every_other_ground() {
+        // The overworld's ground palette had no contrast test at all until the
+        // town was added to it, and the town is exactly the colour that needed
+        // one: it is the second unvegetated ground on a map whose first one,
+        // bare hill, is already a pale warm grey.
+        //
+        // The bars are G14's: ΔE₀₀ ≥ 10 for normal vision — "comfortably
+        // distinct at a glance", see [`crate::cielab`] — and ≥ 6 under
+        // protanopia and deuteranopia, where the map's greens and tans fall
+        // together.
+        //
+        // Pairs are compared **at the same elevation**, with each tile's own
+        // `vary` jitter swept independently across its whole range. Comparing
+        // across elevations would be measuring a picture the map cannot draw:
+        // grass at 0.80 against meadow at 0.00 comes out at 9.7, but the
+        // elevation field is smooth and never puts two such tiles side by side.
+        use crate::cielab::{Cvd, delta_e, delta_e_cvd};
+        let all = [
+            Terrain::Grass,
+            Terrain::Meadow,
+            Terrain::Forest,
+            Terrain::Water,
+            Terrain::Hill,
+            Terrain::Town,
+        ];
+        let rgb = |c: Color32| (c.r(), c.g(), c.b());
+        for (n, &a) in all.iter().enumerate() {
+            for &b in &all[n + 1..] {
+                for step in 0..=20 {
+                    let e = step as f32 / 20.0;
+                    for va in 0..=10 {
+                        for vb in 0..=10 {
+                            let (x, y) = (
+                                rgb(ground(a, e, va as f32 / 10.0)),
+                                rgb(ground(b, e, vb as f32 / 10.0)),
+                            );
+                            let normal = delta_e(x, y);
+                            let protan = delta_e_cvd(x, y, Cvd::Protanopia);
+                            let deutan = delta_e_cvd(x, y, Cvd::Deuteranopia);
+                            assert!(normal >= 10.0, "{a:?}/{b:?} at e={e} is {normal:.1} apart");
+                            assert!(
+                                protan >= 6.0,
+                                "{a:?}/{b:?} at e={e} is {protan:.1} apart to a protanope"
+                            );
+                            assert!(
+                                deutan >= 6.0,
+                                "{a:?}/{b:?} at e={e} is {deutan:.1} apart to a deuteranope"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

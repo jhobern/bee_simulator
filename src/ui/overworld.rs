@@ -8,7 +8,8 @@ use crate::sim::hex;
 use crate::sim::{Terrain, Tile, World};
 
 use super::theme::{
-    APIARY, BEE, FOG, FOLIAGE, braille_bit, braille_char, haze, lighten, night_shade, terrain_color,
+    APIARY, BEE, FOG, FOLIAGE, ROOF, braille_bit, braille_char, haze, lighten, night_shade,
+    terrain_color,
 };
 
 /// The overworld zoom ladder, in world units per character cell *across*, from
@@ -84,6 +85,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
     let mut flower_col = vec![(0u8, 0u8, 0u8); n];
     let mut foliage_bits = vec![0u8; n];
     let mut bee_bits = vec![0u8; n];
+    let mut built_up = vec![false; n];
 
     // --- terrain + static dots (foliage / flowers) ------------------------
     // The whole island's terrain is drawn so the overworld reads as a map of
@@ -99,6 +101,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
             };
             bg[idx] = terrain_color(tile.terrain);
             explored[idx] = seen;
+            built_up[idx] = tile.terrain == Terrain::Town;
 
             for subrow in 0..4 {
                 for subcol in 0..2 {
@@ -202,6 +205,12 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
             } else if foliage_bits[idx] != 0 {
                 glyph = braille_char(foliage_bits[idx]);
                 fg = FOLIAGE;
+            } else if built_up[idx] {
+                // A roofline rather than a braille speckle: a town is the one
+                // ground whose character is built, not grown, and at the zooms
+                // where a cell holds many hexes the glyph is what says so.
+                glyph = '\u{2302}'; // ⌂
+                fg = ROOF;
             }
 
             // Fade the whole scene toward night by the ambient light level;

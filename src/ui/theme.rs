@@ -11,6 +11,9 @@ pub const WAGGLE: Color = Color::Rgb(255, 176, 32);
 /// a shade brighter than the plain hive tone so it reads as a place to enter.
 pub const APIARY: Color = Color::Rgb(233, 170, 40);
 pub const FOLIAGE: Color = Color::Rgb(76, 140, 60);
+/// The roofline drawn over a built-up tile (`⌂`): a dark slate the pale town
+/// ground can carry without the glyph disappearing into it.
+pub const ROOF: Color = Color::Rgb(72, 70, 84);
 
 pub fn terrain_rgb(terrain: Terrain) -> (u8, u8, u8) {
     match terrain {
@@ -19,6 +22,7 @@ pub fn terrain_rgb(terrain: Terrain) -> (u8, u8, u8) {
         Terrain::Forest => (26, 66, 32),
         Terrain::Water => (36, 82, 140),
         Terrain::Hill => (110, 96, 70),
+        Terrain::Town => (126, 124, 136),
     }
 }
 
