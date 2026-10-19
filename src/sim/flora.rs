@@ -5,10 +5,12 @@
 //! forage landscape rises and falls with the real Tasmanian floral calendar —
 //! wattle pollen in late winter, the leatherwood flow in high summer, and so on.
 
+use std::sync::OnceLock;
+
 use serde::{Deserialize, Serialize};
 
 use super::hex;
-use super::tasmania::{Region, TAS_SCALE, tile_of_lonlat};
+use super::tasmania::{Region, TAS_SCALE, VegClass, tile_of_lonlat};
 use super::time::{DAYS_PER_MONTH, DAYS_PER_YEAR, Month, YEAR_START_MONTH};
 
 /// A flowering plant with its own season, forage character and appearance.
@@ -526,128 +528,295 @@ pub fn month_day(month: Month) -> u64 {
     since_new_year * DAYS_PER_MONTH + DAYS_PER_MONTH / 2
 }
 
-/// The weighted mix of species that grows in a climate region. Each flowering
-/// tile draws its *own* plants from its region's list (see [`tile_plants`]), so
-/// the weights are the share of tiles a species gets, not a list everything
-/// grows at once. Landmark localities override this with their signature crops
-/// (see [`landmark_plot`]).
+/// The flowering plants of one vegetation class, before its region has had
+/// its say.
 ///
-/// The lists are split by growth form behind the scenes — forest tiles draw
-/// from the trees, open ground from the rest — so every region needs enough of
-/// both that neither pool comes down to a single plant in any month. That is
-/// the mosaic's real constraint: a pool with one plant in flower in June is a
-/// region that is entirely that plant in June.
+/// **Vegetation is the primary key and region is the modifier, not the other
+/// way round.** That inversion is the point of the whole layer. S7 wanted
+/// leatherwood "only on Forest tiles in the West Coast region" and had to
+/// settle for `region_of` plus terrain, because there was no vegetation data
+/// to ask; the result was a hand-drawn lon/lat box. Leatherwood now keys off
+/// [`VegClass::Rainforest`] and lands in the rainforest hexes the island
+/// actually has — 11.1% of its land, concentrated in the west and south —
+/// which is where it grows.
 ///
-/// **Placement.** Species are listed only where they really grow:
-/// leatherwood only in the western wet forest (it was previously commoner
-/// around Hobart than on the West Coast); blue gum, a lowland tree of the east
-/// and south-east, nowhere in the west or the highlands, with stringybark in
-/// its place there.
-pub fn region_flora(region: Region) -> &'static [(Species, f32)] {
+/// Eleven menus, not seventy-seven. Climate really does vary along the coast
+/// at constant vegetation — a dry eucalypt woodland at Swansea and one at
+/// Smithton grow different things — but that is a tilt on these weights (see
+/// [`region_tilt`]), not a separate table. Seventy-seven hand-maintained
+/// tables would drift against each other within a year.
+///
+/// The weights are shares of *tiles*, not of a tile: a menu at 0.28 clover
+/// means roughly a quarter of the flowering tiles in that country are clover,
+/// not that every tile is a quarter clover.
+///
+/// Every menu must carry at least one tree and one ground plant, because
+/// [`pick_species_form`] silently falls back to the unrestricted pick when it
+/// cannot satisfy the form it was asked for — which would put pasture under a
+/// canopy. `every_vegetations_menu_grows_both_trees_and_ground_plants` holds
+/// that line for all eighty-four combinations, after the tilt.
+fn veg_flora(veg: VegClass) -> &'static [(Species, f32)] {
     use Species::*;
-    match region {
-        // Cool, wet rainforest: leatherwood country, and the only place it
-        // grows. Stringybark is the wet-forest eucalypt here; tea-tree and
-        // gorse carry the open ground.
-        Region::WestCoast => &[
-            (Leatherwood, 0.28),
-            (Stringybark, 0.16),
-            (WhiteGum, 0.10),
-            (BlackGum, 0.10),
-            (Banksia, 0.08),
-            (Wattle, 0.08),
-            (TeaTree, 0.12),
-            (Wildflower, 0.10),
-            (Gorse, 0.08),
-        ],
-        // Cold uplands: sparse, hardy things, and a long bare winter.
-        Region::Highlands => &[
-            (Wildflower, 0.28),
-            (Wattle, 0.18),
-            (Flatweed, 0.16),
-            (WhiteClover, 0.14),
-            (BlackGum, 0.10),
-            (TeaTree, 0.10),
-            (Banksia, 0.08),
-            (Gorse, 0.06),
-        ],
-        // Farmed interior: clover pasture and blackberry, with the gums and
-        // the weeds filling the shoulders of the year.
-        Region::Midlands => &[
-            (WhiteClover, 0.20),
-            (Blackberry, 0.12),
-            (BlueGum, 0.12),
-            (WhiteGum, 0.12),
-            (Wattle, 0.10),
-            (Flatweed, 0.08),
-            (Canola, 0.08),
-            (BlackGum, 0.06),
-            (Gorse, 0.06),
-            (Wildflower, 0.06),
-            (Banksia, 0.06),
-        ],
-        // Warm dry coast: bursaria and banksia on the poor ground, blue gum
-        // and white gum on the better.
-        Region::EastCoast => &[
-            (WhiteClover, 0.15),
-            (BlueGum, 0.15),
-            (WhiteGum, 0.12),
-            (Bursaria, 0.12),
-            (Blackberry, 0.10),
+    match veg {
+        // The island's workhorse forest: blue gum and white gum over bursaria
+        // and wattle, open enough underneath for banksia and the weeds.
+        VegClass::DryEucalypt => &[
+            (BlueGum, 0.20),
+            (WhiteGum, 0.16),
+            (Bursaria, 0.14),
+            (Wattle, 0.12),
+            (BlackGum, 0.12),
             (Banksia, 0.10),
-            (BlackGum, 0.08),
-            (Wattle, 0.08),
             (Wildflower, 0.08),
-            (Flatweed, 0.06),
+            (Flatweed, 0.04),
             (Gorse, 0.04),
         ],
-        // The Derwent, Huon and Bruny: blue-gum country, with ivy and
-        // flatweed on the old gardens and pasture behind it.
-        Region::South => &[
-            (BlueGum, 0.18),
-            (WhiteClover, 0.15),
-            (WhiteGum, 0.12),
-            (Blackberry, 0.10),
-            (BlackGum, 0.10),
-            (Wattle, 0.08),
-            (TeaTree, 0.07),
-            (Flatweed, 0.07),
-            (Ivy, 0.07),
+        // Tall wet forest. Stringybark is the eucalypt here, the understorey
+        // is wattle and tea-tree, and leatherwood appears in the gullies
+        // without dominating the way it does in true rainforest.
+        VegClass::WetEucalypt => &[
+            (Stringybark, 0.22),
+            (Wattle, 0.14),
+            (WhiteGum, 0.14),
+            (BlackGum, 0.12),
+            (TeaTree, 0.12),
+            (Wildflower, 0.10),
+            (Leatherwood, 0.06),
             (Banksia, 0.06),
+            (Blackberry, 0.04),
         ],
-        // Maritime islands: clover pasture, coastal heath and scrub.
-        Region::BassStrait => &[
-            (WhiteClover, 0.25),
-            (BlueGum, 0.15),
-            (Banksia, 0.12),
-            (Wildflower, 0.12),
-            (WhiteGum, 0.10),
-            (TeaTree, 0.10),
+        // Leatherwood country, and the reason this layer exists. Tasmania's
+        // one distinctive commercial honey is built on getting hives into
+        // this, and until now the game drew it as a box around the west coast.
+        VegClass::Rainforest => &[
+            (Leatherwood, 0.42),
+            (Stringybark, 0.14),
+            (TeaTree, 0.14),
+            (Wattle, 0.12),
+            (Wildflower, 0.10),
             (BlackGum, 0.08),
-            (Wattle, 0.08),
-            (Flatweed, 0.08),
+        ],
+        // Blackwood swamp forest and the coastal paperbark stands: no
+        // eucalypt to speak of, and tea-tree and wattle instead.
+        VegClass::NonEucalypt => &[
+            (TeaTree, 0.26),
+            (Wattle, 0.20),
+            (Wildflower, 0.16),
+            (Banksia, 0.14),
+            (Blackberry, 0.10),
+            (BlackGum, 0.08),
             (Gorse, 0.06),
         ],
-        // The north-west coast: red-soil dairy country, with blackberry in
-        // every hedgerow, gorse down the roadsides, shelterbelt gums along the
-        // paddock edges and wattle on the hill country behind. The apple and
-        // poppy ground here comes from its landmark plots, not from this
-        // menu — this is what grows between them.
-        Region::NorthWest => &[
-            (WhiteClover, 0.22),
-            (Blackberry, 0.12),
-            (BlueGum, 0.10),
-            (WhiteGum, 0.10),
-            (Canola, 0.10),
-            (Flatweed, 0.10),
+        // Coastal heath and tea-tree scrub: the best of the native country per
+        // hectare, and the gorse that has got into every bit of it.
+        VegClass::Scrub => &[
+            (TeaTree, 0.24),
+            (Wildflower, 0.18),
+            (Banksia, 0.18),
+            (Wattle, 0.14),
+            (Gorse, 0.12),
+            (Bursaria, 0.08),
+            (Blackberry, 0.06),
+        ],
+        // Buttongrass. The sedge itself is wind-pollinated and gives a colony
+        // nothing, so what little flowers here is the scrubby edge and the
+        // wet-heath herbs between the tussocks — which is why the menu is
+        // short and why `World::forage_rule` lets so few of its tiles flower
+        // at all.
+        VegClass::Moorland => &[
+            (Wildflower, 0.40),
+            (TeaTree, 0.24),
+            (Banksia, 0.18),
+            (Wattle, 0.18),
+        ],
+        // The alpine tops: herbfield, cushion plant and bolster heath, with a
+        // short brilliant summer and nothing at all for the rest of the year.
+        VegClass::HighlandTreeless => &[
+            (Wildflower, 0.46),
+            (Flatweed, 0.20),
+            (Wattle, 0.14),
+            (Banksia, 0.10),
+            (TeaTree, 0.10),
+        ],
+        // Midlands lowland grassland — *Themeda* and *Poa* with the forbs
+        // between them, and clover wherever stock have been.
+        VegClass::NativeGrassland => &[
+            (Wildflower, 0.30),
+            (Flatweed, 0.24),
+            (WhiteClover, 0.18),
             (Wattle, 0.10),
-            (TeaTree, 0.08),
-            (BlackGum, 0.06),
-            (Gorse, 0.06),
-            (Ivy, 0.06),
-            (Wildflower, 0.06),
+            (Bursaria, 0.10),
+            (Gorse, 0.08),
         ],
+        // Saltmarsh, lagoon edge and freshwater wetland: narrow country, and
+        // mostly whatever will stand wet feet.
+        VegClass::Wetland => &[
+            (TeaTree, 0.30),
+            (Wildflower, 0.24),
+            (BlackGum, 0.14),
+            (Flatweed, 0.12),
+            (Wattle, 0.10),
+            (Blackberry, 0.10),
+        ],
+        // Everything TASVEG files as "other natural": rock, scree, coastal
+        // sand and the lightly-vegetated ground that is none of the above.
+        VegClass::OtherNatural => &[
+            (Wildflower, 0.32),
+            (Banksia, 0.18),
+            (TeaTree, 0.16),
+            (Wattle, 0.14),
+            (Gorse, 0.10),
+            (Flatweed, 0.10),
+        ],
+        // Pasture, cropping, plantation and town — a quarter of the island and
+        // the best forage on it. Clover and blackberry carry it, with canola
+        // and the shelterbelt gums behind. Apples, cherries, poppies and
+        // lavender are deliberately *not* here: they come from the landmark
+        // plots, which override this menu on the ground they cover, so that
+        // the Huon is apples rather than apples being faintly everywhere.
+        VegClass::Modified => &[
+            (WhiteClover, 0.28),
+            (Blackberry, 0.14),
+            (Flatweed, 0.12),
+            (Canola, 0.10),
+            (Gorse, 0.08),
+            (BlueGum, 0.08),
+            (WhiteGum, 0.06),
+            (Ivy, 0.06),
+            (Wattle, 0.04),
+            (Wildflower, 0.04),
+        ],
+        // The bake fills every land cell by nearest neighbour, so there are no
+        // unmapped land hexes on the real island (measured: zero). This arm
+        // exists because `VegClass` is a total function and a future bake or a
+        // test map could produce one; native grassland is the least opinionated
+        // thing to be.
+        VegClass::Unmapped => veg_flora(VegClass::NativeGrassland),
     }
+}
+
+/// How a climate region bends its vegetation's menu: a multiplier per species,
+/// 1.0 where the region has no opinion.
+///
+/// This is where the placement rules that are about *climate* rather than
+/// about *vegetation* live. Blue gum is a lowland tree of the east and
+/// south-east and does not grow in the west or on the plateau, so it is zeroed
+/// there however eucalypt the forest is. Leatherwood is a western tree: it
+/// keeps its rainforest weighting on the West Coast and in the South and is
+/// zeroed on the dry east coast and in Bass Strait, where what little
+/// rainforest the map shows is not leatherwood.
+///
+/// A zero here removes a species; every other value only moves shares, and the
+/// result is renormalised. A region can therefore never *introduce* a plant
+/// its vegetation does not grow, which is the property that keeps the eleven
+/// base menus meaningful and stops this becoming the seventy-seven tables it
+/// replaced.
+fn region_tilt(region: Region, species: Species) -> f32 {
+    use Species::*;
+    match (region, species) {
+        // Wet, cool and cloudy; no blue gum, no cropping, and the most
+        // leatherwood on the island.
+        (Region::WestCoast, BlueGum | Canola) => 0.0,
+        (Region::WestCoast, Leatherwood) => 1.4,
+        (Region::WestCoast, Stringybark) => 1.3,
+        (Region::WestCoast, TeaTree) => 1.2,
+        (Region::WestCoast, Bursaria) => 0.3,
+        (Region::WestCoast, WhiteClover) => 0.6,
+        (Region::WestCoast, Blackberry) => 0.7,
+        // Cold uplands: a long bare winter, and the herbs do the work.
+        (Region::Highlands, BlueGum) => 0.0,
+        (Region::Highlands, Canola | Ivy) => 0.3,
+        (Region::Highlands, Bursaria) => 0.4,
+        (Region::Highlands, Leatherwood) => 0.8,
+        (Region::Highlands, Wildflower) => 1.3,
+        (Region::Highlands, Flatweed) => 1.2,
+        // The farmed interior, dry and sunny.
+        (Region::Midlands, Canola) => 1.3,
+        (Region::Midlands, WhiteClover | Blackberry | Bursaria) => 1.2,
+        (Region::Midlands, Stringybark) => 0.6,
+        (Region::Midlands, Leatherwood) => 0.2,
+        // Warm, dry and poor-soiled: bursaria and banksia country.
+        (Region::EastCoast, Leatherwood) => 0.0,
+        (Region::EastCoast, Bursaria) => 1.6,
+        (Region::EastCoast, Banksia | BlueGum) => 1.3,
+        (Region::EastCoast, TeaTree) => 0.8,
+        (Region::EastCoast, Canola) => 0.5,
+        (Region::EastCoast, Stringybark) => 0.4,
+        // The Derwent, Huon and Bruny: blue-gum country with old gardens
+        // behind it.
+        (Region::South, BlueGum | Ivy) => 1.4,
+        (Region::South, Blackberry) => 1.1,
+        (Region::South, Canola) => 0.6,
+        (Region::South, Leatherwood) => 0.5,
+        // Maritime islands: clover pasture and coastal heath.
+        (Region::BassStrait, Leatherwood) => 0.0,
+        (Region::BassStrait, Banksia) => 1.4,
+        (Region::BassStrait, WhiteClover) => 1.3,
+        (Region::BassStrait, TeaTree) => 1.2,
+        (Region::BassStrait, BlueGum) => 1.1,
+        (Region::BassStrait, Bursaria) => 0.6,
+        (Region::BassStrait, Stringybark) => 0.3,
+        // Red-soil dairy country, with blackberry in every hedgerow.
+        (Region::NorthWest, Canola) => 1.4,
+        (Region::NorthWest, WhiteClover | Blackberry) => 1.3,
+        (Region::NorthWest, Ivy) => 1.2,
+        (Region::NorthWest, Leatherwood) => 0.6,
+        (Region::NorthWest, Bursaria) => 0.5,
+        _ => 1.0,
+    }
+}
+
+/// Every [`Region`] in discriminant order, so a menu can be looked up by
+/// `region as usize` without `Region` having to grow a table of its own.
+const ALL_REGIONS: [Region; 7] = [
+    Region::WestCoast,
+    Region::Highlands,
+    Region::Midlands,
+    Region::EastCoast,
+    Region::South,
+    Region::BassStrait,
+    Region::NorthWest,
+];
+
+/// How many `VegClass` discriminants there are, counting `Unmapped` at zero.
+/// `VegClass::ALL` deliberately omits `Unmapped`, so this is its length plus
+/// one and the cache is indexed by the discriminant rather than by position.
+const VEG_SLOTS: usize = VegClass::ALL.len() + 1;
+
+/// The flowering plants of one tile, from its vegetation and its region.
+///
+/// This replaces `region_flora(Region)`. Both arguments matter and they are
+/// not symmetric: vegetation decides *what can grow*, region decides *how much
+/// of each* and may veto it entirely (see [`veg_flora`] and [`region_tilt`]).
+/// Landmark plots still override both, unchanged.
+///
+/// The combinations are built once, on first use, and handed out as `&'static`
+/// slices. Pass 2 asks for a menu on every flowering tile — 817,026 of them on
+/// seed 3 — so building a freshly-weighted list per tile would have put an
+/// allocation and a renormalisation inside world-gen's hot loop for no reason;
+/// there are only ever `VegClass::ALL.len() + 1` × 7 distinct answers.
+pub fn flora_menu(veg: VegClass, region: Region) -> &'static [(Species, f32)] {
+    static MENUS: OnceLock<Vec<Vec<(Species, f32)>>> = OnceLock::new();
+    let menus = MENUS.get_or_init(|| {
+        let mut out = vec![Vec::new(); VEG_SLOTS * ALL_REGIONS.len()];
+        for v in VegClass::ALL.iter().copied().chain([VegClass::Unmapped]) {
+            for r in ALL_REGIONS {
+                let tilted: Vec<(Species, f32)> = veg_flora(v)
+                    .iter()
+                    .map(|&(s, w)| (s, w * region_tilt(r, s)))
+                    .filter(|&(_, w)| w > 0.0)
+                    .collect();
+                // Renormalised so the weights still read as shares of that
+                // country's flowering tiles after the tilt, which is what
+                // `pick_species` and the tests below both assume.
+                let total: f32 = tilted.iter().map(|(_, w)| w).sum();
+                out[v as usize * ALL_REGIONS.len() + r as usize] =
+                    tilted.into_iter().map(|(s, w)| (s, w / total)).collect();
+            }
+        }
+        out
+    });
+    &menus[veg as usize * ALL_REGIONS.len() + region as usize]
 }
 
 /// What share of a landmark locality's ground is *worked* ground — planted
@@ -1248,9 +1417,20 @@ mod tests {
     }
 
     #[test]
-    fn region_and_procedural_menus_are_non_empty() {
-        for r in REGIONS {
-            assert!(!region_flora(r).is_empty());
+    fn every_vegetation_and_region_has_a_menu() {
+        // `flora_menu` renormalises by the summed weight, so a combination
+        // whose every species a region zeroed would divide by zero and hand
+        // back NaN weights rather than failing loudly. Sweep all of them.
+        for veg in VegClass::ALL.iter().copied().chain([VegClass::Unmapped]) {
+            for r in REGIONS {
+                let menu = flora_menu(veg, r);
+                assert!(!menu.is_empty(), "{veg:?} in {r:?} grows nothing");
+                let total: f32 = menu.iter().map(|(_, w)| w).sum();
+                assert!(
+                    (total - 1.0).abs() < 1e-3,
+                    "{veg:?} in {r:?} sums to {total}"
+                );
+            }
         }
         assert!(!procedural_flora().is_empty());
     }
@@ -1301,18 +1481,20 @@ mod tests {
     #[test]
     fn a_tiles_second_plant_is_always_a_different_season() {
         // The point of a second plant is to cover a month the first does not.
-        for region in REGIONS {
-            for want_tree in [false, true] {
-                for seed in 0..500u64 {
-                    let plants = tile_plants(region_flora(region), seed, want_tree).unwrap();
-                    if let Some(second) = plants.secondary {
-                        assert_ne!(second, plants.primary);
-                        assert!(
-                            season_gap(second, plants.primary) > SECONDARY_SEPARATION,
-                            "{:?} + {:?} are the same season",
-                            plants.primary,
-                            second
-                        );
+        for veg in VegClass::ALL {
+            for region in REGIONS {
+                for want_tree in [false, true] {
+                    for seed in 0..200u64 {
+                        let plants = tile_plants(flora_menu(veg, region), seed, want_tree).unwrap();
+                        if let Some(second) = plants.secondary {
+                            assert_ne!(second, plants.primary);
+                            assert!(
+                                season_gap(second, plants.primary) > SECONDARY_SEPARATION,
+                                "{:?} + {:?} are the same season",
+                                plants.primary,
+                                second
+                            );
+                        }
                     }
                 }
             }
@@ -1325,7 +1507,7 @@ mod tests {
         // which is the whole point of drawing per tile. Before this, a region
         // menu was a list every tile drew three of, so a region read as one
         // plant and the weights barely showed.
-        let menu = region_flora(Region::Midlands);
+        let menu = flora_menu(VegClass::Modified, Region::Midlands);
         let ground: Vec<(Species, f32)> = form_pool(menu, false);
         let total: f32 = ground.iter().map(|(_, w)| w).sum();
         const TILES: u64 = 20_000;
@@ -1347,31 +1529,45 @@ mod tests {
 
     #[test]
     fn no_region_is_a_monoculture_in_any_month() {
-        // The mosaic's acceptance test: in every month, no one plant is more
+        // The mosaic's acceptance test, unchanged in meaning from before the
+        // menus moved onto vegetation: in every month, no one plant is more
         // than 70% of what a region has in flower. A landscape where every
         // tile shows the same thing at once is what this WP exists to fix.
-        const TILES: u64 = 4_000;
+        //
+        // The pool is now every vegetation class in the region rather than a
+        // single regional menu, because that is what a region *is* now — a
+        // bee flying `FORAGE_RADIUS` out of a yard crosses several classes.
+        // I tried binding this per (`VegClass`, `Region`) pair and it is a
+        // genuinely stronger claim than the island can support: west-coast
+        // wet eucalypt reads 71% black gum in June, and rainforest reads
+        // 100%, because the only thing in these menus with a window covering
+        // June is *E. ovata*. That is not a modelling error — a Tasmanian
+        // June in closed forest really is a dearth with black gum in it —
+        // so the bar stays where it was calibrated, on the region.
+        const TILES: u64 = 400;
         for region in REGIONS {
             for m in 0..12 {
                 let month = Month::from_index(m);
                 let t = month_coord(month);
                 let mut seen: Vec<(Species, u32)> = Vec::new();
                 let mut flowering = 0u32;
-                for want_tree in [false, true] {
-                    for seed in 0..TILES {
-                        let key = seed
-                            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                            .wrapping_add(want_tree as u64);
-                        let sp = tile_plants(region_flora(region), key, want_tree)
-                            .unwrap()
-                            .presented(t);
-                        if sp.bloom_at(t) <= 0.0 {
-                            continue;
-                        }
-                        flowering += 1;
-                        match seen.iter_mut().find(|(s, _)| *s == sp) {
-                            Some(e) => e.1 += 1,
-                            None => seen.push((sp, 1)),
+                for veg in VegClass::ALL {
+                    for want_tree in [false, true] {
+                        for seed in 0..TILES {
+                            let key = seed
+                                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                .wrapping_add(want_tree as u64);
+                            let sp = tile_plants(flora_menu(veg, region), key, want_tree)
+                                .unwrap()
+                                .presented(t);
+                            if sp.bloom_at(t) <= 0.0 {
+                                continue;
+                            }
+                            flowering += 1;
+                            match seen.iter_mut().find(|(s, _)| *s == sp) {
+                                Some(e) => e.1 += 1,
+                                None => seen.push((sp, 1)),
+                            }
                         }
                     }
                 }
@@ -1394,53 +1590,78 @@ mod tests {
     }
 
     #[test]
-    fn every_region_grows_both_trees_and_ground_plants() {
-        // `form_pool` falls back to the whole menu when a region has none of a
-        // form, which would put pasture in a forest. No region may rely on it.
-        for region in REGIONS {
-            let menu = region_flora(region);
-            assert!(
-                menu.iter().any(|(s, _)| s.form() == GrowthForm::Tree),
-                "{region:?} has no trees"
-            );
-            assert!(
-                menu.iter().any(|(s, _)| s.form() != GrowthForm::Tree),
-                "{region:?} has no ground plants"
-            );
+    fn every_vegetations_menu_grows_both_trees_and_ground_plants() {
+        // `form_pool` falls back to the whole menu when it has none of a
+        // form, which would put pasture under a canopy. No combination may
+        // rely on that fallback — and the tilt can remove a species, so this
+        // has to hold *after* the region has had its say, not just on the
+        // eleven base menus.
+        for veg in VegClass::ALL.iter().copied().chain([VegClass::Unmapped]) {
+            for region in REGIONS {
+                let menu = flora_menu(veg, region);
+                assert!(
+                    menu.iter().any(|(s, _)| s.form() == GrowthForm::Tree),
+                    "{veg:?} in {region:?} has no trees"
+                );
+                assert!(
+                    menu.iter().any(|(s, _)| s.form() != GrowthForm::Tree),
+                    "{veg:?} in {region:?} has no ground plants"
+                );
+            }
         }
     }
 
     #[test]
-    fn leatherwood_grows_in_the_west_and_blue_gum_does_not() {
-        // Placement, not just presence: leatherwood is a western rainforest
-        // tree and was previously commoner around Hobart than on the West
-        // Coast. Blue gum is a lowland tree of the east and south-east.
-        let west = region_flora(Region::WestCoast);
-        assert!(west.iter().any(|(s, _)| *s == Species::Leatherwood));
-        assert!(!west.iter().any(|(s, _)| *s == Species::BlueGum));
-        assert!(
-            !region_flora(Region::Highlands)
-                .iter()
-                .any(|(s, _)| *s == Species::BlueGum)
-        );
+    fn leatherwood_grows_in_the_rainforest_and_blue_gum_does_not() {
+        // The crutch this layer removes. S7 could only say "Forest tiles in
+        // the West Coast region", because there was no vegetation to ask;
+        // leatherwood now keys off `VegClass::Rainforest` and appears in
+        // rainforest wherever the island carries it, which is 11.1% of the
+        // land and by no means all of it on the west coast.
+        for region in [Region::WestCoast, Region::South, Region::Highlands] {
+            assert!(
+                flora_menu(VegClass::Rainforest, region)
+                    .iter()
+                    .any(|(s, _)| *s == Species::Leatherwood),
+                "{region:?} rainforest should grow leatherwood"
+            );
+        }
+        // But it is still a rainforest and wet-forest tree. A Midlands
+        // paddock or a buttongrass moor does not grow it however western it
+        // is, which is the half of S7's rule that the lon/lat box got wrong.
+        for region in REGIONS {
+            for veg in [
+                VegClass::Modified,
+                VegClass::Moorland,
+                VegClass::NativeGrassland,
+                VegClass::DryEucalypt,
+            ] {
+                assert!(
+                    !flora_menu(veg, region)
+                        .iter()
+                        .any(|(s, _)| *s == Species::Leatherwood),
+                    "{veg:?} in {region:?} should not grow leatherwood"
+                );
+            }
+        }
+        // Blue gum is a lowland tree of the east and south-east: the region
+        // tilt zeroes it in the west and on the plateau however eucalypt the
+        // forest there is, with stringybark in its place.
+        for region in [Region::WestCoast, Region::Highlands] {
+            assert!(
+                !flora_menu(VegClass::DryEucalypt, region)
+                    .iter()
+                    .any(|(s, _)| *s == Species::BlueGum),
+                "{region:?} should not grow blue gum"
+            );
+        }
         for region in [Region::South, Region::EastCoast, Region::BassStrait] {
             assert!(
-                region_flora(region)
+                flora_menu(VegClass::DryEucalypt, region)
                     .iter()
                     .any(|(s, _)| *s == Species::BlueGum),
                 "{region:?} should grow blue gum"
             );
-        }
-        // And leatherwood only in the west.
-        for region in REGIONS {
-            if region != Region::WestCoast {
-                assert!(
-                    !region_flora(region)
-                        .iter()
-                        .any(|(s, _)| *s == Species::Leatherwood),
-                    "{region:?} should not grow leatherwood"
-                );
-            }
         }
     }
 
