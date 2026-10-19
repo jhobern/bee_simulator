@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use super::flora::{
-    LandmarkSite, Plot, Species, TilePlants, day_coord, frac, landmark_plot, landmark_sites,
-    pick_species_form, procedural_flora, region_flora, tile_plants,
+    LandmarkSite, Plot, Species, TilePlants, day_coord, flora_menu, frac, landmark_plot,
+    landmark_sites, pick_species_form, procedural_flora, tile_plants,
 };
 use super::hex;
 use super::hive::GATHER_BITE;
@@ -1157,8 +1157,15 @@ impl World {
                 secondary: None,
             };
         }
+        // Vegetation first, region second: what grows here is decided by the
+        // TASVEG class under the tile, with the region only tilting the mix
+        // (see `flora_menu`). On the procedural map there is no vegetation
+        // layer at all, so it keeps its own flat menu.
         let menu = if self.on_tasmania {
-            region_flora(region_of(x, y))
+            flora_menu(
+                self.get(x, y).map_or(VegClass::Unmapped, |t| t.veg),
+                region_of(x, y),
+            )
         } else {
             procedural_flora()
         };
@@ -1671,7 +1678,7 @@ impl World {
                 let (x, y) = (i % w, i / w);
                 let menu = || {
                     if on_tasmania {
-                        region_flora(region_of(x, y))
+                        flora_menu(plan.veg, region_of(x, y))
                     } else {
                         procedural_flora()
                     }
@@ -3399,9 +3406,18 @@ mod tests {
         // fills it is what decides every patch's size, and a change there would
         // be just as silent. These cover both: species, density and both
         // capacities for all 1.45M patches across the two seeds, in order.
-        // Restated with the site lists above, at the end of S12 Phase B.
-        assert_eq!(flora_fingerprint(&a), 0x2162_3eac_5778_dbf3);
-        assert_eq!(flora_fingerprint(&b), 0x7629_7487_a837_90c3);
+        // Restated twice during S12 Phase B, and the two restatements mean
+        // different things. Stage 4 cut terrain from TASVEG instead of from
+        // Perlin noise, which moved *which* tiles flower and so moved the
+        // site lists and both fingerprints together. Stage 7 then moved the
+        // menus from `Region` to `VegClass`, which changes what grows on a
+        // site without changing which sites there are: the site lists and
+        // `flora_site_fingerprint` above are byte-identical across that
+        // change, and only these two moved. That is the separation the
+        // comment at the head of this test claims, now demonstrated rather
+        // than asserted.
+        assert_eq!(flora_fingerprint(&a), 0xd3ec_2cf8_7e2c_c736);
+        assert_eq!(flora_fingerprint(&b), 0x4017_e81b_c5e4_b130);
     }
 
     #[test]
@@ -4020,5 +4036,78 @@ mod tests {
             "two seeds share {:.1}% of their flowering tiles, which is not variation",
             100.0 * overlap
         );
+    }
+
+    #[test]
+    fn leatherwood_is_in_the_rainforest_rather_than_in_a_box_round_the_west() {
+        // S12's headline claim, and S7's unfinished business. Until stage 7
+        // the menus were keyed on `Region`, so leatherwood could only be
+        // "the West Coast region", a lon/lat box that both let it into
+        // west-coast pasture and kept it out of the southern and highland
+        // rainforest it actually grows in. The menus now key on `VegClass`,
+        // so this test asserts the thing the box could not deliver: every
+        // leatherwood patch on the island stands on forest vegetation, and
+        // the species is present outside the West Coast region.
+        // `World::from_seed` leaves `flora_plan` empty on Tasmania; the
+        // species are not resolved until something asks. Hence a world of
+        // this test's own rather than the shared `island()`, which is
+        // immutable.
+        let mut w = World::from_seed(3, MapKind::Tasmania);
+        w.plan_flora();
+        let mut by_veg = [0u32; 12];
+        let mut by_region = [0u32; 7];
+        let mut total = 0u32;
+        for (n, &i) in w.flora_sites.iter().enumerate() {
+            let Some(&plan) = w.flora_plan.get(n) else {
+                continue;
+            };
+            if plan.primary != Species::Leatherwood && plan.secondary != Some(Species::Leatherwood)
+            {
+                continue;
+            }
+            let (x, y) = (i as i32 % w.w, i as i32 / w.w);
+            let Some(t) = w.get(x, y) else { continue };
+            total += 1;
+            by_veg[t.veg as usize] += 1;
+            by_region[tasmania::region_of(x, y) as usize] += 1;
+        }
+        assert!(
+            total > 10_000,
+            "only {total} leatherwood patches on the island"
+        );
+        // Rainforest and wet eucalypt are the only two menus that carry it,
+        // so every patch must be on one of them. A patch anywhere else would
+        // mean a menu had leaked across classes.
+        let in_forest =
+            by_veg[VegClass::Rainforest as usize] + by_veg[VegClass::WetEucalypt as usize];
+        assert_eq!(
+            in_forest,
+            total,
+            "{} leatherwood patches are not in rainforest or wet eucalypt",
+            total - in_forest
+        );
+        // And it is no longer a west-coast box: the South and the Highlands
+        // both carry rainforest, and both must have some.
+        for region in [tasmania::Region::South, tasmania::Region::Highlands] {
+            assert!(
+                by_region[region as usize] > 0,
+                "{region:?} has no leatherwood, so this is still a box"
+            );
+        }
+        // The West Coast is still where most of it is, which is the half of
+        // S7's rule that was right. Measured on seed 3: 38,487 leatherwood
+        // patches, 12,782 of them (33.2%) on the West Coast, then the South
+        // 9,014, the North-West 7,401, the Midlands 4,917 and the Highlands
+        // 4,373, with none at all on the dry East Coast or in Bass Strait.
+        // The assertion is that the West Coast leads rather than that it
+        // holds any particular share, because the share is an output of the
+        // rainforest's real distribution and would move with a re-bake.
+        let west = by_region[tasmania::Region::WestCoast as usize];
+        for (n, &count) in by_region.iter().enumerate() {
+            assert!(
+                n == tasmania::Region::WestCoast as usize || count < west,
+                "region {n} has {count} leatherwood against the West Coast's {west}"
+            );
+        }
     }
 }
