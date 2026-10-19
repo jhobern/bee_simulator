@@ -138,6 +138,25 @@ pub fn ground(t: Terrain, elevation: f32, vary: f32) -> Color32 {
             Color32::from_rgb(216, 214, 220),
             (e / 1280.0).clamp(0.0, 1.0),
         ),
+        // Moorland: buttongrass, which is a deep tawny ochre in life and the
+        // one ground on the map with real chroma in it. It has to be, because
+        // the nearest colour to it is bare hill — a pale warm grey-brown —
+        // and the two have to stay apart for a deuteranope as well as for
+        // everyone else.
+        //
+        // The ramp is short on purpose, and that is measured rather than
+        // chosen. Buttongrass grows on waterlogged flats and plateau pans; it
+        // does not dry out and pale as it climbs the way pasture does. It also
+        // cannot: lightening the top of the ramp to (176, 122, 44) — the same
+        // climb `Grass` makes — drops the pair against `Hill` to 5.1 ΔE₀₀
+        // under deuteranopia, below the bar of 6. As it stands the worst pair
+        // over the whole elevation range is 16.6 normal and 7.3 under
+        // deuteranopia, both against `Hill`.
+        Terrain::Moor => lerp(
+            Color32::from_rgb(144, 88, 16),
+            Color32::from_rgb(164, 108, 26),
+            (e / 1280.0).clamp(0.0, 1.0),
+        ),
     };
     // Water varies far less: a lake stippled like a field looks like static.
     let spread = if t == Terrain::Water { 0.04 } else { 0.075 };
@@ -343,14 +362,7 @@ mod tests {
         // the elevation field is smooth and never puts two such tiles side by
         // side.
         use crate::cielab::{Cvd, delta_e, delta_e_cvd};
-        let all = [
-            Terrain::Grass,
-            Terrain::Meadow,
-            Terrain::Forest,
-            Terrain::Water,
-            Terrain::Hill,
-            Terrain::Town,
-        ];
+        let all = Terrain::ALL;
         let rgb = |c: Color32| (c.r(), c.g(), c.b());
         for (n, &a) in all.iter().enumerate() {
             for &b in &all[n + 1..] {

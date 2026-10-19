@@ -26,9 +26,30 @@ pub enum Terrain {
     /// urban class, never saved, and never laid over forest or water — see
     /// [`TilePlan::urban`] for why that restriction is load-bearing.
     Town,
+    /// Buttongrass moorland: the waterlogged, treeless sedgeland that covers
+    /// 8.66% of Tasmania and nearly a quarter of the West Coast.
+    ///
+    /// It is here, and no other vegetation class is, because it is the island's
+    /// one great *forage desert* — buttongrass and the sedges with it are
+    /// wind-pollinated and offer a colony nothing at all. A player whose
+    /// flight radius is half moorland has to be able to see that at a glance,
+    /// which no amount of reading the tile under the cursor would give them.
+    Moor,
 }
 
 impl Terrain {
+    /// Every terrain, so a sweep over the map's kinds cannot quietly miss one
+    /// when a variant is added. Order is the enum's own and carries no meaning.
+    pub const ALL: [Terrain; 7] = [
+        Terrain::Grass,
+        Terrain::Meadow,
+        Terrain::Forest,
+        Terrain::Water,
+        Terrain::Hill,
+        Terrain::Town,
+        Terrain::Moor,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
             Terrain::Grass => "Grassland",
@@ -37,6 +58,7 @@ impl Terrain {
             Terrain::Water => "Water",
             Terrain::Hill => "Hill",
             Terrain::Town => "Town",
+            Terrain::Moor => "Moorland",
         }
     }
 }
@@ -746,10 +768,21 @@ impl World {
     /// The search walks square rings outward from `from` rather than the whole
     /// grid, and stops as soon as the ring it is about to read cannot hold
     /// anything closer than the best tile already found. Water is never far on
-    /// this island (99.8% of Tasmanian land is within 50 tiles of it, the worst
+    /// this island (99.9% of Tasmanian land is within 50 tiles of it, the worst
     /// tile 77), so that reads a few thousand tiles instead of all 7.26M. With
     /// no water on the map at all the rings grow to cover it and the cost falls
     /// back to the old full scan, which is the only case that needs one.
+    ///
+    /// What counts as water here is `Terrain::Water` **or** a `drinkable` tile.
+    /// S12 split the one baked water grid into open water, which is areal, and
+    /// the creek network, which is lines; a bee drinks from a creek without the
+    /// creek being a lake, and the hive's water crew has always been willing to
+    /// fly to one. Testing only `Terrain::Water` after that split would have
+    /// put just 96.8% of land within 50 hexes of water against the 99.9% the
+    /// map had before, and taken the worst tile from 77 hexes to 320 — a bee's
+    /// whole foraging range, four times over, for a drink. With creeks counted
+    /// it measures 99.83% within 50 hexes and a worst of 61, over a 7,235-hex
+    /// sample of the island.
     pub fn nearest_water(&self, from: (i32, i32)) -> Option<(i32, i32)> {
         let origin = hex::center(from.0, from.1);
         let mut best: Option<((i32, i32), f32)> = None;
@@ -760,7 +793,7 @@ impl World {
         let consider = |x: i32, y: i32, best: &mut Option<((i32, i32), f32)>| {
             if self
                 .get(x, y)
-                .map(|t| t.terrain == Terrain::Water)
+                .map(|t| t.terrain == Terrain::Water || t.drinkable)
                 .unwrap_or(false)
             {
                 let d = origin.dist(hex::center(x, y));
@@ -1370,14 +1403,26 @@ impl World {
     /// Elevation per [`Terrain`] on the test map, in metres and in the same
     /// order as [`World::TEST_TERRAINS`]. Hills stand up and water lies low so
     /// the overworld's relief shading has something true to draw.
-    const TEST_ELEVATION: [f32; 5] = [576.0, 640.0, 832.0, 192.0, 1344.0];
+    ///
+    /// The town sits low, as Tasmania's do — every one of them is on a river
+    /// mouth or an estuary — and the moor sits high, because buttongrass is
+    /// plateau and valley-floor country and the plateau is where a player
+    /// meets most of it.
+    const TEST_ELEVATION: [f32; 7] = [576.0, 640.0, 832.0, 192.0, 1344.0, 96.0, 960.0];
     /// The bare terrains the test map lays out, one per tile, in grid order.
-    const TEST_TERRAINS: [Terrain; 5] = [
+    ///
+    /// **Water must stay at index 3**: the hive is placed at column `W / 2`
+    /// with the bare water tile directly above it, so the water crew has
+    /// somewhere to drink, and [`World::test_map`] asserts it. The town and
+    /// the moor went on the end, at the two free columns of the seven.
+    const TEST_TERRAINS: [Terrain; 7] = [
         Terrain::Grass,
         Terrain::Meadow,
         Terrain::Forest,
         Terrain::Water,
         Terrain::Hill,
+        Terrain::Town,
+        Terrain::Moor,
     ];
 
     /// Paint one test-map tile, giving it the elevation that goes with its
@@ -1546,6 +1591,7 @@ impl World {
                             drinkable: false,
                             elevation: 0.0,
                             bloom: 0.0,
+                            moist: 0.0,
                             landmark: None,
                             urban: None,
                         };
@@ -1558,7 +1604,20 @@ impl World {
                     let e = ((e_raw + 1.0) * 0.5).clamp(0.0, 1.0) as f32;
                     let m = ((m_raw + 1.0) * 0.5).clamp(0.0, 1.0) as f32;
                     let bloom = ((b_raw + 1.0) * 0.5).clamp(0.0, 1.0) as f32;
-                    let terrain = if is_land.is_none() && e < 0.30 {
+                    // The vegetation layer is sampled where pass 1 already
+                    // stands rather than resampled onto the hex grid first:
+                    // this walk is parallel and per-tile anyway, so a gather
+                    // here is free, where a separate full-grid pass cost 17 ms
+                    // and a 7.26 MB buffer to put the answer in.
+                    let veg = veg_layer
+                        .map(|l| l.veg_at(x, y))
+                        .unwrap_or(VegClass::Unmapped);
+                    let terrain = if veg_layer.is_some() {
+                        // The real island: what grows here decides what this
+                        // is. See `terrain_of_veg` — above all for why
+                        // elevation is not allowed a say.
+                        terrain_of_veg(veg)
+                    } else if is_land.is_none() && e < 0.30 {
                         // Procedural island only: low ground floods into lakes/rivers.
                         Terrain::Water
                     } else if e > 0.80 {
@@ -1576,14 +1635,6 @@ impl World {
                     let terrain = if is_water { Terrain::Water } else { terrain };
                     let landmark =
                         landmark_plot(lms, seed, (x, y), tile_flora_seed(seed, i as u32));
-                    // The vegetation layer is sampled where pass 1 already
-                    // stands rather than resampled onto the hex grid first:
-                    // this walk is parallel and per-tile anyway, so a gather
-                    // here is free, where a separate full-grid pass cost 17 ms
-                    // and a 7.26 MB buffer to put the answer in.
-                    let veg = veg_layer
-                        .map(|l| l.veg_at(x, y))
-                        .unwrap_or(VegClass::Unmapped);
                     let elevation = if heights.is_empty() {
                         e * ELEV_FULL_SCALE_M
                     } else {
@@ -1595,6 +1646,7 @@ impl World {
                         drinkable: creek.map(|m| m[idx]).unwrap_or(false),
                         elevation,
                         bloom,
+                        moist: m,
                         landmark,
                         urban: urban_at(seed, x, y),
                     }
@@ -1644,7 +1696,17 @@ impl World {
                     } else {
                         None
                     }
-                } else {
+                } else if !on_tasmania {
+                    // The procedural island has no vegetation layer, so it
+                    // keeps the two terrain-keyed rules it was always built
+                    // from: meadow flowers above a 0.50 bloom, forest above
+                    // 0.58 on a 0.6 roll, and nothing else flowers at all.
+                    // Routing it through `forage_rule` instead was tried and
+                    // measured: it takes that map from 12,619 flowering sites
+                    // to 11,843, which would break the one golden index the
+                    // player's procedural saves are keyed on for no gain —
+                    // the vegetation rules describe Tasmania, and there is no
+                    // Tasmania here to describe.
                     match terrain {
                         Terrain::Meadow if plan.bloom > 0.50 => {
                             let strength = ((plan.bloom - 0.50) / 0.50).clamp(0.0, 1.0);
@@ -1663,6 +1725,29 @@ impl World {
                             Some(make_patch(rng, sp, 0.1, 0.4))
                         }
                         _ => None,
+                    }
+                } else {
+                    // What flowers, how often and how thickly comes from the
+                    // tile's *vegetation*, not its terrain: four classes draw
+                    // as one `Forest` and are worth quite different things to
+                    // a colony (see `forage_rule`).
+                    let (threshold, chance, lo, hi) = forage_rule(plan.veg);
+                    if plan.bloom > threshold && rng.random::<f32>() < chance {
+                        let roll = rng.random::<f32>();
+                        let want_tree = matches!(terrain, Terrain::Forest);
+                        let sp = crop.unwrap_or_else(|| pick_species_form(menu(), roll, want_tree));
+                        // Strength runs on the bloom field above the class's
+                        // own threshold, so a class that flowers readily still
+                        // has thin edges and thick middles; moisture tilts it
+                        // either side, which is the seed's own variation
+                        // inside a class the data fixed.
+                        let strength = ((plan.bloom - threshold) / (1.0 - threshold)
+                            * (0.70 + 0.60 * plan.moist))
+                            .clamp(0.0, 1.0);
+                        let density = lo + (hi - lo) * strength;
+                        Some(make_patch(rng, sp, density, 0.4 + 0.5 * strength))
+                    } else {
+                        None
                     }
                 };
                 if let Some(f) = flowers {
@@ -1989,6 +2074,123 @@ const ELEV_SCALE: f64 = 0.045;
 /// Mount Ossa (surveyed at 1,617 m — 90 m postings round a sharp summit off).
 pub const ELEV_FULL_SCALE_M: f32 = 1600.0;
 
+/// What a vegetation class looks like on the map.
+///
+/// This replaced three noise thresholds (`e > 0.80 => Hill`, `m > 0.62 =>
+/// Forest`, `m > 0.42 => Meadow`) that gave every region of the island the
+/// same 14–16% forest and 45–52% meadow. Real Tasmania is **53.2% forest**,
+/// and where that forest is — rainforest on the West Coast, dry eucalypt down
+/// the east — is most of what a Tasmanian beekeeper knows about the island.
+///
+/// **Elevation is deliberately not consulted.** Measured over the baked
+/// layers, 65.7% of Tasmanian land above 600 m is forest and 46.4% of land
+/// above 1,000 m still is: the Central Plateau is wooded, not alpine, so an
+/// elevation threshold for `Hill` would mislabel some 363,000 forested hexes.
+/// The converse holds too — 99.9% of Highland treeless vegetation is already
+/// above 600 m — so vegetation encodes "alpine" and elevation does not encode
+/// "treeless". Height drives temperature (see [`super::time::Climate`]) and
+/// the map's shading, and nothing else.
+///
+/// Two simplifications are worth naming, because they are visible on the map:
+///
+/// * **Plantations draw as pasture.** TASVEG puts hardwood and softwood
+///   plantation (`FPH`, `FPS`, …, 2.75% of the state between them) inside
+///   *Modified land*, and the baked layer carries only `VEG_GRP_CODE`, so a
+///   plantation reads as `Grass` here. Separating it would mean re-baking
+///   against `VEGCODE`, which is the same change that would be needed to split
+///   weed infestation and recreational grassland out of the same group.
+/// * **Lakes come from the water mask, not from here.** TASVEG's `OAQ`
+///   ("water, sea") sits inside *Other natural environments* and covers the
+///   ocean and the highland lakes alike, so this maps the whole group to
+///   `Hill` — rock, scree and sand — and lets the separate OpenStreetMap water
+///   mask paint the water, which it does at twice this layer's resolution.
+fn terrain_of_veg(veg: VegClass) -> Terrain {
+    match veg {
+        // The four forest groups. They mean quite different things to a colony
+        // — leatherwood grows in one of them and nowhere else — but they all
+        // draw as woodland, which is why `Tile::veg` is kept beside the
+        // terrain rather than folded into it.
+        VegClass::DryEucalypt
+        | VegClass::WetEucalypt
+        | VegClass::Rainforest
+        | VegClass::NonEucalypt => Terrain::Forest,
+        // Tea-tree heath and coastal scrub: open, flowery ground, and the
+        // saltmarshes read the same way at 170 m to a tile.
+        VegClass::Scrub | VegClass::Wetland => Terrain::Meadow,
+        // Buttongrass, and the one class that earned a new colour.
+        VegClass::Moorland => Terrain::Moor,
+        // Alpine ground above the treeline, and the rock, scree and sand of
+        // the "other natural" group with it. Hill was 0.5% of the island under
+        // the old noise threshold; this makes it 4.8%, in the right places.
+        VegClass::HighlandTreeless | VegClass::OtherNatural => Terrain::Hill,
+        // Pasture, cropland and native grassland: open worked ground, and in
+        // truth the best forage in Tasmania.
+        VegClass::NativeGrassland | VegClass::Modified => Terrain::Grass,
+        // The bake fills every land cell by nearest-neighbour, so this is the
+        // open sea — which pass 1 has already short-circuited to water — plus
+        // the handful of hexes whose centre falls outside the baked land at
+        // the vegetation layer's coarser grid. Pasture is the safe reading:
+        // they are coastal slivers and small islands, and Bass Strait, where
+        // most of them are, is 42.7% modified land.
+        VegClass::Unmapped => Terrain::Grass,
+    }
+}
+
+/// How readily a vegetation class flowers, and how thickly: the bloom-field
+/// threshold a tile must clear, the chance it then takes, and the density
+/// range a patch is laid down at.
+///
+/// These replaced two rules keyed on terrain — meadow flowered above a 0.50
+/// bloom threshold, forest above 0.58 on a 0.6 roll, and grass never flowered
+/// at all. Carrying those across unchanged would have been a disaster: meadow
+/// falls from 48.7% of the island to 6.5% while grass rises to 25.5%, so the
+/// island would have lost most of its forage to a rule that was written when
+/// terrain was noise and "meadow" meant "wet-ish".
+///
+/// The ordering is the one a Tasmanian beekeeper would give, and it is the
+/// *shape* that is being claimed here rather than any particular number:
+/// modified land (clover pasture, canola, poppies, orchards, and blackberry
+/// and gorse in every hedgerow) is the best ground on the island; tea-tree
+/// scrub is the best of the native country per hectare; dry eucalypt is the
+/// workhorse; wet eucalypt flowers irregularly fifty metres up and gives a
+/// colony less; moorland and the alpine tops give almost nothing.
+///
+/// **Balance is explicitly deferred** (S12 owner ruling, 19 Oct 2026). What is
+/// asserted is that the island's total flowering-tile count stays in a stated
+/// band — see `the_island_still_flowers_about_as_much_as_it_did` — not that
+/// any class is tuned.
+///
+/// The one number here that *was* fitted rather than judged is the overall
+/// level. The chances were first set by eye at the shape above and measured at
+/// 1,015,187 flowering tiles, 26.7% over the 801,327 the island carried before
+/// S12 — too much new forage to hand the player as a side effect of a map
+/// change. Every chance was then multiplied by 0.79 and rounded, which leaves
+/// the ordering and the ratios between classes exactly as judged and moves
+/// only the level; that measures 817,026, or 1.96% over the old figure. The
+/// thresholds and densities were not touched, so the fit cost the shape
+/// nothing.
+fn forage_rule(veg: VegClass) -> (f32, f32, f32, f32) {
+    match veg {
+        // (bloom threshold, chance once over it, min density, max density)
+        VegClass::Modified => (0.38, 0.68, 0.30, 0.62),
+        VegClass::Scrub => (0.42, 0.62, 0.26, 0.54),
+        VegClass::NativeGrassland => (0.46, 0.49, 0.22, 0.44),
+        VegClass::DryEucalypt => (0.46, 0.49, 0.16, 0.34),
+        VegClass::Rainforest => (0.48, 0.46, 0.14, 0.32),
+        VegClass::NonEucalypt => (0.48, 0.46, 0.14, 0.30),
+        VegClass::WetEucalypt => (0.54, 0.35, 0.10, 0.24),
+        VegClass::Wetland => (0.56, 0.32, 0.10, 0.22),
+        VegClass::OtherNatural => (0.66, 0.21, 0.08, 0.18),
+        VegClass::HighlandTreeless => (0.72, 0.16, 0.06, 0.14),
+        // Wind-pollinated sedge. Not nothing — there is cutting grass and the
+        // odd scrubby edge in it — but close to it.
+        VegClass::Moorland => (0.80, 0.08, 0.05, 0.12),
+        // See `terrain_of_veg`: on land this is a coastal sliver read as
+        // pasture, so it flowers like the modest end of one.
+        VegClass::Unmapped => (0.46, 0.49, 0.22, 0.44),
+    }
+}
+
 /// The elevation field a world is cut from. Pulled out so anything that needs
 /// to know how high a tile stands *before* world-gen reaches it — the
 /// procedural island's town placement, which wants low ground — asks the same
@@ -2038,6 +2240,12 @@ struct TilePlan {
     drinkable: bool,
     elevation: f32,
     bloom: f32,
+    /// The moisture field, 0..1. It used to pick the terrain class and no
+    /// longer does — the island's geography comes from TASVEG now, not from a
+    /// seed — but it is still what gives a seed its own country *within* a
+    /// class: a wet gully carries a thicker patch than the dry spur beside it,
+    /// and two seeds put those in different places.
+    moist: f32,
     landmark: Option<Plot>,
     /// How built-up the tile is, if it is built up at all.
     ///
@@ -2183,10 +2391,11 @@ mod tests {
         for seed in [3u32, 7, 42] {
             let w = World::from_seed(seed, MapKind::Tasmania);
             println!(
-                "({seed}, {}, {:#018x}) fp {:#018x} head {:?} tail {:?}",
+                "({seed}, {}, {:#018x}) fp {:#018x} flora {:#018x} head {:?} tail {:?}",
                 w.flora_sites.len(),
                 flora_sites_hash(&w.flora_sites),
                 flora_site_fingerprint(&w),
+                flora_fingerprint(&w),
                 &w.flora_sites[..4],
                 &w.flora_sites[w.flora_sites.len() - 4..]
             );
@@ -2205,10 +2414,17 @@ mod tests {
         // package and does not generalise. If this breaks now, the urban
         // overlay has moved pass 2's RNG draws — which is the one thing it may
         // not do — and the fix is to put them back, not to re-record.
+        //
+        // Restated once, at the end of S12 Phase B and not before: 801,327 ->
+        // 817,026 on seed 3, a rise of 1.96%. Terrain moved on nearly every
+        // tile — forest alone went from 14.9% of land to 53.2% — and the bloom
+        // rules the sites come from are now keyed on vegetation rather than on
+        // terrain, so no discipline about RNG draw order could have held these
+        // still. The draw-order exemption was granted for this package only.
         for (seed, len, hash) in [
-            (3u32, 801_327usize, 0x037c_2c8e_9d15_2c97u64),
-            (7, 801_095, 0xb3d6_2ed4_dd38_6edc),
-            (42, 813_152, 0xdce3_407f_be0a_f84a),
+            (3u32, 817_026usize, 0x7913_02d5_63a8_5414u64),
+            (7, 818_290, 0x1cbf_4496_44a9_314a),
+            (42, 814_752, 0xab22_3b48_830c_4e26),
         ] {
             let world = World::from_seed(seed, MapKind::Tasmania);
             assert_eq!(world.flora_sites.len(), len, "Tasmania seed {seed}");
@@ -2250,6 +2466,13 @@ mod tests {
                 Terrain::Forest => forest += 1,
                 Terrain::Water => water += 1,
                 Terrain::Town => town += 1,
+                // Moorland is left standing for the same reason forest is:
+                // the overlay only takes `Grass | Meadow | Hill`, and S12 gave
+                // buttongrass its own terrain rather than reading it as open
+                // ground. It is a handful of tiles where a footprint happens
+                // to clip a moor edge, and the invariant is unaffected —
+                // `want_tree` is false either way.
+                Terrain::Moor => {}
                 // Nothing else can survive inside a footprint: open ground is
                 // what the overlay is for.
                 other => panic!("({x}, {y}) is in a town but reads as {other:?}"),
@@ -2485,12 +2708,18 @@ mod tests {
     /// one tile of every terrain (which is what reaches the scenes drawn from
     /// terrain alone) and one patch of every species (which is what reaches
     /// every growth form and every blossom).
+    ///
+    /// This used to sweep [`World::TEST_TERRAINS`], which is the very table
+    /// the map is painted from, so it asserted that what was laid out was laid
+    /// out and could not fail however many variants [`Terrain`] grew. It
+    /// sweeps [`Terrain::ALL`] now, so a new variant that nobody adds to the
+    /// test map fails here rather than leaving a scene unreachable.
     #[test]
     fn the_test_map_holds_one_tile_of_every_kind() {
         let mut rng = StdRng::seed_from_u64(4);
         let w = World::test_map(4, &mut rng);
 
-        for t in World::TEST_TERRAINS {
+        for t in Terrain::ALL {
             assert!(
                 w.tiles_in(0, 0, w.w, w.h)
                     .any(|(_, _, tile)| tile.terrain == t),
@@ -3153,26 +3382,26 @@ mod tests {
         // species the menu hands back, which is why the one is free and the
         // other is not.
         let a = World::from_seed(3, MapKind::Tasmania);
-        assert_eq!(a.flora_sites.len(), 801_327);
-        assert_eq!(&a.flora_sites[..4], &[2012, 2013, 2014, 2015]);
+        assert_eq!(a.flora_sites.len(), 817_026);
+        assert_eq!(&a.flora_sites[..4], &[2013, 2014, 2016, 4683]);
         assert_eq!(
             &a.flora_sites[a.flora_sites.len() - 4..],
-            &[7_071_914, 7_074_582, 7_074_583, 7_074_584]
+            &[7_071_910, 7_071_916, 7_074_581, 7_074_584]
         );
-        assert_eq!(flora_site_fingerprint(&a), 0x3492_aaae_b04c_a937);
+        assert_eq!(flora_site_fingerprint(&a), 0x7580_921a_f426_faef);
 
         let b = World::from_seed(42, MapKind::Tasmania);
-        assert_eq!(b.flora_sites.len(), 729_990);
-        assert_eq!(&b.flora_sites[..4], &[130_994, 133_637, 133_638, 133_639]);
-        assert_eq!(flora_site_fingerprint(&b), 0x9499_7549_af81_66f6);
+        assert_eq!(b.flora_sites.len(), 814_752);
+        assert_eq!(&b.flora_sites[..4], &[2012, 2013, 2014, 4684]);
+        assert_eq!(flora_site_fingerprint(&b), 0xe267_3e3c_8d14_41bf);
 
         // The site list is what a save is keyed on, but the RNG stream that
         // fills it is what decides every patch's size, and a change there would
         // be just as silent. These cover both: species, density and both
         // capacities for all 1.45M patches across the two seeds, in order.
-        // Recorded on `e2d78fb`, before the open sea stopped being stored.
-        assert_eq!(flora_fingerprint(&a), 0x0b1f_6d82_d707_d34c);
-        assert_eq!(flora_fingerprint(&b), 0x6ace_f5e6_0719_5821);
+        // Restated with the site lists above, at the end of S12 Phase B.
+        assert_eq!(flora_fingerprint(&a), 0x2162_3eac_5778_dbf3);
+        assert_eq!(flora_fingerprint(&b), 0x7629_7487_a837_90c3);
     }
 
     #[test]
@@ -3266,7 +3495,10 @@ mod tests {
 
     /// The old whole-grid scan `nearest_water` replaced: row-major over every
     /// tile, first tile winning an exact tie. The fast ring search must agree
-    /// with this everywhere, so it is kept here as the reference.
+    /// with this everywhere, so it is kept here as the reference — which means
+    /// it has to carry the same `Water || drinkable` predicate, or the two
+    /// disagree for a reason that has nothing to do with the search order the
+    /// test exists to check.
     fn nearest_water_by_scan(world: &World, from: (i32, i32)) -> Option<(i32, i32)> {
         let origin = hex::center(from.0, from.1);
         let mut best: Option<((i32, i32), f32)> = None;
@@ -3274,7 +3506,7 @@ mod tests {
             for x in 0..world.w {
                 if world
                     .get(x, y)
-                    .map(|t| t.terrain == Terrain::Water)
+                    .map(|t| t.terrain == Terrain::Water || t.drinkable)
                     .unwrap_or(false)
                 {
                     let d = origin.dist(hex::center(x, y));
@@ -3456,5 +3688,337 @@ mod tests {
                 "from {from:?}"
             );
         }
+    }
+
+    /// The real island, built once and shared. Six of the S12 landscape tests
+    /// want the whole map and nothing else; building it is ten seconds of a
+    /// debug run each, so they build it between them rather than each.
+    fn island() -> &'static World {
+        use std::sync::OnceLock;
+        static ISLAND: OnceLock<World> = OnceLock::new();
+        ISLAND.get_or_init(|| World::from_seed(3, MapKind::Tasmania))
+    }
+
+    /// Every land hex of the real island, as (x, y, tile).
+    fn island_land() -> impl Iterator<Item = (i32, i32, &'static Tile)> {
+        let w = island();
+        let mask = tasmania::land_mask();
+        let width = w.w as usize;
+        w.tiles_in(0, 0, w.w, w.h)
+            .filter(move |&(x, y, _)| mask[y as usize * width + x as usize])
+    }
+
+    #[test]
+    fn inland_water_is_a_fortieth_of_the_island_not_a_fourteenth() {
+        // Tasmania's real inland fresh water, measured against the same land
+        // definition the game uses, is 2.26% of land tiles — confirmed three
+        // ways in the S12 Phase A note (§2.5): TASVEG's own areal `OAQ` class,
+        // the ABS land-and-water areas, and a hand count of the named lakes.
+        //
+        // Both bounds are load-bearing and neither is a style preference. The
+        // ceiling caught a real defect: the water mask used to carry the trunk
+        // river centrelines, stroked one cell wide and then dilated two cells
+        // either side so centre sampling would see them, which drew every
+        // river in the state 435 m across and put 7.35% of land under open
+        // water. The floor is what stops the opposite failure — a future bake
+        // that silently loses the lakes would otherwise sail through a
+        // ceiling-only test.
+        let (mut land, mut wet) = (0u64, 0u64);
+        for (_, _, t) in island_land() {
+            land += 1;
+            if t.terrain == Terrain::Water {
+                wet += 1;
+            }
+        }
+        let pct = 100.0 * wet as f64 / land as f64;
+        assert!(
+            (1.5..=3.5).contains(&pct),
+            "inland water is {pct:.2}% of {land} land hexes; the real island is 2.26%"
+        );
+    }
+
+    #[test]
+    fn every_regions_vegetation_is_the_one_tasveg_maps_there() {
+        // The point of the whole work package, and the one test that can tell
+        // a real landscape from a plausible-looking one. The reference is the
+        // per-region tally checked into the S12 Phase A note (§2.4), taken
+        // from TASVEG 5.0 directly rather than from this code, and the bound
+        // is ±5 percentage points on each class's share of that region's land.
+        //
+        // This is measured on a *generated* world, after per-seed variation,
+        // not on the baked layer — a test of the lookup alone would assert
+        // that a table equals itself.
+        //
+        // The note's table also carries an `unmapped` row for the East Coast
+        // (2.6%) and Bass Strait (5.6%). Those are gone here and deliberately
+        // not asserted: the bake fills every land cell by nearest neighbour,
+        // so `VegClass` is total on land and the holes have been redistributed
+        // into the classes around them.
+        use super::super::tasmania::Region;
+        let want: &[(Region, &[(VegClass, f64)])] = &[
+            (
+                Region::WestCoast,
+                &[
+                    (VegClass::Rainforest, 25.9),
+                    (VegClass::Moorland, 22.6),
+                    (VegClass::WetEucalypt, 17.4),
+                    (VegClass::Scrub, 13.1),
+                    (VegClass::Modified, 7.6),
+                ],
+            ),
+            (
+                Region::Highlands,
+                &[
+                    (VegClass::DryEucalypt, 29.1),
+                    (VegClass::Modified, 17.7),
+                    (VegClass::WetEucalypt, 17.5),
+                    (VegClass::HighlandTreeless, 10.2),
+                    (VegClass::Rainforest, 7.2),
+                ],
+            ),
+            (
+                Region::Midlands,
+                &[
+                    (VegClass::Modified, 32.6),
+                    (VegClass::DryEucalypt, 27.3),
+                    (VegClass::WetEucalypt, 13.7),
+                    (VegClass::Rainforest, 8.6),
+                    (VegClass::Moorland, 4.4),
+                ],
+            ),
+            (
+                Region::EastCoast,
+                &[
+                    (VegClass::DryEucalypt, 51.6),
+                    (VegClass::Modified, 21.0),
+                    (VegClass::WetEucalypt, 10.0),
+                    (VegClass::Scrub, 6.4),
+                ],
+            ),
+            (
+                Region::South,
+                &[
+                    (VegClass::WetEucalypt, 23.7),
+                    (VegClass::Moorland, 17.5),
+                    (VegClass::DryEucalypt, 15.0),
+                    (VegClass::Modified, 14.3),
+                    (VegClass::Rainforest, 11.6),
+                ],
+            ),
+            (
+                Region::BassStrait,
+                &[
+                    (VegClass::Modified, 42.7),
+                    (VegClass::Scrub, 20.4),
+                    (VegClass::DryEucalypt, 20.0),
+                    (VegClass::NonEucalypt, 5.1),
+                ],
+            ),
+            (
+                Region::NorthWest,
+                &[
+                    (VegClass::Modified, 38.0),
+                    (VegClass::WetEucalypt, 18.4),
+                    (VegClass::Rainforest, 18.3),
+                    (VegClass::DryEucalypt, 12.2),
+                    (VegClass::NonEucalypt, 3.3),
+                ],
+            ),
+        ];
+        // Keyed by position in `want` rather than by the enums themselves,
+        // which are plain data and carry no `Hash`; adding one for a test's
+        // convenience would be the tail wagging the dog.
+        let mut tally = vec![[0u64; 12]; want.len()];
+        let mut land = vec![0u64; want.len()];
+        for (x, y, t) in island_land() {
+            let r = tasmania::region_of(x, y);
+            let Some(i) = want.iter().position(|(w, _)| *w == r) else {
+                continue;
+            };
+            land[i] += 1;
+            tally[i][t.veg as usize] += 1;
+        }
+        for (i, (region, rows)) in want.iter().enumerate() {
+            let n = land[i] as f64;
+            for (veg, expect) in *rows {
+                let got = 100.0 * tally[i][*veg as usize] as f64 / n;
+                assert!(
+                    (got - expect).abs() <= 5.0,
+                    "{} in {}: {got:.1}% against TASVEG's {expect:.1}%",
+                    veg.name(),
+                    region.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_island_still_flowers_about_as_much_as_it_did() {
+        // Terrain now comes from TASVEG rather than from noise, and the bloom
+        // rules it feeds are keyed on vegetation rather than on terrain, so
+        // there is no reason in principle for the island's total forage to
+        // land anywhere near where it was. The band is what keeps a map change
+        // from quietly becoming a balance change: 801,327 flowering sites
+        // before S12, 817,026 after, which is +1.96%.
+        //
+        // ±20% is wide, and deliberately so — balance is explicitly deferred
+        // (S12 owner ruling), and per-class forage is judged rather than
+        // fitted. What is being refused is a doubling, not a few per cent.
+        let n = island().flora_sites.len();
+        let (lo, hi) = (801_327 * 80 / 100, 801_327 * 120 / 100);
+        assert!(
+            (lo..=hi).contains(&n),
+            "{n} flowering sites against {}..{} around the pre-S12 801,327",
+            lo,
+            hi
+        );
+    }
+
+    #[test]
+    fn the_rivers_and_lakes_a_tasmanian_could_name_are_all_on_the_map() {
+        // Learned the hard way. An aggregate "inland water is 2-3% of land"
+        // test passed happily through a bake in which three major estuaries
+        // had vanished, because a percentage cannot tell you *which* water it
+        // counted. These are named, and they are the ones a player will look
+        // for first.
+        //
+        // The Derwent (at Bridgewater and at Hobart), Macquarie Harbour and
+        // Port Davey are deliberately absent from this list. They are dry land
+        // on the map today and that is known and recorded: no available source
+        // carries them as areal water — TASVEG's `OAQ` stops at its mapped
+        // extent and OpenStreetMap calls them sea, bounded by coastline ways
+        // rather than polygons — so the fix is a finer land mask, which is a
+        // new download and an island-wide change to which tiles are land. That
+        // is an owner decision which has not been made. Adding them here would
+        // make this test fail for something it is not testing.
+        let named: &[(&str, f32, f32)] = &[
+            ("the Tamar at Legana", 147.05, -41.34),
+            ("the Huon at Huonville", 147.05, -43.03),
+            ("the Mersey at Devonport", 146.36, -41.19),
+            ("the South Esk at Cataract Gorge", 147.12, -41.44),
+            ("Great Lake", 146.74, -41.88),
+            ("Lake St Clair", 146.18, -42.10),
+            ("Lake Pedder", 146.10, -42.93),
+        ];
+        let w = island();
+        for (name, lon, lat) in named {
+            // A three-hex window either way: the point is that the water body
+            // is there, not that a hand-read coordinate lands on its centre.
+            let (cx, cy) = tasmania::tile_of_lonlat(*lon, *lat);
+            let found = (-3..=3).any(|dy| {
+                (-3..=3).any(|dx| {
+                    w.get(cx + dx, cy + dy)
+                        .is_some_and(|t| t.terrain == Terrain::Water)
+                })
+            });
+            assert!(found, "{name} is not on the map");
+        }
+    }
+
+    #[test]
+    fn cataract_gorge_is_still_a_gorge() {
+        // The owner named this one, so it is the benchmark the elevation layer
+        // is held to. Measured off the Copernicus tile itself along lon
+        // 147.1150 from lat -41.4440 to -41.4520, the source pixels read
+        // `118 90 55 92 121 81 35 53 79 81` — a rim at 121 m and a floor at
+        // 35 m, so 86 m of true depth. (The reviewer, taking the section's
+        // first pixel as the rim rather than its fifth, measured 83 m. Both
+        // are rim pixels, on opposite shoulders; the 3 m is a choice, not a
+        // disagreement.)
+        //
+        // The shipped layer is hex-native at 16 m steps, which the Phase A
+        // spike measured at 96 m retained, or 111% — a gorge can read *deeper*
+        // than its source because a stored hex centre may land squarely in the
+        // channel where a source pixel straddled it. Across 400 comparable
+        // incised sites statewide the median is 100% and the tenth percentile
+        // 92%, so this is not one lucky gorge.
+        //
+        // The bar is 80% of 86 m. That is well clear of what the layer does
+        // and well clear of what a coarser grid would do: at 1 km the gorge is
+        // invisible, 0 m of 86 m retained.
+        let w = island();
+        let (x, y0) = tasmania::tile_of_lonlat(147.115, -41.4440);
+        let (_, y1) = tasmania::tile_of_lonlat(147.115, -41.4520);
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for y in y0.min(y1)..=y0.max(y1) {
+            let e = w.get(x, y).unwrap().elevation;
+            lo = lo.min(e);
+            hi = hi.max(e);
+        }
+        let depth = hi - lo;
+        assert!(
+            depth >= 0.8 * 86.0,
+            "Cataract Gorge reads {depth:.0} m deep against 86 m of true depth"
+        );
+    }
+
+    #[test]
+    fn a_bee_can_find_a_drink_from_anywhere_on_the_island() {
+        // `nearest_water` counts a creek as water, and this is why. S12 split
+        // the one baked water grid into open water, which is areal, and the
+        // creek network, which is lines; if the search had kept testing
+        // `Terrain::Water` alone it would have left the whole dry Midlands and
+        // the east coast hinterland with no drink inside a day's flying.
+        //
+        // Sampled rather than exhaustive: the search is a ring walk and this
+        // is a debug build, so 400 scattered land hexes is the most that can
+        // be afforded in the default run.
+        let w = island();
+        let mask = tasmania::land_mask();
+        let (mut tested, mut worst) = (0u32, 0f32);
+        for n in 0..4_000u32 {
+            let x = (n.wrapping_mul(2_654_435_761) % w.w as u32) as i32;
+            let y = (n.wrapping_mul(40_503).wrapping_add(7) % w.h as u32) as i32;
+            if !mask[y as usize * w.w as usize + x as usize] {
+                continue;
+            }
+            tested += 1;
+            let found = w.nearest_water((x, y)).expect("the island has water");
+            let d = hex::center(x, y).dist(hex::center(found.0, found.1));
+            worst = worst.max(d);
+        }
+        assert!(tested > 300, "only {tested} of the samples landed on land");
+        // 61 hexes measured over a 7,235-hex sample, 99.83% of it inside 50.
+        // The bar is set above the measurement rather than at it because this
+        // test samples 400 hexes of 2.6M and the true worst is somewhere above
+        // what either sample saw; what it is here to catch is the predicate
+        // regressing to `Terrain::Water` alone, which takes the worst to 320.
+        assert!(
+            worst <= 80.0,
+            "the driest of {tested} land hexes is {worst:.0} hexes from a drink"
+        );
+    }
+
+    #[test]
+    fn two_seeds_put_their_flowers_in_different_places_inside_the_same_country() {
+        // The owner wants seed variation without seed-invented geography. The
+        // vegetation, and therefore the terrain, is the real island's and is
+        // identical between seeds; what the seed still owns is the bloom field
+        // that decides which tiles inside a class actually flower and how
+        // thickly. Both halves are asserted here, because either one alone is
+        // satisfied by a bug: identical flora would mean the seed had stopped
+        // mattering, and differing terrain would mean it had started inventing
+        // coastlines.
+        let a = World::from_seed(11, MapKind::Tasmania);
+        let b = World::from_seed(12, MapKind::Tasmania);
+        let mut terrain_differs = 0u64;
+        let mut veg_differs = 0u64;
+        for y in (0..a.h).step_by(37) {
+            for x in (0..a.w).step_by(37) {
+                let (ta, tb) = (a.get(x, y).unwrap(), b.get(x, y).unwrap());
+                terrain_differs += (ta.terrain != tb.terrain) as u64;
+                veg_differs += (ta.veg != tb.veg) as u64;
+            }
+        }
+        assert_eq!(veg_differs, 0, "the seed moved the island's vegetation");
+        assert_eq!(terrain_differs, 0, "the seed moved the island's terrain");
+        let theirs: std::collections::HashSet<u32> = b.flora_sites.iter().copied().collect();
+        let shared = a.flora_sites.iter().filter(|k| theirs.contains(k)).count();
+        let overlap = shared as f64 / a.flora_sites.len() as f64;
+        assert!(
+            overlap < 0.9,
+            "two seeds share {:.1}% of their flowering tiles, which is not variation",
+            100.0 * overlap
+        );
     }
 }
