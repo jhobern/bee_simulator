@@ -11,7 +11,7 @@ use super::flora::{
 use super::hex;
 use super::hive::GATHER_BITE;
 use super::scale::store_units;
-use super::tasmania::{TAS_SCALE, UrbanClass, region_of, urban_at};
+use super::tasmania::{self, TAS_SCALE, UrbanClass, VegClass, region_of, urban_at};
 use super::time::{Clock, Month, Season};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +155,15 @@ impl FlowerPatch {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Tile {
     pub terrain: Terrain,
+    /// What grows here, as TASVEG groups it. Terrain says what the tile looks
+    /// like and whether a bee can land on it; this says what it is worth to
+    /// her, and four of the eleven classes draw as one `Forest`.
+    pub veg: VegClass,
+    /// Whether a bee can drink here without the tile being open water: a creek
+    /// or a drain runs through it. A creek is metres across and a hex is 170,
+    /// so it can never sensibly *be* water, but the water crew does not care
+    /// about that distinction and neither does the bee.
+    pub drinkable: bool,
     /// Height above sea level, in **metres**. See [`ELEV_FULL_SCALE_M`].
     pub elevation: f32,
 }
@@ -195,6 +204,8 @@ const BAND: i32 = CHUNK * 8;
 /// no noise lookups at all — so synthesising it costs nothing in fidelity.
 static SEA: Tile = Tile {
     terrain: Terrain::Water,
+    veg: VegClass::Unmapped,
+    drinkable: false,
     elevation: 0.0,
 };
 
@@ -1222,7 +1233,12 @@ impl World {
     pub fn flat(w: i32, h: i32, terrain: Terrain, elevation: f32) -> World {
         let mut tiles = TileGrid::new(w, h);
         for c in 0..tiles.chunks.len() {
-            tiles.chunk_mut(c).fill(Tile { terrain, elevation });
+            tiles.chunk_mut(c).fill(Tile {
+                terrain,
+                veg: VegClass::Unmapped,
+                drinkable: false,
+                elevation,
+            });
         }
         World {
             w,
@@ -1243,7 +1259,7 @@ impl World {
     }
 
     pub fn generate(w: i32, h: i32, seed: u32, rng: &mut impl Rng) -> World {
-        Self::build(w, h, seed, rng, None, None, (w / 2, h / 2))
+        Self::build(w, h, seed, rng, Layers::default(), (w / 2, h / 2))
     }
 
     /// A tiny hand-laid sampler map: one tile of every kind, laid out in a
@@ -1399,22 +1415,32 @@ impl World {
     /// starter colony is seeded in the apple country around Spreyton on the
     /// north coast (design §11.3).
     pub fn tasmania(seed: u32, rng: &mut impl Rng) -> World {
-        use super::tasmania::{TAS_COLS, TAS_ROWS, land_mask, tile_of_lonlat, water_mask};
+        use super::tasmania::{
+            ElevPlane, TAS_COLS, TAS_ROWS, creek_mask, land_mask, tile_of_lonlat, veg_layer,
+            water_mask,
+        };
         let land = land_mask();
         let water = water_mask();
+        let creek = creek_mask();
+        let veg = veg_layer();
         let start = tile_of_lonlat(146.32, -41.25); // Spreyton
         Self::build(
             TAS_COLS,
             TAS_ROWS,
             seed,
             rng,
-            Some(&land),
-            Some(&water),
+            Layers {
+                land: Some(&land),
+                water: Some(&water),
+                creek: Some(&creek),
+                veg: Some(&veg),
+                elev: Some(ElevPlane::open()),
+            },
             start,
         )
     }
 
-    /// Shared world builder. With `land = None` the whole grid is terrain
+    /// Shared world builder. With no land mask the whole grid is terrain
     /// (procedural island: low elevation carves lakes/rivers). With a land mask
     /// supplied, off-mask tiles are forced to open water and on-mask tiles are
     /// always dry land, giving the baked Tasmania coastline; `water` (inland
@@ -1425,10 +1451,10 @@ impl World {
         h: i32,
         seed: u32,
         rng: &mut impl Rng,
-        land: Option<&[bool]>,
-        water: Option<&[bool]>,
+        mut maps: Layers,
         start: (i32, i32),
     ) -> World {
+        let (land, water, creek) = (maps.land, maps.water, maps.creek);
         let elev_fbm = elevation_fbm(seed);
         let mut moist_fbm = Fbm::<Perlin>::new(seed.wrapping_add(1000));
         moist_fbm.octaves = 3;
@@ -1484,9 +1510,21 @@ impl World {
         // a save's forage block is written against.
         let (elev, moist, bloomf, lms) = (&elev_fbm, &moist_fbm, &bloom_fbm, &landmarks);
         let mut plans: Vec<TilePlan> = Vec::new();
+        let mut heights: Vec<f32> = Vec::new();
+        let veg_layer = maps.veg;
         let mut band = 0;
         while band < h {
             let band_end = (band + BAND).min(h);
+
+            // The real island's heights come out of a zlib stream in step with
+            // the bands, never all at once: the whole plane is 7.26 MB raw, an
+            // eighth of the finished world, and nothing keeps it afterwards.
+            // The predictor it is coded against only reaches to the row above,
+            // so decoding in row order is what it wants anyway.
+            if let Some(plane) = maps.elev.as_mut() {
+                plane.band(band_end - band, &mut heights);
+            }
+            let heights = &heights[..];
 
             // Pass 1 (parallel, positional): everything that is a pure function
             // of a tile's coordinates — the three FBM noise fields, terrain,
@@ -1504,6 +1542,8 @@ impl World {
                     if is_land == Some(false) {
                         return TilePlan {
                             terrain: Terrain::Water,
+                            veg: VegClass::Unmapped,
+                            drinkable: false,
                             elevation: 0.0,
                             bloom: 0.0,
                             landmark: None,
@@ -1536,9 +1576,24 @@ impl World {
                     let terrain = if is_water { Terrain::Water } else { terrain };
                     let landmark =
                         landmark_plot(lms, seed, (x, y), tile_flora_seed(seed, i as u32));
+                    // The vegetation layer is sampled where pass 1 already
+                    // stands rather than resampled onto the hex grid first:
+                    // this walk is parallel and per-tile anyway, so a gather
+                    // here is free, where a separate full-grid pass cost 17 ms
+                    // and a 7.26 MB buffer to put the answer in.
+                    let veg = veg_layer
+                        .map(|l| l.veg_at(x, y))
+                        .unwrap_or(VegClass::Unmapped);
+                    let elevation = if heights.is_empty() {
+                        e * ELEV_FULL_SCALE_M
+                    } else {
+                        heights[idx - (band * w) as usize]
+                    };
                     TilePlan {
                         terrain,
-                        elevation: e * ELEV_FULL_SCALE_M,
+                        veg,
+                        drinkable: creek.map(|m| m[idx]).unwrap_or(false),
+                        elevation,
                         bloom,
                         landmark,
                         urban: urban_at(seed, x, y),
@@ -1628,6 +1683,8 @@ impl World {
                         && matches!(terrain, Terrain::Grass | Terrain::Meadow | Terrain::Hill);
                     *t = Tile {
                         terrain: if built_up { Terrain::Town } else { terrain },
+                        veg: plan.veg,
+                        drinkable: plan.drinkable,
                         elevation: plan.elevation,
                     };
                 }
@@ -1954,13 +2011,31 @@ pub(crate) fn elevation_sampler(seed: u32) -> impl Fn(i32, i32) -> f32 {
     }
 }
 
+/// The baked layers the real island is built from. All `None` on the
+/// procedural map, which invents its own ground out of noise.
+///
+/// Gathered into one struct rather than passed as six options because they
+/// arrive and are read together, and because the elevation plane is *not* a
+/// slice: it is a zlib stream decoded a band at a time, so it has to be owned
+/// and moved in (see [`tasmania::ElevPlane`]).
+#[derive(Default)]
+struct Layers<'a> {
+    land: Option<&'a [bool]>,
+    water: Option<&'a [bool]>,
+    creek: Option<&'a [bool]>,
+    veg: Option<&'a tasmania::Layer>,
+    elev: Option<tasmania::ElevPlane>,
+}
+
 /// Positional (RNG-free) result of world-gen's parallel pass 1 for one tile:
-/// its terrain, elevation in metres, bloom-field strength and any
+/// its terrain, vegetation, elevation in metres, bloom-field strength and any
 /// named-landmark plot.
 /// Pass 2 walks these in order to add forage, keeping RNG draws deterministic.
 #[derive(Clone, Copy)]
 struct TilePlan {
     terrain: Terrain,
+    veg: VegClass,
+    drinkable: bool,
     elevation: f32,
     bloom: f32,
     landmark: Option<Plot>,
@@ -2103,17 +2178,37 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "scaffolding; records the golden Tasmania flora-site numbers"]
+    fn record_golden() {
+        for seed in [3u32, 7, 42] {
+            let w = World::from_seed(seed, MapKind::Tasmania);
+            println!(
+                "({seed}, {}, {:#018x}) fp {:#018x} head {:?} tail {:?}",
+                w.flora_sites.len(),
+                flora_sites_hash(&w.flora_sites),
+                flora_site_fingerprint(&w),
+                &w.flora_sites[..4],
+                &w.flora_sites[w.flora_sites.len() - 4..]
+            );
+        }
+    }
+
+    #[test]
     fn flora_sites_are_unchanged_by_towns() {
-        // **These are golden values taken at 96f0918, before towns existed.**
+        // **These are golden values, re-recorded during S12 Phase B.**
         // `flora_sites` is the positional key every saved forage level is
         // written against, so a change here does not fail a test so much as
-        // invalidate every player save. If this breaks, the urban overlay has
-        // moved pass 2's RNG draws — which is the one thing it may not do — and
-        // the fix is to put them back, not to re-record the numbers.
+        // invalidate every player save. They moved once, deliberately and with
+        // the owner's ruling, when the island stopped being made of noise and
+        // started being made of TASVEG: terrain changed on nearly every tile,
+        // so nothing could have preserved them. That exemption was for that
+        // package and does not generalise. If this breaks now, the urban
+        // overlay has moved pass 2's RNG draws — which is the one thing it may
+        // not do — and the fix is to put them back, not to re-record.
         for (seed, len, hash) in [
-            (3u32, 721_542usize, 0x9e06_9ac7_1f21_06dbu64),
-            (7, 722_274, 0x5735_ab8d_432e_71d3),
-            (42, 729_990, 0x6a31_98c4_05e0_1c79),
+            (3u32, 801_327usize, 0x037c_2c8e_9d15_2c97u64),
+            (7, 801_095, 0xb3d6_2ed4_dd38_6edc),
+            (42, 813_152, 0xdce3_407f_be0a_f84a),
         ] {
             let world = World::from_seed(seed, MapKind::Tasmania);
             assert_eq!(world.flora_sites.len(), len, "Tasmania seed {seed}");
@@ -2368,6 +2463,22 @@ mod tests {
             w.nectar,
             w.pollen,
         );
+    }
+
+    /// A tile is 8 bytes and must stay 8 bytes. There are 7.26M of them on the
+    /// real island, so a ninth byte is another 7.26 MB of resident memory and —
+    /// worse — a 16-byte stride that halves how many tiles a cache line holds
+    /// on every full-grid walk. Vegetation and the drinkable flag went into the
+    /// three bytes `f32` alignment was already wasting after the terrain byte,
+    /// which is why they were free.
+    #[test]
+    fn a_tile_still_fits_in_eight_bytes() {
+        assert_eq!(
+            std::mem::size_of::<Tile>(),
+            8,
+            "Tile has outgrown its padding"
+        );
+        assert_eq!(std::mem::align_of::<Tile>(), 4);
     }
 
     /// The point of the test map: every scene is one click away. That means
@@ -3025,10 +3136,14 @@ mod tests {
     #[test]
     fn the_real_islands_flowering_sites_are_where_they_have_always_been() {
         // The companion to the golden procedural record above, for the map
-        // people actually play. These numbers were read off the parent commit
-        // (58bac8d) *before* this work package touched anything, and they are
-        // what a save written against that build will hand its forage block
-        // back to.
+        // people actually play.
+        //
+        // Re-recorded during S12 Phase B. The procedural record above is still
+        // the untouched original; this one could not be, because the real
+        // island's terrain now comes from TASVEG rather than from noise and so
+        // moved on nearly every tile. Old saves therefore come back with their
+        // forage levels laid against the wrong tiles, which the owner accepted
+        // as the price; `SAVE_VERSION` was bumped rather than migrated.
         //
         // Deliberately keyed on the site list alone and not on what is growing
         // there: this package rewrote Tasmania's region menus, so the species
@@ -3038,13 +3153,13 @@ mod tests {
         // species the menu hands back, which is why the one is free and the
         // other is not.
         let a = World::from_seed(3, MapKind::Tasmania);
-        assert_eq!(a.flora_sites.len(), 721_542);
+        assert_eq!(a.flora_sites.len(), 801_327);
         assert_eq!(&a.flora_sites[..4], &[2012, 2013, 2014, 2015]);
         assert_eq!(
             &a.flora_sites[a.flora_sites.len() - 4..],
             &[7_071_914, 7_074_582, 7_074_583, 7_074_584]
         );
-        assert_eq!(flora_site_fingerprint(&a), 0x44fc_5c51_281b_f34f);
+        assert_eq!(flora_site_fingerprint(&a), 0x3492_aaae_b04c_a937);
 
         let b = World::from_seed(42, MapKind::Tasmania);
         assert_eq!(b.flora_sites.len(), 729_990);

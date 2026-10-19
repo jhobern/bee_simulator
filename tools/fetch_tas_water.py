@@ -127,7 +127,13 @@ def collect(elements, seen, lines, polys):
             if p.is_valid and not p.is_empty:
                 polys.append(p)
         elif "waterway" in tags:
-            lines.append(LineString(coords))
+            # The tag is kept, not flattened away: `waterway=river` is the
+            # trunk network -- the Derwent, the Tamar, the Gordon -- and the
+            # bake paints that as open water, while `stream` and `canal` are a
+            # metre or two across and become a tile's drinkable flag. Losing
+            # this distinction once put the Derwent and Macquarie Harbour on
+            # the map as creeks.
+            lines.append((tags["waterway"], LineString(coords)))
 
 
 def main():
@@ -205,7 +211,7 @@ def main():
         parts = list(merged.geoms) if merged.geom_type.startswith("Multi") else [merged]
         geoms = [g.simplify(args.simplify, preserve_topology=True)
                  for g in parts if km2(g) >= args.min_area]
-    ways = [g.simplify(args.simplify, preserve_topology=True) for g in lines]
+    ways = [(kind, g.simplify(args.simplify, preserve_topology=True)) for kind, g in lines]
 
     fc = {
         "type": "FeatureCollection",
@@ -213,8 +219,12 @@ def main():
             {"type": "Feature", "properties": {"kind": "lake"}, "geometry": mapping(g)}
             for g in geoms if not g.is_empty
         ] + [
-            {"type": "Feature", "properties": {"kind": "waterway"}, "geometry": mapping(g)}
-            for g in ways if not g.is_empty
+            {
+                "type": "Feature",
+                "properties": {"kind": "waterway", "waterway": kind},
+                "geometry": mapping(g),
+            }
+            for kind, g in ways if not g.is_empty
         ],
     }
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)

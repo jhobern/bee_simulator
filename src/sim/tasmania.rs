@@ -99,6 +99,17 @@ const WORLD_W: f32 = WORLD_H * (MAP_W_KM / MAP_H_KM);
 
 static MASK_ZLIB: &[u8] = include_bytes!("tasmania_mask.bin.zlib");
 static WATER_ZLIB: &[u8] = include_bytes!("tasmania_water.bin.zlib");
+static CREEK_ZLIB: &[u8] = include_bytes!("tasmania_creek.bin.zlib");
+static VEG_ZLIB: &[u8] = include_bytes!("tasmania_veg.bin.zlib");
+static ELEV_ZLIB: &[u8] = include_bytes!("tasmania_elev.bin.zlib");
+
+/// Native columns/rows of the baked landcover grids — vegetation and urban,
+/// both from TASVEG 5.0 at half the mask's resolution on each axis
+/// (0.35 × 0.70 km cells). See `tools/bake_landscape.py` for why that is the
+/// resolution: it is still two to four hexes per cell, so a colony's flight
+/// radius sees a mosaic rather than one flat class.
+const VEG_COLS: i32 = 2296;
+const VEG_ROWS: i32 = 1360;
 
 /// Inflate a zlib-compressed mask asset back to its raw header + bits.
 ///
@@ -114,30 +125,19 @@ fn inflate(compressed: &[u8]) -> Vec<u8> {
     raw
 }
 
-/// How a hex takes its value from the baked mask underneath it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Sample {
-    /// The one mask cell the hex's *centre* falls in. Right for the coastline:
-    /// a shore stays exactly where it was baked, and neither grows nor shrinks
-    /// as the mask's resolution changes.
-    Center,
-    /// Set if *any* mask cell under the hex's footprint is set. Right for
-    /// rivers, which are stroked a single mask cell wide.
-    ///
-    /// Without this, a mask finer than the grid loses water. Nothing says the
-    /// two resolutions must match — the masks are baked as sharp as the source
-    /// vectors allow, the grid is sized by [`TAS_SCALE`] — and once the mask is
-    /// the finer of the two, centre-sampling steps *over* mask cells. At the
-    /// current sizes it visits only every other mask column, so a one-cell-wide
-    /// Derwent came out as a dotted line of disconnected puddles: no river to
-    /// look at, and no reliable water for a colony to drink from. Reading the
-    /// whole footprint keeps thin features intact whatever the two resolutions
-    /// are.
-    Any,
-}
-
 /// Unpack a bit-packed mask asset (shared `MAGIC` + `u16 cols` + `u16 rows`
-/// header, then row-major bits, MSB first) and resample it onto the hex grid.
+/// header, then row-major bits, MSB first) and resample it onto the hex grid
+/// by reading the one cell each hex's centre falls in.
+///
+/// It did not always read just the centre. The masks are baked finer than the
+/// grid, so centre-sampling steps *over* cells — at the shipped sizes it visits
+/// every other mask column — and a river stroked one cell wide came out as a
+/// dotted line of puddles. The fix was to read a hex's whole [`footprint`] and
+/// take the union, which kept the rivers and cost 95 ms of a 305 ms world-gen
+/// to produce a map with 13.2% of the island under water against a real 2.3%.
+/// Both halves of that are now dealt with in the bake instead: the water mask
+/// carries lakes only, where there is nothing thin to lose, and the creeks it
+/// used to carry are a separate layer dilated offline (see [`creek_mask`]).
 ///
 /// The mask is stretched over the map's world extent so its non-square cells
 /// land on the right ground. Because hexes are laid out in world space —
@@ -146,7 +146,7 @@ enum Sample {
 /// under a stretch of coast really is the baked coast there, stagger and all.
 ///
 /// Returns a row-major `bool` grid of `TAS_COLS * TAS_ROWS` hexes.
-fn unpack_mask(bytes: &[u8], magic: &[u8; 4], sample: Sample) -> Vec<bool> {
+fn unpack_mask(bytes: &[u8], magic: &[u8; 4]) -> Vec<bool> {
     debug_assert_eq!(&bytes[0..4], magic, "bad Tasmania mask magic");
     let cols = u16::from_le_bytes([bytes[4], bytes[5]]) as i32;
     let rows = u16::from_le_bytes([bytes[6], bytes[7]]) as i32;
@@ -160,9 +160,6 @@ fn unpack_mask(bytes: &[u8], magic: &[u8; 4], sample: Sample) -> Vec<bool> {
     let native: Vec<bool> = (0..native_len)
         .map(|i| (bits[i >> 3] >> (7 - (i & 7))) & 1 == 1)
         .collect();
-    // Mask cells per hex on each axis, which is what decides whether sampling
-    // the footprint costs anything at all: at parity this is one cell and `Any`
-    // is simply `Center`.
     let (px, py) = (cols as f32 / WORLD_W, rows as f32 / WORLD_H);
     let mut out = vec![false; (TAS_COLS * TAS_ROWS) as usize];
     for y in 0..TAS_ROWS {
@@ -170,14 +167,7 @@ fn unpack_mask(bytes: &[u8], magic: &[u8; 4], sample: Sample) -> Vec<bool> {
             let c = hex::center(x, y);
             let sx = ((c.x * px) as i32).clamp(0, cols - 1);
             let sy = ((c.y * py) as i32).clamp(0, rows - 1);
-            let hit = match sample {
-                Sample::Center => native[(sy * cols + sx) as usize],
-                Sample::Any => {
-                    let (x0, y0, x1, y1) = footprint(c, px, py, cols, rows);
-                    (y0..=y1).any(|my| (x0..=x1).any(|mx| native[(my * cols + mx) as usize]))
-                }
-            };
-            out[(y * TAS_COLS + x) as usize] = hit;
+            out[(y * TAS_COLS + x) as usize] = native[(sy * cols + sx) as usize];
         }
     }
     out
@@ -190,6 +180,7 @@ fn unpack_mask(bytes: &[u8], magic: &[u8; 4], sample: Sample) -> Vec<bool> {
 /// half a row above and below, so consecutive hexes' footprints meet edge to
 /// edge: between them they cover every mask cell, and nothing baked into the
 /// mask can fall down a gap. Always at least one cell, however coarse the mask.
+#[cfg(test)]
 fn footprint(c: Vec2, px: f32, py: f32, cols: i32, rows: i32) -> (i32, i32, i32, i32) {
     let x0 = (((c.x - hex::COL_STEP * 0.5) * px).floor() as i32).clamp(0, cols - 1);
     let x1 = (((c.x + hex::COL_STEP * 0.5) * px).ceil() as i32 - 1).clamp(x0, cols - 1);
@@ -201,15 +192,255 @@ fn footprint(c: Vec2, px: f32, py: f32, cols: i32, rows: i32) -> (i32, i32, i32,
 /// The baked land mask: a row-major `bool` grid of `TAS_COLS * TAS_ROWS` tiles
 /// (`true` = land, `false` = open sea).
 pub fn land_mask() -> Vec<bool> {
-    unpack_mask(&inflate(MASK_ZLIB), b"TASM", Sample::Center)
+    unpack_mask(&inflate(MASK_ZLIB), b"TASM")
 }
 
-/// The baked inland-water mask (rivers + lakes): a row-major `bool` grid of
-/// `TAS_COLS * TAS_ROWS` tiles (`true` = fresh water). These sit *on* land in
-/// [`land_mask`] but world-gen paints them as [`super::world::Terrain::Water`]
-/// so the Tamar, Derwent and the western lakes read on the map.
+/// The baked inland-water mask (lakes and estuaries): a row-major `bool` grid
+/// of `TAS_COLS * TAS_ROWS` tiles (`true` = fresh water). These sit *on* land
+/// in [`land_mask`] but world-gen paints them as
+/// [`super::world::Terrain::Water`] so the Tamar, Derwent and the western lakes
+/// read on the map.
+///
+/// Centre-sampled, which it could not be while the mask also carried creeks
+/// stroked one cell wide. Those now live in [`creek_mask`], dilated in the
+/// bake, and with nothing thin left in this layer the footprint scan bought
+/// nothing but 77 ms.
 pub fn water_mask() -> Vec<bool> {
-    unpack_mask(&inflate(WATER_ZLIB), b"TASW", Sample::Any)
+    unpack_mask(&inflate(WATER_ZLIB), b"TASW")
+}
+
+/// The baked creek mask: every waterway OpenStreetMap knows, stroked one cell
+/// wide and then dilated two cells either side in the bake.
+///
+/// A creek is a few metres across and a hex is 170, so a creek can never
+/// sensibly *be* a water tile — but a bee drinks from one all the same, which
+/// is what [`super::world::Tile::drinkable`] records. Measured on the hex grid
+/// this reaches 12.7% of land against the 13.2% the old footprint-sampled
+/// water mask covered, so the water crew keeps its reach and the map loses its
+/// painted-on rivers.
+pub fn creek_mask() -> Vec<bool> {
+    unpack_mask(&inflate(CREEK_ZLIB), b"TASC")
+}
+
+/// What grows on a tile, as TASVEG 5.0 groups it.
+///
+/// The discriminants are `VEG_GRP_CODE` from the TASVEG metadata statement,
+/// unchanged, so the baked layer *is* this enum and there is no translation
+/// table to get wrong. This is deliberately **not** [`super::world::Terrain`]:
+/// terrain decides a colour and whether a bee can land, vegetation decides what
+/// flowers and how well, and four of the eleven groups draw as one `Forest`
+/// while meaning four quite different things to a colony.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum VegClass {
+    /// Open sea, and the handful of cells no TASVEG polygon covers. The bake
+    /// fills every land cell, so on the real island this is the ocean only.
+    Unmapped = 0,
+    /// 22.9% of land. The workhorse: *E. globulus*, *E. viminalis*, stringybark
+    /// over bursaria and wattle, and S7's spring-to-autumn backbone.
+    DryEucalypt = 1,
+    /// 16.6%. Tall *E. obliqua*/*regnans*, flowering irregularly 50 m up; the
+    /// understorey carries most of what a colony actually gets.
+    WetEucalypt = 2,
+    /// 11.1%. **Leatherwood** — *Eucryphia lucida* grows here and effectively
+    /// nowhere else, and it is the best honey on the island.
+    Rainforest = 3,
+    /// 2.9%. Blackwood, she-oak, *Banksia marginata*: small, and good out of
+    /// season.
+    NonEucalypt = 4,
+    /// 0.5%. Poor nectar, reliable water.
+    Wetland = 5,
+    /// 6.4%. *Leptospermum* tea-tree and coastal heath — excellent per hectare.
+    Scrub = 6,
+    /// 1.9%. Alpine, and 99.9% of it is above 600 m, which is why elevation
+    /// never needs to classify terrain itself.
+    HighlandTreeless = 7,
+    /// 8.7%. **Buttongrass, and a forage desert**: sedges are wind-pollinated.
+    /// The most important negative class on the map.
+    Moorland = 8,
+    /// 1.9%. Modest native forbs.
+    NativeGrassland = 9,
+    /// 23.9%. Clover pasture, canola, poppies, orchards, and the blackberry and
+    /// gorse in the hedgerows — in truth the best forage in Tasmania.
+    Modified = 10,
+    /// 3.2%. Lakes, rock, scree and sand.
+    OtherNatural = 11,
+}
+
+impl VegClass {
+    /// Every class, so an exhaustive sweep cannot quietly miss one.
+    pub const ALL: [VegClass; 11] = [
+        VegClass::DryEucalypt,
+        VegClass::WetEucalypt,
+        VegClass::Rainforest,
+        VegClass::NonEucalypt,
+        VegClass::Wetland,
+        VegClass::Scrub,
+        VegClass::HighlandTreeless,
+        VegClass::Moorland,
+        VegClass::NativeGrassland,
+        VegClass::Modified,
+        VegClass::OtherNatural,
+    ];
+
+    /// Read a baked byte. Anything outside 1..=11 is open sea.
+    fn from_code(c: u8) -> VegClass {
+        match c {
+            1..=11 => VegClass::ALL[c as usize - 1],
+            _ => VegClass::Unmapped,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            VegClass::Unmapped => "Unmapped",
+            VegClass::DryEucalypt => "Dry eucalypt forest",
+            VegClass::WetEucalypt => "Wet eucalypt forest",
+            VegClass::Rainforest => "Rainforest",
+            VegClass::NonEucalypt => "Non-eucalypt forest",
+            VegClass::Wetland => "Saltmarsh and wetland",
+            VegClass::Scrub => "Scrub and heathland",
+            VegClass::HighlandTreeless => "Highland treeless",
+            VegClass::Moorland => "Moorland",
+            VegClass::NativeGrassland => "Native grassland",
+            VegClass::Modified => "Modified land",
+            VegClass::OtherNatural => "Other natural",
+        }
+    }
+}
+
+/// A baked byte-per-cell layer, read at its own resolution.
+///
+/// World-gen samples these where it stands rather than resampling them onto the
+/// hex grid first: pass 1 is already a per-tile parallel walk, so a gather
+/// there costs nothing, where a separate full-grid resample cost 17 ms and a
+/// 7.26 MB scratch buffer to put the answer in.
+pub struct Layer {
+    cols: i32,
+    rows: i32,
+    /// Cells per world unit on each axis.
+    px: f32,
+    py: f32,
+    cells: Vec<u8>,
+}
+
+impl Layer {
+    fn unpack(bytes: &[u8], magic: &[u8; 4]) -> Layer {
+        debug_assert_eq!(&bytes[0..4], magic, "bad Tasmania layer magic");
+        let cols = u16::from_le_bytes([bytes[4], bytes[5]]) as i32;
+        let rows = u16::from_le_bytes([bytes[6], bytes[7]]) as i32;
+        debug_assert_eq!(
+            (cols, rows),
+            (VEG_COLS, VEG_ROWS),
+            "landcover grid size drifted"
+        );
+        Layer {
+            cols,
+            rows,
+            px: cols as f32 / WORLD_W,
+            py: rows as f32 / WORLD_H,
+            cells: bytes[8..(8 + (cols * rows) as usize)].to_vec(),
+        }
+    }
+
+    /// The cell hex `(x, y)`'s centre falls in.
+    fn at(&self, x: i32, y: i32) -> u8 {
+        let c = hex::center(x, y);
+        let sx = ((c.x * self.px) as i32).clamp(0, self.cols - 1);
+        let sy = ((c.y * self.py) as i32).clamp(0, self.rows - 1);
+        self.cells[(sy * self.cols + sx) as usize]
+    }
+}
+
+/// The baked TASVEG vegetation layer, at its own resolution.
+pub fn veg_layer() -> Layer {
+    Layer::unpack(&inflate(VEG_ZLIB), b"TASV")
+}
+
+impl Layer {
+    /// What grows on hex `(x, y)`.
+    pub fn veg_at(&self, x: i32, y: i32) -> VegClass {
+        VegClass::from_code(self.at(x, y))
+    }
+}
+
+/// The elevation plane, decoded a band of rows at a time.
+///
+/// The plane is one byte per hex — 2670 × 2720, 7.26 MB raw — and inflating all
+/// of it at once would hold 13% of the finished world's own size in a scratch
+/// buffer nobody keeps. The MED predictor each byte is coded against reaches
+/// only to the row above, so decoding is row-sequential anyway and handing
+/// world-gen one band at a time is the natural shape rather than an imposition.
+pub struct ElevPlane {
+    zlib: flate2::read::ZlibDecoder<&'static [u8]>,
+    cols: usize,
+    /// Metres per stored step. 16 m is ±0.05 °C at the lapse rate.
+    step: f32,
+    /// The row above the next one to decode: the predictor's `up` and `ul`.
+    prev: Vec<u8>,
+}
+
+impl ElevPlane {
+    /// Open the plane and read its header.
+    pub fn open() -> ElevPlane {
+        use std::io::Read;
+        let mut zlib = flate2::read::ZlibDecoder::new(ELEV_ZLIB);
+        let mut head = [0u8; 10];
+        zlib.read_exact(&mut head)
+            .expect("baked Tasmania elevation is not valid zlib");
+        debug_assert_eq!(&head[0..4], b"TASE", "bad Tasmania elevation magic");
+        let cols = u16::from_le_bytes([head[4], head[5]]) as i32;
+        let rows = u16::from_le_bytes([head[6], head[7]]) as i32;
+        debug_assert_eq!(
+            (cols, rows),
+            (TAS_COLS, TAS_ROWS),
+            "elevation grid is not the world grid"
+        );
+        let step = u16::from_le_bytes([head[8], head[9]]) as f32;
+        ElevPlane {
+            zlib,
+            cols: cols as usize,
+            step,
+            prev: vec![0; cols as usize],
+        }
+    }
+
+    /// Decode the next `rows` rows, in metres, row-major.
+    ///
+    /// MED (LOCO-I) prediction: each byte is coded against the median-edge
+    /// predictor of its left, upper and upper-left neighbours, which is what
+    /// takes the plane from 1,264,563 compressed bytes to 919,853.
+    pub fn band(&mut self, rows: i32, out: &mut Vec<f32>) {
+        use std::io::Read;
+        let cols = self.cols;
+        out.clear();
+        out.reserve(cols * rows.max(0) as usize);
+        let mut res = vec![0u8; cols];
+        let mut row = vec![0u8; cols];
+        for _ in 0..rows {
+            self.zlib
+                .read_exact(&mut res)
+                .expect("baked Tasmania elevation ended early");
+            let (mut left, mut ul) = (0i32, 0i32);
+            for x in 0..cols {
+                let up = self.prev[x] as i32;
+                let (mx, mn) = (left.max(up), left.min(up));
+                let med = if ul >= mx {
+                    mn
+                } else if ul <= mn {
+                    mx
+                } else {
+                    left + up - ul
+                };
+                let v = (med + res[x] as i32) & 0xFF;
+                row[x] = v as u8;
+                out.push(v as f32 * self.step);
+                ul = up;
+                left = v;
+            }
+            std::mem::swap(&mut self.prev, &mut row);
+        }
+    }
 }
 
 /// Map a geographic coordinate to its hex on the Tasmania grid, clamped to the
@@ -939,24 +1170,54 @@ mod tests {
     }
 
     #[test]
-    fn a_finer_mask_needs_footprint_sampling_to_keep_its_rivers() {
-        // Why `Sample::Any` exists. The masks are baked as sharp as the source
-        // vectors allow and the grid is sized by `TAS_SCALE`; nothing keeps the
-        // two in step. Where the mask is the finer, a hex's centre lands in only
-        // some of the cells it covers, so a river stroked one cell wide is
-        // sampled full of holes — which is what `Sample::Any` is for.
+    fn the_bake_widens_the_creeks_because_centre_sampling_skips_columns() {
+        // The masks are baked as sharp as the source vectors allow and the grid
+        // is sized by `TAS_SCALE`; nothing keeps the two in step. Where the mask
+        // is the finer, a hex's centre lands in only some of the cells it
+        // covers, so a line stroked one cell wide is sampled full of holes.
+        // World-gen used to answer that by reading each hex's whole footprint,
+        // at 95 ms; the creeks are now dilated in the bake instead, which costs
+        // nothing at run time and — because zlib likes longer runs — is also
+        // the smaller asset.
         let (px, _) = (MASK_COLS as f32 / WORLD_W, MASK_ROWS as f32 / WORLD_H);
         assert!(
             px > 1.05,
             "the shipped mask is no longer finer than the grid ({px} cells per hex); \
-             if that is deliberate, `Sample::Any` costs nothing, but this test \
+             if that is deliberate the bake need not dilate, but this test \
              should be revisited"
         );
         // Consecutive hex centres skip at least one mask column somewhere along
-        // the row: those are the cells centre-sampling never sees.
+        // the row: those are the cells centre-sampling never sees, and so the
+        // width the dilation has to make up.
         let centres: Vec<i32> = (0..64).map(|x| (hex::center(x, 0).x * px) as i32).collect();
         let skipped = centres.windows(2).filter(|w| w[1] - w[0] > 1).count();
-        assert!(skipped > 0, "no mask column is skipped, so nothing to fix");
+        assert!(
+            skipped > 0,
+            "no mask column is skipped, so nothing to widen"
+        );
+    }
+
+    #[test]
+    fn creeks_reach_as_far_as_the_footprint_scan_used_to() {
+        // The old whole-footprint water mask put 13.2% of land hexes within
+        // reach of water, nearly all of it creeks painted as lakes. Splitting
+        // them out has to keep that reach or the drinking foragers lose it:
+        // lakes (centre-sampled) plus dilated creeks measured 14.9%.
+        let land = land_mask();
+        let water = water_mask();
+        let creek = creek_mask();
+        let n = land.iter().filter(|&&l| l).count() as f32;
+        let wet = land
+            .iter()
+            .zip(water.iter().zip(creek.iter()))
+            .filter(|&(&l, (&w, &c))| l && (w || c))
+            .count() as f32;
+        let pct = 100.0 * wet / n;
+        assert!(
+            (13.2..=17.0).contains(&pct),
+            "water or creek on {pct:.2}% of land hexes, against 14.9% when \
+             measured and 13.2% under the old footprint-sampled water mask"
+        );
     }
 
     #[test]
