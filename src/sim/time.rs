@@ -592,7 +592,7 @@ pub struct Climate {
     /// Getting that wrong is not a rounding error: the Highlands station is
     /// Liawenee at 1,054.8 m, so treating its normals as sea-level readings
     /// and then subtracting a kilometre of lapse would chill the Central
-    /// Plateau by 6.9 °C on top of the cold it already has.
+    /// Plateau by 6.5 °C on top of the cold it already has.
     pub elev_m: f32,
     /// Multiplier on windy likelihood on a dry day (Bass Strait is the windiest
     /// place in the state).
@@ -650,16 +650,24 @@ const SNOW_TEMP_C: f32 = 2.0;
 
 /// How fast the air cools with height, in °C per metre.
 ///
-/// −6.5 °C/km is the international standard atmosphere's lapse rate, and it is
-/// what is used here. Tasmania's own measured rate is a little gentler:
-/// against Hobart (29.4 m, 13.28 °C annual mean) Liawenee (1,054.8 m, 6.93 °C)
-/// gives **−6.19 °C/km**, and the spread across the island's stations runs
-/// −5.2 to −6.7 °C/km with a seasonal swing from −5.4 in summer to −6.8 in
-/// spring. The standard value is kept because it sits inside that spread,
-/// because it is the number anyone checking this will recognise, and because
-/// the 0.3 °C/km difference is 0.3 °C at the top of Mount Ossa — smaller than
-/// the ±3 °C anomaly every spell already draws.
-const LAPSE_C_PER_M: f32 = -0.0065;
+/// **−6.19 °C/km is Tasmania's own measured rate**, and it is what is used
+/// here: against Hobart (29.4 m, 13.28 °C annual mean) Liawenee (1,054.8 m,
+/// 6.93 °C) gives 6.35 °C over 1,025.4 m. The spread across the island's
+/// stations runs −5.2 to −6.7 °C/km, with a seasonal swing from −5.4 in
+/// summer to −6.8 in spring, so the island's pair-measured figure sits
+/// comfortably mid-range rather than being an outlier of the two stations
+/// that produced it.
+///
+/// The international standard atmosphere's −6.5 °C/km was considered and
+/// rejected, and is named here because it is the number anyone checking this
+/// will expect to find. It sits inside the island's spread and the difference
+/// it makes is small — 0.31 °C/km, which over Mount Ossa's 1,617 m is 0.50 °C
+/// at the summit (0.49 °C measured from Hobart's station height rather than
+/// from sea level), against the ±3 °C anomaly every spell already draws. But
+/// small is not the test. A measured local figure exists, it costs exactly
+/// the same to use, and an accurate simulation is this project's first
+/// priority, so the local measurement wins over the textbook one.
+const LAPSE_C_PER_M: f32 = -0.00619;
 
 /// Slowly-changing weather layered on top of the local station's normals.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -1620,10 +1628,10 @@ mod tests {
         high.update(&clock, &climate, climate.elev_m + 1000.0, &mut rng);
         // `update` only redraws when the spell has run out, and it has not, so
         // the sky and both anomalies are identical and the whole difference is
-        // the height. A kilometre at -6.5 °C/km.
+        // the height. A kilometre at Tasmania's measured -6.19 °C/km.
         let drop = low.temperature(&clock) - high.temperature(&clock);
         assert!(
-            (drop - 6.5).abs() < 0.01,
+            (drop - 6.19).abs() < 0.01,
             "a kilometre of climb is worth {drop:.2} °C"
         );
     }
@@ -1636,7 +1644,7 @@ mod tests {
         // at 1,054.8 m, and its published normals already contain every degree
         // of that height. Treating them as sea-level readings and then
         // subtracting the climb a second time would chill the whole Central
-        // Plateau by 6.9 °C — not a rounding error, a different climate.
+        // Plateau by 6.5 °C — not a rounding error, a different climate.
         //
         // So a yard at the station's own height must read exactly the
         // station's own temperature, with no correction at all.
@@ -1657,7 +1665,7 @@ mod tests {
         let mut below = w;
         below.update(&clock, &highlands, highlands.elev_m - 200.0, &mut rng);
         assert!(below.temperature(&clock) > w.temperature(&clock));
-        assert!((below.lapse() - 1.3).abs() < 0.01, "{}", below.lapse());
+        assert!((below.lapse() - 1.238).abs() < 0.01, "{}", below.lapse());
     }
 
     #[test]
@@ -1673,14 +1681,15 @@ mod tests {
         // correction is cooling on average, it is a degree or two rather than
         // ten, and the Highlands are not the coldest-corrected region despite
         // being the highest — which is exactly what referencing each station
-        // to itself buys. Measured on seed 3 over 2,644 land samples, the
-        // island-wide mean correction is **−1.39 °C**, against −2.38 °C had it
-        // been taken from sea level. The Highlands are where the two part
-        // company: referenced to Liawenee the region averages **+1.96 °C** —
-        // *warming*, because most of its tiles are on the slopes below the
-        // 1,054.8 m station — while a sea-level reference would have given it
-        // −4.90 °C. That 6.86 °C is the bug this guards against, and it is a
-        // whole climate, not a rounding error.
+        // to itself buys. Measured on seed 3 over 2,641 land samples at
+        // Tasmania's own −6.19 °C/km, the island-wide mean correction is
+        // **−1.32 °C**, against −2.27 °C had it been taken from sea level.
+        // The Highlands are where the two part company: referenced to
+        // Liawenee the region averages **+1.86 °C** — *warming*, because most
+        // of its tiles are on the slopes below the 1,054.8 m station — while
+        // a sea-level reference would have given it −4.67 °C. That 6.53 °C is
+        // the bug this guards against, and it is a whole climate, not a
+        // rounding error.
         use crate::sim::world::{MapKind, World};
         let world = World::from_seed(3, MapKind::Tasmania);
         let mask = crate::sim::tasmania::land_mask();

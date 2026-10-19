@@ -101,6 +101,7 @@ static MASK_ZLIB: &[u8] = include_bytes!("tasmania_mask.bin.zlib");
 static WATER_ZLIB: &[u8] = include_bytes!("tasmania_water.bin.zlib");
 static CREEK_ZLIB: &[u8] = include_bytes!("tasmania_creek.bin.zlib");
 static VEG_ZLIB: &[u8] = include_bytes!("tasmania_veg.bin.zlib");
+static URBAN_ZLIB: &[u8] = include_bytes!("tasmania_urban.bin.zlib");
 static ELEV_ZLIB: &[u8] = include_bytes!("tasmania_elev.bin.zlib");
 
 /// Native columns/rows of the baked landcover grids — vegetation and urban,
@@ -362,6 +363,40 @@ impl Layer {
     pub fn veg_at(&self, x: i32, y: i32) -> VegClass {
         VegClass::from_code(self.at(x, y))
     }
+
+    /// Whether any cell in the 3x3 block around hex `(x, y)`'s own cell is
+    /// non-zero. [`urban_at`] uses it to find the fringe: TASVEG has no
+    /// "fringe" class, and a ring one cell wide around the mapped urban
+    /// polygons is the closest honest stand-in for the ragged edge where
+    /// gardens give out into paddock.
+    ///
+    /// One cell is about 300 m east-west and 560 m north-south at the baked
+    /// 2296x1360, so this is a fringe of roughly the same width as a street
+    /// of houses backing onto a paddock — not the 2 km rings `TOWNS` drew.
+    fn any_near(&self, x: i32, y: i32) -> bool {
+        let c = hex::center(x, y);
+        let sx = ((c.x * self.px) as i32).clamp(0, self.cols - 1);
+        let sy = ((c.y * self.py) as i32).clamp(0, self.rows - 1);
+        for ny in (sy - 1).max(0)..=(sy + 1).min(self.rows - 1) {
+            for nx in (sx - 1).max(0)..=(sx + 1).min(self.cols - 1) {
+                if self.cells[(ny * self.cols + nx) as usize] != 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// The baked TASVEG urban layer, at its own resolution.
+///
+/// Two codes, both straight from TASVEG 5.0: `FUR` (urban/residential) is 1
+/// and `FUM` (urban, built-up) is 2. Together they are 729 km2 — FUM 232 plus
+/// FUR 497 — or 1.06% of Tasmania, which is comfortably inside the 0.5-1.5%
+/// band S13 assumed when it set the garden weights, so nothing of S13's
+/// needed revisiting when this replaced its table.
+pub fn urban_layer() -> Layer {
+    Layer::unpack(&inflate(URBAN_ZLIB), b"TASU")
 }
 
 /// The elevation plane, decoded a band of rows at a time.
