@@ -1575,7 +1575,7 @@ impl GuiApp {
         }
         // Expanding the operation: drop a fresh apiary on the cursor tile. Shown
         // on the overworld, where the cursor picks the site (the sim validates
-        // open, empty land clear of other yards; see `App::buy_apiary`).
+        // dry, empty ground clear of other yards; see `App::buy_apiary`).
         if cur_view == GuiView::Overworld {
             let afford = a.wallet >= APIARY_COST;
             let buy = ui.add_enabled(
@@ -1587,7 +1587,7 @@ impl GuiApp {
             }
             let hint = if !can_buy_apiary {
                 format!(
-                    "Move the cursor onto open, empty land ≥{MIN_APIARY_DIST} tiles from other yards"
+                    "Move the cursor onto empty dry ground ≥{MIN_APIARY_DIST} tiles from other yards"
                 )
             } else if !afford {
                 format!("Need ${APIARY_COST} to buy an apiary")

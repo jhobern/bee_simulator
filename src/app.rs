@@ -991,6 +991,39 @@ impl Default for App {
     }
 }
 
+/// Whether an apiary can stand on this terrain. A **denylist of one**, and
+/// written that way deliberately: open water is the only ground a hive cannot
+/// have, because a hive needs somewhere dry to stand.
+///
+/// This used to be an allowlist — `Grass | Meadow | Forest`, with `Town` added
+/// later by S13 — and it was never a design decision. It was written in August
+/// when `Hill` was 0.5% of the map, so excluding hills cost nothing and nobody
+/// wrote down a reason. S12 makes that accidental exclusion expensive: real
+/// elevation takes `Hill` to roughly 21% of land, and the new `Terrain::Moor`
+/// is a further 8.7%, so a fifth of the island would have become unbuildable
+/// as a side effect of a map change, by omission from a `matches!` arm.
+///
+/// Inverting it to a denylist is the point. A terrain name is a crude proxy
+/// for what actually decides a site, which is the forage inside
+/// [`FORAGE_RADIUS`] — 12 hexes, about 2 km. Buttongrass moor really is a
+/// forage desert, since sedges are wind-pollinated and a moor hex yields
+/// nothing itself, but a moor tile with scrub or wet forest within reach is a
+/// perfectly sound yard, and the centre tile's name cannot tell you which you
+/// have.
+///
+/// And a poor site is a recoverable mistake rather than a dead loss: hives are
+/// to become movable between apiaries in a future work package, so the player
+/// who builds on bare moor is out the [`APIARY_COST`] and nothing else — the
+/// colonies themselves can be walked out to better country. There is no
+/// stranded investment here to protect anyone from.
+///
+/// So: a terrain variant added tomorrow defaults to buildable, and the thing
+/// that has to be argued for in code is the exclusion. Please do not helpfully
+/// turn this back into an allowlist.
+pub fn apiary_can_stand_on(terrain: Terrain) -> bool {
+    !matches!(terrain, Terrain::Water)
+}
+
 impl App {
     pub fn new() -> Self {
         Self::with_seed(rand::random())
@@ -2148,9 +2181,9 @@ impl App {
     }
 
     /// Buy and place a fresh apiary on the cursor's map tile. Validates the
-    /// wallet, that the tile is explored open land (not water), and that it sits
-    /// clear of every existing apiary, then deducts the cost, spawns a starter
-    /// hive there and selects the new yard.
+    /// wallet, that the tile is dry ground (see [`apiary_can_stand_on`]), and
+    /// that it sits clear of every existing apiary, then deducts the cost,
+    /// spawns a starter hive there and selects the new yard.
     pub fn buy_apiary(&mut self) {
         let pos = self.cursor;
         if self.apiary_at(pos).is_some() {
@@ -2160,15 +2193,10 @@ impl App {
         let land_ok = self
             .world
             .get(pos.0, pos.1)
-            .map(|t| {
-                matches!(
-                    t.terrain,
-                    Terrain::Grass | Terrain::Meadow | Terrain::Forest | Terrain::Town
-                )
-            })
+            .map(|t| apiary_can_stand_on(t.terrain))
             .unwrap_or(false);
         if !land_ok {
-            self.set_toast("Need open land (grass, meadow, forest or town) to place an apiary");
+            self.set_toast("A hive needs dry ground \u{2014} this tile is open water");
             return;
         }
         let too_close = self
@@ -2232,9 +2260,15 @@ impl App {
         self.apiaries.iter().position(|a| a.pos == pos)
     }
 
-    /// Whether a new apiary could be bought onto the cursor tile: explored open
-    /// land, empty of any apiary, and clear of every existing yard. Ignores the
-    /// wallet so the panel can advertise the price even when the player is short.
+    /// Whether a new apiary could be bought onto the cursor tile: dry ground
+    /// (see [`apiary_can_stand_on`]), empty of any apiary, and clear of every
+    /// existing yard. Ignores the wallet so the panel can advertise the price
+    /// even when the player is short.
+    ///
+    /// Shares its terrain rule with [`App::buy_apiary`] rather than carrying a
+    /// second copy. The two used to hold the same `matches!` arm written out
+    /// twice, which is exactly the shape S13's `want_tree` invariant warns
+    /// about: two copies of a rule that must agree, and nothing making them.
     pub fn can_place_apiary_here(&self) -> bool {
         let pos = self.cursor;
         if self.apiary_at(pos).is_some() {
@@ -2243,12 +2277,7 @@ impl App {
         let land_ok = self
             .world
             .get(pos.0, pos.1)
-            .map(|t| {
-                matches!(
-                    t.terrain,
-                    Terrain::Grass | Terrain::Meadow | Terrain::Forest | Terrain::Town
-                )
-            })
+            .map(|t| apiary_can_stand_on(t.terrain))
             .unwrap_or(false);
         if !land_ok {
             return false;

@@ -120,7 +120,7 @@ fn adding_hives_grows_the_apiary_and_all_forage() {
 
 #[test]
 fn buying_an_apiary_places_a_second_yard_and_charges_the_wallet() {
-    use crate::sim::{APIARY_COST, MIN_APIARY_DIST, Terrain};
+    use crate::sim::{APIARY_COST, MIN_APIARY_DIST};
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
 
@@ -139,12 +139,14 @@ fn buying_an_apiary_places_a_second_yard_and_charges_the_wallet() {
             if dx * dx + dy * dy < clear {
                 continue;
             }
-            if app.world.get(x, y).is_some_and(|t| {
-                matches!(
-                    t.terrain,
-                    Terrain::Grass | Terrain::Meadow | Terrain::Forest
-                )
-            }) {
+            // The shared predicate, not a third copy of it: this hunt used to
+            // carry its own `matches!` arm, and a placement rule written out
+            // in three places is a rule with nothing keeping the three honest.
+            if app
+                .world
+                .get(x, y)
+                .is_some_and(|t| crate::app::apiary_can_stand_on(t.terrain))
+            {
                 app.world.set_explored(x, y, true);
                 target = Some((x, y));
                 break 'find;
@@ -190,7 +192,7 @@ fn buying_an_apiary_places_a_second_yard_and_charges_the_wallet() {
 
 #[test]
 fn a_placed_apiary_forages_around_its_own_base() {
-    use crate::sim::{APIARY_COST, MIN_APIARY_DIST, Terrain};
+    use crate::sim::{APIARY_COST, MIN_APIARY_DIST};
 
     let mut app = App::new();
     let home = app.world.hive_pos;
@@ -202,12 +204,14 @@ fn a_placed_apiary_forages_around_its_own_base() {
             if dx * dx + dy * dy < clear {
                 continue;
             }
-            if app.world.get(x, y).is_some_and(|t| {
-                matches!(
-                    t.terrain,
-                    Terrain::Grass | Terrain::Meadow | Terrain::Forest
-                )
-            }) {
+            // The shared predicate, not a third copy of it: this hunt used to
+            // carry its own `matches!` arm, and a placement rule written out
+            // in three places is a rule with nothing keeping the three honest.
+            if app
+                .world
+                .get(x, y)
+                .is_some_and(|t| crate::app::apiary_can_stand_on(t.terrain))
+            {
                 app.world.set_explored(x, y, true);
                 target = Some((x, y));
                 break 'find;
@@ -2407,6 +2411,111 @@ fn a_nucleus_colony_needs_woodenware_and_comes_with_bees_and_a_queen() {
     );
 }
 
+/// A stored tile well clear of every yard, for the placement tests below to
+/// paint. Stored matters: the open sea is synthesised rather than kept, so a
+/// sea coordinate answers `get` and not `get_mut`.
+fn a_free_tile(app: &mut App) -> (i32, i32) {
+    use crate::sim::MIN_APIARY_DIST;
+    let home = app.apiaries[0].pos;
+    let candidates: Vec<(i32, i32)> = app
+        .world
+        .tiles()
+        .map(|(x, y, _)| (x, y))
+        .filter(|&(x, y)| {
+            let (dx, dy) = (x - home.0, y - home.1);
+            dx * dx + dy * dy >= (MIN_APIARY_DIST + 6) * (MIN_APIARY_DIST + 6)
+        })
+        .take(400_000)
+        .collect();
+    candidates
+        .into_iter()
+        .find(|&(x, y)| app.world.get_mut(x, y).is_some())
+        .expect("the map has a stored tile with room for a second yard")
+}
+
+#[test]
+fn an_apiary_can_stand_on_moor_and_on_hill() {
+    use crate::sim::Terrain;
+    // The owner's ruling, Oct 2026. Both were refused before — `Hill` by an
+    // accident of history (it was 0.5% of the map when the allowlist was
+    // written in August and nobody recorded a reason) and `Moor` by not
+    // existing yet. S12 makes both real: elevation takes `Hill` to roughly 21%
+    // of land and buttongrass is a further 8.7%, so this is nearly a third of
+    // the island.
+    //
+    // Buttongrass genuinely yields nothing — the sedges are wind-pollinated —
+    // but `FORAGE_RADIUS` is 12 hexes, so what a yard is worth is decided two
+    // kilometres out, not on the tile the hives stand on. And the mistake is
+    // recoverable: hives are to become movable between apiaries, so a bad site
+    // costs the APIARY_COST and nothing more.
+    let mut app = App::with_seed(5150);
+    app.view = crate::app::ViewMode::Overworld;
+    app.wallet = 10_000;
+    let spot = a_free_tile(&mut app);
+    app.cursor = spot;
+    for terrain in [Terrain::Moor, Terrain::Hill] {
+        app.world.get_mut(spot.0, spot.1).unwrap().terrain = terrain;
+        assert!(
+            app.can_place_apiary_here(),
+            "{terrain:?} should take a yard"
+        );
+    }
+}
+
+#[test]
+fn an_apiary_cannot_stand_on_open_water() {
+    use crate::sim::Terrain;
+    // The one exclusion, and the only one the owner wants: a hive needs dry
+    // ground to stand on.
+    let mut app = App::with_seed(5150);
+    app.view = crate::app::ViewMode::Overworld;
+    app.wallet = 10_000;
+    let spot = a_free_tile(&mut app);
+    app.cursor = spot;
+    app.world.get_mut(spot.0, spot.1).unwrap().terrain = Terrain::Water;
+    assert!(!app.can_place_apiary_here(), "a hive cannot float");
+    let wallet = app.wallet;
+    let yards = app.apiaries.len();
+    app.buy_apiary();
+    assert_eq!(app.apiaries.len(), yards, "no yard was built on the water");
+    assert_eq!(app.wallet, wallet, "and nothing was charged for it");
+}
+
+#[test]
+fn every_terrain_but_water_will_take_an_apiary() {
+    use crate::sim::Terrain;
+    // This is the test that matters, and it is exhaustive on purpose.
+    //
+    // The placement rule was an allowlist for two months and the exclusion of
+    // `Hill` was never a decision — it was an omission that cost nothing while
+    // hills were 0.5% of the map and would have cost a fifth of the island the
+    // moment S12 landed. `Terrain::Moor` would have been excluded the same
+    // way, by not being typed into a `matches!` arm.
+    //
+    // Sweeping `Terrain::ALL` is what stops that happening a third time: a
+    // variant added tomorrow is placeable unless somebody comes here and says
+    // why it should not be, and `ALL` makes forgetting it a compile error
+    // rather than a silence.
+    let mut app = App::with_seed(5150);
+    app.view = crate::app::ViewMode::Overworld;
+    app.wallet = 10_000;
+    let spot = a_free_tile(&mut app);
+    app.cursor = spot;
+    for terrain in Terrain::ALL {
+        app.world.get_mut(spot.0, spot.1).unwrap().terrain = terrain;
+        assert_eq!(
+            app.can_place_apiary_here(),
+            terrain != Terrain::Water,
+            "{terrain:?}"
+        );
+        assert_eq!(
+            crate::app::apiary_can_stand_on(terrain),
+            terrain != Terrain::Water,
+            "{terrain:?} disagrees with the shared predicate"
+        );
+    }
+}
+
 #[test]
 fn apiary_can_be_placed_on_unscouted_land() {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -2420,10 +2529,7 @@ fn apiary_can_be_placed_on_unscouted_land() {
     let far = app.world.tiles().find_map(|(x, y, t)| {
         let (dx, dy) = (x - home.0, y - home.1);
         let far_enough = dx * dx + dy * dy >= 20 * 20;
-        let open = matches!(
-            t.terrain,
-            crate::sim::Terrain::Grass | crate::sim::Terrain::Meadow | crate::sim::Terrain::Forest
-        );
+        let open = crate::app::apiary_can_stand_on(t.terrain);
         (!app.world.explored(x, y) && open && far_enough).then_some((x, y))
     });
     let spot = far.expect("the island has unscouted open land far from home");
