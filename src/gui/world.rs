@@ -198,9 +198,9 @@ struct Patch {
     slope: (f32, f32),
 }
 
-/// The height of a tile for shading purposes, with off-map tiles reading as the
-/// sea they are. Clamped rather than optional so a coastal tile shades against
-/// real water instead of against a hole.
+/// The height of a tile in metres for shading purposes, with off-map tiles
+/// reading as the sea they are. Clamped rather than optional so a coastal tile
+/// shades against real water instead of against a hole.
 fn height_at(world: &World, x: i32, y: i32) -> f32 {
     world.get(x, y).map(|t| t.elevation).unwrap_or(0.0)
 }
@@ -1064,12 +1064,12 @@ mod tests {
     /// the mixture that showed the seam.
     fn coastal_world() -> World {
         let (w, h) = (64, 64);
-        let mut world = World::flat(w, h, Terrain::Grass, 0.5);
+        let mut world = World::flat(w, h, Terrain::Grass, 800.0);
         world.set_all_explored(true);
         let mut put = |x: i32, y: i32| {
             let t = world.get_mut(x, y).unwrap();
             t.terrain = Terrain::Water;
-            t.elevation = 0.2;
+            t.elevation = 320.0;
         };
         for y in 0..h {
             for x in 0..w {
@@ -1140,7 +1140,7 @@ mod tests {
     fn a_single_tile_is_drawn_as_itself() {
         // At full detail a cell *is* a tile, so it is read straight from the
         // world — no averaging, no pyramid, and fog still hides its blossom.
-        let mut world = World::flat(2, 1, Terrain::Forest, 0.5);
+        let mut world = World::flat(2, 1, Terrain::Forest, 800.0);
         world.set_explored(0, 0, true);
         let summary = super::super::summary::MapSummary::new();
         let at = |x| sample_patch(&world, &summary, x, 0, 1, Month::January).map(|p| p.fill);
@@ -1172,7 +1172,7 @@ mod tests {
         // river is bright; it computes what each tile should be with the depth
         // lift alone, and checks that nothing else was added on top.
         let n = 11usize;
-        let mut world = World::flat(n as i32, n as i32, Terrain::Grass, 0.4);
+        let mut world = World::flat(n as i32, n as i32, Terrain::Grass, 640.0);
         world.set_all_explored(true);
         let mut wet = |x: usize, y: usize| {
             world.get_mut(x as i32, y as i32).unwrap().terrain = Terrain::Water;
@@ -1203,7 +1203,7 @@ mod tests {
         let unwashed = |x: i32, y: i32| {
             let base = super::super::terrain::ground(
                 Terrain::Water,
-                0.4,
+                640.0,
                 super::super::terrain::jitter(x, y, 0x5EED),
             );
             let mut near = 0;

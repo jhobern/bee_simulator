@@ -796,11 +796,11 @@ const PROC_CANDIDATES: &[(i32, i32)] = &[(4, 4), (14, 3), (21, 8), (5, 14), (15,
 /// it can skip the procedural lookup altogether.
 const PROC_BLOCK: (i32, i32) = (30, 24);
 
-/// Lowest elevation a procedural town will stand on. World-gen floods anything
-/// under 0.30 into lake or river, so this is a town on dry land with a margin,
-/// and taking the lowest candidate above it puts the town on the flat the way a
-/// real one sits in a valley rather than on a ridge.
-const PROC_TOWN_FLOOR: f32 = 0.34;
+/// Lowest elevation a procedural town will stand on, in metres. World-gen
+/// floods anything under 480 m into lake or river, so this is a town on dry
+/// land with a margin, and taking the lowest candidate above it puts the town
+/// on the flat the way a real one sits in a valley rather than on a ridge.
+const PROC_TOWN_FLOOR: f32 = 544.0;
 
 /// The procedural island's towns for `seed`, placed once and remembered.
 ///
@@ -1310,7 +1310,10 @@ mod tests {
         // starts on.
         let elevation = crate::sim::world::elevation_sampler(12);
         for &(x, y) in &a {
-            assert!(elevation(x, y) < 0.8, "a town on a hilltop at ({x}, {y})");
+            assert!(
+                elevation(x, y) < 1280.0,
+                "a town on a hilltop at ({x}, {y})"
+            );
             assert!(
                 hex::center(x, y).dist(hex::center(30, 20)) > 6.0,
                 "a town on the player's doorstep at ({x}, {y})"

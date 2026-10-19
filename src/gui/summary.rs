@@ -29,7 +29,7 @@ use egui::Color32;
 use super::palette::shadowed;
 use crate::sim::flora::Species;
 use crate::sim::time::Month;
-use crate::sim::world::World;
+use crate::sim::world::{ELEV_FULL_SCALE_M, World};
 
 /// Rows of the finest level re-derived in one refresh — 32 rows of the world,
 /// some 85,000 tiles of Tasmania, a few milliseconds.
@@ -450,7 +450,8 @@ fn summarise_tiles(world: &World, month: Month, x: i32, y: i32) -> Cell {
             sum[0] += col.r() as u32;
             sum[1] += col.g() as u32;
             sum[2] += col.b() as u32;
-            elev += (tile.elevation.clamp(0.0, 1.0) * 255.0) as u32;
+            elev +=
+                (tile.elevation.clamp(0.0, ELEV_FULL_SCALE_M) / ELEV_FULL_SCALE_M * 255.0) as u32;
             hits += 1;
             if seen {
                 // Only tiles whose flowers are actually in blossom this month
@@ -536,7 +537,7 @@ mod tests {
     use crate::sim::world::Terrain;
 
     fn world(w: i32, h: i32) -> World {
-        World::flat(w, h, Terrain::Grass, 0.5)
+        World::flat(w, h, Terrain::Grass, 800.0)
     }
 
     /// Set tile `(x, y)`'s terrain.
@@ -665,7 +666,7 @@ mod tests {
         let mut w = world(256, 256);
         explore(&mut w, 61, 67, 24);
         let s = built(&w);
-        let base = terrain::ground(Terrain::Grass, 0.5, 0.5).r() as f32;
+        let base = terrain::ground(Terrain::Grass, 800.0, 0.5).r() as f32;
         for lod in 2..=32 {
             // Every block, with how much ground it stands for and whether the
             // explored patch reaches into it.
@@ -715,7 +716,7 @@ mod tests {
         let mut w = world(64, 64);
         w.set_all_explored(true);
         let s = built(&w);
-        let base = terrain::ground(Terrain::Grass, 0.5, 0.5);
+        let base = terrain::ground(Terrain::Grass, 800.0, 0.5);
         // The per-tile colour variation survives into a small block's average,
         // so the tolerance has to allow for a few tiles' worth of it.
         for lod in [2, 3, 5, 8, 13, 32] {

@@ -23,15 +23,19 @@
 
 use egui::Color32;
 
-use crate::sim::world::Terrain;
+use crate::sim::world::{ELEV_FULL_SCALE_M, Terrain};
 
 use super::palette::lerp;
 
-/// Vertical exaggeration applied to the elevation field before shading. The
-/// world's heights run 0..1 over tiles a unit apart, and the noise that makes
-/// them is smooth, so a true-scale surface would be almost perfectly flat;
-/// this is what turns it into country with shape to it.
-const EXAGGERATION: f32 = 9.0;
+/// Vertical exaggeration applied to the elevation field before shading, as a
+/// slope multiplier per metre of rise per tile.
+///
+/// A tile is about 170 m across and the island's whole range is 1,600 m, so
+/// even a cliff is a gentle slope at true scale and a true-scale surface would
+/// shade almost perfectly flat; this is what turns it into country with shape
+/// to it. Expressed against [`ELEV_FULL_SCALE_M`] rather than as a bare number
+/// so the shading keeps its strength if that scale is ever restated.
+const EXAGGERATION: f32 = 9.0 / ELEV_FULL_SCALE_M;
 
 /// A cheap, stable hash of a tile's coordinates into `0.0..1.0`, used to vary
 /// one terrain's colour from tile to tile.
@@ -53,10 +57,10 @@ fn gain(c: Color32, f: f32) -> Color32 {
 /// varied a little per tile so a stretch of one terrain reads as ground rather
 /// than as a painted area.
 ///
-/// `elevation` is the tile's own height, 0..1. `vary` is a per-tile random in
-/// `0.0..1.0` (see [`jitter`]); pass `0.5` for the plain, unvaried colour.
+/// `elevation` is the tile's own height in metres. `vary` is a per-tile random
+/// in `0.0..1.0` (see [`jitter`]); pass `0.5` for the plain, unvaried colour.
 pub fn ground(t: Terrain, elevation: f32, vary: f32) -> Color32 {
-    let e = elevation.clamp(0.0, 1.0);
+    let e = elevation.clamp(0.0, ELEV_FULL_SCALE_M);
     let col = match t {
         // Pasture: lush and a touch blue in the damp hollows, drying as it
         // climbs — but never as far as olive. Letting grass dry toward the same
@@ -65,7 +69,7 @@ pub fn ground(t: Terrain, elevation: f32, vary: f32) -> Color32 {
         Terrain::Grass => lerp(
             Color32::from_rgb(84, 138, 70),
             Color32::from_rgb(128, 150, 78),
-            ((e - 0.3) / 0.5).clamp(0.0, 1.0),
+            ((e - 480.0) / 800.0).clamp(0.0, 1.0),
         ),
         // Meadow: the pale, flowery grassland between pasture and scrub. Kept
         // markedly lighter than pasture — this is the one terrain whose whole
@@ -73,7 +77,7 @@ pub fn ground(t: Terrain, elevation: f32, vary: f32) -> Color32 {
         Terrain::Meadow => lerp(
             Color32::from_rgb(156, 182, 100),
             Color32::from_rgb(192, 194, 126),
-            ((e - 0.3) / 0.5).clamp(0.0, 1.0),
+            ((e - 480.0) / 800.0).clamp(0.0, 1.0),
         ),
         // Forest: wet gullies hold the darkest, bluest green; the canopy thins
         // and yellows as it runs up a ridge. The darkest ground on the map by a
@@ -81,21 +85,21 @@ pub fn ground(t: Terrain, elevation: f32, vary: f32) -> Color32 {
         Terrain::Forest => lerp(
             Color32::from_rgb(30, 68, 50),
             Color32::from_rgb(66, 96, 54),
-            ((e - 0.35) / 0.45).clamp(0.0, 1.0),
+            ((e - 560.0) / 720.0).clamp(0.0, 1.0),
         ),
         // Water: deep offshore, shoaling toward a muted slate-teal.
         //
         // Elevation is a poor guide to depth and cannot be leaned on hard.
         // Rivers are cut at the height of the land they run through, and on
-        // this map that height (about 0.22..0.30) overlaps almost completely
-        // with the open sea's (0.10..0.29) — so no elevation ramp can tell a
+        // this map that height (about 350..480 m) overlaps almost completely
+        // with the open sea's (160..465 m) — so no elevation ramp can tell a
         // creek from a bay. Depth proper is decided in `world::sample_patch`,
         // which can see how much water surrounds a tile; all this ramp does is
         // keep the real deeps dark.
         Terrain::Water => lerp(
             Color32::from_rgb(26, 58, 100),
             Color32::from_rgb(70, 106, 116),
-            (e / 0.55).clamp(0.0, 1.0),
+            (e / 880.0).clamp(0.0, 1.0),
         ),
         // Hill: scree and bare rock, warm grey-brown all the way up. No green
         // in it at all — the hills are the map's one unvegetated ground, and
@@ -104,7 +108,7 @@ pub fn ground(t: Terrain, elevation: f32, vary: f32) -> Color32 {
         Terrain::Hill => lerp(
             Color32::from_rgb(130, 116, 96),
             Color32::from_rgb(182, 174, 160),
-            ((e - 0.7) / 0.3).clamp(0.0, 1.0),
+            ((e - 1120.0) / 480.0).clamp(0.0, 1.0),
         ),
         // Town: roofs and road, from far enough up that no single house is a
         // colour. A pale cool grey with the faintest lilac in it, and the only
@@ -117,7 +121,7 @@ pub fn ground(t: Terrain, elevation: f32, vary: f32) -> Color32 {
         Terrain::Town => lerp(
             Color32::from_rgb(190, 188, 194),
             Color32::from_rgb(216, 214, 220),
-            ((e - 0.3) / 0.5).clamp(0.0, 1.0),
+            ((e - 480.0) / 800.0).clamp(0.0, 1.0),
         ),
     };
     // Water varies far less: a lake stippled like a field looks like static.
@@ -268,9 +272,10 @@ mod tests {
     #[test]
     fn north_west_slopes_are_lit_and_south_east_slopes_shaded() {
         let r = Relief::new(1.0);
-        // Ground falling away to the south-east faces the north-west lamp.
-        let facing = r.shade(0.02, 0.02);
-        let away = r.shade(-0.02, -0.02);
+        // Ground falling away to the south-east faces the north-west lamp,
+        // at 32 m of fall per tile.
+        let facing = r.shade(32.0, 32.0);
+        let away = r.shade(-32.0, -32.0);
         assert!(facing > 1.0, "a north-west face should be lit: {facing}");
         assert!(away < 1.0, "a south-east face should be shaded: {away}");
     }
@@ -278,8 +283,8 @@ mod tests {
     #[test]
     fn high_ground_dries_out() {
         // A hilltop should read paler and rockier than its own lower slopes.
-        let low = ground(Terrain::Hill, 0.78, 0.5);
-        let top = ground(Terrain::Hill, 1.0, 0.5);
+        let low = ground(Terrain::Hill, 1248.0, 0.5);
+        let top = ground(Terrain::Hill, ELEV_FULL_SCALE_M, 0.5);
         assert!(
             top.r() as u16 + top.g() as u16 + top.b() as u16
                 > low.r() as u16 + low.g() as u16 + low.b() as u16
@@ -292,14 +297,14 @@ mod tests {
         // lakes into the land height they drain, so the ramp has to put the sea
         // darker than the Tamar.
         let sea = ground(Terrain::Water, 0.0, 0.5);
-        let lake = ground(Terrain::Water, 0.5, 0.5);
+        let lake = ground(Terrain::Water, 800.0, 0.5);
         assert!(lake.b() > sea.b() && lake.g() > sea.g());
     }
 
     #[test]
     fn night_is_dim_but_never_black() {
         let night = Sun::new(-0.9);
-        let lit = night.apply(ground(Terrain::Grass, 0.5, 0.5));
+        let lit = night.apply(ground(Terrain::Grass, 800.0, 0.5));
         let sum = lit.r() as u16 + lit.g() as u16 + lit.b() as u16;
         assert!(sum > 40, "night map must stay readable: {lit:?}");
         assert!(sum < 260, "night map must still read as night: {lit:?}");
@@ -319,8 +324,9 @@ mod tests {
         // Pairs are compared **at the same elevation**, with each tile's own
         // `vary` jitter swept independently across its whole range. Comparing
         // across elevations would be measuring a picture the map cannot draw:
-        // grass at 0.80 against meadow at 0.00 comes out at 9.7, but the
-        // elevation field is smooth and never puts two such tiles side by side.
+        // grass at 1,280 m against meadow at sea level comes out at 9.7, but
+        // the elevation field is smooth and never puts two such tiles side by
+        // side.
         use crate::cielab::{Cvd, delta_e, delta_e_cvd};
         let all = [
             Terrain::Grass,
@@ -334,7 +340,7 @@ mod tests {
         for (n, &a) in all.iter().enumerate() {
             for &b in &all[n + 1..] {
                 for step in 0..=20 {
-                    let e = step as f32 / 20.0;
+                    let e = step as f32 / 20.0 * ELEV_FULL_SCALE_M;
                     for va in 0..=10 {
                         for vb in 0..=10 {
                             let (x, y) = (
@@ -344,14 +350,14 @@ mod tests {
                             let normal = delta_e(x, y);
                             let protan = delta_e_cvd(x, y, Cvd::Protanopia);
                             let deutan = delta_e_cvd(x, y, Cvd::Deuteranopia);
-                            assert!(normal >= 10.0, "{a:?}/{b:?} at e={e} is {normal:.1} apart");
+                            assert!(normal >= 10.0, "{a:?}/{b:?} at {e} m is {normal:.1} apart");
                             assert!(
                                 protan >= 6.0,
-                                "{a:?}/{b:?} at e={e} is {protan:.1} apart to a protanope"
+                                "{a:?}/{b:?} at {e} m is {protan:.1} apart to a protanope"
                             );
                             assert!(
                                 deutan >= 6.0,
-                                "{a:?}/{b:?} at e={e} is {deutan:.1} apart to a deuteranope"
+                                "{a:?}/{b:?} at {e} m is {deutan:.1} apart to a deuteranope"
                             );
                         }
                     }
