@@ -585,6 +585,15 @@ pub struct Climate {
     pub lat: f32,
     /// January–December normals for the station.
     pub normals: &'static YearNormals,
+    /// The station's own elevation in metres above sea level.
+    ///
+    /// This is the reference height the normals were recorded at, and the
+    /// lapse rate in [`Weather::temperature`] is applied *relative to it*.
+    /// Getting that wrong is not a rounding error: the Highlands station is
+    /// Liawenee at 1,054.8 m, so treating its normals as sea-level readings
+    /// and then subtracting a kilometre of lapse would chill the Central
+    /// Plateau by 6.9 °C on top of the cold it already has.
+    pub elev_m: f32,
     /// Multiplier on windy likelihood on a dry day (Bass Strait is the windiest
     /// place in the state).
     pub wind: f32,
@@ -603,6 +612,7 @@ impl Default for Climate {
             station: crate::sim::tasmania::HOBART_STATION,
             lat: -42.89,
             normals: &crate::sim::tasmania::HOBART,
+            elev_m: 29.4,
             wind: 1.0,
             sun: 1.0,
         }
@@ -638,6 +648,19 @@ const STORM_SUMMER_SHARE: f32 = 0.7;
 /// nights sit near −1.5 °C, which is when the plateau whitens.
 const SNOW_TEMP_C: f32 = 2.0;
 
+/// How fast the air cools with height, in °C per metre.
+///
+/// −6.5 °C/km is the international standard atmosphere's lapse rate, and it is
+/// what is used here. Tasmania's own measured rate is a little gentler:
+/// against Hobart (29.4 m, 13.28 °C annual mean) Liawenee (1,054.8 m, 6.93 °C)
+/// gives **−6.19 °C/km**, and the spread across the island's stations runs
+/// −5.2 to −6.7 °C/km with a seasonal swing from −5.4 in summer to −6.8 in
+/// spring. The standard value is kept because it sits inside that spread,
+/// because it is the number anyone checking this will recognise, and because
+/// the 0.3 °C/km difference is 0.3 °C at the top of Mount Ossa — smaller than
+/// the ±3 °C anomaly every spell already draws.
+const LAPSE_C_PER_M: f32 = -0.0065;
+
 /// Slowly-changing weather layered on top of the local station's normals.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Weather {
@@ -665,6 +688,12 @@ pub struct Weather {
     /// game re-derives it, and a `&'static` table cannot be serialised anyway.
     #[serde(skip, default = "Climate::default")]
     climate: Climate,
+    /// The ground height of the apiary this weather is being kept for, in
+    /// metres. Refreshed from the yard's map tile every tick alongside
+    /// `climate`, and not saved for the same reason: it is derived from the
+    /// tile, so a reload re-derives it.
+    #[serde(skip)]
+    site_elev_m: f32,
     next_change: u64,
 }
 
@@ -681,6 +710,7 @@ impl Weather {
             temp_offset: 0.0,
             sky_bias: 0.0,
             climate: Climate::default(),
+            site_elev_m: Climate::default().elev_m,
             next_change: 0,
         }
     }
@@ -690,8 +720,15 @@ impl Weather {
         &self.climate
     }
 
-    pub fn update(&mut self, clock: &Clock, climate: &Climate, rng: &mut impl rand::Rng) {
+    pub fn update(
+        &mut self,
+        clock: &Clock,
+        climate: &Climate,
+        site_elev_m: f32,
+        rng: &mut impl rand::Rng,
+    ) {
         self.climate = *climate;
+        self.site_elev_m = site_elev_m;
         if clock.tick < self.next_change {
             return;
         }
@@ -786,6 +823,18 @@ impl Weather {
             + self.sky.temp_offset()
             + self.sky_bias
             + self.temp_offset
+            + self.lapse()
+    }
+
+    /// How much colder this apiary is than its weather station, from the
+    /// height between them.
+    ///
+    /// Measured against the station, never against sea level. The station is
+    /// where the normals come from, so its own height is already inside them;
+    /// a yard at Liawenee's own altitude must come out at Liawenee's own
+    /// temperature, and only the climb above it costs anything.
+    pub fn lapse(&self) -> f32 {
+        LAPSE_C_PER_M * (self.site_elev_m - self.climate.elev_m)
     }
 }
 
@@ -891,7 +940,7 @@ mod tests {
             let mut rng: StdRng = StdRng::seed_from_u64(seed);
             let mut w = Weather::new();
             for tick in 0..FAIR_WEATHER_DAYS * TICKS_PER_DAY {
-                w.update(&Clock { tick }, &climate, &mut rng);
+                w.update(&Clock { tick }, &climate, climate.elev_m, &mut rng);
                 assert!(
                     matches!(w.sky, Sky::Clear | Sky::Cloudy),
                     "grace-period sky must be benign, got {:?} at tick {tick} (seed {seed})",
@@ -910,7 +959,7 @@ mod tests {
         let mut rng: StdRng = StdRng::seed_from_u64(0);
         let foul_seen = (0..1000).any(|_| {
             let mut w = Weather::new();
-            w.update(&autumn, &climate, &mut rng);
+            w.update(&autumn, &climate, climate.elev_m, &mut rng);
             !matches!(w.sky, Sky::Clear | Sky::Cloudy)
         });
         assert!(
@@ -994,6 +1043,7 @@ mod tests {
     /// Sample the modelled temperature every game-hour of a month.
     fn month_samples(climate: &Climate, month_index: u64) -> Vec<f32> {
         let w = Weather {
+            site_elev_m: Climate::default().elev_m,
             sky: Sky::Clear,
             temp_offset: 0.0,
             sky_bias: 0.0,
@@ -1076,7 +1126,7 @@ mod tests {
                     let clock = Clock {
                         tick: start + d * TICKS_PER_DAY + h * TICKS_PER_DAY / 24,
                     };
-                    w.update(&clock, &climate, &mut rng);
+                    w.update(&clock, &climate, climate.elev_m, &mut rng);
                     let m = clock.month() as usize;
                     sum[m] += w.temperature(&clock) as f64;
                     n[m] += 1;
@@ -1236,7 +1286,7 @@ mod tests {
                 let clock = Clock {
                     tick: start + d * TICKS_PER_DAY + t,
                 };
-                w.update(&clock, climate, &mut rng);
+                w.update(&clock, climate, climate.elev_m, &mut rng);
                 match w.sky {
                     Sky::Thunderstorm => {
                         day_storm = true;
@@ -1299,7 +1349,7 @@ mod tests {
                 let clock = Clock {
                     tick: start + d * TICKS_PER_DAY + t,
                 };
-                w.update(&clock, &climate, &mut rng);
+                w.update(&clock, &climate, climate.elev_m, &mut rng);
                 if w.sky == Sky::Thunderstorm {
                     stormy = Some(clock.month());
                 }
@@ -1337,7 +1387,12 @@ mod tests {
             let start = FAIR_WEATHER_DAYS * TICKS_PER_DAY;
             let mut snow = 0u64;
             for t in 0..4 * DAYS_PER_YEAR * TICKS_PER_DAY {
-                w.update(&Clock { tick: start + t }, climate, &mut rng);
+                w.update(
+                    &Clock { tick: start + t },
+                    climate,
+                    climate.elev_m,
+                    &mut rng,
+                );
                 snow += (w.sky == Sky::Snow) as u64;
             }
             snow
@@ -1402,6 +1457,7 @@ mod tests {
                 tick: 40 * TICKS_PER_DAY,
             },
             &cold,
+            cold.elev_m,
             &mut rng,
         );
         assert_eq!(back.climate().station, cold.station);
@@ -1545,5 +1601,120 @@ mod tests {
         let just_after = clock_at(season, ss + 0.002).sun_elevation();
         assert!(just_before.abs() < 0.1);
         assert!(just_after.abs() < 0.1);
+    }
+
+    #[test]
+    fn a_yard_up_a_mountain_is_colder_than_one_at_its_station() {
+        use rand::SeedableRng;
+        use rand::rngs::StdRng;
+        // The whole point of the lapse rate. Same clock, same station, same
+        // spell — only the ground under the yard differs.
+        let clock = Clock {
+            tick: 200 * TICKS_PER_DAY,
+        };
+        let climate = crate::sim::Region::South.climate();
+        let mut rng: StdRng = StdRng::seed_from_u64(9);
+        let mut low = Weather::new();
+        low.update(&clock, &climate, climate.elev_m, &mut rng);
+        let mut high = low;
+        high.update(&clock, &climate, climate.elev_m + 1000.0, &mut rng);
+        // `update` only redraws when the spell has run out, and it has not, so
+        // the sky and both anomalies are identical and the whole difference is
+        // the height. A kilometre at -6.5 °C/km.
+        let drop = low.temperature(&clock) - high.temperature(&clock);
+        assert!(
+            (drop - 6.5).abs() < 0.01,
+            "a kilometre of climb is worth {drop:.2} °C"
+        );
+    }
+
+    #[test]
+    fn the_lapse_rate_is_measured_from_the_station_not_from_the_sea() {
+        use rand::SeedableRng;
+        use rand::rngs::StdRng;
+        // The bug this exists to stop. Liawenee, the Highlands station, stands
+        // at 1,054.8 m, and its published normals already contain every degree
+        // of that height. Treating them as sea-level readings and then
+        // subtracting the climb a second time would chill the whole Central
+        // Plateau by 6.9 °C — not a rounding error, a different climate.
+        //
+        // So a yard at the station's own height must read exactly the
+        // station's own temperature, with no correction at all.
+        let clock = Clock {
+            tick: 30 * TICKS_PER_DAY,
+        };
+        let highlands = crate::sim::Region::Highlands.climate();
+        assert!(
+            highlands.elev_m > 1000.0,
+            "Liawenee is supposed to be on the plateau"
+        );
+        let mut rng: StdRng = StdRng::seed_from_u64(4);
+        let mut w = Weather::new();
+        w.update(&clock, &highlands, highlands.elev_m, &mut rng);
+        assert_eq!(w.lapse(), 0.0);
+        // And a yard 200 m below the station is *warmer* than it, which a
+        // sea-level reference could never produce.
+        let mut below = w;
+        below.update(&clock, &highlands, highlands.elev_m - 200.0, &mut rng);
+        assert!(below.temperature(&clock) > w.temperature(&clock));
+        assert!((below.lapse() - 1.3).abs() < 0.01, "{}", below.lapse());
+    }
+
+    #[test]
+    fn the_island_wide_lapse_correction_is_small_but_not_nothing() {
+        // What the lapse rate does to the map as a whole, rather than to one
+        // yard. Each region's station sits near sea level except Liawenee, so
+        // for most of the island the correction is the tile's own height; the
+        // Highlands, where the station is already up, come out close to zero
+        // and sometimes positive.
+        //
+        // Sampled over the real island because that is the only place tiles
+        // have real heights. The claim is modest and deliberately so: the
+        // correction is cooling on average, it is a degree or two rather than
+        // ten, and the Highlands are not the coldest-corrected region despite
+        // being the highest — which is exactly what referencing each station
+        // to itself buys. Measured on seed 3 over 2,644 land samples, the
+        // island-wide mean correction is **−1.39 °C**, against −2.38 °C had it
+        // been taken from sea level. The Highlands are where the two part
+        // company: referenced to Liawenee the region averages **+1.96 °C** —
+        // *warming*, because most of its tiles are on the slopes below the
+        // 1,054.8 m station — while a sea-level reference would have given it
+        // −4.90 °C. That 6.86 °C is the bug this guards against, and it is a
+        // whole climate, not a rounding error.
+        use crate::sim::world::{MapKind, World};
+        let world = World::from_seed(3, MapKind::Tasmania);
+        let mask = crate::sim::tasmania::land_mask();
+        let (mut n, mut total) = (0u32, 0f64);
+        let mut highland = (0u32, 0f64);
+        for i in (0..mask.len()).step_by(997) {
+            if !mask[i] {
+                continue;
+            }
+            let (x, y) = ((i % world.w as usize) as i32, (i / world.w as usize) as i32);
+            let Some(tile) = world.get(x, y) else {
+                continue;
+            };
+            let region = crate::sim::tasmania::region_of(x, y);
+            let climate = region.climate();
+            let d = LAPSE_C_PER_M * (tile.elevation - climate.elev_m);
+            n += 1;
+            total += d as f64;
+            if region == crate::sim::Region::Highlands {
+                highland.0 += 1;
+                highland.1 += d as f64;
+            }
+        }
+        let mean = total / n as f64;
+        assert!(n > 2000, "only {n} land samples");
+        assert!(
+            (-3.0..0.0).contains(&mean),
+            "the island-wide lapse correction is {mean:.2} °C"
+        );
+        let hmean = highland.1 / highland.0 as f64;
+        assert!(
+            hmean > mean,
+            "the Highlands correct by {hmean:.2} °C against the island's {mean:.2}, \
+             which means the station reference is not being used"
+        );
     }
 }

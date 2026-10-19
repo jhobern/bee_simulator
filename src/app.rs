@@ -2011,7 +2011,16 @@ impl App {
         let mut sel_banner = None;
         for (ai, ap) in self.apiaries.iter_mut().enumerate() {
             let climate = ap.region().climate();
-            ap.weather.update(&self.clock, &climate, &mut self.rng);
+            // The yard's own ground height, so the lapse rate in
+            // `Weather::temperature` is measured from the station up to this
+            // apiary and not from sea level.
+            let site_elev_m = self
+                .world
+                .get(ap.pos.0, ap.pos.1)
+                .map(|t| t.elevation)
+                .unwrap_or(climate.elev_m);
+            ap.weather
+                .update(&self.clock, &climate, site_elev_m, &mut self.rng);
             let ff = Self::forage_factor(&self.clock, &ap.weather);
             let temp = ap.weather.temperature(&self.clock);
             let flight = ap.weather.sky.flight_speed_factor();
