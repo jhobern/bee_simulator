@@ -6,17 +6,30 @@ game embeds with `include_bytes!`:
 
   * ``src/sim/tasmania_mask.bin.zlib``  -- land / ocean        (magic ``TASM``)
   * ``src/sim/tasmania_water.bin.zlib`` -- inland lakes, areal  (magic ``TASW``)
-  * ``src/sim/tasmania_creek.bin.zlib`` -- creeks and rivers    (magic ``TASC``)
+  * ``src/sim/tasmania_creek.bin.zlib`` -- creeks, drinkable only (``TASC``)
 
 The water mask and the creek layer used to be one grid, and that was the
 largest single accuracy defect in the map: stroking every OpenStreetMap
 waterway one cell wide put 13.2% of the island under open water against a real
 2.3%, because a creek a few metres across was being drawn 170 m wide and then
 widened again by the runtime sampler. They are now two layers with two jobs.
-The water mask is areal only -- lake and estuary polygons -- and becomes
-`Terrain::Water`. The creek layer is the stroked centrelines, dilated here
-rather than at runtime, and becomes a tile's `drinkable` flag: a bee drinks
-from a creek without the creek being a lake.
+
+The split is by *class*, not by geometry. What becomes `Terrain::Water` is the
+lake and estuary polygons, TASVEG's own ``OAQ`` ("Water, sea") polygons, and
+the Natural Earth trunk-river centrelines -- the Tamar, the Derwent, the Huon,
+the Gordon. What becomes a tile's `drinkable` flag is the OpenStreetMap
+waterway network, which is every creek and farm drain in the state and is the
+70.8% of the old mask that did not belong there. A bee drinks from a creek
+without the creek being a lake; she does not wade the Derwent.
+
+Splitting by geometry instead -- "lines are creeks" -- was tried and is wrong.
+Tasmania's three largest bodies of open water after the lakes are tidal
+estuaries: the Tamar, the Derwent below Bridgewater and Macquarie Harbour.
+Natural Earth's coastline is too coarse to cut them out of the land, TASVEG
+maps the first but not the other two (its mapped extent stops at the shore),
+and OSM calls them sea. The only source that carries all three is the trunk
+river centrelines, so those stay in the water mask and are dilated here to
+survive the game's centre sampling.
 
 Both are bit-packed, row-major (bit ``y*cols + x``, MSB first) with a shared
 8-byte header: 4 magic bytes + ``u16`` cols + ``u16`` rows (little-endian), and
@@ -31,6 +44,9 @@ Data:
   * ne_10m_lakes                      -- lake polygons: Gordon, Pedder (PD)
   * ne_10m_rivers_lake_centerlines    -- major rivers incl. Tamar + Derwent (PD)
   * ne_10m_rivers_australia           -- finer AU rivers: Gordon, Arthur (PD)
+  * TASVEG 5.0 ``OAQ`` polygons             -- "Water, sea": the Tamar, the
+        lagoons and the tarns TASVEG maps and Natural Earth does not.
+        (C) State of Tasmania, CC BY, from www.theLIST.tas.gov.au
   * tools/data/tas_highland_lakes.geojson -- Central Plateau lake outlines
         fetched from OpenStreetMap (ODbL, (C) OpenStreetMap contributors), see
         tools/fetch_highland_lakes.sh. Attribution required.
@@ -47,6 +63,7 @@ Example (matches the checked-in assets):
       --out-water   src/sim/tasmania_water.bin.zlib \
       --out-creek   src/sim/tasmania_creek.bin.zlib \
       --osm-water   tools/data/tas_water.geojson \
+      --tasveg      data/LIST_TASVEG_50_STATEWIDE/TASVEG_5_0.shp \
       --cols 4592 --rows 2720 \
       --bbox 143.7 -43.75 148.5 -39.5
 """
@@ -86,24 +103,59 @@ def highland_lakes_geom(path=HIGHLAND_LAKES_GEOJSON):
 
 def osm_water_geoms(path):
     """Split an OpenStreetMap water GeoJSON (see `tools/fetch_tas_water.py`)
-    into (lake polygons, waterway centrelines).
+    into (lake polygons, trunk rivers, creeks).
 
     Natural Earth's 1:10m rivers are only the trunk streams, which leaves whole
     districts dry on a grid this fine. This layer is every creek and tarn OSM
-    knows, so the map's water is as dense as the real country's."""
+    knows, so the map's water is as dense as the real country's.
+
+    The ``waterway`` tag decides which of the two line layers a way joins.
+    ``river`` is the trunk network and is painted as open water; ``stream`` and
+    ``canal`` are a metre or two across and become a tile's drinkable flag.
+    That distinction is the whole reason the tag is carried through the fetch:
+    when it was not, the Derwent above Bridgewater was baked as a creek."""
     with open(path) as f:
         fc = json.load(f)
-    lakes, ways = [], []
+    lakes, rivers, creeks = [], [], []
     for feat in fc["features"]:
+        props = feat.get("properties", {})
         g = shape(feat["geometry"])
-        if feat.get("properties", {}).get("kind") == "waterway":
-            ways.append(g)
-        else:
+        if props.get("kind") != "waterway":
             lakes.append(g.buffer(0))
+        elif props.get("waterway") == "river":
+            rivers.append(g)
+        else:
+            creeks.append(g)
     return (
         unary_union(lakes) if lakes else None,
-        unary_union(ways) if ways else None,
+        unary_union(rivers) if rivers else None,
+        unary_union(creeks) if creeks else None,
     )
+
+
+def tasveg_sea_grid(shp, cols, rows, W, S, E, N):
+    """TASVEG's ``OAQ`` ("Water, sea") polygons, rasterised onto the mask grid.
+
+    TASVEG is mapped in MGA zone 55 and is far and away the sharpest water
+    outline available for the island -- it is the one source that puts the
+    Tamar's actual channel on the map rather than a 1:10m centreline. It stops
+    at TASVEG's mapped extent, though, which is why the trunk-river strokes are
+    still needed for the Derwent and Macquarie Harbour."""
+    import geopandas as gpd
+    from rasterio.features import rasterize
+    from rasterio.transform import from_bounds
+
+    gdf = gpd.read_file(shp, engine="pyogrio", columns=["VEGCODE"])
+    gdf = gdf[gdf["VEGCODE"] == "OAQ"].to_crs("EPSG:4326")
+    tr = from_bounds(W, S, E, N, cols, rows)
+    g = rasterize(
+        ((geom, 1) for geom in gdf.geometry),
+        out_shape=(rows, cols),
+        transform=tr,
+        fill=0,
+        dtype="uint8",
+    )
+    return bytearray(g.reshape(-1))
 
 
 def _bbox_overlaps(shp_bbox, W, S, E, N):
@@ -219,6 +271,17 @@ def dilate(grid, cols, rows):
     return bytearray(out.tobytes())
 
 
+def union(a, b):
+    return bytearray(np.frombuffer(bytes(a), np.uint8) | np.frombuffer(bytes(b), np.uint8))
+
+
+def difference(a, b):
+    """`a` minus `b`, cell by cell."""
+    return bytearray(
+        np.frombuffer(bytes(a), np.uint8) & ~np.frombuffer(bytes(b), np.uint8)
+    )
+
+
 def pack_bits(grid, cols, rows, magic):
     """Bit-pack `grid` (row-major, MSB first) behind the shared 8-byte header."""
     out = bytearray(magic)
@@ -260,6 +323,11 @@ def main():
              "(every creek and tarn; Natural Earth alone is far too sparse)",
     )
     ap.add_argument(
+        "--tasveg",
+        help="TASVEG 5.0 shapefile; its OAQ (\"Water, sea\") polygons join the "
+             "water mask (needs geopandas + rasterio)",
+    )
+    ap.add_argument(
         "--no-highland-lakes",
         dest="highland_lakes",
         action="store_false",
@@ -285,14 +353,27 @@ def main():
     if args.highland_lakes:
         hl = highland_lakes_geom()
         lakes = hl if lakes is None else unary_union([lakes, hl])
-    rivers = load_geoms(args.rivers, W, S, E, N) if args.rivers else None
+    trunks = load_geoms(args.rivers, W, S, E, N) if args.rivers else None
+    creeks = None
     if args.osm_water:
-        osm_lakes, osm_ways = osm_water_geoms(args.osm_water)
+        osm_lakes, osm_rivers, osm_creeks = osm_water_geoms(args.osm_water)
         if osm_lakes is not None:
             lakes = osm_lakes if lakes is None else unary_union([lakes, osm_lakes])
-        if osm_ways is not None:
-            rivers = osm_ways if rivers is None else unary_union([rivers, osm_ways])
+        if osm_rivers is not None:
+            trunks = osm_rivers if trunks is None else unary_union([trunks, osm_rivers])
+        creeks = osm_creeks
     water_grid = rasterize_polygons(lakes, cols, rows, W, S, E, N)
+    if args.tasveg:
+        sea = tasveg_sea_grid(args.tasveg, cols, rows, W, S, E, N)
+        water_grid = union(water_grid, sea)
+        print(f"  tasveg: {sum(sea):>7} OAQ cells folded into the water mask")
+    if trunks is not None:
+        # Dilated for the same reason the creeks are: a 1:10m centreline is one
+        # cell wide, and the game reads one cell per hex, so an undilated
+        # stroke comes back as a dotted line of puddles.
+        trunk_grid = dilate(rasterize_lines(trunks, cols, rows, W, S, E, N), cols, rows)
+        water_grid = union(water_grid, trunk_grid)
+        print(f"  rivers: {sum(trunk_grid):>7} trunk-river cells folded in")
     water_bin = pack_bits(water_grid, cols, rows, b"TASW")
     water_z = write_mask(args.out_water, water_bin)
     print(
@@ -300,7 +381,11 @@ def main():
         f"({len(water_bin)} B raw, {water_z} B zlib)"
     )
 
-    creek_grid = dilate(rasterize_lines(rivers, cols, rows, W, S, E, N), cols, rows)
+    creek_grid = dilate(rasterize_lines(creeks, cols, rows, W, S, E, N), cols, rows)
+    # A creek that has already been painted as open water is not also a creek;
+    # dropping the overlap keeps `drinkable` meaning "water without a lake" and
+    # costs the creek layer nothing it had any use for.
+    creek_grid = difference(creek_grid, water_grid)
     creek_bin = pack_bits(creek_grid, cols, rows, b"TASC")
     creek_z = write_mask(args.out_creek, creek_bin)
     print(
