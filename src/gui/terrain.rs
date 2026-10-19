@@ -35,7 +35,14 @@ use super::palette::lerp;
 /// shade almost perfectly flat; this is what turns it into country with shape
 /// to it. Expressed against [`ELEV_FULL_SCALE_M`] rather than as a bare number
 /// so the shading keeps its strength if that scale is ever restated.
-const EXAGGERATION: f32 = 9.0 / ELEV_FULL_SCALE_M;
+///
+/// Doubled from 9 after the relief was measured rather than eyeballed: at 9, a
+/// gentle hillside of 5 m of fall per 170 m hex shifted the ground by 3%,
+/// which is invisible, and ordinary 10 m country by 6%. 18 lifts those to 6%
+/// and 14%. Going further starts crushing ordinary hillsides against
+/// [`Relief::shade`]'s clamp — at 20, a 20 m slope already saturates — which
+/// would *lose* the shape of the steep ground rather than show more of it.
+const EXAGGERATION: f32 = 18.0 / ELEV_FULL_SCALE_M;
 
 /// A cheap, stable hash of a tile's coordinates into `0.0..1.0`, used to vary
 /// one terrain's colour from tile to tile.
@@ -66,10 +73,18 @@ pub fn ground(t: Terrain, elevation: f32, vary: f32) -> Color32 {
         // climbs — but never as far as olive. Letting grass dry toward the same
         // tawny the hills are made the two indistinguishable over most of the
         // map, which is what turned the island into camouflage.
+        //
+        // The ramp runs from sea level rather than from 480 m, where it used to
+        // start. Below that there was no height in the colour at all, and below
+        // that is where the island is lived in: the Midlands, both cities and
+        // the whole north coast carried one flat green however the land rose
+        // and fell under them. Relief shading cannot cover for it, because
+        // shading shows *slope* — a high flat plateau and a low flat plain
+        // shade exactly alike.
         Terrain::Grass => lerp(
             Color32::from_rgb(84, 138, 70),
             Color32::from_rgb(128, 150, 78),
-            ((e - 480.0) / 800.0).clamp(0.0, 1.0),
+            (e / 1280.0).clamp(0.0, 1.0),
         ),
         // Meadow: the pale, flowery grassland between pasture and scrub. Kept
         // markedly lighter than pasture — this is the one terrain whose whole
@@ -77,7 +92,7 @@ pub fn ground(t: Terrain, elevation: f32, vary: f32) -> Color32 {
         Terrain::Meadow => lerp(
             Color32::from_rgb(156, 182, 100),
             Color32::from_rgb(192, 194, 126),
-            ((e - 480.0) / 800.0).clamp(0.0, 1.0),
+            (e / 1280.0).clamp(0.0, 1.0),
         ),
         // Forest: wet gullies hold the darkest, bluest green; the canopy thins
         // and yellows as it runs up a ridge. The darkest ground on the map by a
@@ -85,7 +100,7 @@ pub fn ground(t: Terrain, elevation: f32, vary: f32) -> Color32 {
         Terrain::Forest => lerp(
             Color32::from_rgb(30, 68, 50),
             Color32::from_rgb(66, 96, 54),
-            ((e - 560.0) / 720.0).clamp(0.0, 1.0),
+            (e / 1280.0).clamp(0.0, 1.0),
         ),
         // Water: deep offshore, shoaling toward a muted slate-teal.
         //
@@ -108,7 +123,7 @@ pub fn ground(t: Terrain, elevation: f32, vary: f32) -> Color32 {
         Terrain::Hill => lerp(
             Color32::from_rgb(130, 116, 96),
             Color32::from_rgb(182, 174, 160),
-            ((e - 1120.0) / 480.0).clamp(0.0, 1.0),
+            (e / ELEV_FULL_SCALE_M).clamp(0.0, 1.0),
         ),
         // Town: roofs and road, from far enough up that no single house is a
         // colour. A pale cool grey with the faintest lilac in it, and the only
@@ -121,7 +136,7 @@ pub fn ground(t: Terrain, elevation: f32, vary: f32) -> Color32 {
         Terrain::Town => lerp(
             Color32::from_rgb(190, 188, 194),
             Color32::from_rgb(216, 214, 220),
-            ((e - 480.0) / 800.0).clamp(0.0, 1.0),
+            (e / 1280.0).clamp(0.0, 1.0),
         ),
     };
     // Water varies far less: a lake stippled like a field looks like static.
