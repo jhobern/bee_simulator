@@ -53,6 +53,7 @@ pub fn terrain_color(t: Terrain) -> Color32 {
         Terrain::Forest => Color32::from_rgb(52, 112, 62),
         Terrain::Water => Color32::from_rgb(72, 132, 190),
         Terrain::Hill => Color32::from_rgb(150, 128, 100),
+        Terrain::Town => Color32::from_rgb(202, 200, 206),
     }
 }
 
