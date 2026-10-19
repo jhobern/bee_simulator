@@ -14,22 +14,30 @@ waterway one cell wide put 13.2% of the island under open water against a real
 2.3%, because a creek a few metres across was being drawn 170 m wide and then
 widened again by the runtime sampler. They are now two layers with two jobs.
 
-The split is by *class*, not by geometry. What becomes `Terrain::Water` is the
-lake and estuary polygons, TASVEG's own ``OAQ`` ("Water, sea") polygons, and
-the Natural Earth trunk-river centrelines -- the Tamar, the Derwent, the Huon,
-the Gordon. What becomes a tile's `drinkable` flag is the OpenStreetMap
-waterway network, which is every creek and farm drain in the state and is the
-70.8% of the old mask that did not belong there. A bee drinks from a creek
-without the creek being a lake; she does not wade the Derwent.
+The split is by *geometry*, and it has to be: what becomes `Terrain::Water` is
+areal only -- the lake and estuary polygons plus TASVEG's own ``OAQ``
+("Water, sea") polygons -- while every line, trunk river and farm drain alike,
+becomes a tile's `drinkable` flag. A bee drinks from a river without the river
+being a lake; she does not wade the Derwent.
 
-Splitting by geometry instead -- "lines are creeks" -- was tried and is wrong.
-Tasmania's three largest bodies of open water after the lakes are tidal
-estuaries: the Tamar, the Derwent below Bridgewater and Macquarie Harbour.
-Natural Earth's coastline is too coarse to cut them out of the land, TASVEG
-maps the first but not the other two (its mapped extent stops at the shore),
-and OSM calls them sea. The only source that carries all three is the trunk
-river centrelines, so those stay in the water mask and are dilated here to
-survive the game's centre sampling.
+An earlier revision of this split kept the trunk-river centrelines in the water
+mask, on the argument that Tasmania's three largest bodies of open water after
+the lakes are tidal estuaries -- the Tamar, the Derwent below Bridgewater and
+Macquarie Harbour -- that Natural Earth's 1:10m coastline is too coarse to cut
+out of the land, and that only the centrelines carry all three. Measured on the
+hex grid, that argument does not survive contact with the data. Of those three
+the shipped mask delivers only the Tamar, and ``OAQ`` already carries the Tamar
+on its own; the Derwent at Bridgewater and at Hobart, and Macquarie Harbour,
+read as dry land either way. So the lines bought one estuary that was already
+there, and charged 4.2 percentage points for it: inland water measured 7.35% of
+land tiles with them and 3.17% without, against a true figure of 2.26%
+confirmed three independent ways. The lines are stroked one cell wide and then
+dilated two cells either side to survive the game's centre sampling, which
+draws every river in the state 435 m across, and OpenStreetMap tags a great
+many modest Tasmanian rivers ``waterway=river``.
+
+The estuaries are a land-mask problem and will be fixed, if they are fixed, by
+a finer coastline. They are not fixed by painting rivers wider.
 
 Both are bit-packed, row-major (bit ``y*cols + x``, MSB first) with a shared
 8-byte header: 4 magic bytes + ``u16`` cols + ``u16`` rows (little-endian), and
@@ -110,10 +118,12 @@ def osm_water_geoms(path):
     knows, so the map's water is as dense as the real country's.
 
     The ``waterway`` tag decides which of the two line layers a way joins.
-    ``river`` is the trunk network and is painted as open water; ``stream`` and
-    ``canal`` are a metre or two across and become a tile's drinkable flag.
-    That distinction is the whole reason the tag is carried through the fetch:
-    when it was not, the Derwent above Bridgewater was baked as a creek."""
+    ``river`` is the trunk network, ``stream`` and ``canal`` are a metre or two
+    across; both now end up in the creek layer, but the distinction is kept
+    because the two are stroked from different sources and a future revision
+    that finds a real areal source for the trunk rivers will want them apart
+    again. It is also what tells the fetch which ways to keep at all: when the
+    tag was not carried through, the Derwent above Bridgewater was lost."""
     with open(path) as f:
         fc = json.load(f)
     lakes, rivers, creeks = [], [], []
@@ -368,12 +378,10 @@ def main():
         water_grid = union(water_grid, sea)
         print(f"  tasveg: {sum(sea):>7} OAQ cells folded into the water mask")
     if trunks is not None:
-        # Dilated for the same reason the creeks are: a 1:10m centreline is one
-        # cell wide, and the game reads one cell per hex, so an undilated
-        # stroke comes back as a dotted line of puddles.
-        trunk_grid = dilate(rasterize_lines(trunks, cols, rows, W, S, E, N), cols, rows)
-        water_grid = union(water_grid, trunk_grid)
-        print(f"  rivers: {sum(trunk_grid):>7} trunk-river cells folded in")
+        # The trunk rivers are lines, so by the rule above they water a tile
+        # without flooding it. Unioned with the creeks before stroking so the
+        # overlap is paid for once.
+        creeks = trunks if creeks is None else unary_union([creeks, trunks])
     water_bin = pack_bits(water_grid, cols, rows, b"TASW")
     water_z = write_mask(args.out_water, water_bin)
     print(
