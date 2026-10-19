@@ -23,6 +23,10 @@ pub fn terrain_rgb(terrain: Terrain) -> (u8, u8, u8) {
         Terrain::Water => (36, 82, 140),
         Terrain::Hill => (110, 96, 70),
         Terrain::Town => (126, 124, 136),
+        // Buttongrass moorland: the same tawny ochre the map proper uses
+        // (see `gui::terrain::ground`), a shade down for the terminal, where
+        // the glyph sits on top of the ground colour rather than beside it.
+        Terrain::Moor => (122, 74, 18),
     }
 }
 
