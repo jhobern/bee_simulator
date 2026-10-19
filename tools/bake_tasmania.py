@@ -4,8 +4,19 @@
 This is the reproducible offline tool that produces the two static assets the
 game embeds with `include_bytes!`:
 
-  * ``src/sim/tasmania_mask.bin.zlib``  -- land / ocean       (magic ``TASM``)
-  * ``src/sim/tasmania_water.bin.zlib`` -- inland rivers+lakes (magic ``TASW``)
+  * ``src/sim/tasmania_mask.bin.zlib``  -- land / ocean        (magic ``TASM``)
+  * ``src/sim/tasmania_water.bin.zlib`` -- inland lakes, areal  (magic ``TASW``)
+  * ``src/sim/tasmania_creek.bin.zlib`` -- creeks and rivers    (magic ``TASC``)
+
+The water mask and the creek layer used to be one grid, and that was the
+largest single accuracy defect in the map: stroking every OpenStreetMap
+waterway one cell wide put 13.2% of the island under open water against a real
+2.3%, because a creek a few metres across was being drawn 170 m wide and then
+widened again by the runtime sampler. They are now two layers with two jobs.
+The water mask is areal only -- lake and estuary polygons -- and becomes
+`Terrain::Water`. The creek layer is the stroked centrelines, dilated here
+rather than at runtime, and becomes a tile's `drinkable` flag: a bee drinks
+from a creek without the creek being a lake.
 
 Both are bit-packed, row-major (bit ``y*cols + x``, MSB first) with a shared
 8-byte header: 4 magic bytes + ``u16`` cols + ``u16`` rows (little-endian), and
@@ -34,6 +45,7 @@ Example (matches the checked-in assets):
       --rivers      data/ne_10m_rivers_australia/ne_10m_rivers_australia \
       --out-land    src/sim/tasmania_mask.bin.zlib \
       --out-water   src/sim/tasmania_water.bin.zlib \
+      --out-creek   src/sim/tasmania_creek.bin.zlib \
       --osm-water   tools/data/tas_water.geojson \
       --cols 4592 --rows 2720 \
       --bbox 143.7 -43.75 148.5 -39.5
@@ -182,6 +194,31 @@ def rasterize_lines(geom, cols, rows, W, S, E, N, grid=None):
     return grid
 
 
+def dilate(grid, cols, rows):
+    """Grow a stroked mask two cells either side in x, in place of the runtime
+    footprint scan it replaces.
+
+    Two cells in x and none in y because that is the shape of the thing being
+    replaced: a baked cell is 87 x 173 m and a hex is 150 x 173 m, so a hex's
+    footprint is about two cells wide and one tall, and the old sampler's union
+    was almost entirely horizontal. Measured on the hex grid, this puts 12.72%
+    of land within reach of a creek against the old sampler's 13.21% of land
+    under water -- and it is the cheapest of the variants tried (142,691 B
+    against 155,837 for a 3x3).
+
+    The game used to sample the water mask with `Sample::Any` -- read every
+    baked cell a hex covers and take the union -- because a one-cell-wide
+    creek vanishes under centre sampling. That scan cost 95 ms of a 305 ms
+    world-gen. Dilating here instead recovers the same reach for nothing at
+    runtime, and the file gets *smaller*: more cells are set, but they are set
+    in longer runs, and zlib would rather have runs."""
+    g = np.frombuffer(bytes(grid), dtype=np.uint8).reshape(rows, cols)
+    out = g.copy()
+    for dx in (-2, -1, 1, 2):
+        out |= np.roll(g, dx, axis=1)
+    return bytearray(out.tobytes())
+
+
 def pack_bits(grid, cols, rows, magic):
     """Bit-pack `grid` (row-major, MSB first) behind the shared 8-byte header."""
     out = bytearray(magic)
@@ -213,6 +250,7 @@ def main():
     ap.add_argument("--rivers", action="append", default=[], help="river centreline shapefile (repeatable)")
     ap.add_argument("--out-land", required=True)
     ap.add_argument("--out-water", required=True)
+    ap.add_argument("--out-creek", required=True)
     ap.add_argument("--cols", type=int, required=True)
     ap.add_argument("--rows", type=int, required=True)
     ap.add_argument("--bbox", nargs=4, type=float, required=True, metavar=("W", "S", "E", "N"))
@@ -255,12 +293,19 @@ def main():
         if osm_ways is not None:
             rivers = osm_ways if rivers is None else unary_union([rivers, osm_ways])
     water_grid = rasterize_polygons(lakes, cols, rows, W, S, E, N)
-    water_grid = rasterize_lines(rivers, cols, rows, W, S, E, N, grid=water_grid)
     water_bin = pack_bits(water_grid, cols, rows, b"TASW")
     water_z = write_mask(args.out_water, water_bin)
     print(
         f"  water: {sum(water_grid):>7} water cells -> {args.out_water} "
         f"({len(water_bin)} B raw, {water_z} B zlib)"
+    )
+
+    creek_grid = dilate(rasterize_lines(rivers, cols, rows, W, S, E, N), cols, rows)
+    creek_bin = pack_bits(creek_grid, cols, rows, b"TASC")
+    creek_z = write_mask(args.out_creek, creek_bin)
+    print(
+        f"  creek: {sum(creek_grid):>7} creek cells -> {args.out_creek} "
+        f"({len(creek_bin)} B raw, {creek_z} B zlib)"
     )
 
 
