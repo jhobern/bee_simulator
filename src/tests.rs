@@ -3458,7 +3458,11 @@ fn both_routes_through_an_inspection_land_in_the_same_place() {
         format!("{:?}", blocking.apiaries[1].hives[0].obs.last),
         "a different snapshot came out of the same inspection"
     );
-    assert_eq!(split.toast(), blocking.toast(), "a different line to read");
+    assert_eq!(
+        split.toast_message(),
+        blocking.toast_message(),
+        "a different line to read"
+    );
 }
 
 /// An inspection is never had for free: the snapshot is only taken for a job

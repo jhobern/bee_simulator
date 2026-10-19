@@ -4643,7 +4643,7 @@ mod tests {
             gui.app.apiaries[1].hives[0].obs.seen(),
             "the hive was never opened at the end of the drive"
         );
-        assert!(gui.app.toast().is_some(), "arriving said nothing");
+        assert!(gui.app.toast_message().is_some(), "arriving said nothing");
         if spent > Duration::from_millis(8) {
             assert!(
                 frames > 1,

@@ -1122,6 +1122,20 @@ impl App {
         }
     }
 
+    /// The status message as it is *stored*, expiry ignored.
+    ///
+    /// [`App::toast`] stops answering four wall-clock seconds after the message
+    /// was set, which makes it the wrong thing for a test to read. A test that
+    /// sets a message and then does real work — driving a trip frame by frame,
+    /// or running one route of a comparison before the other — can cross that
+    /// boundary when the suite is slow or the machine is loaded, and then fails
+    /// with `None` against `Some(..)`: a verdict on the wall clock rather than
+    /// on the game. This reads the message itself and never expires.
+    #[cfg(test)]
+    pub fn toast_message(&self) -> Option<&str> {
+        self.toast.as_ref().map(|(m, _)| m.as_str())
+    }
+
     /// Surface any message the selected hive has just raised as a banner. Player
     /// actions (adding a box, moving a frame, fitting an excluder) raise these
     /// outside `tick()`, so both front-ends drain them by hand — otherwise the
