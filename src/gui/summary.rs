@@ -326,7 +326,18 @@ impl MapSummary {
         // Step far enough to straddle the block, so the slope is the one across
         // the drawn hexagon rather than inside it.
         let step = ((lod / s) / 2).max(1);
-        let at = |x: i32, y: i32| level.get(x, y).map(|c| c.elev as f32 / 255.0);
+        // Back to metres. The pyramid stores height as a byte code against
+        // `ELEV_FULL_SCALE_M`, but the relief is shaded by an exaggeration
+        // expressed in metres, so handing it the bare 0..1 code made every
+        // merged cell read as flat ground: the shading came out 1600x too
+        // weak, and the map lost all of its relief the moment a zoom step
+        // merged tiles. The close view kept its own, because it reads
+        // `Tile::elevation` directly and that is already in metres.
+        let at = |x: i32, y: i32| {
+            level
+                .get(x, y)
+                .map(|c| c.elev as f32 / 255.0 * ELEV_FULL_SCALE_M)
+        };
         let here = at(lx, ly).unwrap_or(0.0);
         let diff = |a: Option<f32>, b: Option<f32>| match (a, b) {
             (Some(a), Some(b)) => (a - b) * 0.5,
@@ -543,6 +554,45 @@ mod tests {
     /// Set tile `(x, y)`'s terrain.
     fn put(w: &mut World, x: i32, y: i32, t: Terrain) {
         w.get_mut(x, y).unwrap().terrain = t;
+    }
+
+    #[test]
+    fn a_merged_cell_is_shaded_as_steeply_as_the_close_view_would_be() {
+        // The relief is shaded from a slope in **metres per tile**, because its
+        // exaggeration is expressed against `ELEV_FULL_SCALE_M`. The pyramid
+        // stores height as a 0..255 code against that same full scale, so
+        // reading the code back without undoing the scaling handed the shader a
+        // slope 1600x too shallow and every merged cell came out flat — the map
+        // kept its relief close up and lost all of it one zoom step out.
+        //
+        // Build a ramp of a known gradient and check the pyramid reports it,
+        // rather than some fixed fraction of it.
+        let mut w = world(128, 128);
+        w.set_all_explored(true);
+        // 4 m of rise per tile eastward: gentle country, but far above the
+        // noise floor of a byte-quantised 0..1600 m scale.
+        const RISE_PER_TILE: f32 = 4.0;
+        for y in 0..128 {
+            for x in 0..128 {
+                w.get_mut(x, y).unwrap().elevation = x as f32 * RISE_PER_TILE;
+            }
+        }
+        let s = built(&w);
+        for lod in [2, 4, 8, 16] {
+            // Always ask about the cell holding the middle of the map, so a
+            // coarse lod does not step off the edge and read sea.
+            let c = 64 / lod;
+            let (dzdx, dzdy) = s.slope(c, c, lod);
+            assert!(
+                (dzdx - RISE_PER_TILE).abs() < RISE_PER_TILE * 0.35,
+                "lod {lod}: slope {dzdx} m/tile, expected about {RISE_PER_TILE} \
+                 — a merged cell is being shaded against the wrong units"
+            );
+            assert!(
+                dzdy.abs() < RISE_PER_TILE * 0.35,
+                "lod {lod}: a north-south slope of {dzdy} on flat country"
+            );
+        }
     }
 
     #[test]
