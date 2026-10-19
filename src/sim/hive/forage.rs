@@ -905,7 +905,7 @@ mod reveal_tests {
     use super::*;
 
     fn blank_world(n: i32) -> World {
-        let mut world = World::flat(n, n, Terrain::Grass, 0.5);
+        let mut world = World::flat(n, n, Terrain::Grass, 800.0);
         world.seed = 0;
         world
     }

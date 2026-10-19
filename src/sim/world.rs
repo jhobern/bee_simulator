@@ -155,6 +155,7 @@ impl FlowerPatch {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Tile {
     pub terrain: Terrain,
+    /// Height above sea level, in **metres**. See [`ELEV_FULL_SCALE_M`].
     pub elevation: f32,
 }
 
@@ -1215,8 +1216,9 @@ impl World {
     }
 
     /// A hand-built world of uniform ground, with no flowers and nothing
-    /// explored. For tests and tools that want a known landscape to put their
-    /// own fixtures on; world-gen uses [`World::build`].
+    /// explored. `elevation` is in metres, like every other tile height. For
+    /// tests and tools that want a known landscape to put their own fixtures
+    /// on; world-gen uses [`World::build`].
     pub fn flat(w: i32, h: i32, terrain: Terrain, elevation: f32) -> World {
         let mut tiles = TileGrid::new(w, h);
         for c in 0..tiles.chunks.len() {
@@ -1349,10 +1351,10 @@ impl World {
         world
     }
 
-    /// Elevation per [`Terrain`] on the test map, in the same order as
-    /// [`World::TEST_TERRAINS`]. Hills stand up and water lies low so the
-    /// overworld's relief shading has something true to draw.
-    const TEST_ELEVATION: [f32; 5] = [0.36, 0.40, 0.52, 0.12, 0.84];
+    /// Elevation per [`Terrain`] on the test map, in metres and in the same
+    /// order as [`World::TEST_TERRAINS`]. Hills stand up and water lies low so
+    /// the overworld's relief shading has something true to draw.
+    const TEST_ELEVATION: [f32; 5] = [576.0, 640.0, 832.0, 192.0, 1344.0];
     /// The bare terrains the test map lays out, one per tile, in grid order.
     const TEST_TERRAINS: [Terrain; 5] = [
         Terrain::Grass,
@@ -1536,7 +1538,7 @@ impl World {
                         landmark_plot(lms, seed, (x, y), tile_flora_seed(seed, i as u32));
                     TilePlan {
                         terrain,
-                        elevation: e,
+                        elevation: e * ELEV_FULL_SCALE_M,
                         bloom,
                         landmark,
                         urban: urban_at(seed, x, y),
@@ -1918,6 +1920,18 @@ fn relax(cur: f32, target: f32, k: f32) -> f32 {
 /// How far apart the elevation noise's features are, in tiles per noise unit.
 const ELEV_SCALE: f64 = 0.045;
 
+/// Height the elevation noise's full 0..1 swing stands for, in metres — and
+/// the ceiling a real elevation is held under.
+///
+/// [`Tile::elevation`] is in **metres above sea level**, not a 0..1 noise
+/// value. Metres is what everything downstream of it actually wants: a lapse
+/// rate is °C per kilometre, a snow line is a height, and a shaded-relief
+/// slope is a rise over a run. The procedural island has no real heights of
+/// its own, so its noise is stretched over this scale to give it some; 1,600 m
+/// is Tasmania's own full scale, the GLO-90 mosaic topping out at 1,599 m over
+/// Mount Ossa (surveyed at 1,617 m — 90 m postings round a sharp summit off).
+pub const ELEV_FULL_SCALE_M: f32 = 1600.0;
+
 /// The elevation field a world is cut from. Pulled out so anything that needs
 /// to know how high a tile stands *before* world-gen reaches it — the
 /// procedural island's town placement, which wants low ground — asks the same
@@ -1929,19 +1943,20 @@ fn elevation_fbm(seed: u32) -> Fbm<Perlin> {
     fbm
 }
 
-/// Ground height at a tile, 0..=1, as pass 1 would compute it. The noise
+/// Ground height at a tile in metres, as pass 1 would compute it. The noise
 /// sources are built once and captured, because building them is far dearer
 /// than sampling them.
 pub(crate) fn elevation_sampler(seed: u32) -> impl Fn(i32, i32) -> f32 {
     let fbm = elevation_fbm(seed);
     move |x: i32, y: i32| {
         let raw = fbm.get([x as f64 * ELEV_SCALE, y as f64 * ELEV_SCALE]);
-        ((raw + 1.0) * 0.5).clamp(0.0, 1.0) as f32
+        ((raw + 1.0) * 0.5).clamp(0.0, 1.0) as f32 * ELEV_FULL_SCALE_M
     }
 }
 
 /// Positional (RNG-free) result of world-gen's parallel pass 1 for one tile:
-/// its terrain, elevation, bloom-field strength and any named-landmark plot.
+/// its terrain, elevation in metres, bloom-field strength and any
+/// named-landmark plot.
 /// Pass 2 walks these in order to add forage, keeping RNG draws deterministic.
 #[derive(Clone, Copy)]
 struct TilePlan {
@@ -2271,7 +2286,7 @@ mod tests {
         let make_world = || {
             let mut r = StdRng::seed_from_u64(1);
             let patch = make_patch(&mut r, Species::AppleBlossom, 0.85, 0.86);
-            let mut w = World::flat(1, 1, Terrain::Meadow, 0.5);
+            let mut w = World::flat(1, 1, Terrain::Meadow, 800.0);
             w.set_all_explored(true);
             w.set_flowers(0, 0, patch);
             w
@@ -2318,7 +2333,7 @@ mod tests {
         let make = || {
             let mut r = StdRng::seed_from_u64(9);
             let patch = make_patch(&mut r, Species::WhiteClover, 0.6, 0.61);
-            let mut w = World::flat(1, 1, Terrain::Meadow, 0.5);
+            let mut w = World::flat(1, 1, Terrain::Meadow, 800.0);
             w.seed = 9;
             w.set_all_explored(true);
             w.set_flowers(0, 0, patch);
@@ -2489,7 +2504,7 @@ mod tests {
         let mut r = StdRng::seed_from_u64(5);
         let patch = make_patch(&mut r, Species::WhiteClover, 0.7, 0.71);
         let density = patch.density;
-        let mut world = World::flat(1, 1, Terrain::Meadow, 0.5);
+        let mut world = World::flat(1, 1, Terrain::Meadow, 800.0);
         world.seed = 5;
         world.set_all_explored(true);
         world.set_flowers(0, 0, patch);
@@ -2503,7 +2518,7 @@ mod tests {
     fn one_patch_world(species: Species) -> World {
         let mut r = StdRng::seed_from_u64(7);
         let patch = make_patch(&mut r, species, 0.85, 0.86);
-        let mut w = World::flat(1, 1, Terrain::Meadow, 0.5);
+        let mut w = World::flat(1, 1, Terrain::Meadow, 800.0);
         w.set_all_explored(true);
         w.set_flowers(0, 0, patch);
         w

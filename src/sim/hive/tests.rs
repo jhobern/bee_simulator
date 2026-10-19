@@ -561,7 +561,7 @@ fn advertised_patches_recruit_more_foragers() {
         regrowing: true,
         forced_bloom: false,
     };
-    let mut world = World::flat(11, 11, Terrain::Grass, 0.5);
+    let mut world = World::flat(11, 11, Terrain::Grass, 800.0);
     world.hive_pos = (5, 5);
     world.seed = 0;
     world.set_all_explored(true);
@@ -1232,7 +1232,7 @@ fn a_forager_flies_home_at_dusk_rather_than_roosting_on_a_blossom() {
     use crate::sim::world::{Terrain, World};
 
     let bare_world = || {
-        let mut world = World::flat(11, 11, Terrain::Grass, 0.5);
+        let mut world = World::flat(11, 11, Terrain::Grass, 800.0);
         world.hive_pos = (5, 5);
         world.seed = 0;
         world.set_all_explored(true);
@@ -1305,7 +1305,7 @@ fn heavy_rain_recalls_foragers_but_light_rain_lets_them_shelter() {
     // A bare grass world — these paths never touch a flower, so no blossoms
     // are needed.
     let bare_world = || {
-        let mut world = World::flat(11, 11, Terrain::Grass, 0.5);
+        let mut world = World::flat(11, 11, Terrain::Grass, 800.0);
         world.hive_pos = (5, 5);
         world.seed = 0;
         world.set_all_explored(true);
@@ -1416,7 +1416,7 @@ fn a_forager_hops_to_a_nearby_patch_when_its_blossom_runs_dry() {
             patches.push((x, y, f));
         }
     }
-    let mut world = World::flat(11, 11, Terrain::Grass, 0.5);
+    let mut world = World::flat(11, 11, Terrain::Grass, 800.0);
     world.hive_pos = (5, 5);
     world.seed = 0;
     world.set_all_explored(true);
@@ -1493,7 +1493,7 @@ fn a_forager_heads_home_when_no_nearby_patch_has_forage() {
             patches.push((x, y, f));
         }
     }
-    let mut world = World::flat(11, 11, Terrain::Grass, 0.5);
+    let mut world = World::flat(11, 11, Terrain::Grass, 800.0);
     world.hive_pos = (5, 5);
     world.seed = 0;
     world.set_all_explored(true);
@@ -2633,7 +2633,7 @@ fn clover_with(nectar: f32) -> crate::sim::world::FlowerPatch {
 #[cfg(test)]
 fn bare_world(n: i32) -> crate::sim::world::World {
     use crate::sim::world::{Terrain, World};
-    let mut world = World::flat(n, n, Terrain::Grass, 0.5);
+    let mut world = World::flat(n, n, Terrain::Grass, 800.0);
     world.hive_pos = (n / 2, n / 2);
     world.seed = 0;
     world.set_all_explored(true);
@@ -2796,7 +2796,7 @@ fn one_patch_world(patch: (i32, i32), nectar: f32) -> crate::sim::world::World {
             patches.push((x, y, f));
         }
     }
-    let mut world = World::flat(11, 11, Terrain::Grass, 0.5);
+    let mut world = World::flat(11, 11, Terrain::Grass, 800.0);
     world.hive_pos = (5, 5);
     world.seed = 0;
     world.set_all_explored(true);
@@ -3005,7 +3005,7 @@ fn landing_on_a_flower_opens_up_the_ground_around_it() {
     let patch = (3, 5);
 
     // A whole field in bloom, all of it still fogged.
-    let mut world = World::flat(11, 11, Terrain::Grass, 0.5);
+    let mut world = World::flat(11, 11, Terrain::Grass, 800.0);
     world.hive_pos = (5, 5);
     world.seed = 0;
 
