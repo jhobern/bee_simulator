@@ -224,6 +224,18 @@ pub fn add(mesh: &mut Mesh, c: Pos2, r: f32, stand: Stand, rot: f32, ground: Col
                 blossom(mesh, at, r * 0.46, sp, a, ground, soften);
             }
         }
+        // A cottage garden: beds in a ring about the house, which is the one
+        // arrangement of the five that has a hole in the middle. The map
+        // symbol cannot draw a cottage at this size, so it draws the garden
+        // round where one would stand.
+        GrowthForm::Garden => {
+            let n = plants(vigour, 3, r);
+            for i in 0..n {
+                let a = rot + i as f32 * std::f32::consts::TAU / n as f32;
+                let at = c + vec2(a.cos(), a.sin()) * r * 0.62;
+                blossom(mesh, at, r * 0.34, sp, a, ground, soften);
+            }
+        }
     }
 }
 

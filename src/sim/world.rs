@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use super::flora::{
     LandmarkSite, Plot, Species, TilePlants, day_coord, flora_menu, frac, landmark_plot,
-    landmark_sites, pick_species_form, procedural_flora, tile_plants,
+    landmark_sites, pick_species_form, procedural_flora, tile_plants, town_menu,
 };
 use super::hex;
 use super::hive::GATHER_BITE;
@@ -1161,13 +1161,19 @@ impl World {
         // TASVEG class under the tile, with the region only tilting the mix
         // (see `flora_menu`). On the procedural map there is no vegetation
         // layer at all, so it keeps its own flat menu.
-        let menu = if self.on_tasmania {
+        // A town hex is gardens, whatever the vegetation layer beneath it
+        // says, so it takes the town menu. Read off the *stored* terrain, the
+        // same place `want_tree` above is read from, which is what keeps this
+        // in step with the `built_up` test world-gen's second pass makes.
+        let menu = if !self.on_tasmania {
+            procedural_flora()
+        } else if self.get(x, y).is_some_and(|t| t.terrain == Terrain::Town) {
+            town_menu(region_of(x, y))
+        } else {
             flora_menu(
                 self.get(x, y).map_or(VegClass::Unmapped, |t| t.veg),
                 region_of(x, y),
             )
-        } else {
-            procedural_flora()
         };
         tile_plants(menu, tile_seed, want_tree).unwrap_or(TilePlants {
             primary: Species::Wildflower,
@@ -1334,10 +1340,11 @@ impl World {
     pub fn test_map(seed: u32, rng: &mut impl Rng) -> World {
         use super::flora::GrowthForm;
 
-        // Three rows of seven hold the 21 species; then a row of bare ground,
-        // one tile per terrain; then the row the hive sits on.
+        // Four rows of seven hold the species -- 22 of them, so the fourth
+        // row is part empty; then a row of bare ground, one tile per terrain;
+        // then the row the hive sits on.
         const W: i32 = 7;
-        const H: i32 = 5;
+        const H: i32 = 6;
         let bare_row = H - 2;
         let hive_row = H - 1;
 
@@ -1356,6 +1363,11 @@ impl World {
                 GrowthForm::Bush => Terrain::Hill,
                 GrowthForm::Rows => Terrain::Grass,
                 GrowthForm::Meadow => Terrain::Meadow,
+                // The garden scene is entered on the terrain rather than on
+                // the plant (see `gui::forage::draw_scene`), so the showcase
+                // has to put a cottage garden on a town tile for the showcase
+                // to show what the game would.
+                GrowthForm::Garden => Terrain::Town,
             };
             world.set_terrain(x, y, terrain);
             // A generous, near-uniform density: the tiles are here to be
@@ -1676,11 +1688,20 @@ impl World {
                 let i = band * w + n as i32;
                 let terrain = plan.terrain;
                 let (x, y) = (i % w, i / w);
+                // Whether this tile is going to be written out as a town, and
+                // so draws its plants from the town menu rather than from the
+                // vegetation under it. Worked out here rather than at the
+                // bottom, where it used only to decide the terrain, because
+                // the menu now needs it too; the condition is unchanged.
+                let built_up = plan.urban.is_some()
+                    && matches!(terrain, Terrain::Grass | Terrain::Meadow | Terrain::Hill);
                 let menu = || {
-                    if on_tasmania {
-                        flora_menu(plan.veg, region_of(x, y))
-                    } else {
+                    if !on_tasmania {
                         procedural_flora()
+                    } else if built_up {
+                        town_menu(region_of(x, y))
+                    } else {
+                        flora_menu(plan.veg, region_of(x, y))
                     }
                 };
                 // A landmark's crop takes the place of whatever the regional mix
@@ -1771,8 +1792,6 @@ impl World {
                     // water inside a footprint keep their terrain, which is
                     // also true to life: the Queens Domain and the Derwent are
                     // inside Hobart and are not gardens.
-                    let built_up = plan.urban.is_some()
-                        && matches!(terrain, Terrain::Grass | Terrain::Meadow | Terrain::Hill);
                     *t = Tile {
                         terrain: if built_up { Terrain::Town } else { terrain },
                         veg: plan.veg,
@@ -3446,8 +3465,27 @@ mod tests {
         // is further down the grid — the Derwent above Dowsing Point stopped
         // being dry land, and the last flowering tiles of the island are no
         // longer where they were.
-        assert_eq!(flora_fingerprint(&a), 0x1736_7167_1929_68ea);
-        assert_eq!(flora_fingerprint(&b), 0xfa94_d0fe_989e_baa7);
+        //
+        // And a fifth time when towns got a flora menu of their own. This is
+        // the cleanest example yet of the separation this test is built
+        // around, and it is worth stating what was measured. Giving
+        // `Terrain::Town` the [`town_menu`] changes what grows on a town hex
+        // and therefore that patch's capacities, so these two moved; it
+        // changes no RNG draw anywhere, because pass 2 draws the roll before
+        // it asks the menu anything, so the site lists above and
+        // `flora_site_fingerprint` are byte-identical across it and were
+        // checked to be. Nothing was re-recorded except the two lines below.
+        //
+        // No save migration: a save stores each patch's forage as a fraction
+        // of that patch's own seasonal target (`app::pack_forage`), not as an
+        // absolute, and `apply_forage` multiplies it back out against
+        // whatever capacity the regenerated patch now has. A patch that
+        // changes species therefore comes back at the same *proportion* of
+        // full that it was saved at. The only thing that could corrupt a save
+        // is the length or order of `flora_sites`, which is what the asserts
+        // above exist for and which did not move.
+        assert_eq!(flora_fingerprint(&a), 0xafb6_d089_1168_85ef);
+        assert_eq!(flora_fingerprint(&b), 0x8267_c227_8a81_1f4c);
     }
 
     #[test]
@@ -4137,6 +4175,59 @@ mod tests {
             overlap < 0.9,
             "two seeds share {:.1}% of their flowering tiles, which is not variation",
             100.0 * overlap
+        );
+    }
+
+    /// A town hex grows a cottage garden, and nowhere else does.
+    ///
+    /// Town is the richest forage terrain on the island — 56.3% of its 44,639
+    /// hexes carry a patch, against pasture's 55.5% and forest's 25.6% — and
+    /// until gardens existed every one of them drew its species from the
+    /// grass or meadow underneath, so a town looked and paid exactly like the
+    /// paddock it was built on. This asserts the two halves of the fix: that
+    /// the town menu reaches town tiles at all, and that it reaches nothing
+    /// else.
+    #[test]
+    fn a_town_hex_grows_a_cottage_garden_and_no_other_hex_does() {
+        // `from_seed` leaves `flora_plan` empty on Tasmania, so this needs a
+        // mutable world of its own rather than the shared `island()`.
+        let mut w = World::from_seed(3, MapKind::Tasmania);
+        w.plan_flora();
+        let (mut town, mut town_garden, mut stray) = (0u32, 0u32, 0u32);
+        for (n, &i) in w.flora_sites.iter().enumerate() {
+            let Some(&plan) = w.flora_plan.get(n) else {
+                continue;
+            };
+            let (x, y) = (i as i32 % w.w, i as i32 / w.w);
+            let Some(t) = w.get(x, y) else { continue };
+            let garden = plan.primary == Species::CottageGarden
+                || plan.secondary == Some(Species::CottageGarden);
+            if t.terrain == Terrain::Town {
+                town += 1;
+                town_garden += u32::from(garden);
+            } else if garden {
+                stray += 1;
+            }
+        }
+        println!("{town_garden} of {town} town patches are gardens, {stray} elsewhere");
+        assert!(
+            town > 1_000,
+            "only {town} flowering town hexes on the island"
+        );
+        assert_eq!(stray, 0, "{stray} cottage gardens growing outside a town");
+        let share = town_garden as f32 / town as f32;
+        assert!(
+            share > 0.45,
+            "only {share:.3} of town patches are gardens; the town menu is \
+             not reaching them"
+        );
+        // The menu is a mix, not a monoculture: a town still has ivy on its
+        // walls and clover on its verges, which is what keeps the scene's
+        // sixth flower varying from hex to hex.
+        assert!(
+            share < 0.8,
+            "{share:.3} of town patches are gardens, which is the whole town \
+             planted with one thing"
         );
     }
 
