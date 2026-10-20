@@ -112,6 +112,17 @@ manner" agree.
   because terrain moved on nearly every tile and no draw-order discipline could
   have preserved `flora_sites`. `MAP-1`, `MAP-2` and `G15` are still bound by it.
 - **Render settings must not gate interaction** (§2).
+- **The memory budget measures a model, not the machine.** `worldgen_timing`
+  reports ~61 MiB against a ~62.7 MiB budget, but that figure is *computed* —
+  stored chunks × `size_of::<Tile>()`, plus flora and fog bytes. The real
+  process, building the island once, is **94.6 MiB resident, 123.4 MiB peak**,
+  with 69.7 MiB still held after the world is dropped (the baked statics). Treat
+  the reported number as a regression tripwire for one data structure, not as
+  what a weak machine or a browser tab has to find. Nobody has established what
+  the original 57 MiB was ever meant to bound.
+- **Band-streaming the elevation plane is load-bearing, not tidy.**
+  Materialising the whole plane measured **+27.7 MiB RSS** (7,262,400 `f32`)
+  against a 123.4 MiB peak — about 22% more peak. Do not "simplify" it away.
 
 ---
 
@@ -182,11 +193,36 @@ wants it dialable without a rebuild. Note that `Relief::shade` clamps at
 *lose* shape rather than showing more — the slider should not range far beyond
 it.
 
-### Re-measure `Relief::new(1.45)`
+### Two terrain colours that do not read apart
 
-`src/gui/world.rs:671` passes a shading strength of 1.45 for `lod > 1`. That
-constant was compensating for a units bug that has since been fixed, which was
-masking it. It may now want dropping toward 1.0. **Unmeasured.**
+`ui/theme.rs` now has the contrast test the GUI always had
+(`every_terrain_reads_apart_from_every_other_terrain`, same bars: ΔE 10 at a
+glance, 6 under protanopia and deuteranopia). Nineteen of the twenty-one pairs
+clear it. Two do not, and are pinned at their measured values so they cannot
+quietly get worse:
+
+| pair | normal (bar 10) | protan (bar 6) | deutan (bar 6) |
+|---|---|---|---|
+| Grass / Meadow | **7.8** | 7.8 | 7.8 |
+| Grass / Hill | 19.9 | **6.8** | **4.6** |
+
+Grass and Meadow are `58,104,48` against `78,124,52` — the same hue at the same
+chroma, twenty levels apart — and they are the island's two commonest grounds,
+so this is the pair a player meets most. It reads 7.8 to everybody; colour-blind
+vision is not the problem. Grass against Hill is the opposite case: fine at a
+glance, and a classic red-green collapse otherwise, with 4.6 the worst figure in
+the table under any vision.
+
+Both predate S12 — Grass's colour dates to the initial commit — so this is an
+old defect the test has only just made visible. The owner has seen the numbers
+and chosen to queue the fix rather than hold the landscape work for it.
+
+Whoever takes it: **retune the colours, do not relax the pins.** The GUI's
+palette is the worked example — when its ramps were widened to sea level the
+binding pair stayed at 7.2 deuteranopic and nothing was lost, because the
+changes were measured pair by pair rather than eyeballed. Note also that S12's
+own `Moor` clears the deuteranope bar by only 0.4 (6.4 against 6.0), so it is
+the next thing to break and should be checked in the same pass.
 
 ### Pyramid cold-build spike
 
@@ -211,7 +247,23 @@ new data is needed.
 Owner design intent, not scoped. See §2.1 for the decision that already leans on
 it.
 
-### A contrast test for `ui/theme.rs::terrain_rgb`
+### A lod-dependent relief strength
 
-The TUI palette has no equivalent of the GUI's ground-contrast test, so nothing
-stops two terrains becoming indistinguishable in the terminal front-end.
+`src/gui/world.rs` passes `Relief::new(1.45)` for `lod > 1`. That constant was
+suspected of compensating for the elevation units bug that has since been fixed,
+so it was measured — mean |shade−1| over the Central Highlands, each coarse cell
+against the tiles it stands for:
+
+| strength | lod 2 | lod 4 | lod 8 | lod 16 |
+|---|---|---|---|---|
+| **1.45** | 1.13× | 1.13× | 0.97× | 0.73× |
+| 1.20 | 1.00× | 1.00× | 0.84× | 0.51× |
+| 1.00 | 0.87× | 0.87× | 0.72× | 0.51× |
+
+**1.45 stays** — dropping toward 1.0 is too weak at every lod, so the suspicion
+was wrong. But no single constant serves: 1.45 overshoots by 13% at lod 2–4,
+where 1.20 is exact, and is near-perfect at lod 8. What the data actually
+supports is a strength that varies with lod. That is a change rather than a
+correction, so it is left here rather than taken on the back of a verification
+pass. The diagnostic that produced the table is kept as an ignored test,
+`coarse_relief_bites_as_hard_as_the_close_view`.
