@@ -5,10 +5,12 @@
 //! tick loop as `main.rs`, then renders it with hexagons instead of characters.
 //! No simulation logic lives here.
 
+mod air;
 mod backdrop;
 mod bee;
 mod cache;
 mod comb;
+mod flora_art;
 mod flower;
 mod forage;
 mod hex;
