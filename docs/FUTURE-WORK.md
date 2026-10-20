@@ -251,6 +251,133 @@ changes were measured pair by pair rather than eyeballed. Note also that S12's
 own `Moor` clears the deuteranope bar by only 0.4 (6.4 against 6.0), so it is
 the next thing to break and should be checked in the same pass.
 
+### Yard scene: occlusion, background and size — owner-reported
+
+Three complaints from the owner, in the order they should be taken. The first
+is a defect, the second supplies the reference the third needs, and the third
+is a judgement that should not be made before the second lands.
+
+**1. Hives hide each other. This is a defect, not a tuning question.**
+
+`YARD_SLOTS` (`src/sim/apiary.rs:241`) puts three of its eight slots on the
+same lateral line: `(0, 0)`, `(0, 4)` and `(0, -4)` — hives 1, 4 and 5.
+`spots()` (`src/gui/yard.rs:127`) reads a slot's `x` as lateral metres and its
+`y` as depth (south is toward the viewer), then sorts by depth and draws back
+to front. All three therefore land on exactly the same `cx`, stacked in the
+order 5, 1, 4 with 4 nearest and drawn last:
+
+| hive | slot | stands at | lateral offset |
+|---|---|---|---|
+| 5 | `(0, -4)` | `horizon + 0.300 * band` | 0 m |
+| 1 | `(0, 0)` | `horizon + 0.425 * band` | 0 m |
+| 4 | `(0, 4)` | `horizon + 0.550 * band` | 0 m |
+
+So hive 4 covers hive 1, which covers hive 5. In the owner's screenshot hive 1
+survives only because it happens to be a four-box stack standing behind a
+single-box hive 4 — its upper boxes clear the top of what hides it. **A short
+hive behind a tall one at the same slot column disappears entirely**, and
+nothing in the layout prevents that.
+
+This is not rare: **any apiary with four or more hives has hives drawn on top
+of each other**, and `MAX_HIVES_PER_APIARY` is 8.
+
+Fix by giving the eight slots distinct lateral positions, or by adding a
+lateral stagger that grows with depth. Check what else reads `YARD_SLOTS`
+first — it lives in `sim`, not `gui`, and `next_slot` hands positions out by
+index as hives are added.
+
+**2. The background should read as the tile the yard stands on.**
+
+Today the yard draws a flat green ground band and a sky gradient, and nothing
+about the tile reaches either. A yard on moor, under dry eucalypt and on
+coastal pasture are drawn identically. The apiary knows its tile, the
+`ground()` palette in `src/gui/terrain.rs` already answers "what colour is this
+ground", and the forage scene already branches on terrain — so the data and the
+palette both exist.
+
+**3. Size — revisit only after (2).**
+
+The owner's reading is that the hives "are way too small", with the caveat that
+they may prove fine once there are trees behind them to judge them against.
+That caveat is the right one: a hive alone on an empty green band has nothing
+to set its scale, so the background is what makes the size legible. Do not tune
+this before the background exists, or it will be tuned against nothing.
+
+The mechanism, measured from the owner's screenshot (panel 1,530 x 1,085,
+horizon at y 748, ground band 402 px):
+
+* `px_per_metre(y) = (y - horizon) / EYE_M`, `EYE_M = 1.6`.
+* Hives stand between `FAR_BAND = 0.30` and `NEAR_BAND = 0.55` of the ground
+  band, so the nearest stands 221 px below the horizon: 138 px/m, making a
+  `BOX_W_M = 0.414` box **57 px wide in a 1,530 px panel**.
+* The sky takes 63% of the panel and the nearest 45% of the ground band is
+  deliberately left empty, so the hives are confined to a thin strip.
+
+Two independent knobs, multiplicative on apparent size:
+
+| change | effect |
+|---|---|
+| `NEAR_BAND` 0.55 -> 0.75 | 1.36x |
+| horizon down, ground 37% -> 55% of the panel | 1.49x |
+| both | ~2.0x |
+
+**Do not reach for `EYE_M`.** It is shared with the forage scene on purpose, so
+that "a hive and a hedgerow agree about how big a metre is"; changing it here
+silently desyncs the two scenes.
+
+**Carried over from G17 Phase B**, which was approved and then lost between
+sessions: extract `Air` into `src/gui/air.rs`, with acceptance being
+*byte-identical forage geometry*. The owner judged Phase A "much worse" and
+deferred verdict until B lands; the hive-base fix (`FLOOR_M`) has landed since
+and should be mentioned when B is reviewed, as it may move that verdict.
+
+### Town forage scene — owner design intent
+
+**There is no town scene.** `src/gui/forage.rs` branches on terrain in exactly
+three places (lines 718, 1547, 1551): water, forest, and a default of
+`GrowthForm::Meadow`. A town tile falls through to the default and draws as
+open meadow.
+
+That is the worst terrain to leave generic. Town is the **richest forage on the
+island as measured**: 56.3% of its 44,639 hexes carry a patch, ahead of
+pasture's 55.5% and more than double forest's 25.6%.
+
+**What the owner wants:** a cottage with a flowering garden, several different
+kinds of flower in it; forage available across a **wider part of the year** than
+a single species gives, to represent a mixed garden; and a **lower peak than a
+monocrop**, because variety is bought at the cost of mass.
+
+That shape — long and low against short and tall — is a genuinely different
+forage character from anything in the table, and worth having for its own sake:
+it gives a yard near a town a shoulder-season income that nowhere else offers.
+
+**Anchors for whoever builds it:**
+
+* Monocrop reference is `Species::Canola` at `yield_shares` **(0.9, 0.7)**, the
+  heaviest pair in the table. A garden should sit clearly below it; the nearest
+  existing analogues are `Flatweed` (0.45, 0.5) and `Wildflower` (0.6, 0.3).
+* `Window::new(open, full_from, full_to, close)` is in months from January.
+  Leatherwood's `(0.0, 0.5, 2.5, 4.0)` is four months; a garden wants something
+  closer to spring-through-autumn. Note the **peak is set by `yield_shares`, not
+  by the window** — widening the window alone raises total yield rather than
+  trading it.
+* Town terrain is painted over `Grass | Meadow | Hill` where `plan.urban` is
+  set, but the tile keeps its underlying `veg`, so today a town's flora comes
+  from the underlying vegetation rule and its species from that class's menu.
+  **There is no garden species set.** Giving towns their own menu is the hook.
+* `GrowthForm` has only `Tree | Bush | Rows | Meadow`, dispatched at
+  `forage.rs:1555`. A cottage with mixed beds fits none of them and probably
+  wants a new variant.
+
+**Load-bearing hazard, read before touching flora.** `yield_shares` carries a
+standing warning that several species' numbers are **frozen**: they feed patch
+capacities that are pinned by the flora-index golden test standing in for the
+player's saves, and changing them needs a save migration. Adding a species also
+shifts the `pick_species_form` draws and therefore that same golden index. So
+this cannot be done by quietly re-tuning existing species, and even the clean
+route — a new garden species with its own menu — must be measured against the
+golden index rather than assumed safe.
+
 ### Pyramid cold-build spike
 
 Diagnosed from an owner report of a lag spike on the first zoom-out past the
