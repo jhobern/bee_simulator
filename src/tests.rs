@@ -981,6 +981,62 @@ fn help_overlay_toggles_and_renders() {
 }
 
 #[test]
+fn the_about_overlay_credits_every_data_source_the_island_is_built_from() {
+    // The licence obligation, as a test. Copernicus Article 6(a) requires
+    // informing the General Public, and the General Public is the player, so
+    // a doc comment in `src/sim/tasmania.rs` does not discharge it and a
+    // dialog the player can open does. This asserts the player can reach it
+    // and that all four credits are actually on the screen when they do.
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+
+    let mut app = App::new();
+    app.on_key(key(KeyCode::Char('?')));
+    assert!(app.show_help);
+    app.on_key(key(KeyCode::Char('A')));
+    assert!(
+        app.show_about,
+        "A from the help should raise the About overlay"
+    );
+    assert!(!app.show_help, "and should take the help away with it");
+
+    // Wide enough that nothing wraps out of the buffer; the overlay itself is
+    // 72 columns and the credits are the longest lines in the game.
+    let mut terminal = Terminal::new(TestBackend::new(160, 50)).unwrap();
+    terminal.draw(|f| ui::render(f, &app)).unwrap();
+    let text: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    // The overlay wraps, so match on fragments short enough to survive a line
+    // break rather than on the whole credit. The verbatim form of each credit
+    // is held to the licence by `credits::tests`, and `NOTICE` by the test
+    // beside it; what this one proves is that they reach the screen.
+    for fragment in [
+        "Copernicus WorldDEM",
+        "Airbus Defence and Space GmbH",
+        "www.theLIST.tas.gov.au",
+        "OpenStreetMap contributors",
+        "Natural Earth",
+        "do not incur any liability",
+        "endorses this game",
+    ] {
+        assert!(
+            text.contains(fragment),
+            "the About overlay never showed {fragment:?}"
+        );
+    }
+
+    app.on_key(key(KeyCode::Char(' ')));
+    assert!(!app.show_about, "any key should close the About overlay");
+}
+
+#[test]
 fn colony_log_overlay_lists_events() {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;

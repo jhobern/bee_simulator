@@ -1,0 +1,86 @@
+Bee Simulator — data sources and attributions
+=============================================
+
+The island in this game is Tasmania, and every landscape layer in it is
+derived from somebody else's survey. Three of the four sources attach
+conditions to that use. This file carries them in full; the game also shows
+the credits in an About dialog the player can open, which is where the
+obligation to inform the public is actually discharged.
+
+
+Elevation — Copernicus WorldDEM™-90
+-----------------------------------
+
+The elevation plane is derived from the Copernicus DEM GLO-90, resampled onto
+the game's hexagonal grid and quantised to 16-metre steps. It is therefore
+modified data, and takes Article 6(b)'s credit for modified data:
+
+    produced using Copernicus WorldDEM™-90 © DLR e.V. 2010-2014 and © Airbus
+    Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European
+    Union and ESA; all rights reserved
+
+Article 6(c) — disclaimer of liability:
+
+    The organisations in charge of the Copernicus programme by law or by
+    delegation do not incur any liability for any use of the Copernicus
+    WorldDEM™-90
+
+Article 6(d) — no implied endorsement. Nothing in this game or its materials
+may suggest that the Copernicus programme, the European Union, ESA, DLR or
+Airbus Defence and Space endorses it or had any part in it. In particular the
+phrase "powered by Copernicus" is not used anywhere, and should not be added.
+
+Note for anyone checking this against the licence document: GLO-90 is
+published under its own "Full, Free and Open" licence, which is separate from
+the stricter terms covering GLO-30 and EEA-10 in the same document. The fixed
+year literals above are GLO-90's form. The "(year of production)" placeholder
+form belongs to GLO-30 and would be the wrong licence quoted.
+
+
+Vegetation, water bodies and urban extent — TASVEG 5.0
+------------------------------------------------------
+
+Vegetation classes, areal water (TASVEG's OAQ) and the urban extent of every
+town are derived from TASVEG 5.0, published by the Tasmanian Government under
+the Creative Commons Attribution 3.0 Australia licence.
+
+    TASVEG 5.0 from www.theLIST.tas.gov.au ©State of Tasmania
+
+Licence: https://creativecommons.org/licenses/by/3.0/au/
+
+
+Lakes, rivers and creeks — OpenStreetMap
+----------------------------------------
+
+Lake polygons and the river and creek network are derived from OpenStreetMap
+water geometry, used under the Open Database Licence. Attribution is given as
+required by ODbL §4.3.
+
+    Water features © OpenStreetMap contributors, available under the Open
+    Database Licence
+
+Licence: https://opendatacommons.org/licenses/odbl/
+
+
+Coastline — Natural Earth
+-------------------------
+
+The land mask and the trunk river centrelines come from Natural Earth's 1:10m
+physical vectors, which are in the public domain and ask for nothing.
+
+    Coastline and river centrelines from Natural Earth (naturalearthdata.com),
+    public domain
+
+Credited anyway, because a reader comparing this file against
+`tools/bake_tasmania.py` should find every input named rather than three of
+four.
+
+
+Keeping this file honest
+------------------------
+
+`src/credits.rs` holds the same strings as Rust constants, and
+`the_notice_file_carries_every_credit_the_game_shows` asserts that every
+credit and licence link in the game appears verbatim in this file. The two
+are maintained by hand in two places; that test is what stops them drifting
+apart.

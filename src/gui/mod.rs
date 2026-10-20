@@ -449,6 +449,13 @@ struct GuiApp {
     /// picture instead and F1 (or the top bar's `?`) brings the keys back.
     /// GUI-only and deliberately not saved.
     help_open: bool,
+    /// Whether the About dialog — the game's data-source credits — is open.
+    ///
+    /// This is where the landscape data's licence obligations are actually
+    /// discharged (see [`crate::credits`]): Copernicus Article 6(a) requires
+    /// informing the General Public, and the General Public is the player,
+    /// not a developer reading a doc comment. GUI-only and never saved.
+    about_open: bool,
     /// Whether the right-hand status panel is expanded. Collapsed it is a thin
     /// bar with a `«` on it, which at the 900 px minimum window width is the
     /// difference between a cramped view and a usable one. GUI-only.
@@ -521,6 +528,7 @@ impl GuiApp {
             log_open: false,
             legend_open: false,
             help_open: false,
+            about_open: false,
             status_open: true,
             busy: None,
             quit_prompt: false,
@@ -1338,6 +1346,57 @@ impl GuiApp {
         });
     }
 
+    /// The About dialog: what the island is made of and who surveyed it.
+    ///
+    /// Raised from the help window rather than from a key of its own, because
+    /// a player looking for "what is this" opens the help first and nothing
+    /// here is wanted mid-game. That is sufficient for all four sources — see
+    /// [`crate::credits`] for why a splash screen is not required, which is a
+    /// settled question and not a matter of taste.
+    fn about_window(&mut self, ctx: &egui::Context) {
+        if !self.about_open {
+            return;
+        }
+        let mut open = self.about_open;
+        egui::Window::new("\u{1f41d} Bee Simulator \u{2014} about & data sources")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(460.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| self.about_body(ui));
+        self.about_open = open;
+    }
+
+    /// The body of the About dialog, split out so a test can draw it without
+    /// a window around it.
+    fn about_body(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new("The island is Tasmania, and it is surveyed rather than invented.")
+                .strong()
+                .color(Color32::from_rgb(240, 210, 120)),
+        );
+        ui.add_space(4.0);
+        for source in crate::credits::SOURCES {
+            ui.label(
+                RichText::new(source.what)
+                    .strong()
+                    .color(Color32::from_rgb(240, 210, 120)),
+            );
+            ui.label(source.credit);
+            if let Some(url) = source.licence {
+                ui.hyperlink(url);
+            }
+            ui.add_space(4.0);
+        }
+        ui.separator();
+        ui.label(crate::credits::COPERNICUS_DISCLAIMER);
+        ui.add_space(4.0);
+        ui.label(crate::credits::NO_ENDORSEMENT);
+        ui.add_space(4.0);
+        ui.label("The full text is in the NOTICE file shipped with the game.");
+    }
+
     /// The help window: the game-wide keys and the ones that only mean
     /// something in the view that is open, raised with F1 or the top bar's `?`.
     ///
@@ -1448,6 +1507,12 @@ impl GuiApp {
              geometry: three or four times fewer vertices on a busy frame. \
              Turn it off if bees look wrong, or to compare the two drawings.",
             );
+        ui.separator();
+        // The one route a player has to the landscape data's credits. See
+        // `crate::credits` for why a dialog they can open is enough.
+        if ui.button("About & data sources").clicked() {
+            self.about_open = true;
+        }
     }
 
     /// The colony status dashboard (right panel): whole-operation totals, the
@@ -3347,6 +3412,7 @@ impl GuiApp {
         self.log_window(&ctx);
         self.legend_window(&ctx);
         self.help_window(&ctx);
+        self.about_window(&ctx);
         self.busy_window(&ctx);
         match self.menu.show(&ctx, &mut self.app) {
             menu::MenuAction::Quit => self.quit_prompt = true,
@@ -4542,6 +4608,42 @@ mod tests {
             text.contains("drive out and inspect"),
             "the dashboard's keys are missing from the help: {text}"
         );
+    }
+
+    /// The About dialog carries all four data credits, and the help window
+    /// is how a player reaches it.
+    ///
+    /// This is the licence obligation as a test rather than as an intention.
+    /// Copernicus Article 6(a) asks that the *General Public* be informed,
+    /// and the General Public is the player, so a doc comment does not
+    /// discharge it and a dialog they can open does.
+    #[test]
+    fn the_about_dialog_credits_every_data_source_the_island_is_built_from() {
+        let mut gui = test_gui();
+        let help = drawn_text(&mut gui, |g, ui| g.help_body(ui)).join("\n");
+        assert!(
+            help.contains("About & data sources"),
+            "the help offers no route to the credits: {help}"
+        );
+
+        gui.about_open = true;
+        let text = drawn_text(&mut gui, |g, ui| g.about_body(ui)).join("\n");
+        for fragment in [
+            crate::credits::COPERNICUS_CREDIT,
+            crate::credits::TASVEG_CREDIT,
+            crate::credits::OSM_CREDIT,
+            crate::credits::NATURAL_EARTH_CREDIT,
+            crate::credits::COPERNICUS_DISCLAIMER,
+            crate::credits::NO_ENDORSEMENT,
+        ] {
+            assert!(
+                text.contains(fragment),
+                "the About dialog never showed {fragment:?}"
+            );
+        }
+        // Article 6(d). The phrase everyone reaches for first is the one the
+        // licence forbids.
+        assert!(!text.to_lowercase().contains("powered by"));
     }
 
     /// The `?` button is the mouse's way to the same help.
