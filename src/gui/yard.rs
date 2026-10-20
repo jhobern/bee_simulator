@@ -86,12 +86,32 @@ fn px_per_metre(y_base: f32, horizon: f32) -> f32 {
 /// neighbouring columns hold one near hive and one far one, so the pitch must
 /// beat half a near hive plus half a far one,
 /// `BOX_W_M/2 × 1.12 × (1 + FAR_BAND/NEAR_BAND)`. The test pins it.
-const COLUMN_M: f32 = 0.58;
+const COLUMN_M: f32 = 0.45;
 /// Where the nearest and furthest rows of hives stand, as a fraction of the
 /// band of ground between the horizon and the bottom of the panel. The
 /// remaining foreground is deliberately left clear.
-const NEAR_BAND: f32 = 0.55;
+///
+/// `NEAR_BAND` is the second of the two knobs behind "way too small", and the
+/// smaller one: 0.55 to 0.75 is 1.36x on its own, against 1.45x from moving
+/// [`HORIZON_FRAC`], for 1.97x together. It still leaves a quarter of the
+/// ground band empty in front of the nearest hive, which is 138 px on a 1000
+/// px panel — enough that a near hive is not jammed against the bottom edge,
+/// and the one piece of this that wants an eye rather than a number.
+const NEAR_BAND: f32 = 0.75;
 const FAR_BAND: f32 = 0.30;
+
+/// Where the horizon sits, as a fraction of the panel's height.
+///
+/// This is one of the two knobs behind the owner's "the hives are way too
+/// small", and it is the bigger of them. At 0.62 the sky took 62% of the
+/// panel and the hives had 38% of it to stand in; the nearest row was 209 px
+/// below the horizon on a 1000 px panel, which is 131 px/m, which makes a
+/// 0.414 m hive body 54 px wide in a 1600 px panel. At 0.45 the ground gets
+/// 55% of the panel instead.
+///
+/// `draw_yard` and the tests must agree about it, so it lives here rather
+/// than being written out at each of the three sites that used to hold it.
+pub(super) const HORIZON_FRAC: f32 = 0.45;
 
 /// How far past the top edge of the panel an ambient bee's climb is aimed, in
 /// pixels.
@@ -146,9 +166,11 @@ fn stack_metres(hive: &crate::sim::hive::Hive) -> f32 {
 /// column index can prevent that for every panel shape.
 fn spots(rect: Rect, horizon: f32, n: usize) -> Vec<Spot> {
     let band = rect.bottom() - horizon;
+    let shrink = fits_the_width(rect, band);
+    let (far_band, near_band) = (FAR_BAND * shrink, NEAR_BAND * shrink);
     // The pitch is set at the near row, where the hives are widest, so it is
     // the same number of pixels for every column.
-    let pitch = COLUMN_M * px_per_metre(horizon + band * NEAR_BAND, horizon);
+    let pitch = COLUMN_M * px_per_metre(horizon + band * near_band, horizon);
     let mut out: Vec<Spot> = (0..n)
         .map(|hi| {
             let (col, sy) = crate::sim::apiary::YARD_SLOTS
@@ -157,7 +179,7 @@ fn spots(rect: Rect, horizon: f32, n: usize) -> Vec<Spot> {
                 .unwrap_or((0, 0));
             // A slot's depth runs south, which is toward the viewer.
             let near = (sy as f32 + 4.0) / 8.0;
-            let y = horizon + band * (FAR_BAND + (NEAR_BAND - FAR_BAND) * near);
+            let y = horizon + band * (far_band + (near_band - far_band) * near);
             let ppm = px_per_metre(y, horizon);
             Spot {
                 hi,
@@ -170,6 +192,38 @@ fn spots(rect: Rect, horizon: f32, n: usize) -> Vec<Spot> {
         .collect();
     out.sort_by(|a, b| a.y.total_cmp(&b.y));
     out
+}
+
+/// How much the yard has to back away from the viewer for all of it to fit
+/// across the panel, as a factor on both band fractions (1.0 = not at all).
+///
+/// A hive's size comes from the panel's *height* — the ground band is a
+/// fraction of it and `px_per_metre` reads off that — while the eight columns
+/// have to fit across its *width*. On any panel narrower than about 1.3x its
+/// own ground band the yard therefore ran off both sides. This was true
+/// before the hives were made bigger and it is 2x more true after: measured
+/// on a 420x900 panel, the outermost of eight hives reached 477 px from the
+/// centre of a panel whose edge is 210 px away.
+///
+/// The fix keeps the projection law rather than fighting it. Nothing is
+/// clamped in screen space; the whole yard is moved *back*, by scaling both
+/// band fractions by one factor, and the hives then come out smaller because
+/// they are standing further away — which is exactly what [`spots`] already
+/// says they should do. Scaling both bands by the same factor also leaves
+/// `FAR_BAND / NEAR_BAND` alone, which is the ratio the column-pitch floor is
+/// stated in, so a narrow panel cannot reintroduce the occlusion defect.
+///
+/// The half-width wanted is `4 × COLUMN_M + BOX_W_M/2 × 1.12` metres at the
+/// near row: four column pitches out to the outermost column, plus half of
+/// the hive standing in it, lid included.
+fn fits_the_width(rect: Rect, band: f32) -> f32 {
+    let want_m = 4.0 * COLUMN_M + BOX_W_M / 2.0 * 1.12;
+    // 3 px for `drawn_half`'s minimum overhang, 4 px so a hive does not sit
+    // exactly on the edge.
+    let have = (rect.width() / 2.0 - 7.0).max(1.0);
+    let ppm_max = have / want_m;
+    let ppm_near = band * NEAR_BAND / EYE_M;
+    (ppm_max / ppm_near).min(1.0)
 }
 
 /// How far a hive's drawn woodwork stands out from the middle of its stack,
@@ -197,8 +251,8 @@ struct Arc {
 /// The climb is measured from *the hive's own entrance*, because that is what
 /// the arc is anchored to. It used to be measured from the horizon, which
 /// every hive in the yard stands well in front of: on a 1000 px panel the
-/// nearest hive's entrance is at y ≈ 803 against a horizon at 620, so a climb
-/// of `(horizon - top) * 1.05` = 651 px put the apex at y ≈ 152 — 15% of the
+/// nearest hive's entrance is at y ≈ 757 against a horizon at 450, so a climb
+/// of `(horizon - top) * 1.05` = 473 px put the apex at y ≈ 285 — 28% of the
 /// panel short of the top edge. The bee then winked out in clear sky and
 /// winked back in at the same spot on her way home, which is exactly the
 /// mid-flight vanishing the re-cast-at-the-wrap rule in [`draw_yard`] was
@@ -210,9 +264,10 @@ struct Arc {
 /// one number "looked like a firework" — and the near row now climbs some 60%
 /// further than the far row, so scaling the swing along with it would fan a
 /// near hive's traffic further across its neighbours' stacks than it already
-/// does. Yard columns are [`COLUMN_M`] apart, which at the near row's ~130
-/// px/m is about 65 px, against a swing that reaches ~293 px: a hive's bees
-/// already cross several columns, which they would in a real yard too.
+/// does. Yard columns are [`COLUMN_M`] apart, which at the near row's 258
+/// px/m is 116 px, against a swing that reaches 213 px on a 1000 px panel: a
+/// hive's bees still cross a neighbour's column, which they would in a real
+/// yard too, but no longer several of them.
 fn arc(rect: Rect, horizon: f32, spot: &Spot) -> Arc {
     // The entrance sits on the bottom box, just above the stand.
     let ey = spot.y - STAND_M * spot.ppm - 2.0;
@@ -269,7 +324,7 @@ pub fn draw_yard(ui: &mut egui::Ui, app: &App, sub_tick: f32) -> Option<usize> {
     let rect = painter.clip_rect();
     let light = app.clock.light();
 
-    let horizon = rect.top() + rect.height() * 0.62;
+    let horizon = rect.top() + rect.height() * HORIZON_FRAC;
     draw_sky(&painter, rect, horizon, light);
 
     let apiary = &app.apiaries[app.sel_apiary.min(app.apiaries.len().saturating_sub(1))];
@@ -891,7 +946,99 @@ mod tests {
     /// A 1600×1000 panel with the horizon where `draw_yard` puts it.
     fn panel() -> (Rect, f32) {
         let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(1600.0, 1000.0));
-        (rect, rect.top() + rect.height() * 0.62)
+        (rect, rect.top() + rect.height() * HORIZON_FRAC)
+    }
+
+    /// The whole yard fits across the panel, at every shape and hive count.
+    ///
+    /// A hive's size is read off the panel's height and the eight columns have
+    /// to fit across its width, so a tall narrow panel used to push the outer
+    /// hives straight off the sides. Measured before [`fits_the_width`], on a
+    /// 420x900 panel with eight hives, the outermost hive reached 477 px from
+    /// the centre of a panel whose edge is 210 px away — 267 px of hive drawn
+    /// outside the scene. It was 93 px over before complaint 3 made the hives
+    /// 2x bigger, so this is an old defect the size change exposed rather than
+    /// caused.
+    ///
+    /// The tolerance is zero: a hive either is inside the panel or is not.
+    #[test]
+    fn no_hive_is_drawn_off_the_side_of_the_panel() {
+        for (rect, horizon) in panels() {
+            for n in 1..=crate::sim::apiary::YARD_SLOTS.len() {
+                for s in spots(rect, horizon, n) {
+                    let half = drawn_half(s.bw);
+                    assert!(
+                        s.cx - half >= rect.left() && s.cx + half <= rect.right(),
+                        "on a {}x{} panel with {n} hives, hive {} spans {:.0}..{:.0} \
+                         outside 0..{}",
+                        rect.width(),
+                        rect.height(),
+                        s.hi,
+                        s.cx - half,
+                        s.cx + half,
+                        rect.width()
+                    );
+                }
+            }
+        }
+    }
+
+    /// The nearest hive is big enough to read.
+    ///
+    /// The owner said the hives are "way too small" and then refined it: the
+    /// size might be right relative to trees once there are trees, but they
+    /// need to be bigger. This test is the number that claim was turned into.
+    ///
+    /// Before: a horizon at 0.62 of the panel and a near row at 0.55 of the
+    /// ground band put the nearest hive 209 px below the horizon on a
+    /// 1600x1000 panel, so 130.6 px/m, so a 0.414 m box drew 54.1 px wide —
+    /// 3.4% of the panel's width. After: 412.5 px below the horizon, 257.8
+    /// px/m, a 106.7 px box, 6.7% of the width. That is 1.97x on both axes
+    /// and very nearly 4x the area.
+    ///
+    /// The thresholds are set just under the measured values rather than at
+    /// them, because this pins a decision, not an implementation: anything
+    /// that silently gives the sky back its half of the panel, or walks the
+    /// near row back up the band, has undone the owner's complaint and should
+    /// have to say so here.
+    ///
+    /// `EYE_M` is deliberately not one of the knobs. It is shared with the
+    /// forage scene so a hive and a hedgerow agree about how big a metre is,
+    /// and the test asserts it has not moved.
+    #[test]
+    fn the_nearest_hive_is_big_enough_to_read() {
+        assert_eq!(EYE_M, 1.6, "EYE_M is shared with the forage scene");
+
+        let (rect, horizon) = panel();
+        let band = rect.bottom() - horizon;
+        let near = spots(rect, horizon, crate::sim::apiary::YARD_SLOTS.len())
+            .into_iter()
+            .map(|s| s.ppm)
+            .fold(0.0_f32, f32::max);
+        let bw = BOX_W_M * near;
+
+        assert!(
+            near > 250.0,
+            "the near row should be at least 250 px/m, measured {near:.1}"
+        );
+        assert!(
+            bw > 100.0 && bw / rect.width() > 0.06,
+            "the nearest hive body should be over 100 px and 6% of the panel, \
+             measured {bw:.1} px and {:.1}%",
+            bw / rect.width() * 100.0
+        );
+        assert!(
+            band / rect.height() > 0.5,
+            "the ground should take over half the panel, measured {:.0}%",
+            band / rect.height() * 100.0
+        );
+        // And not so big that the near row is pressed against the bottom edge:
+        // the clear foreground in front of it is what sells the ground plane.
+        assert!(
+            (1.0 - NEAR_BAND) * band > 100.0,
+            "leave over 100 px of clear foreground, measured {:.0}",
+            (1.0 - NEAR_BAND) * band
+        );
     }
 
     /// A hive's drawn size is a function of where it stands and of nothing
@@ -1453,7 +1600,7 @@ mod tests {
         ]
         .map(|(w, h)| {
             let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(w, h));
-            (rect, rect.top() + rect.height() * 0.62)
+            (rect, rect.top() + rect.height() * HORIZON_FRAC)
         })
     }
 
