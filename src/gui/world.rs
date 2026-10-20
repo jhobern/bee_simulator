@@ -31,7 +31,7 @@ use super::overlay;
 use super::overview::MapOverview;
 use super::palette::{OCEAN, lerp, shadowed};
 use super::summary::MapSummary;
-use super::terrain::{Relief, Sun};
+use super::terrain::{GroundStyle, Relief, Sun};
 
 /// The pale green-blue of shallow water, which both the shoals and the beaches
 /// they lap are drawn toward. A coastline is the single strongest line on any
@@ -214,9 +214,15 @@ fn height_at(world: &World, x: i32, y: i32) -> f32 {
 /// to its block no matter how the close view had been tuned; the rivers could
 /// be fixed at tile scale and still swamp the map a zoom step out. Colour a
 /// tile once, here, and the two views cannot drift apart again.
-pub(super) fn ground_at(world: &World, cx: i32, cy: i32) -> Option<(Color32, Option<f32>)> {
+pub(super) fn ground_at(
+    world: &World,
+    style: GroundStyle,
+    cx: i32,
+    cy: i32,
+) -> Option<(Color32, Option<f32>)> {
     let tile = world.get(cx, cy)?;
     let base = super::terrain::ground(
+        style,
         tile.terrain,
         tile.elevation,
         super::terrain::jitter(cx, cy, 0x5EED),
@@ -325,6 +331,7 @@ pub(super) fn ground_at(world: &World, cx: i32, cy: i32) -> Option<(Color32, Opt
 fn sample_patch(
     world: &World,
     summary: &MapSummary,
+    style: GroundStyle,
     cx: i32,
     cy: i32,
     lod: i32,
@@ -361,7 +368,7 @@ fn sample_patch(
             slope: summary.slope(cx, cy, lod),
         });
     }
-    let (base, open) = ground_at(world, cx, cy)?;
+    let (base, open) = ground_at(world, style, cx, cy)?;
     let wet = open.is_some();
     let seen = world.explored(cx, cy);
     let fill = if seen { base } else { shadowed(base) };
@@ -494,12 +501,13 @@ fn lattice_cell(
     view: &HexView,
     cull: Rect,
     relief: &Relief,
+    style: GroundStyle,
     cx: i32,
     cy: i32,
     lod: i32,
     month: Month,
 ) -> Option<LatticeCell> {
-    let patch = sample_patch(world, summary, cx, cy, lod, month)?;
+    let patch = sample_patch(world, summary, style, cx, cy, lod, month)?;
     let mut fill = patch.fill;
     let petals = patch.bloom;
     // The land is the stand, so the land carries the species'
@@ -556,6 +564,15 @@ fn lattice_cell(
     Some((c, fill, tilt, petals))
 }
 
+/// The two caches of the zoomed-out map, which are only ever used together.
+///
+/// Both hold colour rather than tiles, so both have to be told when a render
+/// setting changes as well as when the world does.
+pub struct MapCaches<'a> {
+    pub overview: &'a mut MapOverview,
+    pub summary: &'a mut MapSummary,
+}
+
 /// Draw the overworld. `cam` is the world-space point shown at screen centre,
 /// `size` is the hex radius in pixels (the zoom level) and `sub_tick` is how far
 /// (0..1) the wall clock has advanced toward the next simulation tick, used to
@@ -564,13 +581,13 @@ fn lattice_cell(
 pub fn draw_overworld(
     ui: &mut egui::Ui,
     app: &App,
-    overview: &mut MapOverview,
-    summary: &mut MapSummary,
+    maps: &mut MapCaches<'_>,
     settings: Settings,
     cam: Vec2,
     size: f32,
     sub_tick: f32,
 ) -> Overworld {
+    let MapCaches { overview, summary } = maps;
     let time = ui.input(|i| i.time);
     let avail = ui.available_size();
     let (resp, painter) = ui.allocate_painter(avail, Sense::click_and_drag());
@@ -652,7 +669,8 @@ pub fn draw_overworld(
         // larger than Tasmania, gets here. The texture is laid out on the hex
         // grid's own world space, one texel per hex, so `[0, span]` maps
         // corner-to-corner onto exactly the ground the hexes would cover.
-        let (tex, (span_w, span_h)) = overview.texture(ui.ctx(), world, app.clock.month());
+        let (tex, (span_w, span_h)) =
+            overview.texture(ui.ctx(), world, settings.ground_style, app.clock.month());
         // The raster's first texel is hex (0, 0), whose *centre* sits at world
         // origin, so the quad starts half a cell up and to the left of it.
         let o = vec2(hex::COL_STEP * 0.5, 0.5);
@@ -674,7 +692,7 @@ pub fn draw_overworld(
         if lod > 1 {
             // Coarse cells read the cached pyramid rather than the tiles under
             // them, so bring it up to date first — a band at a time, on a timer.
-            summary.refresh(world, month);
+            summary.refresh(world, settings.ground_style, month);
         }
         // Outlined hexes are inset slightly so the dark edges read as separate
         // cells. Without outlines that inset would instead open hairline seams
@@ -728,6 +746,7 @@ pub fn draw_overworld(
                             &view,
                             terrain_cull,
                             &relief,
+                            settings.ground_style,
                             cx,
                             cy,
                             lod,
@@ -762,6 +781,7 @@ pub fn draw_overworld(
                         &view,
                         terrain_cull,
                         &relief,
+                        settings.ground_style,
                         cx,
                         cy,
                         lod,
@@ -1098,7 +1118,7 @@ mod tests {
         // average of the tiles it stands for.
         let world = coastal_world();
         let mut summary = MapSummary::new();
-        summary.refresh(&world, Month::January);
+        summary.refresh(&world, GroundStyle::Natural, Month::January);
         let (mut worst, mut total, mut n) = (0.0f32, 0.0f32, 0.0f32);
         for cy in 1..31 {
             for cx in 1..31 {
@@ -1108,6 +1128,7 @@ mod tests {
                         let p = sample_patch(
                             &world,
                             &summary,
+                            GroundStyle::Natural,
                             cx * 2 + dx,
                             cy * 2 + dy,
                             1,
@@ -1119,7 +1140,16 @@ mod tests {
                         }
                     }
                 }
-                let c = sample_patch(&world, &summary, cx, cy, 2, Month::January).unwrap();
+                let c = sample_patch(
+                    &world,
+                    &summary,
+                    GroundStyle::Natural,
+                    cx,
+                    cy,
+                    2,
+                    Month::January,
+                )
+                .unwrap();
                 let d = [c.fill.r(), c.fill.g(), c.fill.b()]
                     .into_iter()
                     .enumerate()
@@ -1163,7 +1193,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(42);
         let world = World::tasmania(42, &mut rng);
         let mut summary = MapSummary::new();
-        summary.refresh(&world, Month::January);
+        summary.refresh(&world, GroundStyle::Natural, Month::January);
         // A window over the Central Highlands, which is where the island has
         // slopes worth shading at all.
         let (x0, y0, x1, y1) = (1100, 1200, 1700, 1800);
@@ -1175,8 +1205,15 @@ mod tests {
                 let (mut fsum, mut csum, mut n) = (0.0f64, 0.0f64, 0u64);
                 for cy in (y0 / lod)..(y1 / lod) {
                     for cx in (x0 / lod)..(x1 / lod) {
-                        let Some(c) = sample_patch(&world, &summary, cx, cy, lod, Month::January)
-                        else {
+                        let Some(c) = sample_patch(
+                            &world,
+                            &summary,
+                            GroundStyle::Natural,
+                            cx,
+                            cy,
+                            lod,
+                            Month::January,
+                        ) else {
                             continue;
                         };
                         let (mut f, mut m) = (0.0f64, 0u32);
@@ -1185,6 +1222,7 @@ mod tests {
                                 let Some(p) = sample_patch(
                                     &world,
                                     &summary,
+                                    GroundStyle::Natural,
                                     cx * lod + dx,
                                     cy * lod + dy,
                                     1,
@@ -1220,7 +1258,18 @@ mod tests {
         let mut world = World::flat(2, 1, Terrain::Forest, 800.0);
         world.set_explored(0, 0, true);
         let summary = super::super::summary::MapSummary::new();
-        let at = |x| sample_patch(&world, &summary, x, 0, 1, Month::January).map(|p| p.fill);
+        let at = |x| {
+            sample_patch(
+                &world,
+                &summary,
+                GroundStyle::Natural,
+                x,
+                0,
+                1,
+                Month::January,
+            )
+            .map(|p| p.fill)
+        };
         // The two tiles differ in their per-tile variation, so they are
         // compared by brightness rather than by exact colour: the fogged one
         // must read as a shadow of the lit one.
@@ -1271,14 +1320,23 @@ mod tests {
         }
         let summary = super::super::summary::MapSummary::new();
         let at = |x, y| {
-            sample_patch(&world, &summary, x, y, 1, Month::January)
-                .expect("inside the map")
-                .fill
+            sample_patch(
+                &world,
+                &summary,
+                GroundStyle::Natural,
+                x,
+                y,
+                1,
+                Month::January,
+            )
+            .expect("inside the map")
+            .fill
         };
         // What a water tile should look like with the shallow lift and nothing
         // else — worked out here independently of the code under test.
         let unwashed = |x: i32, y: i32| {
             let base = super::super::terrain::ground(
+                GroundStyle::Natural,
                 Terrain::Water,
                 640.0,
                 super::super::terrain::jitter(x, y, 0x5EED),
@@ -1467,8 +1525,7 @@ mod lattice_cache_tests {
             draw_overworld(
                 ui,
                 app,
-                overview,
-                summary,
+                &mut MapCaches { overview, summary },
                 Settings::default(),
                 cam,
                 size,

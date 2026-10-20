@@ -27,6 +27,7 @@
 use egui::Color32;
 
 use super::palette::shadowed;
+use super::terrain::GroundStyle;
 use crate::sim::flora::Species;
 use crate::sim::time::Month;
 use crate::sim::world::{ELEV_FULL_SCALE_M, World};
@@ -136,6 +137,15 @@ pub struct MapSummary {
     /// Calendar month the pyramid was built for, so the bloom summary re-bakes
     /// when the season turns rather than waiting out the refresh window.
     built_month: Option<Month>,
+    /// Ground style the pyramid's colours were derived with, so switching
+    /// between terrain colour and the height tint re-bakes the whole map.
+    ///
+    /// The pyramid caches the *colour* each block came out as, not the tiles
+    /// behind it, so without this the far-out view would keep showing the old
+    /// style until something else happened to dirty it — the season turning,
+    /// or the player exploring. A render setting has to take effect when it is
+    /// changed.
+    built_style: Option<GroundStyle>,
     /// World row the next search for changed rows starts at, so the work is
     /// shared round the map rather than always restarting at the top.
     cursor: i32,
@@ -167,6 +177,7 @@ impl MapSummary {
             dims: (0, 0),
             seen: Vec::new(),
             built_month: None,
+            built_style: None,
             cursor: 0,
             version: 0,
         }
@@ -185,7 +196,7 @@ impl MapSummary {
     /// the bees fly, a patch worked below the level at which it still reads as
     /// being in flower — moves one row of the world at a time, and only those
     /// rows are re-derived.
-    pub fn refresh(&mut self, world: &World, month: Month) {
+    pub fn refresh(&mut self, world: &World, style: GroundStyle, month: Month) {
         if self.dims != (world.w, world.h) {
             self.allocate(world);
             self.dims = (world.w, world.h);
@@ -194,17 +205,18 @@ impl MapSummary {
         if self.levels.is_empty() {
             return;
         }
-        if self.built_month != Some(month) {
+        if self.built_month != Some(month) || self.built_style != Some(style) {
             let rows: Vec<i32> = (0..self.levels[0].h).collect();
-            self.resummarise(world, month, &rows);
+            self.resummarise(world, style, month, &rows);
             self.seen.clear();
             self.seen.extend((0..world.h).map(|y| world.row_epoch(y)));
             self.built_month = Some(month);
+            self.built_style = Some(style);
             return;
         }
         let dirty = self.dirty_rows(world);
         if !dirty.is_empty() {
-            self.resummarise(world, month, &dirty);
+            self.resummarise(world, style, month, &dirty);
         }
     }
 
@@ -381,7 +393,7 @@ impl MapSummary {
     /// included, so re-deriving a single row leaves every level exactly as a
     /// sweep of the whole map would have — no seam where a rebuilt row meets
     /// its neighbour.
-    fn resummarise(&mut self, world: &World, month: Month, rows: &[i32]) {
+    fn resummarise(&mut self, world: &World, style: GroundStyle, month: Month, rows: &[i32]) {
         self.version = next_version();
         let (w, h) = (self.levels[0].w, self.levels[0].h);
         for &ry in rows {
@@ -389,7 +401,7 @@ impl MapSummary {
                 continue;
             }
             for rx in 0..w {
-                let cell = summarise_tiles(world, month, rx * 2, ry * 2);
+                let cell = summarise_tiles(world, style, month, rx * 2, ry * 2);
                 self.levels[0].cells[(ry as usize) * (w as usize) + rx as usize] = cell;
             }
         }
@@ -441,7 +453,7 @@ fn div_up(a: i32, b: i32) -> i32 {
 }
 
 /// Summarise the 2×2 tiles at `(x, y)` into a finest-level cell.
-fn summarise_tiles(world: &World, month: Month, x: i32, y: i32) -> Cell {
+fn summarise_tiles(world: &World, style: GroundStyle, month: Month, x: i32, y: i32) -> Cell {
     let (mut sum, mut hits) = ([0u32; 3], 0u32);
     let mut elev = 0u32;
     let mut bloom = None;
@@ -453,7 +465,7 @@ fn summarise_tiles(world: &World, month: Month, x: i32, y: i32) -> Cell {
             };
             // The same colour the close view gives this tile, shoals, river
             // shallows and all — see `world::ground_at`.
-            let Some((base, _)) = super::world::ground_at(world, x + dx, y + dy) else {
+            let Some((base, _)) = super::world::ground_at(world, style, x + dx, y + dy) else {
                 continue;
             };
             let seen = world.explored(x + dx, y + dy);
@@ -641,8 +653,15 @@ mod tests {
         for y in 0..32 {
             put(&mut w, 16, y, Terrain::Water);
         }
-        let fine = crate::gui::world::ground_at(&w, 16, 16).unwrap().0;
-        let raw = terrain::ground(Terrain::Water, w.get(16, 16).unwrap().elevation, 0.5);
+        let fine = crate::gui::world::ground_at(&w, GroundStyle::Natural, 16, 16)
+            .unwrap()
+            .0;
+        let raw = terrain::ground(
+            GroundStyle::Natural,
+            Terrain::Water,
+            w.get(16, 16).unwrap().elevation,
+            0.5,
+        );
         assert!(
             (fine.b() as i32 - raw.b() as i32).abs() > 8,
             "the close view is not treating this creek as shallow at all"
@@ -650,7 +669,9 @@ mod tests {
         // A block that is one part creek to three parts grass should sit near
         // that same mixture, not be dragged toward raw deep water.
         let block = built(&w).block(4, 4, 4).unwrap().fill;
-        let grass = crate::gui::world::ground_at(&w, 14, 16).unwrap().0;
+        let grass = crate::gui::world::ground_at(&w, GroundStyle::Natural, 14, 16)
+            .unwrap()
+            .0;
         let want = |f: fn(Color32) -> u8| (f(grass) as f32 * 3.0 + f(fine) as f32) / 4.0;
         for (name, f) in [
             ("r", (|c: Color32| c.r()) as fn(Color32) -> u8),
@@ -668,7 +689,7 @@ mod tests {
 
     fn built(world: &World) -> MapSummary {
         let mut s = MapSummary::new();
-        s.refresh(world, Month::January);
+        s.refresh(world, GroundStyle::Natural, Month::January);
         s
     }
 
@@ -716,7 +737,7 @@ mod tests {
         let mut w = world(256, 256);
         explore(&mut w, 61, 67, 24);
         let s = built(&w);
-        let base = terrain::ground(Terrain::Grass, 800.0, 0.5).r() as f32;
+        let base = terrain::ground(GroundStyle::Natural, Terrain::Grass, 800.0, 0.5).r() as f32;
         for lod in 2..=32 {
             // Every block, with how much ground it stands for and whether the
             // explored patch reaches into it.
@@ -766,7 +787,7 @@ mod tests {
         let mut w = world(64, 64);
         w.set_all_explored(true);
         let s = built(&w);
-        let base = terrain::ground(Terrain::Grass, 800.0, 0.5);
+        let base = terrain::ground(GroundStyle::Natural, Terrain::Grass, 800.0, 0.5);
         // The per-tile colour variation survives into a small block's average,
         // so the tolerance has to allow for a few tiles' worth of it.
         for lod in [2, 3, 5, 8, 13, 32] {
@@ -838,7 +859,7 @@ mod tests {
 
         // Nothing has moved: the refresh is a no-op, marked cell and all.
         let mark = poison(&mut s, 3, 300);
-        s.refresh(&w, Month::January);
+        s.refresh(&w, GroundStyle::Natural, Month::January);
         assert_eq!(
             s.levels[0].cells[(300 * s.levels[0].w + 3) as usize],
             mark,
@@ -848,7 +869,7 @@ mod tests {
         // A bee lifts the fog over the top-left corner. One refresh shows it:
         // a handful of rows is well inside what a single refresh takes on.
         explore(&mut w, 0, 0, 8);
-        s.refresh(&w, Month::January);
+        s.refresh(&w, GroundStyle::Natural, Month::January);
         assert!(
             s.block(0, 0, 4).unwrap().fill.r() > dark.r(),
             "the fog the bee lifted never reached the map"
@@ -875,7 +896,7 @@ mod tests {
                 w.reveal(x, y);
             }
         }
-        s.refresh(&w, Month::January);
+        s.refresh(&w, GroundStyle::Natural, Month::January);
         let mut lit = 0;
         let rows = s.levels[0].h;
         for _ in 0..rows {
@@ -883,7 +904,7 @@ mod tests {
                 break;
             }
             lit += 1;
-            s.refresh(&w, Month::January);
+            s.refresh(&w, GroundStyle::Natural, Month::January);
         }
         assert!(lit > 1, "the whole map was caught up in one frame");
         settle(&mut s, &w, Month::January);
@@ -899,7 +920,7 @@ mod tests {
         let mut w = world(96, 96);
         let mut s = built(&w);
         explore(&mut w, 40, 45, 3);
-        s.refresh(&w, Month::January);
+        s.refresh(&w, GroundStyle::Natural, Month::January);
         let whole = built(&w);
         for l in 0..s.levels.len() {
             assert_eq!(
@@ -920,7 +941,7 @@ mod tests {
         // flower only for as long as they hold forage.
         let month = Month::February;
         let mut s = MapSummary::new();
-        s.refresh(&w, month);
+        s.refresh(&w, GroundStyle::Natural, month);
         assert!(
             s.block(0, 0, 16).unwrap().bloom_cover > 0.95,
             "the field should start in full flower"
@@ -932,7 +953,7 @@ mod tests {
                 f.pollen = 0.0;
             }
         }
-        s.refresh(&w, month);
+        s.refresh(&w, GroundStyle::Natural, month);
         let b = s.block(0, 0, 16).unwrap();
         assert!(
             b.bloom.is_none() && b.bloom_cover == 0.0,
@@ -942,6 +963,48 @@ mod tests {
         );
     }
 
+    /// Switching the ground style has to repaint the pyramid at once.
+    ///
+    /// The pyramid caches the colour each block came out as, not the tiles
+    /// behind it, and nothing stamps a row when a render setting changes — the
+    /// world has not moved. Without the style in the cache key the far-out map
+    /// would keep showing the old style until the season turned or the player
+    /// explored something, which is a render setting silently not taking
+    /// effect.
+    #[test]
+    fn a_change_of_ground_style_repaints_the_whole_pyramid() {
+        let w = world_in_bloom(16, 16, 16 * 16);
+        let mut s = MapSummary::new();
+        s.refresh(&w, GroundStyle::Natural, Month::September);
+        let natural: Vec<_> = s.levels.iter().map(|l| l.cells.clone()).collect();
+
+        s.refresh(&w, GroundStyle::Hypsometric, Month::September);
+        for l in 0..s.levels.len() {
+            let mut fresh = MapSummary::new();
+            fresh.refresh(&w, GroundStyle::Hypsometric, Month::September);
+            assert_eq!(
+                s.levels[l].cells, fresh.levels[l].cells,
+                "level {l} was not repainted for the new ground style"
+            );
+        }
+        assert!(
+            s.levels
+                .iter()
+                .zip(&natural)
+                .any(|(now, before)| now.cells != *before),
+            "the tint has to actually change the map, or the test proves nothing"
+        );
+
+        // And switching back is just as prompt.
+        s.refresh(&w, GroundStyle::Natural, Month::September);
+        for (l, before) in natural.iter().enumerate() {
+            assert_eq!(
+                s.levels[l].cells, *before,
+                "level {l} did not come back to the terrain colours"
+            );
+        }
+    }
+
     #[test]
     fn a_change_of_month_repaints_every_blossom() {
         // Nothing stamps a row when the calendar moves — the month is the
@@ -949,15 +1012,15 @@ mod tests {
         // right, and moving it rebuilds the lot.
         let w = world_in_bloom(16, 16, 16 * 16);
         let mut s = MapSummary::new();
-        s.refresh(&w, Month::September);
+        s.refresh(&w, GroundStyle::Natural, Month::September);
         let september = s.block(0, 0, 16).unwrap();
         assert!(september.bloom.is_some());
         // Apple blossom is out of flower in February, and these fixture
         // patches are stocked, so what changes is the ground they colour...
-        s.refresh(&w, Month::February);
+        s.refresh(&w, GroundStyle::Natural, Month::February);
         for l in 0..s.levels.len() {
             let mut fresh = MapSummary::new();
-            fresh.refresh(&w, Month::February);
+            fresh.refresh(&w, GroundStyle::Natural, Month::February);
             assert_eq!(
                 s.levels[l].cells, fresh.levels[l].cells,
                 "level {l} was not repainted for the new month"
@@ -1003,13 +1066,13 @@ mod tests {
     fn settle(s: &mut MapSummary, world: &World, month: Month) {
         let turns = (world.h as usize).div_ceil(BAND_ROWS) + 2;
         for _ in 0..turns {
-            s.refresh(world, month);
+            s.refresh(world, GroundStyle::Natural, month);
         }
     }
 
     fn assert_matches_a_full_rebuild(s: &MapSummary, world: &World, month: Month, when: &str) {
         let mut fresh = MapSummary::new();
-        fresh.refresh(world, month);
+        fresh.refresh(world, GroundStyle::Natural, month);
         for l in 0..fresh.levels.len() {
             let (got, want) = (&s.levels[l].cells, &fresh.levels[l].cells);
             let wrong = got
@@ -1032,12 +1095,12 @@ mod tests {
         // stamping its row shows up here as a stale cell.
         let mut app = App::with_seed_map(100, MapKind::Procedural { w: 60, h: 40 });
         let mut s = MapSummary::new();
-        s.refresh(&app.world, app.clock.month());
+        s.refresh(&app.world, GroundStyle::Natural, app.clock.month());
         let explored = |app: &App| app.world.explored_count();
         let before = explored(&app);
         for _ in 0..6000 {
             app.tick();
-            s.refresh(&app.world, app.clock.month());
+            s.refresh(&app.world, GroundStyle::Natural, app.clock.month());
         }
         assert!(
             explored(&app) > before,
@@ -1066,7 +1129,7 @@ mod tests {
         let mut s = MapSummary::new();
         for _ in 0..200 {
             other.tick();
-            s.refresh(&other.world, other.clock.month());
+            s.refresh(&other.world, GroundStyle::Natural, other.clock.month());
         }
         other.apply_snapshot(App::decode_save(&bytes).expect("a save should decode"));
         settle(&mut s, &other.world, other.clock.month());

@@ -410,6 +410,12 @@ pub(crate) struct Settings {
     /// [`terrain::DEFAULT_EXAGGERATION`] for where the default comes from and
     /// [`terrain::MAX_EXAGGERATION`] for why the dial stops where it does.
     pub exaggeration: f32,
+
+    /// Whether the overworld colours its ground by terrain or by height.
+    ///
+    /// See [`terrain::GroundStyle`]. Like the rest of `Settings` this is a
+    /// per-machine drawing preference and is not saved with the game.
+    pub ground_style: terrain::GroundStyle,
 }
 
 impl Default for Settings {
@@ -417,6 +423,7 @@ impl Default for Settings {
         Self {
             bee_sprites: true,
             exaggeration: terrain::DEFAULT_EXAGGERATION,
+            ground_style: terrain::GroundStyle::default(),
         }
     }
 }
@@ -1536,6 +1543,26 @@ impl GuiApp {
              Past about 20 the steep ground saturates and starts losing shape \
              rather than gaining it.",
         );
+        ui.horizontal(|ui| {
+            ui.label("Ground");
+            ui.selectable_value(
+                &mut self.settings.ground_style,
+                terrain::GroundStyle::Natural,
+                "Terrain",
+            )
+            .on_hover_text("Colour the ground by what it is: pasture, forest, moor, rock, town.");
+            ui.selectable_value(
+                &mut self.settings.ground_style,
+                terrain::GroundStyle::Hypsometric,
+                "Height",
+            )
+            .on_hover_text(
+                "Colour the ground by how high it is, the way an atlas does. \
+                 Hill shading only shows slope, so a high flat plateau and a \
+                 low flat plain shade alike — this is what tells them apart. \
+                 The sea keeps its own colour.",
+            );
+        });
         ui.separator();
         // The one route a player has to the landscape data's credits. See
         // `crate::credits` for why a dialog they can open is enough.
@@ -3338,8 +3365,10 @@ impl GuiApp {
                     let out = world::draw_overworld(
                         ui,
                         &self.app,
-                        &mut self.overview,
-                        &mut self.summary,
+                        &mut world::MapCaches {
+                            overview: &mut self.overview,
+                            summary: &mut self.summary,
+                        },
                         self.settings,
                         self.cam,
                         self.world_size,

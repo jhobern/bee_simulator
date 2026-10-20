@@ -88,14 +88,101 @@ fn gain(c: Color32, f: f32) -> Color32 {
     Color32::from_rgb(g(c.r()), g(c.g()), g(c.b()))
 }
 
+/// How the overworld colours its ground.
+///
+/// Both styles read the same elevation field; they differ in what they let the
+/// player see with it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum GroundStyle {
+    /// Terrain colour, shifted a little by height. What the ground *is*.
+    #[default]
+    Natural,
+    /// Atlas-style height bands, ignoring terrain. What the ground *is doing*.
+    ///
+    /// Relief shading shows only slope, so a high flat plateau and a low flat
+    /// plain shade identically — and Tasmania's Central Plateau is exactly
+    /// that case. A hypsometric tint is the cartographer's standing answer:
+    /// colour by absolute height and the plateau reads as a raised table
+    /// rather than as more lowland.
+    Hypsometric,
+}
+
+/// The hypsometric ramp: the upper edge of each height band and the colour
+/// land inside it takes, lowest first. The last band catches everything above
+/// it, so the table cannot be escaped however high the terrain goes.
+///
+/// **Bands rather than a continuous gradient**, deliberately. A smooth ramp
+/// shows relative height but makes an absolute one unreadable — which is the
+/// whole point here, since the complaint this answers is that a plateau and a
+/// plain look alike. A banded tint renders a flat plateau as one flat colour
+/// plainly different from the flat colour of the plain below it. It is also
+/// what an atlas does, for the same reason.
+///
+/// The edges are chosen for *this* island rather than from a generic table:
+/// most of Tasmania's land is below 600 m, the Central Plateau sits around
+/// 1,000 m, and Mount Ossa tops out at 1,617 m. So the bands are close
+/// together down low, where the country people live in is, and open out above
+/// the treeline where there is less to tell apart.
+///
+/// The colours run green → straw → tan → pale brown → near-white, which is the
+/// conventional atlas progression, but they are *also* strictly monotonic in
+/// lightness: L\* rises 40.0 → 90.1 in even steps of about seven. That is not
+/// decoration, and it is not optional. Green-to-brown is the red-green axis,
+/// so a ramp carrying its information in hue collapses under dichromacy — the
+/// first draft of this table did exactly that, with two adjacent bands landing
+/// 1.5 ΔE₀₀ apart for a deuteranope, which is to say identical. Rebuilding it
+/// in Lab with the lightness forced to climb fixed it.
+///
+/// Measured separations, worst case over the whole table:
+///
+/// | bands apart | 1 | 2 | 3 | 7 |
+/// |---|---|---|---|---|
+/// | worst ΔE₀₀, any vision | 5.4 | 10.5 | 16.2 | 41.8 |
+///
+/// Adjacent bands are deliberately held to a lower bar than the terrain
+/// palette's 10, and that is a judgement worth stating rather than hiding.
+/// Confusing two *adjacent* bands costs the player a little height resolution;
+/// it cannot mislead them, because the ramp is ordered and monotonic in
+/// lightness, so the direction of the gradient stays readable even where one
+/// step is subtle. What the mode exists to show is a gross difference — the
+/// Central Plateau against the Midlands plain is five bands and measures 36.9
+/// normal, 21.8 protanopic, 25.6 deuteranopic. The tests below pin all of it.
+const HYPSOMETRIC: &[(f32, Color32)] = &[
+    (100.0, Color32::from_rgb(67, 103, 61)),
+    (250.0, Color32::from_rgb(93, 120, 65)),
+    (450.0, Color32::from_rgb(125, 135, 71)),
+    (650.0, Color32::from_rgb(162, 147, 81)),
+    (850.0, Color32::from_rgb(201, 158, 103)),
+    (1050.0, Color32::from_rgb(228, 173, 136)),
+    (1250.0, Color32::from_rgb(233, 197, 176)),
+    (f32::INFINITY, Color32::from_rgb(235, 225, 217)),
+];
+
+/// The band colour for land lying at `elevation` metres.
+fn hypsometric(elevation: f32) -> Color32 {
+    HYPSOMETRIC
+        .iter()
+        .find(|&&(top, _)| elevation < top)
+        .map(|&(_, c)| c)
+        .unwrap_or(HYPSOMETRIC[HYPSOMETRIC.len() - 1].1)
+}
+
 /// The ground colour of a tile: its terrain, shifted by how high it lies, and
 /// varied a little per tile so a stretch of one terrain reads as ground rather
 /// than as a painted area.
 ///
 /// `elevation` is the tile's own height in metres. `vary` is a per-tile random
 /// in `0.0..1.0` (see [`jitter`]); pass `0.5` for the plain, unvaried colour.
-pub fn ground(t: Terrain, elevation: f32, vary: f32) -> Color32 {
+pub fn ground(style: GroundStyle, t: Terrain, elevation: f32, vary: f32) -> Color32 {
     let e = elevation.clamp(0.0, ELEV_FULL_SCALE_M);
+    // Under a height tint the land is coloured by its band and nothing else —
+    // that is what makes the height readable. Water is the one exception: it
+    // keeps its own colour, because a sea tinted as "low ground" would read as
+    // coastal plain and the island would lose its coastline. The sea is not
+    // land at a height of zero.
+    if style == GroundStyle::Hypsometric && t != Terrain::Water {
+        return gain(hypsometric(e), 1.0 + (vary - 0.5) * 0.03);
+    }
     let col = match t {
         // Pasture: lush and a touch blue in the damp hollows, drying as it
         // climbs — but never as far as olive. Letting grass dry toward the same
@@ -358,8 +445,8 @@ mod tests {
     #[test]
     fn high_ground_dries_out() {
         // A hilltop should read paler and rockier than its own lower slopes.
-        let low = ground(Terrain::Hill, 1248.0, 0.5);
-        let top = ground(Terrain::Hill, ELEV_FULL_SCALE_M, 0.5);
+        let low = ground(GroundStyle::Natural, Terrain::Hill, 1248.0, 0.5);
+        let top = ground(GroundStyle::Natural, Terrain::Hill, ELEV_FULL_SCALE_M, 0.5);
         assert!(
             top.r() as u16 + top.g() as u16 + top.b() as u16
                 > low.r() as u16 + low.g() as u16 + low.b() as u16
@@ -371,15 +458,15 @@ mod tests {
         // World-gen leaves the ocean at elevation zero and cuts rivers and
         // lakes into the land height they drain, so the ramp has to put the sea
         // darker than the Tamar.
-        let sea = ground(Terrain::Water, 0.0, 0.5);
-        let lake = ground(Terrain::Water, 800.0, 0.5);
+        let sea = ground(GroundStyle::Natural, Terrain::Water, 0.0, 0.5);
+        let lake = ground(GroundStyle::Natural, Terrain::Water, 800.0, 0.5);
         assert!(lake.b() > sea.b() && lake.g() > sea.g());
     }
 
     #[test]
     fn night_is_dim_but_never_black() {
         let night = Sun::new(-0.9);
-        let lit = night.apply(ground(Terrain::Grass, 800.0, 0.5));
+        let lit = night.apply(ground(GroundStyle::Natural, Terrain::Grass, 800.0, 0.5));
         let sum = lit.r() as u16 + lit.g() as u16 + lit.b() as u16;
         assert!(sum > 40, "night map must stay readable: {lit:?}");
         assert!(sum < 260, "night map must still read as night: {lit:?}");
@@ -412,8 +499,8 @@ mod tests {
                     for va in 0..=10 {
                         for vb in 0..=10 {
                             let (x, y) = (
-                                rgb(ground(a, e, va as f32 / 10.0)),
-                                rgb(ground(b, e, vb as f32 / 10.0)),
+                                rgb(ground(GroundStyle::Natural, a, e, va as f32 / 10.0)),
+                                rgb(ground(GroundStyle::Natural, b, e, vb as f32 / 10.0)),
                             );
                             let normal = delta_e(x, y);
                             let protan = delta_e_cvd(x, y, Cvd::Protanopia);
@@ -516,6 +603,155 @@ mod exaggeration_tests {
         assert!(
             saturates_at(MAX_EXAGGERATION) >= 25,
             "the top of the dial must leave ordinary hillsides unsaturated"
+        );
+    }
+}
+
+#[cfg(test)]
+mod hypsometric_tests {
+    use super::*;
+    use crate::cielab::{Cvd, delta_e, delta_e_cvd, lab};
+
+    fn rgb(c: Color32) -> (u8, u8, u8) {
+        (c.r(), c.g(), c.b())
+    }
+
+    /// Every vision, worst case, between two band colours.
+    fn worst(a: Color32, b: Color32) -> f64 {
+        let (x, y) = (rgb(a), rgb(b));
+        delta_e(x, y)
+            .min(delta_e_cvd(x, y, Cvd::Protanopia))
+            .min(delta_e_cvd(x, y, Cvd::Deuteranopia))
+    }
+
+    /// The property the ramp’s readability rests on.
+    ///
+    /// Green through brown is the red-green axis, so a tint carrying its
+    /// information in hue alone is unreadable to a dichromat. Lightness is the
+    /// channel that survives, so it has to do the work — and it only does if it
+    /// climbs the whole way without ever turning back.
+    #[test]
+    fn the_ramp_gets_steadily_lighter_as_the_land_gets_higher() {
+        let mut last = f64::NEG_INFINITY;
+        for &(top, c) in HYPSOMETRIC {
+            let l = lab(rgb(c)).l;
+            assert!(
+                l > last + 4.0,
+                "the band below {top} m is L*{l:.1} against L*{last:.1} under \
+                 it — the ramp must keep getting lighter, by a clear step"
+            );
+            last = l;
+        }
+        let (lo, hi) = (
+            lab(rgb(HYPSOMETRIC[0].1)).l,
+            lab(rgb(HYPSOMETRIC[HYPSOMETRIC.len() - 1].1)).l,
+        );
+        assert!(
+            (39.0..=41.0).contains(&lo) && (89.0..=91.0).contains(&hi),
+            "the ramp should still run about L*40 to L*90, got L*{lo:.1} to L*{hi:.1}"
+        );
+    }
+
+    /// Adjacent bands read apart, and bands further apart read *well* apart.
+    ///
+    /// The bar for neighbours is 5 rather than the terrain palette’s 10, which
+    /// is a deliberate judgement: mistaking one band for the one next to it
+    /// costs a little height resolution and cannot mislead, because the ramp is
+    /// ordered and monotonic in lightness. Two bands apart is held to the full
+    /// terrain bars.
+    #[test]
+    fn the_bands_read_apart_under_every_vision() {
+        for i in 0..HYPSOMETRIC.len() - 1 {
+            let got = worst(HYPSOMETRIC[i].1, HYPSOMETRIC[i + 1].1);
+            assert!(
+                got >= 5.0,
+                "bands {i} and {} are {got:.1} apart at worst, which is inside \
+                 “hard to tell apart”",
+                i + 1
+            );
+        }
+        for i in 0..HYPSOMETRIC.len() - 2 {
+            let got = worst(HYPSOMETRIC[i].1, HYPSOMETRIC[i + 2].1);
+            assert!(
+                got >= 10.0,
+                "bands {i} and {} are only {got:.1} apart at worst",
+                i + 2
+            );
+        }
+    }
+
+    /// The case the whole mode exists for.
+    ///
+    /// Relief shading shows slope, so the Central Plateau (a high flat table,
+    /// about 1,000 m) and the Midlands (a low flat plain, about 100 m) shade
+    /// identically. Under the tint they must be unmistakable.
+    #[test]
+    fn the_central_plateau_cannot_be_mistaken_for_the_midlands() {
+        let got = worst(hypsometric(1000.0), hypsometric(100.0));
+        assert!(
+            got >= 20.0,
+            "a 900 m difference in height came out {got:.1} apart at worst, \
+             which is the one thing this mode has to show"
+        );
+    }
+
+    /// Every terrain is covered, and the sea is the one exception.
+    #[test]
+    fn the_tint_covers_every_terrain_and_leaves_the_sea_alone() {
+        for t in Terrain::ALL {
+            let tinted = ground(GroundStyle::Hypsometric, t, 700.0, 0.5);
+            if t == Terrain::Water {
+                assert_eq!(
+                    tinted,
+                    ground(GroundStyle::Natural, t, 700.0, 0.5),
+                    "the sea has to keep its own colour, or a tinted ocean \
+                     reads as coastal plain and the island loses its coastline"
+                );
+            } else {
+                assert!(
+                    worst(tinted, hypsometric(700.0)) < 2.0,
+                    "{t:?} should take its height band’s colour under the tint, \
+                     got {tinted:?}"
+                );
+            }
+        }
+        // Two terrains at the same height are the same colour under the tint:
+        // that is the point, not a defect.
+        assert_eq!(
+            ground(GroundStyle::Hypsometric, Terrain::Forest, 300.0, 0.5),
+            ground(GroundStyle::Hypsometric, Terrain::Moor, 300.0, 0.5),
+        );
+        // ...and the natural style still tells them apart.
+        assert_ne!(
+            ground(GroundStyle::Natural, Terrain::Forest, 300.0, 0.5),
+            ground(GroundStyle::Natural, Terrain::Moor, 300.0, 0.5),
+        );
+    }
+
+    /// The table cannot be escaped, however high or low the ground goes.
+    #[test]
+    fn every_height_lands_in_a_band() {
+        let top = HYPSOMETRIC[HYPSOMETRIC.len() - 1].1;
+        for e in [
+            -50.0,
+            0.0,
+            99.9,
+            100.0,
+            1249.9,
+            1250.0,
+            ELEV_FULL_SCALE_M,
+            1.0e9,
+        ] {
+            let c = hypsometric(e);
+            assert!(
+                HYPSOMETRIC.iter().any(|&(_, b)| b == c),
+                "{e} m fell outside the table"
+            );
+        }
+        assert_eq!(
+            hypsometric(5000.0),
+            top,
+            "the last band has to catch the rest"
         );
     }
 }

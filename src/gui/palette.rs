@@ -68,7 +68,12 @@ mod tests {
         // sea tile so the two are seamless; keep OCEAN in step with the terrain.
         assert_eq!(
             OCEAN,
-            shadowed(super::super::terrain::ground(Terrain::Water, 0.0, 0.5))
+            shadowed(super::super::terrain::ground(
+                super::super::terrain::GroundStyle::Natural,
+                Terrain::Water,
+                0.0,
+                0.5
+            ))
         );
     }
 }
