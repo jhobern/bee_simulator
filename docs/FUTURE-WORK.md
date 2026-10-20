@@ -331,12 +331,59 @@ sessions: extract `Air` into `src/gui/air.rs`, with acceptance being
 deferred verdict until B lands; the hive-base fix (`FLOOR_M`) has landed since
 and should be mentioned when B is reviewed, as it may move that verdict.
 
-### Town forage scene — owner design intent
+### Town forage scene — landed
 
-**There is no town scene.** `src/gui/forage.rs` branches on terrain in exactly
-three places (lines 718, 1547, 1551): water, forest, and a default of
-`GrowthForm::Meadow`. A town tile falls through to the default and draws as
-open meadow.
+**Built on `work/town-scene`.** The design intent that used to open this section
+is kept below the line, because the anchors in it are still the reasons the
+numbers are what they are.
+
+What landed, in two commits:
+
+* **The scene.** `gui::forage::draw_scene` branches on `Terrain::Town` ahead of
+  the growth-form dispatch and calls `draw_garden`: a weatherboard cottage with
+  a gabled roof, chimney, door and two windows, a picket fence behind it, a
+  path, and sixteen clumps of mixed beds. Five flower kinds — rose, salvia,
+  calendula, daisy, cornflower — plus the tile's own in-season plant as a sixth,
+  so a tulip town and a wattle town differ. Measured: the cottage is 6.32 m
+  wide and 5.12 m tall on the canvas against the 6.30 m and 5.10 m its constants
+  claim; a town hex puts 15,242 px² of building above the horizon and a grass
+  hex puts 0; the five flowers' tightest pair is ΔE2000 26.5 normal and 13.6
+  under deuteranopia, against house bars of 10 and 6.
+* **The forage character.** New `Species::CottageGarden`, `GrowthForm::Garden`,
+  and a `town_menu` that `Terrain::Town` tiles take instead of the menu for the
+  vegetation underneath them. `yield_shares` **(0.45, 0.42)** — half canola's
+  nectar and 60% of its pollen. `Window::new(7.0, 9.0, 14.0, 17.5)` — August to
+  late May. Measured: open **42 of 48** sim days against canola's **10**, the
+  longest window of any species in the table; year-mean nectar 0.2906, third in
+  the table behind white gum (0.3375) and white clover (0.3167), so the span is
+  bought and not free. 52.5% of the island's 25,148 flowering town hexes grow a
+  garden; no hex outside a town grows one.
+
+**Save safety.** No migration. World-gen pass 2 draws its rolls *before* it asks
+the menu anything, so a menu change moves no RNG: both Tasmania site lists,
+their lengths, their first and last indices and both `flora_site_fingerprint`
+values were measured byte-identical across the change. Only the two Tasmania
+`flora_fingerprint` values moved — species and capacities are mixed into it —
+and were re-recorded, the fifth such re-record, with the reasoning written into
+the test. The procedural seed-12 golden index is untouched, because the town
+menu is gated on `on_tasmania`. A save stores forage as a *fraction* of each
+patch's own seasonal target, so a patch that changes species comes back at the
+proportion it was saved at.
+
+**Still open:**
+
+* The terminal resource view (`src/ui/resource.rs`) draws `GrowthForm::Garden`
+  as a meadow — no cottage, no mixed beds. Low priority, that view being a
+  fallback, but it is a known divergence from the egui scene.
+* A town tile whose plant happened to be a tree would draw the garden rather
+  than the tree, because the branch is on terrain. The town menu has no tree in
+  it, so this cannot currently happen, but the asymmetry is real.
+* Whether five kinds read as "various" or as clutter, and whether the cottage
+  sits right in the frame, are eye questions and are the owner's.
+
+---
+
+#### Original design intent (kept for its anchors)
 
 That is the worst terrain to leave generic. Town is the **richest forage on the
 island as measured**: 56.3% of its 44,639 hexes carry a patch, ahead of

@@ -109,7 +109,11 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
         Some(GrowthForm::Rows) => draw_rows(
             buf, inner, flowers, season, &resting, &arriving, &departing, seed, tick, light,
         ),
-        Some(GrowthForm::Meadow) => draw_meadow(
+        // The terminal view has no cottage: it is a character grid, and a
+        // garden's beds are the part of it that carries over. Recorded in the
+        // report rather than fixed here — a drawn cottage in ASCII is its own
+        // piece of work.
+        Some(GrowthForm::Meadow | GrowthForm::Garden) => draw_meadow(
             buf, inner, flowers, season, &resting, &arriving, &departing, seed, tick, light,
         ),
         None => match tile.terrain {
