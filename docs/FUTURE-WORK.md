@@ -359,6 +359,34 @@ whole yard away from the viewer instead of clamping anything in screen space,
 by scaling both band fractions by one factor — which leaves `FAR_BAND /
 NEAR_BAND` alone, so a narrow panel cannot bring the occlusion defect back.
 
+**Follow-up, owner-reported after the above landed: "everything in the
+backgrounds are pentagons and very small".** Both halves were real and both
+had the same root cause — the backdrop sized things behind the horizon as
+fractions of the panel, and the scene had never named a camera. A tree crown
+was one five-point `convex_polygon`, which at 14 px is a visible pentagon.
+
+`yard::focal_px` now states the focal length (it follows from `NEAR_ROW_M`,
+4 m to the near hive row, and the existing projection law: 1,031 px on a
+1600x1000 panel, a 76 degree horizontal field of view). Everything behind the
+horizon is sized `height_m * focal_px / distance_m`. Measured on that panel,
+where the sky is 450 px: a windbreak of gums went from 14.5 px to 67.1, a dry
+eucalypt treeline from 30.1 to 107.1, wet eucalypt from 47.8 to 309.9, and the
+two ridge ranks at 20 m of ring relief from 13.5 and 9.6 px to 49.5 and 43.0.
+Tree heights are now real stand heights in metres (55 m wet eucalypt, 38 m
+rainforest, 19 m dry eucalypt); only the distance to the timber is a framing
+choice, because a tile is ~170 m across so the 5x5 ring cannot see that far.
+
+Crowns are three or four overlapping convex lobes of 9-12 points instead of
+one pentagon. They have to be convex — `egui`'s `convex_polygon` fills a
+re-entrant outline wrongly — so the irregularity is in the stacking, not in
+one ring's radii.
+
+Cost, re-measured: 9,228 to 13,268 vertices against 7,764 to 11,444 before,
+and the fill peak is 2.82 of the 3.0 ceiling, which is now the binding
+constraint on this scene rather than the vertex count. Most of what kept it
+there is culling: a dense line's lower canopy is one flat band rather than a
+pile of hidden lobes, and ridges behind that band are not drawn at all.
+
 **Still open after this work:**
 
 * The yard carries its own copies of `gain`, the sky gradient and the light
@@ -367,6 +395,10 @@ NEAR_BAND` alone, so a narrow panel cannot bring the occlusion defect back.
   scenes rather than one.
 * Whether 2x is the right size, and whether the hives want more foreground in
   front of them, are taste calls that need eyes.
+* A wet eucalypt yard draws a treeline 69% of the height of the sky, held off
+  80% by a clamp. That is what standing in a clearing in 55 m regnans really
+  looks like and it is the one number in the backdrop most likely to be too
+  much. Eyes only.
 * Columns are now 116 px apart at the near row while an ambient bee's sideways
   swing reaches 213 px, so a hive's bees cross a neighbour's column. That is
   what a real yard looks like; it is still an eyes call.

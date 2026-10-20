@@ -194,6 +194,38 @@ fn spots(rect: Rect, horizon: f32, n: usize) -> Vec<Spot> {
     out
 }
 
+/// How far the nearest row of hives stands from the viewer, in metres.
+///
+/// The scene never had to name this. `px_per_metre` only ever scaled things
+/// standing *on* the ground, and for those the ground line is enough: an
+/// object's distance and its size fall out of the same number. Anything
+/// behind the horizon — a treeline, a ridge — has no ground line in the
+/// panel, so its size has to come from its distance and the camera's focal
+/// length, and the scene had never stated either. Not stating them is how the
+/// backdrop ended up drawing 14 px trees.
+///
+/// Four metres is a framing choice, but a checkable one: it is about where
+/// you stand when you are working the nearest hive but not reaching into it,
+/// and on a 1600x1000 panel it puts the focal length at 1,031 px, which is a
+/// horizontal field of view of 76 degrees. That is a wide-ish standing view
+/// and not a fisheye, which is the sanity check that matters.
+pub(super) const NEAR_ROW_M: f32 = 4.0;
+
+/// The camera's focal length in pixels: how many pixels tall a one-metre
+/// thing one metre away would be.
+///
+/// Everything behind the horizon is sized `height_m * focal_px / distance_m`.
+/// It follows from [`NEAR_ROW_M`] and the projection law and is not a free
+/// parameter: `px_per_metre` at a ground line is `focal / distance`, so the
+/// near row pins it.
+///
+/// `NEAR_BAND` is read unshrunk on purpose. [`fits_the_width`] moves the
+/// *hives* back on a narrow panel; it does not move the camera, and the
+/// skyline must not shuffle about as the panel is resized.
+pub(super) fn focal_px(rect: Rect, horizon: f32) -> f32 {
+    px_per_metre(horizon + (rect.bottom() - horizon) * NEAR_BAND, horizon) * NEAR_ROW_M
+}
+
 /// How much the yard has to back away from the viewer for all of it to fit
 /// across the panel, as a factor on both band fractions (1.0 = not at all).
 ///

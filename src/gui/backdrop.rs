@@ -18,15 +18,21 @@
 //! wrong, but because that module was being edited elsewhere while this was
 //! written. The one thing that genuinely must agree between the two scenes is
 //! the ground colour, and that agreement is made by both calling
-//! [`super::palette::terrain_color`] and pinned by a test here.
+//! [`super::palette::ground_material`] and pinned by a test here. It is
+//! `ground_material` and not `terrain_color` because the two differ on
+//! `Town`: the map draws a town as grey shorthand for roofs and road, and a
+//! scene standing in that town has to stand on the lawn the grey stands for.
+//! `terrain_color` is still used here, but for the sea behind the yard, which
+//! is the map's own colour and should be.
 
-use egui::{Color32, Painter, Rect, Shape, Stroke, pos2};
+use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2};
 
 use crate::geometry::hash01;
 use crate::sim::tasmania::VegClass;
 use crate::sim::world::{Terrain, World};
 
 use super::palette::{ground_material, lerp, terrain_color};
+use super::yard;
 use super::yard::{SKY_HORIZON, dim};
 
 /// Scale a colour's channels, for the warm, strong near ground against the
@@ -190,22 +196,34 @@ impl Country {
         }
     }
 
-    /// How tall the treeline stands, as a fraction of the panel's height, and
-    /// how much of the skyline it covers.
+    /// How tall the trees on the skyline are **in metres**, and how much of
+    /// the skyline they cover.
     ///
-    /// Both are **framing choices** scaled by a measured input (the ring's
-    /// forest share); no source was found for how much of a Tasmanian yard's
-    /// skyline is timber, and inventing one would be worse than saying so.
+    /// The heights are real and sourced: *E. regnans* in wet eucalypt forest
+    /// is the tallest flowering plant there is and a mature stand runs well
+    /// past 50 m; Tasmanian rainforest (myrtle, leatherwood, sassafras) is a
+    /// shorter, denser canopy around 30-40 m; dry eucalypt on a stringybark
+    /// ridge is 15-20 m; coastal scrub is head height to a few metres. These
+    /// are the stand heights the classes are named for, not individual
+    /// record trees.
+    ///
+    /// What is **not** sourced is how far away the trees are, and that is
+    /// said plainly: [`tree_distance`] is a framing choice.
+    ///
+    /// The share no longer scales the height, which is the bug this pair of
+    /// numbers used to carry. A windbreak of six gums on an open Midlands
+    /// tile is six *full-sized gums*; it is thin, not short. Share now moves
+    /// how many trees there are and how close the line stands, which is what
+    /// it actually means.
     pub fn treeline(&self) -> (f32, f32) {
-        // Rainforest and wet eucalypt stand far higher than dry forest: an
-        // E. regnans is 50 m against a dry stringybark's 20.
-        let tall = match self.veg {
-            VegClass::WetEucalypt => 1.35,
-            VegClass::Rainforest => 1.15,
-            VegClass::DryEucalypt => 0.85,
-            VegClass::Scrub => 0.45,
+        let tall_m = match self.veg {
+            VegClass::WetEucalypt => 55.0,
+            VegClass::Rainforest => 38.0,
+            VegClass::DryEucalypt => 19.0,
+            VegClass::NonEucalypt => 15.0,
+            VegClass::Scrub => 4.0,
             VegClass::Moorland | VegClass::HighlandTreeless => 0.0,
-            _ => 0.7,
+            _ => 16.0,
         };
         // A tile that is itself forest is standing in the trees, so there is a
         // wall of them whatever the ring says.
@@ -214,14 +232,21 @@ impl Country {
         } else {
             self.forest
         };
-        (0.05 * tall * (0.35 + 0.65 * share), share)
+        (tall_m, share)
     }
 }
 
 /// Draw everything behind the hives: ridges, treeline, any sea, the ground and
 /// its cover.
 pub(super) fn draw(painter: &Painter, rect: Rect, horizon: f32, light: f32, c: &Country) {
-    ridges(painter, rect, horizon, light, c);
+    ridges(
+        painter,
+        rect,
+        horizon,
+        light,
+        c,
+        canopy_band(rect, horizon, c),
+    );
     if c.water > 0.08 {
         sea(painter, rect, horizon, light, c);
     }
@@ -234,11 +259,41 @@ pub(super) fn draw(painter: &Painter, rect: Rect, horizon: f32, light: f32, c: &
 /// they stand is the ring's mean height above the yard, so a yard on the
 /// Central Plateau has nothing behind it and one under Mount Roland has a
 /// skyline.
-fn ridges(painter: &Painter, rect: Rect, horizon: f32, light: f32, c: &Country) {
-    // 60 m of relief in the ring is a modest hill; the scale saturates there
-    // so a yard at the foot of a mountain does not get a wall.
-    let strength = (c.relief / 60.0).clamp(0.0, 1.0) * 0.7 + c.hill * 0.5;
-    if strength <= 0.02 {
+///
+/// Like the treeline, this used to be a flat fraction of the panel's height —
+/// `0.055 * strength` — and like the treeline it drew far too small once the
+/// horizon moved up and halved the sky: at a ring relief of 20 m the hills
+/// came out 11 px tall on a 1600x1000 panel. They are now projected,
+/// `height_m * focal_px / distance_m`, and the same ring gives 50 px.
+///
+/// Two of the three numbers that feed it are measured and one is not, which
+/// is worth being exact about. The relief is measured: it is the ring's mean
+/// elevation above the yard's own tile. The distances are a framing choice —
+/// nothing in the simulation says where the skyline is. The *multiplier* on
+/// the relief is the honest part of the guess: a tile is ~170 m across, so
+/// the ring only reaches about 340 m, and a hill 1.2 km away in the same
+/// country stands a good deal higher than whatever is 340 m away. Treating
+/// the local slope as continuing is the simplest rule that is not just a
+/// number pulled out of the air, and it saturates at 60 m of ring relief so
+/// that a yard at the foot of a mountain gets a skyline rather than a wall.
+fn ridge_amp(rect: Rect, horizon: f32, c: &Country, rank: u32) -> f32 {
+    // How much country there is above the yard within the ring, in metres.
+    let local_m = c.relief.clamp(0.0, 60.0) + c.hill * 40.0;
+    if local_m <= 1.5 {
+        return 0.0;
+    }
+    // `rank == 0` is drawn first and is the further, hazier one.
+    let (dist_m, slope) = if rank == 0 {
+        (2500.0, 6.0)
+    } else {
+        (1200.0, 2.5)
+    };
+    let sky = horizon - rect.top();
+    (local_m * slope * yard::focal_px(rect, horizon) / dist_m).min(sky * 0.55)
+}
+
+fn ridges(painter: &Painter, rect: Rect, horizon: f32, light: f32, c: &Country, hidden: f32) {
+    if ridge_amp(rect, horizon, c, 0) <= 0.0 {
         return;
     }
     let base = Color32::from_rgb(74, 104, 86);
@@ -248,8 +303,12 @@ fn ridges(painter: &Painter, rect: Rect, horizon: f32, light: f32, c: &Country) 
             far(gain(base, 0.78 + 0.22 * depth), 0.55 + 0.4 * depth),
             light,
         );
-        let amp = rect.height() * 0.055 * strength * (0.6 + 0.6 * depth);
-        let lift = rect.height() * 0.012 * strength * (0.4 + 1.2 * depth);
+        let amp = ridge_amp(rect, horizon, c, r as u32);
+        // Walled off by the treeline: nothing of this rank would show.
+        if amp <= hidden {
+            continue;
+        }
+        let lift = amp * 0.12;
         let steps = 28;
         let mut pts: Vec<egui::Pos2> = (0..=steps)
             .map(|i| {
@@ -297,15 +356,122 @@ fn sea(painter: &Painter, rect: Rect, horizon: f32, light: f32, c: &Country) {
     }
 }
 
+/// How far away the trees on the skyline stand, in metres.
+///
+/// **A framing choice, and the only one in this layer.** Nothing in the
+/// simulation says where a yard's timber is; a tile is only ~170 m across, so
+/// the ring the [`Country`] is read from reaches about 340 m and cannot tell
+/// us. What it can tell us is whether the yard is *in* the forest or looking
+/// at it across a paddock, which is what the share is used for: a full-forest
+/// tile puts the line at the edge of the clearing, an open tile puts it on
+/// the far boundary of the paddock.
+fn tree_distance(share: f32) -> f32 {
+    260.0 - 140.0 * share.clamp(0.0, 1.0)
+}
+
+/// The lobes of one tree crown, in panel coordinates.
+///
+/// The crown used to be a single five-point `convex_polygon`, and the owner —
+/// the one person on this project who can see the screen — reported the
+/// result as "everything in the backgrounds are pentagons". He was describing
+/// the code exactly. Five points at the size these were drawn is a pentagon,
+/// not foliage.
+///
+/// The silhouette is now made of overlapping lobes. Each lobe on its own is a
+/// smooth, deliberately **convex** closed curve — `egui`'s
+/// `Shape::convex_polygon` miscolours a re-entrant outline, so the
+/// irregularity cannot live in a single ring's radii. It lives in the way
+/// three or four lobes are piled up instead, which is also what a eucalypt
+/// crown is: separate masses of leaf on separate limbs.
+///
+/// The radius wobble is two smooth harmonics rather than per-point noise for
+/// the same reason. Independent jitter breaks convexity: swept numerically at
+/// 12 points over 3,600 phase pairs and five aspect ratios, `0.08 sin 3t +
+/// 0.09 sin 2t` stays convex and `0.10 + 0.07` does not. The point count is
+/// capped at 12 by the same sweep — at 13 the same amplitudes go re-entrant.
+///
+/// `near` buys detail: three lobes of twelve points for the front rank, two
+/// of nine for the hazier one behind it. The lobes sit in the **upper** two
+/// thirds of the crown only; the mass below that is drawn once as a flat
+/// canopy band in [`treeline`], because stacking more overlapping lobes down
+/// there buys no silhouette — nothing of it shows past its neighbours — and
+/// costs fill, which is the budget that actually bit (see
+/// `the_heaviest_yard_on_the_island_is_still_affordable`).
+fn crown(x: f32, base: f32, th: f32, tw: f32, seed: i32, i: i32, near: bool) -> Vec<Vec<Pos2>> {
+    // Offsets and radii as fractions of the crown's height and half-width.
+    const FRONT: [(f32, f32, f32, f32); 3] = [
+        (0.00, 0.80, 0.54, 0.22),
+        (-0.44, 0.60, 0.50, 0.21),
+        (0.42, 0.56, 0.48, 0.20),
+    ];
+    const BACK: [(f32, f32, f32, f32); 2] = [(0.00, 0.78, 0.60, 0.24), (0.00, 0.54, 0.54, 0.22)];
+    let lobes: &[(f32, f32, f32, f32)] = if near { &FRONT } else { &BACK };
+    let steps = if near { 12 } else { 9 };
+    lobes
+        .iter()
+        .enumerate()
+        .map(|(l, &(dx, dy, rx, ry))| {
+            let li = l as u32;
+            // Each lobe gets its own phases and its own small displacement, so
+            // no two trees in the line are the same shape.
+            let p1 = hash01(seed, i, 60 + li) * std::f32::consts::TAU;
+            let p2 = hash01(seed, i, 70 + li) * std::f32::consts::TAU;
+            let jx = (hash01(seed, i, 80 + li) - 0.5) * 0.18;
+            let jy = (hash01(seed, i, 90 + li) - 0.5) * 0.14;
+            let cx = x + tw * (dx + jx);
+            let cy = base - th * (dy + jy);
+            let (ax, ay) = (tw * rx, th * ry);
+            (0..steps)
+                .map(|k| {
+                    let t = k as f32 / steps as f32 * std::f32::consts::TAU;
+                    let w = 1.0 + 0.08 * (3.0 * t + p1).sin() + 0.09 * (2.0 * t + p2).sin();
+                    pos2(cx + ax * w * t.cos(), cy + ay * w * t.sin())
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// The timber along the skyline. This is the leatherwood site: a yard ringed
 /// by wet forest is held in a wall of dark canopy, and a Midlands yard has a
 /// thin line of windbreak gums with open sky over it.
+///
+/// The height is no longer a fraction of the panel. It is
+/// `height_m * focal_px / distance_m`, the same projection the hives stand
+/// under, which is what makes the trees agree with them about how big a metre
+/// is. Measured on a 1600x1000 panel: a windbreak of gums on pasture draws
+/// 67.1 px where the old law gave 14.5, a dry eucalypt tile 107.1 against
+/// 30.1, and a wet eucalypt tile 309.9 against 47.8.
+fn treeline_px(rect: Rect, horizon: f32, c: &Country) -> f32 {
+    let (tall_m, share) = c.treeline();
+    // A clearing in 55 m regnans really does fill the sky, but a treeline that
+    // runs off the top of the panel stops reading as a treeline, so it is held
+    // to four fifths of the sky.
+    (tall_m * yard::focal_px(rect, horizon) / tree_distance(share))
+        .min((horizon - rect.top()) * 0.8)
+}
+
+/// How much of the skyline the treeline fills solid, in pixels.
+///
+/// A dense line's lower canopy is drawn as one band rather than as a pile of
+/// hidden lobes, and anything behind that band — the far rank of trees, the
+/// ridges — cannot be seen at all. Returning the number lets those layers be
+/// skipped rather than painted and covered, which is the cheapest fill there
+/// is.
+fn canopy_band(rect: Rect, horizon: f32, c: &Country) -> f32 {
+    let (tall_m, share) = c.treeline();
+    if tall_m <= 0.1 || share <= 0.3 {
+        return 0.0;
+    }
+    treeline_px(rect, horizon, c) * 0.42
+}
+
 fn treeline(painter: &Painter, rect: Rect, horizon: f32, light: f32, c: &Country) {
-    let (height, share) = c.treeline();
-    if height <= 0.001 {
+    let (tall_m, share) = c.treeline();
+    if tall_m <= 0.1 {
         return;
     }
-    let h = rect.height() * height;
+    let h = treeline_px(rect, horizon, c);
     let canopy = c.canopy();
     // Two passes: a hazier, lower rank behind a darker, nearer one, which is
     // the cheapest way to stop a treeline reading as one cut-out shape.
@@ -319,28 +485,62 @@ fn treeline(painter: &Painter, rect: Rect, horizon: f32, light: f32, c: &Country
             light,
         );
         let scale = if back { 0.78 } else { 1.0 };
+        // Below about a third of the crown height a dense line is solid
+        // canopy: every lobe down there is hidden by its neighbours and all
+        // it does is paint the same pixels again. One rectangle instead.
+        if share > 0.3 {
+            painter.rect_filled(
+                Rect::from_min_max(
+                    pos2(
+                        rect.left(),
+                        horizon + 1.0 - h * scale * if back { 0.26 } else { 0.40 },
+                    ),
+                    pos2(rect.right(), horizon + 1.0),
+                ),
+                0.0,
+                col,
+            );
+        }
         // Densest where the ring is all forest; a thin line where it is not.
-        let n = (14.0 + 44.0 * share) as u32;
+        // The counts came down with the size: a tree is now several times
+        // wider on the panel, so the old 14..58 would have drawn a solid
+        // hedge of overlapping crowns and paid full price for the hidden ones.
+        // How many trees: enough that the line covers the skyline, and not so
+        // many that they are drawn five deep. A crown's mean width is
+        // `h * scale * 0.93 * 0.41`, so the count follows from the size
+        // rather than being a constant that silently became wrong when the
+        // trees grew five times taller.
+        let tw_mean = (h * scale * 0.93 * 0.41).max(4.0);
+        let cover = (0.12 + 0.7 * share) * if back { 0.7 } else { 1.0 };
+        let n = (cover * rect.width() / tw_mean).round().clamp(3.0, 34.0) as u32;
         for i in 0..n {
             let salt = pass * 100 + 50;
-            let f = (i as f32 + hash01(c.seed as i32, i as i32, salt) * 0.9) / n as f32;
-            let x = rect.left() + rect.width() * f;
-            let th = h * scale * (0.5 + 0.9 * hash01(c.seed as i32, i as i32, salt + 1));
-            let tw = th * (0.32 + 0.3 * hash01(c.seed as i32, i as i32, salt + 2));
-            let base = horizon + 1.0 - if back { h * 0.12 } else { 0.0 };
-            // A crown as a five-point lump: enough to read as a tree-shaped
-            // thing against the sky, and five points is what it costs.
-            painter.add(Shape::convex_polygon(
-                vec![
-                    pos2(x, base - th),
-                    pos2(x + tw, base - th * 0.55),
-                    pos2(x + tw * 0.7, base),
-                    pos2(x - tw * 0.7, base),
-                    pos2(x - tw, base - th * 0.55),
-                ],
-                col,
-                Stroke::NONE,
-            ));
+            let f0 = (i as f32 + hash01(c.seed as i32, i as i32, salt) * 0.9) / n as f32;
+            let x = rect.left() + rect.width() * f0;
+            let th = h * scale * (0.62 + 0.62 * hash01(c.seed as i32, i as i32, salt + 1));
+            let tw = th * (0.30 + 0.22 * hash01(c.seed as i32, i as i32, salt + 2));
+            let base = horizon + 1.0 - if back { h * 0.10 } else { 0.0 };
+            // A trunk. The crown's lobes start about a third of the way up,
+            // so a tree without a band under it needs one or the foliage
+            // floats; a tree with a band only gets one if there is room for
+            // it to read, since under about 40 px the bole is thinner than a
+            // line and below the band it is not visible at all.
+            if share <= 0.3 || (!back && th > 40.0) {
+                let bole = (tw * 0.09).max(1.0);
+                painter.add(Shape::convex_polygon(
+                    vec![
+                        pos2(x - bole, base),
+                        pos2(x + bole, base),
+                        pos2(x + bole * 0.55, base - th * 0.5),
+                        pos2(x - bole * 0.55, base - th * 0.5),
+                    ],
+                    gain(col, 0.78),
+                    Stroke::NONE,
+                ));
+            }
+            for lobe in crown(x, base, th, tw, c.seed as i32, i as i32, !back) {
+                painter.add(Shape::convex_polygon(lobe, col, Stroke::NONE));
+            }
         }
     }
 }
@@ -566,6 +766,203 @@ mod tests {
         }
     }
 
+    /// A 1600x1000 panel with the horizon where `draw_yard` puts it.
+    fn panel() -> (Rect, f32) {
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(1600.0, 1000.0));
+        (
+            rect,
+            rect.top() + rect.height() * crate::gui::yard::HORIZON_FRAC,
+        )
+    }
+
+    fn country(terrain: Terrain, veg: VegClass, forest: f32, relief: f32) -> Country {
+        Country {
+            terrain,
+            veg,
+            forest,
+            water: 0.0,
+            hill: 0.0,
+            relief,
+            seed: 11,
+        }
+    }
+
+    /// A tree on the skyline is the size of a tree.
+    ///
+    /// The owner reported the backdrop as "pentagons and very small". This is
+    /// the second half of that, and it had a cause: the treeline's height was
+    /// `0.05 * tall * (0.35 + 0.65 * share)` of the panel, a fraction of the
+    /// window with no distance and no focal length anywhere in it, and then
+    /// the horizon moved from 0.62 of the panel to 0.45 and halved the sky it
+    /// was drawn into.
+    ///
+    /// Measured on a 1600x1000 panel, where the sky is 450 px:
+    ///
+    /// | country | before | after |
+    /// |---|---:|---:|
+    /// | windbreak gums on pasture, share 0.10 | 14.5 px, 3.2% of sky | 67.1 px, 14.9% |
+    /// | dry eucalypt tile, share 0.55 | 30.1 px, 6.7% | 107.1 px, 23.8% |
+    /// | rainforest tile, share 0.55 | 40.7 px, 9.0% | 214.1 px, 47.6% |
+    /// | wet eucalypt tile, share 0.55 | 47.8 px, 10.6% | 309.9 px, 68.9% |
+    ///
+    /// The floor asserted is **12% of the sky for any stand over 15 m**,
+    /// which every case above clears after and the first three fail before.
+    /// It is a floor and not a window because the top is already held by the
+    /// clamp in [`treeline_px`], 80% of the sky, which nothing on the island
+    /// quite reaches: the tallest case measured is wet eucalypt at 68.9%.
+    ///
+    /// The second assertion is the one that makes this more than a magic
+    /// number: the drawn height, pushed back through the scene's own
+    /// projection, has to return the stand height in metres that
+    /// [`Country::treeline`] named. That is what stops the next person from
+    /// "fixing" a size complaint by multiplying a fraction of the panel
+    /// again.
+    #[test]
+    fn a_tree_on_the_skyline_is_the_size_of_a_tree() {
+        let (rect, horizon) = panel();
+        let sky = horizon - rect.top();
+        let f = crate::gui::yard::focal_px(rect, horizon);
+        assert!(
+            (f - 1031.25).abs() < 1.0,
+            "the focal length on this panel should be 1031 px, measured {f:.0}"
+        );
+
+        for veg in [
+            VegClass::WetEucalypt,
+            VegClass::Rainforest,
+            VegClass::DryEucalypt,
+            VegClass::NonEucalypt,
+            VegClass::Modified,
+        ] {
+            for (terrain, forest) in [(Terrain::Grass, 0.1), (Terrain::Forest, 0.0)] {
+                let c = country(terrain, veg, forest, 0.0);
+                let (tall_m, share) = c.treeline();
+                if tall_m < 15.0 {
+                    continue;
+                }
+                let h = treeline_px(rect, horizon, &c);
+                assert!(
+                    h / sky > 0.12,
+                    "{veg:?} on {terrain:?} draws a treeline {h:.1} px tall, \
+                     {:.1}% of the sky",
+                    h / sky * 100.0
+                );
+                // And it is the projection doing it, not a fraction of the
+                // panel that happens to be bigger. Skip the clamped case.
+                if h < sky * 0.8 - 0.5 {
+                    let back_m = h * tree_distance(share) / f;
+                    assert!(
+                        (back_m - tall_m).abs() < 0.5,
+                        "{veg:?} draws as a {back_m:.1} m tree where the stand is {tall_m:.0} m"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A tree crown is not a polygon.
+    ///
+    /// This is the owner's word, "pentagons", turned into something that can
+    /// fail. The crown was one `Shape::convex_polygon` of **five** points, and
+    /// at the size it was drawn the five sides were the thing you saw.
+    ///
+    /// Three properties are pinned, and the first two are the complaint:
+    ///
+    /// * more than one lobe, so the silhouette cannot be a single regular
+    ///   outline however many points it has;
+    /// * at least nine points a lobe, which is where a filled outline at these
+    ///   radii stops showing its sides — eighteen points minimum in a crown
+    ///   against the five that were there;
+    /// * every lobe **convex**, which is not a style rule but a correctness
+    ///   one: `egui`'s `convex_polygon` fills a re-entrant outline wrongly, so
+    ///   a lumpier silhouette has to be built out of convex pieces rather than
+    ///   by roughening one ring. The sweep that chose the harmonics is in
+    ///   [`crown`]'s own comment.
+    ///
+    /// It is checked over 240 trees, both ranks, because the shape is driven
+    /// by a hash and one tree proves nothing about the rest of the line.
+    #[test]
+    fn a_tree_crown_is_not_a_polygon() {
+        for near in [true, false] {
+            for i in 0..120 {
+                let lobes = crown(800.0, 450.0, 120.0, 40.0, 11, i, near);
+                assert!(
+                    lobes.len() >= 2,
+                    "a crown made of {} lobe(s) is one outline",
+                    lobes.len()
+                );
+                for (l, pts) in lobes.iter().enumerate() {
+                    assert!(
+                        pts.len() >= 9,
+                        "lobe {l} of tree {i} has {} points",
+                        pts.len()
+                    );
+                    let n = pts.len();
+                    let mut sign = 0i32;
+                    for k in 0..n {
+                        let a = pts[(k + 1) % n] - pts[k];
+                        let b = pts[(k + 2) % n] - pts[(k + 1) % n];
+                        let cross = a.x * b.y - a.y * b.x;
+                        if cross.abs() < 1e-4 {
+                            continue;
+                        }
+                        let this = if cross > 0.0 { 1 } else { -1 };
+                        if sign == 0 {
+                            sign = this;
+                        }
+                        assert_eq!(
+                            sign, this,
+                            "lobe {l} of tree {i} turns both ways: egui will fill it wrongly"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The hills behind the yard are the size of hills.
+    ///
+    /// Same defect as the treeline and the same cause: the ridge amplitude
+    /// was `0.055 * strength` of the panel's height, a fraction of the window
+    /// with no distance in it, and the horizon move halved the sky it was
+    /// drawn into. Measured on a 1600x1000 panel at a ring relief of 20 m —
+    /// a gently hilly tile, not a mountain — the two ranks drew **13.5 and
+    /// 9.6 px**. They now draw 49.5 and 43.0. At the 60 m where the relief
+    /// saturates they draw 148.5 and 128.9 against 40.4 and 28.9 before.
+    ///
+    /// The floor is 30 px at 20 m of relief. It is deliberately well under
+    /// the measured 43.0 so that re-tuning the skyline is allowed and
+    /// dropping it back to a tenth of its size is not.
+    ///
+    /// Flat country still gets nothing: a yard on the Midlands plain has no
+    /// skyline and should not be given one.
+    #[test]
+    fn the_hills_behind_the_yard_are_the_size_of_hills() {
+        let (rect, horizon) = panel();
+        let hilly = country(Terrain::Grass, VegClass::Modified, 0.0, 20.0);
+        for r in 0..2 {
+            let amp = ridge_amp(rect, horizon, &hilly, r);
+            assert!(
+                amp > 30.0,
+                "rank {r} of the skyline is {amp:.1} px over 20 m of ring relief"
+            );
+        }
+        let flat = country(Terrain::Grass, VegClass::Modified, 0.0, 0.0);
+        assert_eq!(
+            ridge_amp(rect, horizon, &flat, 0),
+            0.0,
+            "flat country grew hills"
+        );
+        // And a mountain does not become a wall across the whole sky.
+        let alps = country(Terrain::Hill, VegClass::Modified, 0.0, 400.0);
+        for r in 0..2 {
+            assert!(
+                ridge_amp(rect, horizon, &alps, r) <= (horizon - rect.top()) * 0.55 + 0.01,
+                "a mountain skyline took more than half the sky"
+            );
+        }
+    }
+
     /// Buttongrass moor is the island's forage desert and must not be drawn as
     /// lush country: no trees at all on the skyline, and sparser ground cover
     /// than pasture.
@@ -595,13 +992,21 @@ mod budget {
     ///
     /// | tile | vertices | overdraw | build ms | tess ms |
     /// |---|---:|---:|---:|---:|
-    /// | Meadow | 11,444 | 2.20 | 0.23 | 0.28 |
-    /// | Grass | 11,424 | 2.19 | 0.24 | 0.28 |
-    /// | Forest | 11,244 | 2.13 | 0.21 | 0.27 |
-    /// | Water | 10,404 | 2.23 | 0.21 | 0.25 |
-    /// | Town | 10,340 | 2.09 | 0.19 | 0.26 |
-    /// | Moor | 9,096 | 2.09 | 0.16 | 0.15 |
-    /// | Hill | 7,764 | 2.09 | 0.15 | 0.19 |
+    /// | Forest | 13,268 | 2.25 | 0.27 | 0.28 |
+    /// | Meadow | 12,340 | 2.48 | 0.21 | 0.27 |
+    /// | Grass | 12,092 | 2.43 | 0.24 | 0.26 |
+    /// | Town | 11,320 | 2.11 | 0.23 | 0.26 |
+    /// | Water | 11,072 | 2.53 | 0.18 | 0.20 |
+    /// | Moor | 9,764 | 2.10 | 0.18 | 0.20 |
+    /// | Hill | 9,228 | 2.15 | 0.18 | 0.18 |
+    ///
+    /// Those are the figures after the trees stopped being pentagons; before
+    /// that pass the same sweep read 7,764 to 11,444 vertices and 2.09 to
+    /// 2.23 overdraw. Trees made of three or four overlapping lobes instead
+    /// of one five-point lump cost about 2,000 vertices and a quarter of a
+    /// panel-paint, and the lobes are sat on a single flat canopy band rather
+    /// than piled all the way down to the ground, which is what kept that
+    /// quarter from being a whole one.
     ///
     /// against 3,420 vertices, 2.00 overdraw and 0.05 + 0.03 ms for the flat
     /// green band this replaced, and against the forage scene's 100,417
@@ -609,9 +1014,11 @@ mod budget {
     /// Half a millisecond a frame is why this scene still has no
     /// geometry cache: there is nothing worth keying.
     ///
-    /// The ceiling is 16,000, about 1.5x the worst measured frame, so that a
+    /// The ceiling is 16,000, about 1.2x the worst measured frame, so that a
     /// modest change does not have to argue with the test while a layer that
-    /// quietly doubles does.
+    /// quietly doubles does. It was 1.5x before the trees were fixed; the
+    /// margin has been spent once and should not be spent again without
+    /// moving the ceiling deliberately and saying why.
     ///
     /// What this frame does **not** include is the ambient bees: these apps
     /// are new, so no colony is foraging yet. That headroom is bounded rather
@@ -652,6 +1059,10 @@ mod budget {
                 app.apiaries[0].hives.push(h);
             }
             let g = crate::gui::geometry_at(app, "yard", egui::vec2(1600.0, 1000.0), 4, true);
+            println!(
+                "PROBE {t:?} v={} o={:.2} b={:.2} t={:.2}",
+                g.vertices, g.overdraw, g.build_ms, g.tess_ms
+            );
             assert!(
                 g.vertices < 16_000,
                 "a yard on {t:?} costs {} vertices",
@@ -664,6 +1075,93 @@ mod budget {
             assert!(
                 g.overdraw < 3.0,
                 "a yard on {t:?} paints the panel {:.2} times over",
+                g.overdraw
+            );
+        }
+    }
+
+    /// The most expensive yard the island can produce, built rather than
+    /// hunted for.
+    ///
+    /// The per-terrain sweep above measures whatever the procedural map
+    /// happens to grow, and what it grows is not the worst case: the treeline
+    /// and the ridges are the two layers that scale, and they scale on the
+    /// ring's forest share and its relief, neither of which the sweep
+    /// controls. A budget test that never meets its own worst case is a
+    /// budget test that will be overtaken quietly.
+    ///
+    /// So this paints one — a yard in wet eucalypt forest, the tallest and
+    /// densest timber on the island, 60 m below its ring, where the relief
+    /// saturates — and sweeps the share, because the heaviest yard is **not**
+    /// the one with the most trees. Measured at 1600x1000 with eight hives:
+    ///
+    /// | ring forest | share | vertices | overdraw |
+    /// |---:|---:|---:|---:|
+    /// | 0 of 24 | 0.55 | 11,118 | 2.73 |
+    /// | 6 of 24 | 0.66 | 11,154 | 2.80 |
+    /// | 8 of 24 | 0.70 | 11,154 | **2.82** |
+    /// | 12 of 24 | 0.78 | 11,172 | 2.61 |
+    /// | 24 of 24 | 1.00 | 11,404 | 2.69 |
+    ///
+    /// Two things in that table are worth keeping. The first is that the
+    /// worst case is **not** the one with the most trees: fill peaks at a
+    /// share of 0.70 and falls as the forest closes in, because past about
+    /// 0.75 the canopy band is taller than the ridges behind it and
+    /// [`ridges`] skips them entirely. Culling what cannot be seen is worth
+    /// more than trimming what can.
+    ///
+    /// The second is that 2.82 is the closest anything in this scene comes to
+    /// the 3.0 ceiling, and it is a fill number, not a vertex one — which is
+    /// the budget that matters in a browser tab. An earlier version of the
+    /// cull was a hard switch at a share of 0.75 and measured 2.91 here, with
+    /// a visible cliff either side of it; trading it for a continuous taper
+    /// on the far rank bought both the 0.09 and the continuity.
+    #[test]
+    fn the_heaviest_yard_on_the_island_is_still_affordable() {
+        use crate::sim::MapKind;
+        use crate::sim::tasmania::VegClass;
+        use crate::sim::world::Terrain;
+        use rand::SeedableRng;
+        for ring_forest in [0, 2, 4, 6, 8, 12, 18, 24] {
+            let mut app = crate::App::with_seed_map(7, MapKind::Procedural { w: 60, h: 40 });
+            let pos = (app.world.w / 2, app.world.h / 2);
+            let mut k = 0;
+            for dy in -2..=2 {
+                for dx in -2..=2 {
+                    let middle = dx == 0 && dy == 0;
+                    if !middle {
+                        k += 1;
+                    }
+                    if let Some(t) = app.world.get_mut(pos.0 + dx, pos.1 + dy) {
+                        if middle || k <= ring_forest {
+                            t.terrain = Terrain::Forest;
+                        }
+                        t.veg = VegClass::WetEucalypt;
+                        t.elevation = if middle { 0.0 } else { 60.0 };
+                    }
+                }
+            }
+            app.apiaries[0].pos = pos;
+            let mut rng = rand::rngs::StdRng::seed_from_u64(9);
+            while app.apiaries[0].hives.len() < crate::sim::MAX_HIVES_PER_APIARY {
+                let h = crate::sim::hive::Hive::new(pos, app.clock.tick, &mut rng);
+                app.apiaries[0].hives.push(h);
+            }
+            let g = crate::gui::geometry_at(app, "yard", egui::vec2(1600.0, 1000.0), 4, true);
+            println!(
+                "PROBE WORST {ring_forest} v={} o={:.2}",
+                g.vertices, g.overdraw
+            );
+            assert!(
+                g.vertices < 16_000,
+                "a wet eucalypt yard with {ring_forest} of 24 forest neighbours \
+                 costs {} vertices",
+                g.vertices
+            );
+            assert!(
+                g.overdraw < 3.0,
+                "a wet eucalypt yard with {ring_forest} of 24 forest neighbours \
+                 paints the panel {:.2} times over",
                 g.overdraw
             );
         }
