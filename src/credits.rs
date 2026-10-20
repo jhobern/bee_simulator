@@ -57,8 +57,11 @@ pub const TASVEG_CREDIT: &str = "TASVEG 5.0 from www.theLIST.tas.gov.au \u{00a9}
 pub const TASVEG_LICENCE_URL: &str = "https://creativecommons.org/licenses/by/3.0/au/";
 
 /// OpenStreetMap's ODbL §4.3 attribution. The lakes and the creek network are
-/// derived from OSM water geometry.
-pub const OSM_CREDIT: &str = "Water features \u{00a9} OpenStreetMap contributors, \
+/// derived from OSM water geometry, and since the coastline pass the island's
+/// own outline is too — which is why this line says "coastline" as well as
+/// "water features" and why Natural Earth's line no longer claims the
+/// coastline.
+pub const OSM_CREDIT: &str = "Coastline and water features \u{00a9} OpenStreetMap contributors, \
      available under the Open Database Licence";
 
 /// The licence OpenStreetMap data is published under.
@@ -69,8 +72,13 @@ pub const OSM_LICENCE_URL: &str = "https://opendatacommons.org/licenses/odbl/";
 /// Credited anyway. A public-domain dataset that saved this project a week of
 /// coastline work has earned a line, and a reader comparing `NOTICE` against
 /// the bake script should find every input named rather than three of four.
+///
+/// It no longer supplies the coastline. The land mask is cut from the
+/// OpenStreetMap coastline, because Natural Earth's 1:10m generalisation ends
+/// the Derwent estuary 5.6 km short of the Bridgewater causeway. What is left
+/// here is the trunk river centrelines and the two lakes it carries.
 pub const NATURAL_EARTH_CREDIT: &str =
-    "Coastline and river centrelines from Natural Earth (naturalearthdata.com), public domain";
+    "River centrelines and lakes from Natural Earth (naturalearthdata.com), public domain";
 
 /// One attributed source, as the About dialogs render it.
 pub struct Source {
@@ -96,12 +104,12 @@ pub const SOURCES: &[Source] = &[
         licence: Some(TASVEG_LICENCE_URL),
     },
     Source {
-        what: "Lakes, rivers and creeks",
+        what: "Coastline, lakes, rivers and creeks",
         credit: OSM_CREDIT,
         licence: Some(OSM_LICENCE_URL),
     },
     Source {
-        what: "Coastline",
+        what: "River centrelines",
         credit: NATURAL_EARTH_CREDIT,
         licence: None,
     },

@@ -152,19 +152,63 @@ manner" agree.
 
 Ordered by what is most worth doing next.
 
-### Finer coastline — approved, not yet started
+### Finer coastline — done, and the brief for it was half wrong
 
-The Derwent estuary at Bridgewater and Hobart, Macquarie Harbour and Port Davey
-are **dry land**. Verified that no available source carries them as areal water:
-TASVEG's `OAQ` stops short of all three, and OpenStreetMap calls them sea,
-bounded by coastline ways rather than polygons. The cause is Natural Earth's
-1:10m coastline, so the fix is the **land** mask, not the water mask — likely OSM
-land polygons.
+Kept here rather than deleted, because the correction is the useful part.
 
-It is a new download and it changes which tiles are land across the whole island,
-so it needs its own pass over the regional composition and water bounds. Expect
-the inland-water figure to move from its current 3.17%; once the coastline is
-right, the 3.5% ceiling can be tightened toward the real 2.26%.
+The land mask is now cut from the **OpenStreetMap coastline** — the
+`natural=coastline` ways over a box round Tasmania, fetched through Overpass by
+`tools/fetch_tas_coastline.py` and chained into rings — instead of
+`ne_10m_land`. 26 MB of Overpass JSON, against 880 MiB for the assembled land
+polygons at osmdata.openstreetmap.de (measured by `Content-Length`, not
+downloaded). The 23 MiB simplified variant of that bulk download was **not**
+used and **not** checked: generalisation is the defect being fixed, so paying
+for a generalised source to find out whether it had kept the feature would have
+been the wrong experiment.
+
+What this file used to say was that the Derwent at Bridgewater and at Hobart,
+Macquarie Harbour and Port Davey were all dry land. Measured against the built
+map before anything changed — a seven-by-seven hex window at each — Macquarie
+Harbour, Port Davey, Bathurst Harbour and the Derwent at the Tasman Bridge were
+**already 49 hexes of 49 open water**. Natural Earth carried all of them. One
+reach was genuinely missing: the Derwent above Dowsing Point. Transected at
+90 m intervals, Natural Earth's estuary ends at **-42.780** and OpenStreetMap's
+runs a further 5.6 km north to **-42.730** at the Bridgewater causeway. At
+Bridgewater that window now reads 38 wet hexes of 49, against 13.
+
+Measured, before → after:
+
+| | Natural Earth | OpenStreetMap |
+|---|---|---|
+| land hexes | 2,633,487 | 2,632,831 |
+| inland water, share of land | 3.172% | **2.972%** |
+| worst regional composition error | 2.6 pts | **1.6 pts** |
+| urban hexes the coastline calls sea | 4,648 | **2,901** |
+| hexes with no TASVEG class | 20 | 3,513 (0.13%) |
+| land-mask asset | 24,186 B | 33,438 B |
+
+The water ceiling came down from 3.5% to **3.2%** to suit. It was not taken to
+the real 2.26%: the map is not there yet, and a bound that already fails is not
+a bound.
+
+The one real cost is the last row. The vegetation layer was baked against the
+old coastline and fills every cell that mask called land, so ground the new
+coastline adds has no TASVEG class and falls back to grass — 3,513 hexes,
+0.13% of land, against 20 before. Re-baking the vegetation layer would clear
+it, and that needs the 1.78 GB TASVEG shapefile, which is no longer on this
+machine. It is not fixed here and it is not pretended away.
+
+Two things worth knowing for next time. **The orientation trick did not
+matter.** OSM coastline ways run with land on the left, so chaining them in
+their own direction should separate island rings from rings drawn round
+enclosed sea — but in this frame all 2,962 rings are counter-clockwise and
+shapely's `linemerge`, which reverses lines freely, produces a geometrically
+equal polygon (symmetric difference 0.0 deg²). The hand chaining is kept as a
+precaution against a silent failure, not as a fix that earned its keep. And
+**the Bruny test's goal coordinate was wrong all along**: 147.3315, -43.3470 is
+in Adventure Bay, and only read as land because Natural Earth's shore sat east
+of the real one. It is now the township on the western shore, which is land
+under both masks.
 
 **Check that any replacement source actually carries the features you want.**
 Bruny Island's isthmus was assumed to be missing because the bake's cells are
@@ -172,8 +216,9 @@ coarser than the spit. That assumption was wrong: rasterising the Natural Earth
 land polygons at 14 m — twenty times finer than the bake — still broke Bruny into
 two islands, while TASVEG's polygons over the same box at the same resolution
 carried the spit whole. Natural Earth's 1:10m generalisation had simply dropped
-the feature, long before any cell grid was involved. Expect the same class of
-surprise here: resolution is not the only thing a coastline can be missing.
+the feature, long before any cell grid was involved. The OpenStreetMap coastline
+carries more of it but still not all: `bridge_the_neck` now adds 37 mask cells
+where it added 86, and the flood-fill test still fails without it.
 
 ### Two terrain colours that do not read apart
 

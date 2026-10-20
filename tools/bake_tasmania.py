@@ -27,8 +27,10 @@ Macquarie Harbour -- that Natural Earth's 1:10m coastline is too coarse to cut
 out of the land, and that only the centrelines carry all three. Measured on the
 hex grid, that argument does not survive contact with the data. Of those three
 the shipped mask delivers only the Tamar, and ``OAQ`` already carries the Tamar
-on its own; the Derwent at Bridgewater and at Hobart, and Macquarie Harbour,
-read as dry land either way. So the lines bought one estuary that was already
+on its own; the Derwent at Bridgewater read as dry land either way. (That note
+also said the Derwent at Hobart and Macquarie Harbour were dry land. They were
+not, and the correction is two paragraphs down.) So the lines bought one
+estuary that was already
 there, and charged 4.2 percentage points for it: inland water measured 7.35% of
 land tiles with them and 3.17% without, against a true figure of 2.26%
 confirmed three independent ways. The lines are stroked one cell wide and then
@@ -36,8 +38,16 @@ dilated two cells either side to survive the game's centre sampling, which
 draws every river in the state 435 m across, and OpenStreetMap tags a great
 many modest Tasmanian rivers ``waterway=river``.
 
-The estuaries are a land-mask problem and will be fixed, if they are fixed, by
-a finer coastline. They are not fixed by painting rivers wider.
+The estuaries are a land-mask problem and are not fixed by painting rivers
+wider. They are now fixed by the land mask, and the fix is smaller than the
+note above assumed. Re-measured against the built map before anything changed:
+Macquarie Harbour, Port Davey and Bathurst Harbour were **already** open water
+on every hex of a seven-by-seven window, and so was the Derwent at the Tasman
+Bridge. Natural Earth carries all of those. What it does not carry is the
+Derwent *above* Dowsing Point: transected at 90 m intervals its estuary ends at
+-42.780, where OpenStreetMap's coastline runs a further 5.6 km north to -42.730
+at the Bridgewater causeway. So one estuary reach was missing, not three
+estuaries, and `--coastline` recovers it.
 
 Both are bit-packed, row-major (bit ``y*cols + x``, MSB first) with a shared
 8-byte header: 4 magic bytes + ``u16`` cols + ``u16`` rows (little-endian), and
@@ -48,7 +58,10 @@ re-baking at a higher ``--cols``/``--rows`` is the one-command way to add
 coastline/river detail for a bigger playable grid (see design doc 11.5).
 
 Data:
-  * ne_10m_land                       -- land polygons (public domain)
+  * tools/data/tas_coastline.geojson  -- land polygons assembled from the
+        OpenStreetMap coastline by tools/fetch_tas_coastline.py (ODbL,
+        (C) OpenStreetMap contributors). Attribution required.
+  * ne_10m_land                       -- the coarse fallback (public domain)
   * ne_10m_lakes                      -- lake polygons: Gordon, Pedder (PD)
   * ne_10m_rivers_lake_centerlines    -- major rivers incl. Tamar + Derwent (PD)
   * ne_10m_rivers_australia           -- finer AU rivers: Gordon, Arthur (PD)
@@ -63,7 +76,7 @@ Requires: pyshp, shapely.
 
 Example (matches the checked-in assets):
   python tools/bake_tasmania.py \
-      --land        data/ne_10m_land/ne_10m_land \
+      --coastline   tools/data/tas_coastline.geojson \
       --lakes       data/ne_10m_lakes/ne_10m_lakes \
       --rivers      data/ne_10m_rivers_lake_centerlines/ne_10m_rivers_lake_centerlines \
       --rivers      data/ne_10m_rivers_australia/ne_10m_rivers_australia \
@@ -434,12 +447,23 @@ def write_mask(path, raw):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--land", required=True, help="ne_10m_land shapefile (no extension)")
+    ap.add_argument(
+        "--coastline",
+        help="land polygon GeoJSON from tools/fetch_tas_coastline.py (OpenStreetMap). "
+             "Preferred over --land: Natural Earth stops the Derwent estuary 5.6 km "
+             "short of the Bridgewater causeway and this does not.",
+    )
+    ap.add_argument("--land", help="ne_10m_land shapefile (no extension); the coarse fallback")
     ap.add_argument("--lakes", help="ne_10m_lakes shapefile")
     ap.add_argument("--rivers", action="append", default=[], help="river centreline shapefile (repeatable)")
     ap.add_argument("--out-land", required=True)
-    ap.add_argument("--out-water", required=True)
-    ap.add_argument("--out-creek", required=True)
+    # The water and creek layers are independent of the coastline -- they are
+    # cut from TASVEG, Natural Earth and OpenStreetMap water geometry, none of
+    # which the land source touches -- so re-cutting the coastline alone is a
+    # legitimate run, and demanding the 1.78 GB TASVEG shapefile to do it would
+    # not be. Omit either output and that layer is simply not rewritten.
+    ap.add_argument("--out-water")
+    ap.add_argument("--out-creek")
     ap.add_argument("--cols", type=int, required=True)
     ap.add_argument("--rows", type=int, required=True)
     ap.add_argument("--bbox", nargs=4, type=float, required=True, metavar=("W", "S", "E", "N"))
@@ -466,7 +490,14 @@ def main():
 
     print(f"Framing {cols}x{rows} over W{W} S{S} E{E} N{N}")
 
-    land = load_geoms([args.land], W, S, E, N)
+    if args.coastline:
+        with open(args.coastline) as f:
+            gj = json.load(f)
+        land = shape(gj["geometry"] if "geometry" in gj else gj)
+    elif args.land:
+        land = load_geoms([args.land], W, S, E, N)
+    else:
+        ap.error("one of --coastline or --land is required")
     land_grid = rasterize_polygons(land, cols, rows, W, S, E, N)
     land_grid = bridge_the_neck(land_grid, cols, rows, W, S, E, N)
     land_bin = pack_bits(land_grid, cols, rows, b"TASM")
@@ -475,6 +506,9 @@ def main():
         f"  land : {sum(land_grid):>7} land cells -> {args.out_land} "
         f"({len(land_bin)} B raw, {land_z} B zlib)"
     )
+
+    if not (args.out_water or args.out_creek):
+        return
 
     lakes = load_geoms([args.lakes], W, S, E, N) if args.lakes else None
     if args.highland_lakes:
@@ -499,12 +533,16 @@ def main():
         # without flooding it. Unioned with the creeks before stroking so the
         # overlap is paid for once.
         creeks = trunks if creeks is None else unary_union([creeks, trunks])
-    water_bin = pack_bits(water_grid, cols, rows, b"TASW")
-    water_z = write_mask(args.out_water, water_bin)
-    print(
-        f"  water: {sum(water_grid):>7} water cells -> {args.out_water} "
-        f"({len(water_bin)} B raw, {water_z} B zlib)"
-    )
+    if args.out_water:
+        water_bin = pack_bits(water_grid, cols, rows, b"TASW")
+        water_z = write_mask(args.out_water, water_bin)
+        print(
+            f"  water: {sum(water_grid):>7} water cells -> {args.out_water} "
+            f"({len(water_bin)} B raw, {water_z} B zlib)"
+        )
+
+    if not args.out_creek:
+        return
 
     creek_grid = dilate(rasterize_lines(creeks, cols, rows, W, S, E, N), cols, rows)
     # A creek that has already been painted as open water is not also a creek;

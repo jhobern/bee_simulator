@@ -14,5 +14,10 @@
 # baked src/sim/tasmania_water.bin.zlib is the committed artefact.
 /tools/data/tas_water.geojson
 
+# The OpenStreetMap coastline assembled by tools/fetch_tas_coastline.py: 11 MB
+# of land polygon, same bargain as the water layer above. The baked
+# src/sim/tasmania_mask.bin.zlib is the committed artefact.
+/tools/data/tas_coastline.geojson
+
 # trunk's web build output (see index.html).
 /dist
