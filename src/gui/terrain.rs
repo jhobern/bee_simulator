@@ -27,8 +27,8 @@ use crate::sim::world::{ELEV_FULL_SCALE_M, Terrain};
 
 use super::palette::lerp;
 
-/// Vertical exaggeration applied to the elevation field before shading, as a
-/// slope multiplier per metre of rise per tile.
+/// The default vertical exaggeration applied to the elevation field before
+/// shading, as a rise in metres spread over the island's whole range.
 ///
 /// A tile is about 170 m across and the island's whole range is 1,600 m, so
 /// even a cliff is a gentle slope at true scale and a true-scale surface would
@@ -39,10 +39,38 @@ use super::palette::lerp;
 /// Doubled from 9 after the relief was measured rather than eyeballed: at 9, a
 /// gentle hillside of 5 m of fall per 170 m hex shifted the ground by 3%,
 /// which is invisible, and ordinary 10 m country by 6%. 18 lifts those to 6%
-/// and 14%. Going further starts crushing ordinary hillsides against
-/// [`Relief::shade`]'s clamp — at 20, a 20 m slope already saturates — which
-/// would *lose* the shape of the steep ground rather than show more of it.
-const EXAGGERATION: f32 = 18.0 / ELEV_FULL_SCALE_M;
+/// and 14%.
+///
+/// The cost of going further is subtler than it looks, and the figure quoted
+/// here before ("at 20, a 20 m slope already saturates") was wrong — measured,
+/// a 20 m fall at 20 reads 1.225 against a 1.30 clamp, nowhere near it. What
+/// actually happens is that [`Relief::shade`] is **not monotonic in slope**.
+/// Brightness peaks where the surface faces the lamp squarely and falls away
+/// beyond, so each exaggeration has a fall at which ground is brightest and
+/// past which steeper ground reads *dimmer*. On a north-west-facing slope,
+/// the fall at which the clamp is first reached is:
+///
+/// | exaggeration | 9 | **18** | 20 | 24 | 40 |
+/// |---|---|---|---|---|---|
+/// | saturates at | 74 m | **37 m** | 34 m | 28 m | 17 m |
+///
+/// per 170 m hex. Winding the dial up therefore flattens progressively more of
+/// the steep country into one uniform bright face, and then inverts it. 18 is
+/// a reasonable place to sit: 37 m of fall per hex is a 22% grade, so only
+/// genuinely steep ground is affected, though note that above ~80 m of fall
+/// the inversion is already visible at this setting.
+pub const DEFAULT_EXAGGERATION: f32 = 18.0;
+
+/// The most exaggeration the slider will offer.
+///
+/// At 24 the steep ground saturates from 28 m of fall per hex (a 16% grade)
+/// rather than 37 m, so the dial's top end does measurably lose shape in the
+/// mountains — but it is the player's dial, the cost is confined to steep
+/// country, and someone on a dim panel may want the extra bite. Going much
+/// past this is not a matter of taste: at 40 the saturation point is 17 m,
+/// which is ordinary rolling country, and the map would lose its shape where
+/// most of the island actually lives.
+pub const MAX_EXAGGERATION: f32 = 24.0;
 
 /// A cheap, stable hash of a tile's coordinates into `0.0..1.0`, used to vary
 /// one terrain's colour from tile to tile.
@@ -173,6 +201,9 @@ pub struct Relief {
     lz: f32,
     /// How hard the shading bites, 0 (flat map) .. 1.
     strength: f32,
+    /// Vertical exaggeration as a slope multiplier per metre of rise per tile,
+    /// i.e. the player's setting already divided by [`ELEV_FULL_SCALE_M`].
+    exaggeration: f32,
 }
 
 impl Default for Relief {
@@ -186,7 +217,16 @@ impl Relief {
     /// whole effect, so coarse zooms — where a cell is an average of a wide
     /// block and its slope is correspondingly gentle — can lean on it harder
     /// without the close view turning to corrugated iron.
+    ///
+    /// Exaggeration is [`DEFAULT_EXAGGERATION`]; use [`Relief::exaggerated`]
+    /// to honour the player's setting.
     pub fn new(strength: f32) -> Self {
+        Self::exaggerated(strength, DEFAULT_EXAGGERATION)
+    }
+
+    /// As [`Relief::new`], with the vertical exaggeration dialled to
+    /// `exaggeration` metres over the island's whole range.
+    pub fn exaggerated(strength: f32, exaggeration: f32) -> Self {
         // Azimuth 315° (north-west), altitude 45°.
         let (az, alt) = (-0.75 * std::f32::consts::PI, std::f32::consts::FRAC_PI_4);
         Self {
@@ -194,6 +234,7 @@ impl Relief {
             ly: az.sin() * alt.cos(),
             lz: alt.sin(),
             strength,
+            exaggeration: exaggeration / ELEV_FULL_SCALE_M,
         }
     }
 
@@ -202,7 +243,7 @@ impl Relief {
     /// east less the height to the west — so the slope is the one through the
     /// tile rather than the one off one of its sides.
     pub fn shade(&self, dzdx: f32, dzdy: f32) -> f32 {
-        let (nx, ny) = (-dzdx * EXAGGERATION, -dzdy * EXAGGERATION);
+        let (nx, ny) = (-dzdx * self.exaggeration, -dzdy * self.exaggeration);
         let len = (nx * nx + ny * ny + 1.0).sqrt();
         let lambert = (nx * self.lx + ny * self.ly + self.lz) / len;
         // Remap from "cosine of the angle to the lamp" to a multiplier that
@@ -391,5 +432,90 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod exaggeration_tests {
+    use super::*;
+
+    /// Turning the dial to zero gives a flat map, and the default gives the
+    /// relief the island was tuned with.
+    #[test]
+    fn the_dial_runs_from_a_flat_map_to_the_tuned_default() {
+        let flat = Relief::exaggerated(1.0, 0.0);
+        for (dx, dy) in [(5.0, 0.0), (0.0, 30.0), (80.0, 80.0), (-120.0, 40.0)] {
+            assert_eq!(
+                flat.shade(dx, dy),
+                1.0,
+                "no exaggeration has to mean no shading, or zero on the dial \
+                 would still light the map"
+            );
+        }
+        // `Relief::new` is the default dial position, not a separate tuning.
+        let (a, b) = (
+            Relief::new(1.0),
+            Relief::exaggerated(1.0, DEFAULT_EXAGGERATION),
+        );
+        assert_eq!(a.shade(10.0, 10.0), b.shade(10.0, 10.0));
+    }
+
+    /// On the gentle ground most of the island is made of, winding the dial up
+    /// gives more shape — which is the whole point of the control.
+    #[test]
+    fn more_exaggeration_means_more_shape_on_ordinary_country() {
+        // 10 m of fall per 170 m hex: ordinary rolling country, and well below
+        // any of these settings’ saturation point (see `DEFAULT_EXAGGERATION`).
+        let at = |e: f32| Relief::exaggerated(1.0, e).shade(10.0, 10.0);
+        let (a, b, c, d) = (
+            at(0.0),
+            at(9.0),
+            at(DEFAULT_EXAGGERATION),
+            at(MAX_EXAGGERATION),
+        );
+        assert!(
+            a < b && b < c && c < d,
+            "ordinary country must keep gaining relief across the dial, got \
+             {a:.3} / {b:.3} / {c:.3} / {d:.3}"
+        );
+    }
+
+    /// The reason the dial stops at [`MAX_EXAGGERATION`], pinned as a number.
+    ///
+    /// `Relief::shade` is not monotonic in slope: brightness peaks where the
+    /// surface faces the lamp and falls away beyond, so every setting has a
+    /// fall at which the ground saturates and past which steeper ground reads
+    /// dimmer. Raising the dial lowers that fall. This pins where it sits at
+    /// each end, so a change to the light, the clamp or the remap cannot move
+    /// it without someone noticing.
+    #[test]
+    fn winding_the_dial_up_saturates_the_steep_ground_sooner() {
+        // The first whole metre of fall per hex, on a north-west-facing slope,
+        // at which the shading reaches its clamp.
+        let saturates_at = |e: f32| {
+            let r = Relief::exaggerated(1.0, e);
+            (1..400)
+                .find(|&f| r.shade(f as f32, f as f32) >= 1.2999)
+                .expect("the clamp is reachable at every dial position")
+        };
+        for (dial, fall) in [
+            (9.0, 74),
+            (DEFAULT_EXAGGERATION, 37),
+            (MAX_EXAGGERATION, 28),
+        ] {
+            assert_eq!(
+                saturates_at(dial),
+                fall,
+                "at {dial} the steep ground should saturate from {fall} m of \
+                 fall per hex"
+            );
+        }
+        // And the dial must not reach a setting where *ordinary* country
+        // saturates. 28 m per 170 m hex is a 16% grade; 17 m (which is where
+        // an exaggeration of 40 would put it) is not steep country at all.
+        assert!(
+            saturates_at(MAX_EXAGGERATION) >= 25,
+            "the top of the dial must leave ordinary hillsides unsaturated"
+        );
     }
 }
