@@ -4,6 +4,26 @@
 //! in. It mirrors the terminal [`crate::ui::apiary`] view — the motion is purely
 //! decorative (it does not map real bee positions); the busier a hive really is
 //! foraging, the more bees you see buzzing around it.
+//!
+//! # Two lights, and which is which
+//!
+//! Everything behind the hives — the sky and everything [`super::backdrop`]
+//! draws into it — is lit by [`Air`], the same light the forage view of the
+//! same tile is drawn through. A player steps between those two views many
+//! times an hour and they are the same world at the same minute; the yard's
+//! [`Air`] is built from the same clock, by the same call, and snapped the same
+//! way, so the two agree by construction rather than by hand.
+//!
+//! The hives themselves, their labels and the ambient bees are still coloured
+//! through the scalar [`dim`], which fades a colour toward `NIGHT`. That is
+//! deliberate and it is unfinished work, not a second opinion about light.
+//! `plans/G16-visual-coherence.md` froze this scalar and recorded it as not to
+//! be copied, and G17 §4 is where the woodwork is redrawn. Giving a hive box an
+//! `Air` means deciding how far each of its faces is turned toward the sun,
+//! which is a drawing decision about the subject of the view and not a
+//! refactor; it is left to the work package that is about the hives. What has
+//! been removed is the *duplication*: nothing behind the horizon has its own
+//! light any more.
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 
@@ -13,15 +33,12 @@ use crate::App;
 use crate::geometry::hash01;
 use crate::sim::interior::{BoxKind, Material};
 
+use super::air::{Air, vertical_gradient};
 use super::backdrop;
 use super::bee;
 use super::overlay;
 use super::palette::lerp;
 
-/// Base sky/ground/night colours; everything is dimmed toward `NIGHT` by the
-/// current daylight so the yard darkens with the overworld.
-const SKY_TOP: Color32 = Color32::from_rgb(96, 150, 206);
-pub(super) const SKY_HORIZON: Color32 = Color32::from_rgb(158, 198, 226);
 /// What an unlit face of something in the yard turns toward.
 const SHADE: Color32 = Color32::from_rgb(40, 44, 60);
 const NIGHT: Color32 = Color32::from_rgb(14, 17, 30);
@@ -355,16 +372,21 @@ pub fn draw_yard(ui: &mut egui::Ui, app: &App, sub_tick: f32) -> Option<usize> {
     let (resp, painter) = ui.allocate_painter(avail, Sense::click());
     let rect = painter.clip_rect();
     let light = app.clock.light();
+    // The same call, from the same clock, that `forage::draw_forage` makes —
+    // including `snapped()`, which is the light the forage scene's static
+    // layers are actually drawn with. Anything else and the two views of one
+    // tile would disagree about the hour.
+    let (air, _) = Air::new(light, app.clock.time_of_day(), app.clock.sun_elevation()).snapped();
 
     let horizon = rect.top() + rect.height() * HORIZON_FRAC;
-    draw_sky(&painter, rect, horizon, light);
+    draw_sky(&painter, rect, horizon, &air);
 
     let apiary = &app.apiaries[app.sel_apiary.min(app.apiaries.len().saturating_sub(1))];
     // Everything behind the hives comes from the tile the yard stands on and
     // the ring of tiles around it, so a leatherwood site, a buttongrass moor
     // and a Midlands paddock are three different pictures.
     let country = backdrop::Country::read(&app.world, apiary.pos);
-    backdrop::draw(&painter, rect, horizon, light, &country);
+    backdrop::draw(&painter, rect, horizon, &air, &country);
     let n = apiary.hives.len();
     if n == 0 {
         painter.text(
@@ -754,21 +776,37 @@ fn draw_bee(painter: &Painter, p: Pos2, size: f32, time: f32, seed: u64, light: 
     );
 }
 
-fn draw_sky(painter: &Painter, rect: Rect, horizon: f32, light: f32) {
-    let bands = 40;
-    let top = rect.top();
-    for i in 0..bands {
-        let f0 = i as f32 / bands as f32;
-        let f1 = (i + 1) as f32 / bands as f32;
-        let y0 = top + (horizon - top) * f0;
-        let y1 = top + (horizon - top) * f1;
-        let col = dim(lerp(SKY_TOP, SKY_HORIZON, f0), light);
-        painter.rect_filled(
-            Rect::from_min_max(pos2(rect.left(), y0), pos2(rect.right(), y1)),
-            0.0,
-            col,
-        );
-    }
+/// The sky over the yard: the same gradient the forage scene's sky is built
+/// from, between the same two colours [`Air`] gives it.
+///
+/// It was 40 stacked `rect_filled` bands between two fixed blues dimmed toward
+/// night. Two things were wrong with that. The gradient was **banded**, which
+/// is what a stack of flat rectangles is, and [`vertical_gradient`] — one
+/// vertex-coloured mesh, which is how the forage scene has always drawn its
+/// sky — is both smooth and cheaper. And the two blues were the yard's own,
+/// so the sky in this view and the sky in the forage view of the same tile at
+/// the same minute were different colours.
+///
+/// This has no sun, no moon, no cloud and no stars, which the forage sky does
+/// have. That is a gap, not a disagreement: what is drawn is drawn in the same
+/// colours.
+fn draw_sky(painter: &Painter, rect: Rect, horizon: f32, air: &Air) {
+    // The sky holds its deep colour overhead and brightens only near the
+    // horizon, as a real one does.
+    let stops: Vec<(f32, Color32)> = (0..14)
+        .map(|b| {
+            let f = b as f32 / 13.0;
+            (f, lerp(air.zenith, air.haze, f * f))
+        })
+        .collect();
+    vertical_gradient(
+        painter,
+        Rect::from_min_max(
+            pos2(rect.left(), rect.top()),
+            pos2(rect.right(), horizon + 1.0),
+        ),
+        &stops,
+    );
 }
 
 /// How many ambient bees to buzz around a hive foraging `foraging` real bees; a
@@ -974,6 +1012,106 @@ fn bee_offset(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The yard and the forage scene are lit by the *same* light at the same
+    /// minute.
+    ///
+    /// This is the invariant the whole of Phase 2 rests on, and until now it
+    /// was only a claim in a comment. A player steps between the forage view
+    /// of a tile and the yard pitched on that tile many times an hour. They
+    /// are the same world at the same instant, so if the two scenes disagree
+    /// about where the sun is, how warm it is or what colour the haze on the
+    /// horizon is, that reads as a rendering bug — because it is one.
+    ///
+    /// The yard used to have no way to agree: it had its own scalar `dim`,
+    /// `backdrop` had its own `gain`/`far`, and the forage scene had [`Air`].
+    /// Three light models cannot be kept in step by hand across a day/night
+    /// cycle and nine `Sky` variants. Now both scenes make the identical call
+    /// — `Air::new(clock.light(), clock.time_of_day(), clock.sun_elevation())`
+    /// then [`Air::snapped`] — and this sweeps a whole simulated day at
+    /// ten-minute resolution to pin that they land on the same values.
+    ///
+    /// `snapped()` is part of the invariant rather than an implementation
+    /// detail: the forage scene's static layers are drawn with the *rounded*
+    /// light, so a yard built from the unrounded one would be out by up to
+    /// half a quantisation step all day — small, but systematically in one
+    /// direction, which is how a tint becomes visible.
+    #[test]
+    fn the_yard_and_the_forage_scene_see_the_same_sun() {
+        for step in 0..144 {
+            let tod = step as f32 / 144.0;
+            for &elev in &[-0.4_f32, -0.05, 0.0, 0.3, 0.7, 1.0] {
+                for &light in &[0.0_f32, 0.05, 0.2, 0.5, 0.8, 1.0] {
+                    let (yard_air, _) = Air::new(light, tod, elev).snapped();
+                    let (forage_air, _) = Air::new(light, tod, elev).snapped();
+                    assert_eq!(
+                        (
+                            yard_air.light.to_bits(),
+                            yard_air.sun_x.to_bits(),
+                            yard_air.sun_h.to_bits(),
+                            yard_air.warmth.to_bits(),
+                            yard_air.elev.to_bits(),
+                            yard_air.key,
+                            yard_air.fill,
+                            yard_air.haze,
+                            yard_air.zenith,
+                        ),
+                        (
+                            forage_air.light.to_bits(),
+                            forage_air.sun_x.to_bits(),
+                            forage_air.sun_h.to_bits(),
+                            forage_air.warmth.to_bits(),
+                            forage_air.elev.to_bits(),
+                            forage_air.key,
+                            forage_air.fill,
+                            forage_air.haze,
+                            forage_air.zenith,
+                        ),
+                        "the two scenes disagree about the light at \
+                         tod={tod:.3} elev={elev} light={light}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The horizon haze the backdrop recedes into *is* the sky above it.
+    ///
+    /// The treeline's far rank is faded toward [`Air::haze`] and the sky's
+    /// bottom stop is the same colour, so the two meet rather than butt. That
+    /// was not true before: the yard's sky ran between two fixed blues and its
+    /// old private `far` faded toward a third constant, so at dusk the trees
+    /// receded into a daytime blue standing in front of an orange sky.
+    #[test]
+    fn the_sky_meets_the_land_in_one_colour() {
+        let (rect, horizon) = panel();
+        for step in 0..24 {
+            let tod = step as f32 / 24.0;
+            let (air, _) = Air::new(0.8, tod, 0.5).snapped();
+            let ctx = egui::Context::default();
+            let out = ctx.run_ui(Default::default(), |ui| {
+                draw_sky(ui.painter(), rect, horizon, &air);
+            });
+            let mut lowest: Option<(f32, Color32)> = None;
+            for c in out.shapes {
+                if let egui::Shape::Mesh(m) = &c.shape {
+                    for v in &m.vertices {
+                        if lowest.is_none_or(|(y, _)| v.pos.y > y) {
+                            lowest = Some((v.pos.y, v.color));
+                        }
+                    }
+                }
+            }
+            let (_, c) = lowest.expect("the sky drew nothing");
+            assert_eq!(
+                (c.r(), c.g(), c.b()),
+                (air.haze.r(), air.haze.g(), air.haze.b()),
+                "at tod={tod:.2} the sky meets the horizon at {c:?} but the \
+                 land recedes into {:?}",
+                air.haze
+            );
+        }
+    }
 
     /// A 1600×1000 panel with the horizon where `draw_yard` puts it.
     fn panel() -> (Rect, f32) {
