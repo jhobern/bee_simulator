@@ -50,7 +50,6 @@ These are settled. Re-opening one costs more than honouring it.
 | **Render settings must never be load-bearing for interaction** | This killed an otherwise promising relief option — vertical offset with side walls — because it would have made some tiles unclickable unless a render setting was changed |
 | An apiary may stand anywhere that is not open water | See §3 |
 | Hives will become movable between apiaries | Not yet scoped, but already load-bearing for §3 |
-| Bruny's isthmus gets a **named special case**, not a general thin-feature rule | The owner does not want every broken land connection hunted down; Bruny is wanted because it is famous and noticeable |
 | The finer coastline **is** worth pursuing | See §5 |
 | Balance is deferred | Keep per-class forage defensible, assert the flowering-tile band, and move on. A balancing round happens later as its own exercise |
 
@@ -156,8 +155,14 @@ so it needs its own pass over the regional composition and water bounds. Expect
 the inland-water figure to move from its current 3.17%; once the coastline is
 right, the 3.5% ceiling can be tightened toward the real 2.26%.
 
-Note that this will **not** fix Bruny's isthmus — at 170 m hexes a 100–300 m spit
-is sub-cell whatever the source resolution.
+**Check that any replacement source actually carries the features you want.**
+Bruny Island's isthmus was assumed to be missing because the bake's cells are
+coarser than the spit. That assumption was wrong: rasterising the Natural Earth
+land polygons at 14 m — twenty times finer than the bake — still broke Bruny into
+two islands, while TASVEG's polygons over the same box at the same resolution
+carried the spit whole. Natural Earth's 1:10m generalisation had simply dropped
+the feature, long before any cell grid was involved. Expect the same class of
+surprise here: resolution is not the only thing a coastline can be missing.
 
 ### Hypsometric tint — approved, sequenced after the landscape work
 
