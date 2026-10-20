@@ -536,8 +536,8 @@ of which 2,653 — 5.9% — carry a tree-form crop**, all `AppleBlossom`, cluste
 where the orchard landmarks meet the towns around Spreyton and the Tamar. The
 owner's tile is one of them. This is not a rare edge case.
 
-**The design question to settle first, before any code.** Two defensible
-readings, and they want different fixes:
+**The design question, settled by the owner.** Two defensible readings, and they
+want different fixes:
 
 - *The crop is right and the scene is wrong.* A house on the edge of an orchard
   really does have apple trees over the back fence. Then the fix is in the
@@ -548,12 +548,36 @@ readings, and they want different fixes:
   and an orchard that has swallowed a town hex is a footprint error. Then the fix
   is in world-gen: move the town check above the landmark early return.
 
-The first keeps the map honest and costs drawing work; the second is a two-line
-change that silently deletes 2,653 hexes' worth of orchard. **Prefer the first**
-— the landmark footprints are sourced from real localities and the simulation
-side is already correct, since those tiles yield apple nectar on apple phenology
-and a forager working them is being modelled right. It is only the picture that
-lies.
+**Owner's decision: fix the picture.** In his words, *"houses can have trees in
+the garden. I have apple trees in my garden."* So the landmark footprints and
+`site_plants` are left alone, and `draw_scene` is what changes. The second
+reading is closed, not merely unchosen — do not revisit it.
+
+That the simulation side is already correct supports this: those tiles yield
+apple nectar on apple phenology, and a forager working them is being modelled
+right. It is only the picture that lies.
+
+**Shape of the fix.** `draw_scene`'s `Terrain::Town` early return
+(`forage.rs:1555`) becomes a *setting*, not a terminus: the cottage, fence, path
+and garden are drawn, and then the tile's own growth form is dispatched **into**
+that setting rather than instead of it. Points to settle while doing it:
+
+- A garden is not a forest clearing. `draw_forest` draws a receding back row, a
+  mid row and one main tree, sized for a whole wooded hex; dropping that
+  wholesale behind a cottage will not read as a garden. It likely wants one or
+  two trees behind the fence line, which is close to what the back row already
+  does.
+- The bee anchors must stay honest. Whatever is drawn, the `Perch`es the bees
+  work have to be the blossoms actually on screen — the yard backdrop's
+  discarded perches are the precedent for what *not* to do here.
+- The flower scatter should probably thin where the trees go, the same way
+  `draw_garden` already rejects clumps that fall on the path.
+- Only tree-form crops reach this path today (all 2,653 are `AppleBlossom`), but
+  the dispatch should be written for growth form in general, not special-cased
+  to apples.
+
+**Sequencing.** This touches `draw_scene` and `draw_garden`, which is the same
+blast radius as the in-flight `Air` extraction. It must wait for that to land.
 
 **Related, same root.** `src/ui/resource.rs` draws `GrowthForm::Garden` as a
 meadow — the terminal view has no ASCII cottage. Whoever makes the garden
