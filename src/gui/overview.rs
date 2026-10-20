@@ -19,6 +19,7 @@ use egui::{
 
 use super::palette::{OCEAN, lerp, shadowed};
 use super::terrain;
+use super::terrain::GroundStyle;
 use crate::sim::hex;
 use crate::sim::time::Month;
 use crate::sim::world::World;
@@ -53,6 +54,13 @@ pub struct MapOverview {
     /// Calendar month at the last rebuild, so the bloom tint re-bakes promptly
     /// when the season turns rather than waiting for a row to change.
     built_month: Option<Month>,
+    /// Ground style the raster's texels were coloured with, so switching
+    /// between terrain colour and the height tint repaints the whole island.
+    ///
+    /// The raster caches colour, not tiles, so without this a style change
+    /// would not show until a new month or a newly explored row happened to
+    /// dirty it.
+    built_style: Option<GroundStyle>,
     /// World row the next search for changed rows starts at, so the work is
     /// shared round the map rather than always restarting at the top.
     cursor: i32,
@@ -73,6 +81,7 @@ impl MapOverview {
             span: (0.0, 0.0),
             seen: Vec::new(),
             built_month: None,
+            built_style: None,
             cursor: 0,
         }
     }
@@ -86,6 +95,7 @@ impl MapOverview {
         &mut self,
         ctx: &Context,
         world: &World,
+        style: GroundStyle,
         month: Month,
     ) -> (TextureId, (f32, f32)) {
         let max_side = ctx.input(|i| i.max_texture_side) as i32;
@@ -96,10 +106,11 @@ impl MapOverview {
             || self.dims != (world.w, world.h)
             || self.ds != ds
             || self.built_month != Some(month)
+            || self.built_style != Some(style)
         {
-            self.rebuild(ctx, world, ds, month);
+            self.rebuild(ctx, world, ds, style, month);
         } else {
-            self.patch(world, month);
+            self.patch(world, style, month);
         }
         // `rebuild` always leaves `handle` populated.
         (self.handle.as_ref().unwrap().id(), self.span)
@@ -111,7 +122,7 @@ impl MapOverview {
     /// Changed rows come in runs — a bee's flight lifts the fog over a few
     /// neighbouring rows at once — so adjacent dirty rows are uploaded as one
     /// block rather than one call apiece.
-    fn patch(&mut self, world: &World, month: Month) {
+    fn patch(&mut self, world: &World, style: GroundStyle, month: Month) {
         let ds = self.ds;
         let (cw, ch) = self.grid(world, ds);
         let runs = self.dirty_runs(world, ds, ch);
@@ -122,7 +133,7 @@ impl MapOverview {
             let mut pixels = Vec::with_capacity((cw * rows) as usize);
             for cy in top..top + rows {
                 for cx in 0..cw {
-                    pixels.push(texel(world, month, cx * ds, cy * ds));
+                    pixels.push(texel(world, style, month, cx * ds, cy * ds));
                 }
             }
             let image = ColorImage::new([cw as usize, rows as usize], pixels);
@@ -180,12 +191,12 @@ impl MapOverview {
         )
     }
 
-    fn rebuild(&mut self, ctx: &Context, world: &World, ds: i32, month: Month) {
+    fn rebuild(&mut self, ctx: &Context, world: &World, ds: i32, style: GroundStyle, month: Month) {
         let (cw, ch) = self.grid(world, ds);
         let mut pixels = Vec::with_capacity((cw * ch) as usize);
         for cy in 0..ch {
             for cx in 0..cw {
-                pixels.push(texel(world, month, cx * ds, cy * ds));
+                pixels.push(texel(world, style, month, cx * ds, cy * ds));
             }
         }
         let image = ColorImage::new([cw as usize, ch as usize], pixels);
@@ -200,6 +211,7 @@ impl MapOverview {
         self.seen.clear();
         self.seen.extend((0..world.h).map(|y| world.row_epoch(y)));
         self.built_month = Some(month);
+        self.built_style = Some(style);
     }
 }
 
@@ -229,11 +241,12 @@ const OPTIONS: TextureOptions = TextureOptions {
 /// water. Coloured by the same ramp the hexes use — terrain and height together
 /// — or the island would change palette at the moment it stopped being drawn as
 /// hexes.
-fn texel(world: &World, month: Month, x: i32, y: i32) -> egui::Color32 {
+fn texel(world: &World, style: GroundStyle, month: Month, x: i32, y: i32) -> egui::Color32 {
     world
         .get(x, y)
         .map(|t| {
-            let base = terrain::ground(t.terrain, t.elevation, terrain::jitter(x, y, 0x5EED));
+            let base =
+                terrain::ground(style, t.terrain, t.elevation, terrain::jitter(x, y, 0x5EED));
             if !world.explored(x, y) {
                 shadowed(base)
             } else if let Some(f) = world.flowers(x, y).filter(|f| f.in_bloom(month)) {
@@ -256,12 +269,24 @@ mod tests {
     /// pretending the backend can only manage a small texture so the
     /// downsampling path is exercised.
     fn draw(ctx: &Context, o: &mut MapOverview, world: &World, month: Month, max_side: usize) {
+        draw_styled(ctx, o, world, GroundStyle::Natural, month, max_side);
+    }
+
+    /// As [`draw`], with the ground style under the caller's hand.
+    fn draw_styled(
+        ctx: &Context,
+        o: &mut MapOverview,
+        world: &World,
+        style: GroundStyle,
+        month: Month,
+        max_side: usize,
+    ) {
         let input = egui::RawInput {
             max_texture_side: Some(max_side),
             ..Default::default()
         };
         let _ = ctx.run_ui(input, |ui| {
-            o.texture(ui.ctx(), world, month);
+            o.texture(ui.ctx(), world, style, month);
         });
     }
 
@@ -306,7 +331,7 @@ mod tests {
         // Built at `ds = 2` directly: a backend whose largest texture is
         // smaller than this map is also one too small for egui's own font
         // atlas, so the downsample is better asked for than contrived.
-        o.rebuild(&ctx, &app.world, 2, month);
+        o.rebuild(&ctx, &app.world, 2, GroundStyle::Natural, month);
         assert_eq!(o.ds, 2, "this world should be downsampled two to one");
 
         app.world.reveal(5, 7);
@@ -349,6 +374,48 @@ mod tests {
             assert!(frames < 20, "the raster never caught up");
         }
         assert!(frames > 1, "the whole island was repainted in one frame");
+    }
+
+    /// Switching the ground style repaints the island at once.
+    ///
+    /// The raster caches colour rather than tiles, and a render setting
+    /// changing does not stamp any world row, so without the style in the
+    /// cache key the zoomed-out map would go on showing the old style until
+    /// something unrelated dirtied it.
+    #[test]
+    fn a_new_ground_style_repaints_the_whole_raster() {
+        let app = App::with_seed_map(4, MapKind::Procedural { w: 60, h: 40 });
+        let ctx = Context::default();
+        let mut o = MapOverview::new();
+        draw_styled(
+            &ctx,
+            &mut o,
+            &app.world,
+            GroundStyle::Natural,
+            Month::January,
+            2048,
+        );
+        let natural = texel(&app.world, GroundStyle::Natural, Month::January, 10, 10);
+
+        draw_styled(
+            &ctx,
+            &mut o,
+            &app.world,
+            GroundStyle::Hypsometric,
+            Month::January,
+            2048,
+        );
+        assert_eq!(o.built_style, Some(GroundStyle::Hypsometric));
+        assert!(
+            o.dirty_runs(&app.world, o.ds, 40).is_empty(),
+            "the full repaint should have left every row seen"
+        );
+        // And the two styles really do colour this map differently, or the
+        // test above proves nothing.
+        assert_ne!(
+            natural,
+            texel(&app.world, GroundStyle::Hypsometric, Month::January, 10, 10),
+        );
     }
 
     #[test]
