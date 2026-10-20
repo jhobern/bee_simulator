@@ -2428,10 +2428,18 @@ mod tests {
         // rules the sites come from are now keyed on vegetation rather than on
         // terrain, so no discipline about RNG draw order could have held these
         // still. The draw-order exemption was granted for this package only.
+        //
+        // Restated a second time when The Neck was bridged. That added 49 land
+        // hexes between North and South Bruny, which is a hundred-thousandth
+        // of the island, but pass 2 walks the grid in order and draws as it
+        // goes, so 49 new tiles shift every draw after them: seed 3 holds at
+        // 817,026 sites by coincidence, seed 7 falls 6 to 818,284 and seed 42
+        // rises 28 to 814,780. A land-mask change cannot be absorbed by draw
+        // order and these numbers are the price of it.
         for (seed, len, hash) in [
-            (3u32, 817_026usize, 0x7913_02d5_63a8_5414u64),
-            (7, 818_290, 0x1cbf_4496_44a9_314a),
-            (42, 814_752, 0xab22_3b48_830c_4e26),
+            (3u32, 817_026usize, 0xee7d_3f5d_146d_88c5u64),
+            (7, 818_284, 0x3468_b5c2_7bbf_16b5),
+            (42, 814_780, 0xa611_8fdf_5305_2c2d),
         ] {
             let world = World::from_seed(seed, MapKind::Tasmania);
             assert_eq!(world.flora_sites.len(), len, "Tasmania seed {seed}");
@@ -3395,12 +3403,12 @@ mod tests {
             &a.flora_sites[a.flora_sites.len() - 4..],
             &[7_071_910, 7_071_916, 7_074_581, 7_074_584]
         );
-        assert_eq!(flora_site_fingerprint(&a), 0x7580_921a_f426_faef);
+        assert_eq!(flora_site_fingerprint(&a), 0xbb0d_661c_d087_3bef);
 
         let b = World::from_seed(42, MapKind::Tasmania);
-        assert_eq!(b.flora_sites.len(), 814_752);
+        assert_eq!(b.flora_sites.len(), 814_780);
         assert_eq!(&b.flora_sites[..4], &[2012, 2013, 2014, 4684]);
-        assert_eq!(flora_site_fingerprint(&b), 0xe267_3e3c_8d14_41bf);
+        assert_eq!(flora_site_fingerprint(&b), 0x3ffc_0dfb_94d1_8dff);
 
         // The site list is what a save is keyed on, but the RNG stream that
         // fills it is what decides every patch's size, and a change there would
@@ -3416,8 +3424,13 @@ mod tests {
         // change, and only these two moved. That is the separation the
         // comment at the head of this test claims, now demonstrated rather
         // than asserted.
-        assert_eq!(flora_fingerprint(&a), 0xd3ec_2cf8_7e2c_c736);
-        assert_eq!(flora_fingerprint(&b), 0x4017_e81b_c5e4_b130);
+        //
+        // Both moved a third time when The Neck was bridged, along with the
+        // site lists: 49 hexes that were open water became land, and pass 2
+        // draws tile by tile in grid order, so everything after Bruny shifts.
+        // Seed 3 keeps its count and seed 42 gains 28 sites.
+        assert_eq!(flora_fingerprint(&a), 0xd405_6bf8_223b_7f76);
+        assert_eq!(flora_fingerprint(&b), 0xc3ab_7ab9_2dbf_9bff);
     }
 
     #[test]
@@ -3929,6 +3942,51 @@ mod tests {
             });
             assert!(found, "{name} is not on the map");
         }
+    }
+
+    #[test]
+    fn bruny_island_is_one_island_rather_than_two() {
+        // The Neck, the sand spit between North and South Bruny, is missing
+        // from Natural Earth's coastline, so the shipped land mask had Bruny
+        // as two separate landmasses with 4.04 km of open water between their
+        // closest points — about 23 hexes where there is a road. The bake now
+        // bridges it as a deliberate, owner-approved special case for one
+        // named landmark (`bridge_the_neck` in `tools/bake_tasmania.py`,
+        // which records why it is not a precedent).
+        //
+        // This asserts the property the owner actually cares about — one
+        // island, not two — rather than that a particular tile came out land.
+        // Flood-fill over land from Dennes Point at the top of North Bruny and
+        // look for Adventure Bay at the bottom of South Bruny, 30 km away
+        // down the far side of the spit. If the bridge is ever dropped, or
+        // thinned until the hex grid steps over it, the fill stops at the
+        // water and this fails.
+        let w = island();
+        let start = tasmania::tile_of_lonlat(147.3570, -43.0770); // Dennes Point
+        let goal = tasmania::tile_of_lonlat(147.3315, -43.3470); // Adventure Bay
+        let land = |p: (i32, i32)| w.get(p.0, p.1).is_some_and(|t| t.terrain != Terrain::Water);
+        assert!(land(start), "Dennes Point is not land");
+        assert!(land(goal), "Adventure Bay is not land");
+
+        let mut seen = std::collections::HashSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        seen.insert(start);
+        queue.push_back(start);
+        while let Some((x, y)) = queue.pop_front() {
+            if (x, y) == goal {
+                return;
+            }
+            for (nx, ny) in hex::neighbors(x, y) {
+                if land((nx, ny)) && seen.insert((nx, ny)) {
+                    queue.push_back((nx, ny));
+                }
+            }
+        }
+        panic!(
+            "Adventure Bay is not reachable over land from Dennes Point: \
+             Bruny is still two islands ({} tiles reached)",
+            seen.len()
+        );
     }
 
     #[test]
