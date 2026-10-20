@@ -1547,6 +1547,14 @@ fn draw_scene(
     if terrain == Some(Terrain::Water) {
         return draw_water(painter, rect, horizon, seed, air);
     }
+    // A town hex is somebody's front garden, whatever the vegetation layer
+    // under it says, so the scene is taken from the terrain here rather than
+    // from the plant's growth form. Town is only ever painted over open
+    // ground (`World::from_seed` pass 2), so this never swallows a wooded
+    // tile.
+    if terrain == Some(Terrain::Town) {
+        return draw_garden(painter, rect, horizon, patch, blooming, seed, air);
+    }
     let form = patch.map(|p| p.species.form()).unwrap_or(match terrain {
         Some(Terrain::Forest) => GrowthForm::Tree,
         _ => GrowthForm::Meadow,
@@ -3351,6 +3359,364 @@ fn draw_meadow(
         }
     }
     anchors
+}
+
+/// One kind of flower in a cottage garden bed.
+///
+/// A garden is not a crop: the point of it is that several unlike things are
+/// in flower at once. Each kind therefore differs in all three of the ways
+/// this scene can say anything — colour, blossom shape and how tall the plant
+/// stands — rather than only in colour, which is the failure mode a scene of
+/// mixed beds falls into.
+///
+/// The heights are ordinary garden heights for the plants named, and are in
+/// metres so that [`px_per_metre`] shrinks them with distance like everything
+/// else. The colours are chosen, and are pinned apart by
+/// `garden_flowers_read_apart_from_each_other`.
+#[derive(Clone, Copy)]
+struct GardenFlower {
+    /// What it stands for, so a failing separation test can name the pair.
+    /// Read only by the tests; the drawing never says a plant's name.
+    #[cfg_attr(not(test), allow(dead_code))]
+    name: &'static str,
+    color: Color32,
+    bloom: Bloom,
+    /// How tall the plant stands, in metres.
+    height_m: f32,
+}
+
+/// The beds' standing planting: five unlike things, flowering together.
+///
+/// Five rather than three because the owner asked for "various different
+/// kinds", and not more than five because the pairwise colour separation this
+/// list is held to (ΔE2000 ≥ 10, and ≥ 6 under red-green colour blindness)
+/// gets harder with every kind added, and six is where I could no longer meet
+/// it without two of them being near-greys.
+const GARDEN_FLOWERS: [GardenFlower; 5] = [
+    GardenFlower {
+        name: "rose",
+        color: Color32::from_rgb(198, 56, 84),
+        bloom: Bloom::Star(5),
+        height_m: 1.15,
+    },
+    GardenFlower {
+        name: "salvia",
+        color: Color32::from_rgb(104, 84, 196),
+        bloom: Bloom::Spike,
+        height_m: 0.85,
+    },
+    GardenFlower {
+        name: "calendula",
+        color: Color32::from_rgb(246, 170, 32),
+        bloom: Bloom::Star(8),
+        height_m: 0.45,
+    },
+    GardenFlower {
+        name: "daisy",
+        color: Color32::from_rgb(246, 246, 238),
+        bloom: Bloom::Star(12),
+        height_m: 0.35,
+    },
+    GardenFlower {
+        name: "cornflower",
+        color: Color32::from_rgb(52, 146, 204),
+        bloom: Bloom::Cup,
+        height_m: 0.7,
+    },
+];
+
+/// Where the cottage stands, as a fraction of the ground band below the
+/// horizon, and how big it is in metres.
+///
+/// A single-storey weatherboard cottage: 5.6 m of frontage, 2.4 m to the
+/// eaves and 4.6 m to the ridge. Those are the numbers the drawing is built
+/// from, so `the_cottage_is_the_size_it_says_it_is` can hold the picture to
+/// them through [`px_per_metre`] rather than to a pixel count that means
+/// nothing if the panel is resized.
+const COTTAGE_BAND: f32 = 0.30;
+const COTTAGE_W_M: f32 = 5.6;
+const COTTAGE_EAVE_M: f32 = 2.4;
+const COTTAGE_RIDGE_M: f32 = 4.6;
+
+/// Where the garden's back fence runs, as a fraction of the ground band. It is
+/// *behind* the cottage, so it reads as the boundary the cottage stands
+/// inside rather than as a rail across the viewer's shins.
+const FENCE_BAND: f32 = 0.20;
+/// A picket's height and the gap between pickets, in metres.
+const PICKET_M: f32 = 0.95;
+const PICKET_GAP_M: f32 = 0.26;
+
+/// A cottage with a flowering garden: the town scene.
+///
+/// Town is the richest forage on the island as measured — 56.3% of its 44,639
+/// hexes carry a patch, ahead of pasture's 55.5% — and until now it fell
+/// through to [`draw_meadow`] and read as open grass. What a town really
+/// offers a colony is gardens: a mix of unlike plants over a long season
+/// rather than one crop in a rush, which is what [`GARDEN_FLOWERS`] and
+/// [`Species::CottageGarden`](crate::sim::flora::Species) between them say.
+///
+/// The beds are planted in clumps rather than as a confetti of single plants,
+/// because a garden bed is a drift of one thing next to a drift of another;
+/// scattering the kinds evenly makes every bed the same colour at a glance,
+/// which is the opposite of what a mixed garden looks like. When the tile's
+/// own patch is in bloom its species joins the beds as a sixth kind, so a
+/// town hex growing clover shows clover among the roses rather than instead
+/// of them.
+fn draw_garden(
+    painter: &Painter,
+    rect: Rect,
+    horizon: f32,
+    patch: Option<&FlowerPatch>,
+    blooming: bool,
+    seed: u32,
+    air: &Air,
+) -> Vec<Perch> {
+    let band = rect.bottom() - horizon;
+    let mut anchors = Vec::new();
+    let depth_at = |f: f32| (1.0 - f).powf(1.5) * 0.9;
+
+    if drawing("fence") {
+        draw_picket_fence(
+            painter,
+            rect,
+            horizon,
+            band,
+            depth_at(FENCE_BAND),
+            seed,
+            air,
+        );
+    }
+    if drawing("cottage") {
+        draw_cottage(painter, rect, horizon, band, depth_at(COTTAGE_BAND), air);
+    }
+
+    // The kinds growing here: the standing planting, plus whatever the tile's
+    // own patch is carrying when it is in season.
+    let own = patch.filter(|_| blooming).map(|p| GardenFlower {
+        name: "the tile's own plant",
+        color: bloom_color(p),
+        bloom: bloom_shape(p),
+        height_m: match p.species.form() {
+            GrowthForm::Tree => 1.3,
+            GrowthForm::Bush => 1.0,
+            _ => 0.55,
+        },
+    });
+    let kinds: Vec<GardenFlower> = GARDEN_FLOWERS.iter().copied().chain(own).collect();
+    // Out of season the beds are still there and still green — a garden does
+    // not vanish in June — but nothing is in flower and the bees have nothing
+    // to work, which is the same rule every other scene follows.
+    let flowering = own.is_some();
+
+    if !drawing("beds") {
+        return anchors;
+    }
+    let foliage = Color32::from_rgb(72, 116, 62);
+    let density = patch.map(|p| p.density).unwrap_or(0.5);
+    let clumps = 16u32;
+    let per_clump = (5.0 + 7.0 * density) as u32;
+    // Far to near, so the near growth overlaps what is behind it.
+    let mut plants: Vec<(f32, u32, u32)> = Vec::with_capacity((clumps * per_clump) as usize);
+    for c in 0..clumps {
+        for p in 0..per_clump {
+            let i = c * 64 + p;
+            let fy = (rnd(seed, c + 900) + (rnd(seed, i + 920) - 0.5) * 0.14).clamp(0.0, 1.0);
+            plants.push((fy, c, i));
+        }
+    }
+    plants.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (fy, c, i) in plants {
+        // The beds start in front of the cottage and run to the viewer's feet.
+        let f = 0.36 + 0.64 * fy;
+        let y = horizon + band * f;
+        let ppm = px_per_metre(y, horizon);
+        let depth = depth_at(f);
+        let cfx = rnd(seed, c + 940);
+        let x = rect.left() + rect.width() * (cfx + (rnd(seed, i + 960) - 0.5) * 0.17);
+        if x < rect.left() || x > rect.right() {
+            continue;
+        }
+        let kind = kinds[(c as usize * 7 + (i as usize % 3)) % kinds.len()];
+        let h = kind.height_m * ppm * (0.78 + 0.44 * rnd(seed, i + 980));
+        let lean = (rnd(seed, i + 1000) - 0.5) * 0.22 * h;
+        let tip = draw_blade(
+            painter,
+            pos2(x, y),
+            h,
+            lean,
+            (0.022 * ppm).max(0.9),
+            air.far(air.lit(foliage, 0.3 + 0.5 * rnd(seed, i + 1010)), depth),
+        );
+        if !flowering {
+            continue;
+        }
+        // A 5.5 cm flower head, which is a garden flower's order of size and
+        // leaves a near one room for petals and a far one none.
+        let r = (0.055 * ppm).max(1.0);
+        draw_blossom(
+            painter,
+            air,
+            tip,
+            r,
+            air.far(kind.color, depth),
+            kind.bloom,
+            seed.wrapping_add(i.wrapping_mul(17)),
+        );
+        if i % 3 == 0 {
+            anchors.push(Perch {
+                pos: tip,
+                scale: 0.5 + 0.7 * f,
+            });
+        }
+    }
+    anchors
+}
+
+/// The cottage itself: weatherboard walls under a gabled roof, with a door, two
+/// windows and a chimney. Every dimension is in metres and goes through
+/// [`px_per_metre`], so the house agrees about the size of a metre with the
+/// hives in the yard scene and the hedgerows in the others.
+fn draw_cottage(painter: &Painter, rect: Rect, horizon: f32, band: f32, depth: f32, air: &Air) {
+    let base = horizon + band * COTTAGE_BAND;
+    let ppm = px_per_metre(base, horizon);
+    let cx = rect.left() + rect.width() * 0.34;
+    let half = COTTAGE_W_M * 0.5 * ppm;
+    let eave = base - COTTAGE_EAVE_M * ppm;
+    let ridge = base - COTTAGE_RIDGE_M * ppm;
+    let slant = air.slant();
+    let wall = Color32::from_rgb(226, 222, 208);
+    let roof = Color32::from_rgb(132, 86, 72);
+
+    air.cast_shadow(painter, pos2(cx, base), half * 2.0, COTTAGE_EAVE_M * ppm);
+
+    // The gable end faces the viewer, so the whole front wall takes one light
+    // and the two roof planes take another: that single fold is what stops a
+    // flat box reading as a sticker.
+    let front = air.far(air.lit(wall, 0.52 + 0.3 * (0.5 + 0.5 * slant)), depth);
+    painter.add(Shape::convex_polygon(
+        vec![
+            pos2(cx - half, eave),
+            pos2(cx + half, eave),
+            pos2(cx + half, base),
+            pos2(cx - half, base),
+        ],
+        front,
+        Stroke::NONE,
+    ));
+    // Weatherboards: a shadow line every 18 cm down the wall.
+    let boards = (COTTAGE_EAVE_M / 0.18) as u32;
+    for b in 1..boards {
+        let y = eave + (base - eave) * b as f32 / boards as f32;
+        painter.line_segment(
+            [pos2(cx - half, y), pos2(cx + half, y)],
+            Stroke::new(1.0, Color32::from_black_alpha((26.0 * air.light) as u8)),
+        );
+    }
+    // The gable triangle, and the roof's eave overhang either side of it.
+    let over = 0.35 * ppm;
+    painter.add(Shape::convex_polygon(
+        vec![
+            pos2(cx - half, eave),
+            pos2(cx, ridge),
+            pos2(cx + half, eave),
+        ],
+        air.far(air.lit(wall, 0.34), depth),
+        Stroke::NONE,
+    ));
+    for side in [-1.0_f32, 1.0] {
+        painter.add(Shape::convex_polygon(
+            vec![
+                pos2(cx, ridge),
+                pos2(cx + side * (half + over), eave),
+                pos2(cx + side * (half + over), eave + 0.22 * ppm),
+                pos2(cx, ridge + 0.22 * ppm),
+            ],
+            air.far(air.lit(roof, 0.4 + 0.4 * (0.5 + 0.5 * side * slant)), depth),
+            Stroke::NONE,
+        ));
+    }
+    // Chimney, offset from the ridge so the roof is not symmetrical.
+    let chx = cx + 1.5 * ppm;
+    let chb = ridge + (eave - ridge) * 0.42;
+    painter.add(Shape::convex_polygon(
+        vec![
+            pos2(chx - 0.28 * ppm, ridge - 0.5 * ppm),
+            pos2(chx + 0.28 * ppm, ridge - 0.5 * ppm),
+            pos2(chx + 0.28 * ppm, chb),
+            pos2(chx - 0.28 * ppm, chb),
+        ],
+        air.far(air.lit(Color32::from_rgb(150, 112, 96), 0.55), depth),
+        Stroke::NONE,
+    ));
+    // Door and windows. Glass is dark and takes a cool fill, which is what
+    // reads as a window rather than as a painted square.
+    let glass = air.far(air.lit(Color32::from_rgb(58, 72, 86), 0.15), depth);
+    let door = air.far(air.lit(Color32::from_rgb(96, 68, 54), 0.5), depth);
+    let openings = [
+        (0.0_f32, 0.9_f32, 2.0_f32, 0.0_f32, door),
+        (-1.7, 1.1, 1.0, 1.15, glass),
+        (1.7, 1.1, 1.0, 1.15, glass),
+    ];
+    for (dx, w, h, sill, col) in openings {
+        let l = cx + dx * ppm - w * 0.5 * ppm;
+        let t = base - (sill + h) * ppm;
+        painter.rect_filled(
+            Rect::from_min_max(pos2(l, t), pos2(l + w * ppm, base - sill * ppm)),
+            0.0,
+            col,
+        );
+    }
+    // A path from the door to the viewer, widening as it comes. Its own pass,
+    // so that measuring the house does not measure the path it stands on.
+    if drawing("path") {
+        let pale = air.far(air.lit(Color32::from_rgb(198, 186, 162), 0.6), depth * 0.5);
+        let foot = rect.bottom();
+        let fppm = px_per_metre(foot, horizon);
+        painter.add(Shape::convex_polygon(
+            vec![
+                pos2(cx - 0.55 * ppm, base),
+                pos2(cx + 0.55 * ppm, base),
+                pos2(cx + 0.9 * fppm, foot),
+                pos2(cx - 0.9 * fppm, foot),
+            ],
+            pale,
+            Stroke::NONE,
+        ));
+    }
+}
+
+/// The garden's back fence: a run of pickets on two rails, at the far side of
+/// the garden so it frames the cottage instead of standing in front of it.
+fn draw_picket_fence(
+    painter: &Painter,
+    rect: Rect,
+    horizon: f32,
+    band: f32,
+    depth: f32,
+    seed: u32,
+    air: &Air,
+) {
+    let y = horizon + band * FENCE_BAND;
+    let ppm = px_per_metre(y, horizon);
+    let col = air.far(air.lit(Color32::from_rgb(230, 228, 220), 0.6), depth);
+    let step = (PICKET_GAP_M * ppm).max(2.0);
+    let h = PICKET_M * ppm;
+    let w = (0.09 * ppm).max(1.0);
+    let n = (rect.width() / step) as u32;
+    for i in 0..n {
+        let x = rect.left() + i as f32 * step + (rnd(seed, i + 1200) - 0.5) * w * 0.3;
+        painter.rect_filled(Rect::from_min_max(pos2(x, y - h), pos2(x + w, y)), 0.0, col);
+    }
+    for r in [0.35_f32, 0.72] {
+        painter.rect_filled(
+            Rect::from_min_max(
+                pos2(rect.left(), y - h * r),
+                pos2(rect.right(), y - h * r + (0.06 * ppm).max(1.0)),
+            ),
+            0.0,
+            col,
+        );
+    }
 }
 
 /// A filled ellipse (egui has no primitive for one), used for the flatter
@@ -5882,6 +6248,359 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    // ---- The town scene: a cottage with a flowering garden ----
+
+    /// Draw a town hex's scene — the cottage and its beds — the way
+    /// [`build_scene`] does for a `Terrain::Town` tile.
+    fn garden(
+        patch: Option<&FlowerPatch>,
+        blooming: bool,
+        seed: u32,
+    ) -> (Vec<egui::Shape>, Vec<Perch>) {
+        let (rect, horizon) = measure_rect();
+        let air = Air::new(1.0, 0.5, 0.9);
+        let mut anchors = Vec::new();
+        let shapes = frame_at(MEASURE, |pt| {
+            anchors = draw_scene(
+                pt,
+                rect,
+                horizon,
+                patch,
+                blooming,
+                false,
+                Some(Terrain::Town),
+                seed,
+                &air,
+            );
+        });
+        (shapes, anchors)
+    }
+
+    /// [`garden`] with only some of its passes drawn, so one part of the
+    /// scene can be measured without the rest of it in the way.
+    fn garden_passes(seed: u32, passes: &[&'static str]) -> Vec<egui::Shape> {
+        let _guard = super::only_passes(passes);
+        let p = patch_of(Species::WhiteClover, 0.6);
+        garden(Some(&p), true, seed).0
+    }
+
+    /// The axis-aligned box the drawn triangles cover.
+    fn bbox(tris: &[[Pos2; 3]]) -> Rect {
+        let mut r = Rect::NOTHING;
+        for t in tris {
+            for p in t {
+                r.extend_with(*p);
+            }
+        }
+        r
+    }
+
+    /// Every drawn triangle's colour, as the player sees it. The sibling of
+    /// [`triangles`], which keeps the geometry and throws the colour away;
+    /// what reads as "several kinds of flower" is a claim about colour, so it
+    /// needs the other half.
+    fn triangle_colors(shapes: &[egui::Shape]) -> Vec<(u8, u8, u8)> {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, MEASURE)),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        let clipped: Vec<egui::epaint::ClippedShape> = shapes
+            .iter()
+            .map(|s| egui::epaint::ClippedShape {
+                clip_rect: Rect::EVERYTHING,
+                shape: s.clone(),
+            })
+            .collect();
+        let mut out = Vec::new();
+        for prim in ctx.tessellate(clipped, 1.0) {
+            if let egui::epaint::Primitive::Mesh(m) = prim.primitive {
+                for idx in m.indices.as_chunks::<3>().0 {
+                    let v = [
+                        m.vertices[idx[0] as usize],
+                        m.vertices[idx[1] as usize],
+                        m.vertices[idx[2] as usize],
+                    ];
+                    if v.iter().map(|v| v.color.a() as u32).max().unwrap_or(0) < 200 {
+                        continue;
+                    }
+                    // The brightest vertex of the triangle: the feathered rim
+                    // of an anti-aliased fill is darker than the fill itself,
+                    // and it is the fill that carries the flower's colour.
+                    let c = v
+                        .iter()
+                        .max_by_key(|v| {
+                            v.color.r() as u32 + v.color.g() as u32 + v.color.b() as u32
+                        })
+                        .unwrap()
+                        .color;
+                    out.push((c.r(), c.g(), c.b()));
+                }
+            }
+        }
+        out
+    }
+
+    /// The owner cannot see the screen, so "several different kinds of
+    /// flower" has to mean something measurable. It means this: the five
+    /// standing kinds are spaced by the project's own colour bar — ΔE2000 ≥ 10
+    /// normally and ≥ 6 under red-green colour blindness (G14) — so a garden
+    /// does not read as one pink blob to anybody.
+    #[test]
+    fn garden_flowers_read_apart_from_each_other() {
+        use crate::cielab::{Cvd, delta_e, delta_e_cvd};
+        let rgb = |c: Color32| (c.r(), c.g(), c.b());
+        for (i, a) in GARDEN_FLOWERS.iter().enumerate() {
+            for b in &GARDEN_FLOWERS[i + 1..] {
+                let (x, y) = (rgb(a.color), rgb(b.color));
+                let d = delta_e(x, y);
+                println!(
+                    "{:>10} vs {:<10} dE00 {d:5.1}  protan {:5.1}  deutan {:5.1}  tritan {:5.1}",
+                    a.name,
+                    b.name,
+                    delta_e_cvd(x, y, Cvd::Protanopia),
+                    delta_e_cvd(x, y, Cvd::Deuteranopia),
+                    delta_e_cvd(x, y, Cvd::Tritanopia),
+                );
+                assert!(d >= 10.0, "{} vs {} only dE00 {d:.1} apart", a.name, b.name);
+                for cvd in [Cvd::Protanopia, Cvd::Deuteranopia, Cvd::Tritanopia] {
+                    let d = delta_e_cvd(x, y, cvd);
+                    assert!(
+                        d >= 6.0,
+                        "{} vs {} only dE00 {d:.1} apart as {cvd:?}",
+                        a.name,
+                        b.name,
+                    );
+                }
+            }
+        }
+    }
+
+    /// And that the separation survives being *drawn*: a palette that is
+    /// spaced in the table and then washed together by the light and the haze
+    /// has bought nothing. Every kind must still claim its own drawn colour
+    /// in the finished picture.
+    #[test]
+    fn a_blooming_garden_draws_every_kind_of_flower() {
+        use crate::cielab::delta_e;
+        let air = Air::new(1.0, 0.5, 0.9);
+        // What each kind's petals come out as once the light has had them.
+        let refs: Vec<(u8, u8, u8)> = GARDEN_FLOWERS
+            .iter()
+            .map(|f| {
+                let c = air.lit(f.color, 0.8);
+                (c.r(), c.g(), c.b())
+            })
+            .collect();
+        let shapes = garden_passes(7, &["beds"]);
+        let mut won = [0usize; GARDEN_FLOWERS.len()];
+        for c in triangle_colors(&shapes) {
+            let (best, d) = refs
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (i, delta_e(c, *r)))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .unwrap();
+            // Foliage and stems are nobody's flower; only count a triangle
+            // for a kind it is actually close to.
+            if d < 20.0 {
+                won[best] += 1;
+            }
+        }
+        for (f, n) in GARDEN_FLOWERS.iter().zip(won) {
+            println!("{:>10}: {n} drawn triangles nearest it", f.name);
+        }
+        for (f, n) in GARDEN_FLOWERS.iter().zip(won) {
+            assert!(
+                n >= 10,
+                "only {n} drawn triangles read as {}, so the garden is missing a kind \
+                 of flower: {won:?}",
+                f.name,
+            );
+        }
+    }
+
+    /// The cottage is the size it claims to be. Measured against
+    /// [`px_per_metre`] at the depth it stands, not against a pixel count: the
+    /// scene is built from a rect it is handed, so a pixel assertion would
+    /// mean nothing on another panel.
+    #[test]
+    fn the_cottage_is_the_size_it_says_it_is() {
+        let (rect, horizon) = measure_rect();
+        let band = rect.bottom() - horizon;
+        let base = horizon + band * COTTAGE_BAND;
+        let ppm = px_per_metre(base, horizon);
+        let tris = triangles(&garden_passes(3, &["cottage"]));
+        assert!(!tris.is_empty(), "the cottage drew nothing at all");
+        let b = bbox(&tris);
+        // The roof overhangs the walls by 35 cm either side, and the chimney
+        // stands 50 cm above the ridge.
+        let want_w = (COTTAGE_W_M + 0.70) * ppm;
+        let want_h = (COTTAGE_RIDGE_M + 0.50) * ppm;
+        println!(
+            "cottage: {:.1} x {:.1} px at {ppm:.2} px/m — {:.2} m wide, {:.2} m to the \
+             chimney top",
+            b.width(),
+            b.height(),
+            b.width() / ppm,
+            b.height() / ppm,
+        );
+        assert!(
+            (b.width() - want_w).abs() <= 2.0,
+            "the cottage is {:.1} px wide where {COTTAGE_W_M} m at {ppm:.2} px/m is \
+             {want_w:.1} px",
+            b.width(),
+        );
+        assert!(
+            (b.height() - want_h).abs() <= 2.0,
+            "the cottage stands {:.1} px where {COTTAGE_RIDGE_M} m at {ppm:.2} px/m is \
+             {want_h:.1} px",
+            b.height(),
+        );
+        assert!(
+            b.top() < horizon,
+            "the cottage's roof tops out at y {:.1}, below the horizon at {horizon:.1}, \
+             so it does not stand against the sky",
+            b.top(),
+        );
+        assert!(
+            (b.bottom() - base).abs() <= 1.0,
+            "the cottage is off the ground"
+        );
+    }
+
+    /// A town hex draws a cottage; open grass does not. Without this the town
+    /// scene could quietly fall back to the meadow it used to be and nothing
+    /// would say so.
+    #[test]
+    fn a_town_hex_draws_a_cottage_and_a_meadow_does_not() {
+        let (rect, horizon) = measure_rect();
+        let p = patch_of(Species::WhiteClover, 0.6);
+        let (town, _) = garden(Some(&p), true, 11);
+        // Above the horizon there is nothing but sky in a plant scene — the
+        // trees of `draw_forest` aside, which a town hex can never be, since
+        // town is only painted over open ground.
+        let sky = |shapes: &[egui::Shape]| {
+            triangles(shapes)
+                .into_iter()
+                .filter(|t| t.iter().all(|p| p.y < horizon && rect.contains(*p)))
+                .map(|t| {
+                    ((t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[2].x - t[0].x) * (t[1].y - t[0].y))
+                        .abs()
+                        * 0.5
+                })
+                .sum::<f32>()
+        };
+        let (meadow, _) = {
+            let air = Air::new(1.0, 0.5, 0.9);
+            let mut a = Vec::new();
+            let shapes = frame_at(MEASURE, |pt| {
+                a = draw_scene(
+                    pt,
+                    rect,
+                    horizon,
+                    Some(&p),
+                    true,
+                    false,
+                    Some(Terrain::Grass),
+                    11,
+                    &air,
+                );
+            });
+            (shapes, a)
+        };
+        let (t, m) = (sky(&town), sky(&meadow));
+        // The gable and the roof of a 5.6 m cottage standing 0.30 of the way
+        // down the ground band rise well above the horizon; nothing in a
+        // meadow does.
+        println!("town hex: {t:.0} px^2 of building above the horizon; grass hex: {m:.0}");
+        assert!(
+            t > 5_000.0,
+            "a town hex puts only {t:.0} px^2 above the horizon, so nothing stands up \
+             against the sky and there is no cottage",
+        );
+        assert_eq!(m, 0.0, "a grass hex should be flat growth, not a building");
+    }
+
+    /// The garden is worked by bees when it is in flower and stands bare when
+    /// it is not — the same rule every other plant scene follows, and the
+    /// thing that stops a June town hex sprouting roses.
+    #[test]
+    fn an_out_of_season_garden_is_green_and_unworked() {
+        let p = patch_of(Species::WhiteClover, 0.6);
+        let (_, open) = garden(Some(&p), true, 5);
+        let (_, shut) = garden(Some(&p), false, 5);
+        println!(
+            "town garden: {} perches in season, {} out of it",
+            open.len(),
+            shut.len()
+        );
+        assert!(
+            open.len() >= 20,
+            "a town garden in flower offers only {} blossoms for the bees to work",
+            open.len(),
+        );
+        assert!(
+            shut.is_empty(),
+            "an out-of-season garden should offer no blossom"
+        );
+        // The beds themselves are still there, in leaf.
+        let bare = triangles(&{
+            let _g = super::only_passes(&["beds"]);
+            garden(Some(&p), false, 5).0
+        });
+        assert!(
+            !bare.is_empty(),
+            "the beds vanish out of season, so a winter town hex is bare dirt",
+        );
+    }
+
+    /// The tile's own plant joins the beds rather than replacing them, so a
+    /// town hex growing clover shows clover *and* the garden.
+    ///
+    /// Measured by difference rather than in absolute: a garden drawn for a
+    /// tulip tile against the same garden drawn for a wattle tile, counting
+    /// the drawn triangles that read as tulip pink. Only the tile's own plant
+    /// differs between the two, so anything the count gains is the tile's own
+    /// plant and nothing else — which an absolute count could not say, since
+    /// the standing kinds would claim some of the same colour whatever grew
+    /// here.
+    #[test]
+    fn the_tiles_own_plant_joins_the_garden() {
+        use crate::cielab::delta_e;
+        let air = Air::new(1.0, 0.5, 0.9);
+        let lit = |sp: Species| {
+            let (r, g, b) = sp.color();
+            let c = air.lit(Color32::from_rgb(r, g, b), 0.8);
+            (c.r(), c.g(), c.b())
+        };
+        let pink = lit(Species::Tulip);
+        let count = |sp: Species| {
+            let p = patch_of(sp, 0.8);
+            let shapes = {
+                let _g = super::only_passes(&["beds"]);
+                garden(Some(&p), true, 21).0
+            };
+            triangle_colors(&shapes)
+                .into_iter()
+                .filter(|c| delta_e(*c, pink) < 12.0)
+                .count()
+        };
+        let (mine, other) = (count(Species::Tulip), count(Species::Wattle));
+        println!(
+            "drawn triangles reading as tulip pink: {mine} on a tulip tile, {other} on a \
+             wattle tile"
+        );
+        assert!(
+            mine > other * 3 + 20,
+            "a tulip tile's garden shows {mine} tulip-pink triangles against {other} on a \
+             wattle tile, so the tile's own plant is not in the beds",
+        );
     }
 }
 
