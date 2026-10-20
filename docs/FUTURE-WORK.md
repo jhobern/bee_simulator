@@ -503,6 +503,62 @@ this cannot be done by quietly re-tuning existing species, and even the clean
 route — a new garden species with its own menu — must be measured against the
 golden index rather than assumed safe.
 
+### A town orchard draws a garden, not an orchard — owner-reported, measured
+
+Owner report: *"'Town · Apple blossom' still just has garden flowers."*
+Screenshot of tile (1480, 1124) confirms it — the header names Apple blossom and
+the scene is the cottage garden, with no apple tree in it.
+
+**This was previously thought impossible.** The comment at `forage.rs:1551`
+argues that `Terrain::Town` is only ever painted over open ground in
+`World::from_seed` pass 2, so taking the scene from the terrain "never swallows a
+wooded tile". That is true of the *vegetation layer* and false of the finished
+map, because a landmark crop never passes through the vegetation layer at all.
+
+**Cause, read off the two call sites.** In `World::site_plants`
+(`world.rs:1152`) a landmark's crop returns early:
+
+```rust
+if let Some(crop) = landmark_plot(...).and_then(|plot| plot.crop) {
+    return TilePlants { primary: crop, secondary: None };
+}
+```
+
+The town check that would have chosen `town_menu` sits *below* it, at
+`world.rs:1170`. So a town hex inside an orchard landmark's footprint keeps
+`Terrain::Town` and gets `Species::AppleBlossom`. Then `draw_scene`
+(`forage.rs:1555`) branches on terrain **before** it dispatches on growth form,
+so the tree species never reaches `draw_forest`.
+
+**Measured, not argued.** A throwaway probe over the whole real island
+(`World::tasmania(42)`, `site_plants` for every tile) found **44,639 town hexes,
+of which 2,653 — 5.9% — carry a tree-form crop**, all `AppleBlossom`, clustered
+where the orchard landmarks meet the towns around Spreyton and the Tamar. The
+owner's tile is one of them. This is not a rare edge case.
+
+**The design question to settle first, before any code.** Two defensible
+readings, and they want different fixes:
+
+- *The crop is right and the scene is wrong.* A house on the edge of an orchard
+  really does have apple trees over the back fence. Then the fix is in the
+  drawing: keep the garden as the setting and let the tile's own species put its
+  trees in it, which means the town branch stops being an early return and
+  becomes a backdrop that the growth-form dispatch draws into.
+- *The scene is right and the crop is wrong.* If a hex is a town it is houses,
+  and an orchard that has swallowed a town hex is a footprint error. Then the fix
+  is in world-gen: move the town check above the landmark early return.
+
+The first keeps the map honest and costs drawing work; the second is a two-line
+change that silently deletes 2,653 hexes' worth of orchard. **Prefer the first**
+— the landmark footprints are sourced from real localities and the simulation
+side is already correct, since those tiles yield apple nectar on apple phenology
+and a forager working them is being modelled right. It is only the picture that
+lies.
+
+**Related, same root.** `src/ui/resource.rs` draws `GrowthForm::Garden` as a
+meadow — the terminal view has no ASCII cottage. Whoever makes the garden
+composable should do that at the same time.
+
 ### Pyramid cold-build spike
 
 Diagnosed from an owner report of a lag spike on the first zoom-out past the
