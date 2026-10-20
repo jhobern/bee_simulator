@@ -76,11 +76,32 @@ const SAVE_MAGIC: &[u8; 4] = b"BEEB";
 /// different list, so a version-17 save decoded into a version-18 world
 /// would put a half-worked patch's level onto an unrelated patch.
 ///
-/// There is deliberately **no migration machinery**. The owner has ruled
-/// that an old save loading with wrong forage levels is acceptable and that
-/// save-scumming to refill flowers is explicitly not a concern, so the cost
-/// of writing and testing a migration buys nothing anybody wants.
+/// That is why new saves are written as 18 — but see
+/// [`MIN_READABLE_SAVE_VERSION`], because it is *not* a reason to turn the
+/// older ones away.
 const SAVE_VERSION: u8 = 18;
+
+/// The oldest format this build will still open.
+///
+/// Version 17 is readable because the only thing that changed under it is
+/// which tiles the forage levels belong to, and [`apply_forage`] already
+/// drops a forage list whose length does not match the regenerated world and
+/// keeps the fresh levels instead. So a 17 either lands its forage where it
+/// left it, or starts the island at full bloom; it cannot land a half-worked
+/// patch's level on an unrelated patch, which was the thing worth preventing.
+///
+/// The owner has ruled that an old save coming back with wrong forage levels
+/// is acceptable, and that save-scumming to refill flowers is explicitly not
+/// a concern. Refusing the file outright is a *worse* outcome than the one he
+/// accepted, not a safer one: it costs the player the apiary, the wallet and
+/// the clock as well as the forage. Hence a floor rather than an equality
+/// check.
+///
+/// Raise this only for a change the reader genuinely cannot survive — one
+/// where the bytes decode into a plausible but wrong game. A version below it
+/// is still refused with a clear message, because a silent mis-read is worse
+/// than a closed door.
+const MIN_READABLE_SAVE_VERSION: u8 = 17;
 
 /// How many numbered save slots the menu offers, alongside the quick save and
 /// the autosave. Five is enough to keep a few seasons or a few experiments
@@ -1424,12 +1445,12 @@ impl App {
         if bytes.len() < 5 || &bytes[..4] != SAVE_MAGIC {
             return Err("not a bee save file".to_string());
         }
-        if bytes[4] != SAVE_VERSION {
+        if bytes[4] < MIN_READABLE_SAVE_VERSION || bytes[4] > SAVE_VERSION {
             let (found, ours) = (bytes[4], SAVE_VERSION);
             return Err(if found < ours {
                 format!(
                     "this save is from an older build (save format {found}, this build reads \
-                     {ours}) and can't be loaded"
+                     {MIN_READABLE_SAVE_VERSION}-{ours}) and can't be loaded"
                 )
             } else {
                 format!(
