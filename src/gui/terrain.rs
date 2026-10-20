@@ -147,7 +147,11 @@ pub enum GroundStyle {
 /// step is subtle. What the mode exists to show is a gross difference — the
 /// Central Plateau against the Midlands plain is five bands and measures 36.9
 /// normal, 21.8 protanopic, 25.6 deuteranopic. The tests below pin all of it.
-const HYPSOMETRIC: &[(f32, Color32)] = &[
+///
+/// Visible to the rest of the GUI so the on-map key can be drawn from the same
+/// table that colours the ground — a key built from a second copy of these
+/// numbers would be free to drift out of step with the map it explains.
+pub(super) const HYPSOMETRIC: &[(f32, Color32)] = &[
     (100.0, Color32::from_rgb(67, 103, 61)),
     (250.0, Color32::from_rgb(93, 120, 65)),
     (450.0, Color32::from_rgb(125, 135, 71)),

@@ -955,6 +955,12 @@ pub fn draw_overworld(
         Color32::from_rgb(220, 224, 235),
     );
 
+    // The height style is the one that needs a key, because its colours mean
+    // an absolute number rather than a kind of ground.
+    if settings.ground_style == GroundStyle::Hypsometric {
+        draw_height_key(&painter, rect);
+    }
+
     // Hovering a tile shows a little inspection panel that follows the pointer.
     if let Some(p) = resp.hover_pos() {
         let (hx, hy) = view.pick(p);
@@ -1032,6 +1038,69 @@ fn draw_hive_marker(painter: &egui::Painter, c: Pos2, size: f32, selected: bool)
     painter.rect_filled(ent, 0.0, Color32::from_rgb(40, 28, 16));
 }
 
+/// How the band whose top is `HYPSOMETRIC[i]` is named in the key.
+///
+/// Ranges rather than single edge numbers: a lone number against a swatch
+/// leaves it ambiguous whether it labels the band above or below the line.
+fn band_label(i: usize) -> String {
+    let low = if i == 0 {
+        0.0
+    } else {
+        super::terrain::HYPSOMETRIC[i - 1].0
+    };
+    let top = super::terrain::HYPSOMETRIC[i].0;
+    if top.is_finite() {
+        format!("{low:.0}-{top:.0} m")
+    } else {
+        format!("{low:.0} m +")
+    }
+}
+
+/// Draw the height key: the ramp as labelled swatches down the right edge.
+///
+/// Without it a band colour can only be read by comparing it against other
+/// bands on screen. That works zoomed out, where most of the ramp is in view,
+/// and fails zoomed in, where one band can fill the window and there is
+/// nothing left to compare it with. The key is the fixed reference that makes
+/// a single colour mean a height on its own.
+///
+/// Drawn from [`super::terrain::HYPSOMETRIC`] itself, so it cannot disagree with the
+/// ground it explains.
+fn draw_height_key(painter: &egui::Painter, rect: Rect) {
+    const SWATCH: Vec2 = vec2(16.0, 14.0);
+    const GAP: f32 = 4.0;
+    const LABEL_W: f32 = 64.0;
+    const PAD: f32 = 6.0;
+
+    let n = super::terrain::HYPSOMETRIC.len();
+    let size = vec2(SWATCH.x + GAP + LABEL_W, SWATCH.y * n as f32);
+    let left = rect.right() - PAD - size.x;
+    let top = rect.center().y - size.y * 0.5;
+
+    let panel = Rect::from_min_size(
+        pos2(left - PAD, top - PAD),
+        size + vec2(PAD * 2.0, PAD * 2.0),
+    );
+    painter.rect_filled(panel, 3.0, Color32::from_rgba_unmultiplied(16, 18, 24, 180));
+
+    for (i, &(_, c)) in super::terrain::HYPSOMETRIC.iter().enumerate() {
+        // Highest band at the top, the way height is drawn everywhere else.
+        let row = (n - 1 - i) as f32;
+        let sw = Rect::from_min_size(
+            pos2(left, top + row * SWATCH.y),
+            vec2(SWATCH.x, SWATCH.y - 1.0),
+        );
+        painter.rect_filled(sw, 0.0, c);
+        painter.text(
+            pos2(left + SWATCH.x + GAP, sw.center().y),
+            Align2::LEFT_CENTER,
+            band_label(i),
+            FontId::proportional(11.0),
+            Color32::from_rgb(226, 230, 240),
+        );
+    }
+}
+
 /// The lines shown in the hover inspection panel for tile `(x, y)`.
 fn tile_info(app: &App, x: i32, y: i32) -> Vec<String> {
     let mut out = vec![format!("Tile ({x}, {y})")];
@@ -1040,6 +1109,13 @@ fn tile_info(app: &App, x: i32, y: i32) -> Vec<String> {
         Some(_) if !app.world.explored(x, y) => out.push("Unexplored".into()),
         Some(t) => {
             out.push(t.terrain.name().to_string());
+            // Nothing else in the game reports a height. The height bands give
+            // a range at best, and only when enough of them are on screen to
+            // compare, so the exact number belongs here where it can be had at
+            // any zoom and in either ground style.
+            if t.terrain != Terrain::Water {
+                out.push(format!("Elevation {:.0} m", t.elevation));
+            }
             if let Some(f) = app.world.flowers(x, y) {
                 let month = app.clock.month();
                 out.push(format!(
@@ -1079,6 +1155,7 @@ fn tile_info(app: &App, x: i32, y: i32) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sim::MapKind;
     use crate::sim::hex;
     use crate::sim::world::Terrain;
 
@@ -1249,6 +1326,71 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The key names every band, and its ranges meet without gap or overlap.
+    ///
+    /// Built from the same table that colours the ground, so this is really a
+    /// check that the label arithmetic agrees with the band edges: band `i`
+    /// must start exactly where band `i - 1` stopped.
+    #[test]
+    fn the_height_key_names_every_band_without_a_gap() {
+        let bands = super::super::terrain::HYPSOMETRIC;
+        for i in 1..bands.len() {
+            let expected = format!("{:.0}-", bands[i - 1].0);
+            let label = band_label(i);
+            let open = format!("{:.0} m +", bands[i - 1].0);
+            assert!(
+                label.starts_with(&expected) || label == open,
+                "band {i} is labelled {label:?}, which does not start where \
+                 the band under it ends ({:.0} m)",
+                bands[i - 1].0
+            );
+        }
+        assert_eq!(band_label(0), "0-100 m", "the lowest band must start at 0");
+        assert_eq!(
+            band_label(bands.len() - 1),
+            "1250 m +",
+            "the top band is open-ended and must say so"
+        );
+    }
+
+    /// The hover panel gives a height in metres for land.
+    ///
+    /// The height bands only ever narrow a tile to a range, and only when
+    /// enough of them are on screen to compare, so this is the one place the
+    /// game states a height outright.
+    #[test]
+    fn the_hover_panel_reports_a_height() {
+        let mut app = App::with_seed_map(7, MapKind::Procedural { w: 60, h: 40 });
+        let (mut land, mut water) = (None, None);
+        for y in 0..app.world.h {
+            for x in 0..app.world.w {
+                let t = app.world.get(x, y).expect("in bounds");
+                if t.terrain == Terrain::Water {
+                    water.get_or_insert((x, y));
+                } else {
+                    land.get_or_insert((x, y, t.elevation));
+                }
+            }
+        }
+        let (x, y, elevation) = land.expect("the map has some land");
+        app.world.set_explored(x, y, true);
+        let lines = tile_info(&app, x, y);
+        assert!(
+            lines.contains(&format!("Elevation {elevation:.0} m")),
+            "a land tile at {elevation:.0} m reported {lines:?}"
+        );
+
+        // Water sits at 0 m by definition, so the line would be noise.
+        let (wx, wy) = water.expect("the map has some water");
+        app.world.set_explored(wx, wy, true);
+        assert!(
+            !tile_info(&app, wx, wy)
+                .iter()
+                .any(|l| l.starts_with("Elevation")),
+            "water should not claim a height"
+        );
     }
 
     #[test]
