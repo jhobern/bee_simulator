@@ -215,6 +215,122 @@ def rasterize_polygons(geom, cols, rows, W, S, E, N):
     return grid
 
 
+# The Neck: the sand spit that joins North and South Bruny Island, as a line
+# of (lat, lon) waypoints down its centre.
+#
+# These are measured, not eyeballed. TASVEG 5.0's polygons were rasterised at
+# 14 m x 9 m over a box round Bruny and the spit read off a row at a time: it
+# runs unbroken from -43.2575 to -43.2909, between 83 m and 450 m wide, at its
+# narrowest a little north of the Truganini lookout. Each waypoint below is the
+# midpoint of TASVEG's land run on that line of latitude. The two end points
+# are pulled a short way into the neighbouring landmass -- Natural Earth's
+# shoreline sits up to 600 m west of TASVEG's on South Bruny -- so the bridge
+# lands on ground the mask already holds rather than stopping just short of it.
+THE_NECK = [
+    (-43.2555, 147.3630),
+    (-43.2575, 147.36215),
+    (-43.2625, 147.3567),
+    (-43.2675, 147.35115),
+    (-43.2725, 147.3458),
+    (-43.2775, 147.34075),
+    (-43.2825, 147.33625),
+    (-43.2875, 147.33125),
+    (-43.2909, 147.3275),
+    (-43.2920, 147.3190),
+]
+
+# Half the width the corridor is drawn, in metres.
+#
+# TASVEG's rows put the spit's true width between 73 m and 832 m, median
+# 177 m and mean 252 m, over the 401 fine rows that cover it -- so one hex
+# (170 m) is very nearly the median, and that is the width this started at.
+# It does not survive the hex grid. Hex centres are 147 m apart across the
+# columns and alternate columns are offset half a row, so a corridor that
+# runs diagonally -- as The Neck does, dropping 4.7 km south while sliding
+# 3.7 km west -- can put each row's one hex diagonally across a stagger from
+# the next and leave the chain unconnected. Measured on the generated grid,
+# 170 m, 200 m and 220 m all still come apart; 252 m joins. That is the
+# spit's own measured mean width, so the figure is the honest one and not a
+# safety margin: roughly a hex and a half, where the ground is roughly a hex
+# and a half.
+NECK_HALF_WIDTH_M = 126.0
+
+
+def bridge_the_neck(grid, cols, rows, W, S, E, N):
+    """Join North and South Bruny over The Neck, as a deliberate special case.
+
+    Flood-filled inside a box round Bruny, the shipped mask comes apart into
+    two islands: South Bruny at 18,523 cells and North Bruny at 7,042, whose
+    closest approach measures 4.04 km -- about 23 hexes of open water where
+    there is a road. The owner asked for this one fixed because "Bruny island
+    is famous and noticeable", and asked equally clearly that no general rule
+    be built: this is a hand-placed special case for a single named landmark
+    and it is *not* a precedent for hand-editing coastline anywhere else.
+
+    The cause is worth recording, because it is not the one you would guess
+    and not the one this job was briefed with. A mask cell here is 87 m east
+    to west by 173 m north to south, and the spit is 100-300 m wide over
+    about 5 km, so losing it to the rasteriser was the obvious explanation.
+    It is not what happened. Rasterising the Natural Earth land polygons
+    themselves at 14 m -- twenty times finer than the bake -- still breaks
+    Bruny into two pieces, with the spit missing south of -43.2575. TASVEG's
+    polygons over the same box, at the same 14 m, carry it whole. So the
+    coastline source simply does not have The Neck; its 1:10m generalisation
+    dropped it long before any cell grid was involved. No change of bake
+    resolution would bring it back.
+
+    The corridor is drawn as every cell whose centre lies within
+    `NECK_HALF_WIDTH_M` of the polyline, measured on the ground rather than in
+    degrees. That is one hex across, which is honestly what The Neck is at
+    this scale. Nothing is done about the vegetation: these cells are land in
+    the land mask and take whatever class the landcover bake gives them. It
+    comes to 86 mask cells, 49 hexes on the game grid, and they read
+    WetEucalypt 13, Scrub 11, OtherNatural 3, Wetland 1, Modified 1 and
+    Unmapped 20. The Unmapped fifth is the landcover bake having no TASVEG
+    polygon over ground the coastline said was sea; those hexes fall back to
+    grass, and nothing is forced by hand to cover it up.
+    """
+    km_per_deg_lat = 110.574
+    km_per_deg_lon = 83.2126
+    before = sum(grid)
+    # Work only inside a window round the polyline, with a generous margin.
+    lats = [p[0] for p in THE_NECK]
+    lons = [p[1] for p in THE_NECK]
+    margin = 0.01
+    x0 = max(0, int((min(lons) - margin - W) / (E - W) * cols))
+    x1 = min(cols, int((max(lons) + margin - W) / (E - W) * cols) + 1)
+    y0 = max(0, int((max(lats) + margin - N) / (S - N) * rows))
+    y1 = min(rows, int((min(lats) - margin - N) / (S - N) * rows) + 1)
+
+    segs = []
+    for (alat, alon), (blat, blon) in zip(THE_NECK, THE_NECK[1:]):
+        ax, ay = alon * km_per_deg_lon, alat * km_per_deg_lat
+        bx, by = blon * km_per_deg_lon, blat * km_per_deg_lat
+        segs.append((ax, ay, bx - ax, by - ay))
+
+    half_km = NECK_HALF_WIDTH_M / 1000.0
+    added = 0
+    for y in range(y0, y1):
+        lat = N + (S - N) * (y + 0.5) / rows
+        py = lat * km_per_deg_lat
+        for x in range(x0, x1):
+            lon = W + (E - W) * (x + 0.5) / cols
+            px = lon * km_per_deg_lon
+            near = False
+            for ax, ay, dx, dy in segs:
+                t = ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)
+                t = min(1.0, max(0.0, t))
+                ex, ey = px - (ax + t * dx), py - (ay + t * dy)
+                if ex * ex + ey * ey <= half_km * half_km:
+                    near = True
+                    break
+            if near and not grid[y * cols + x]:
+                grid[y * cols + x] = 1
+                added += 1
+    print(f"  neck : +{added} cells bridging Bruny ({before} -> {sum(grid)} land)")
+    return grid
+
+
 def _lonlat_to_cell(lon, lat, cols, rows, W, S, E, N):
     fx = (lon - W) / (E - W) * cols - 0.5
     fy = (lat - N) / (S - N) * rows - 0.5
@@ -352,6 +468,7 @@ def main():
 
     land = load_geoms([args.land], W, S, E, N)
     land_grid = rasterize_polygons(land, cols, rows, W, S, E, N)
+    land_grid = bridge_the_neck(land_grid, cols, rows, W, S, E, N)
     land_bin = pack_bits(land_grid, cols, rows, b"TASM")
     land_z = write_mask(args.out_land, land_bin)
     print(
