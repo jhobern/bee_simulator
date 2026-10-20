@@ -592,6 +592,43 @@ cap applies only to the incremental dirty-row path and the cold build bypasses
 it. It should also fire at the turn of each month while zoomed out.
 **Unmeasured.**
 
+### A few bees in the yard's backdrop trees — owner-raised, deliberately open
+
+`backdrop::treeline` passes `perch_scale: None`, so `draw_one_tree` pushes no
+[`Perch`]es and the backdrop's anchor vector is dropped. The guard is
+`no_bee_is_invited_into_the_treeline`, and the reasoning in the code is that the
+trees stand 60–95 m off, "well outside the yard the bees work".
+
+**The owner pushed back on that, and he is right.** In his words: *"If you have
+an apiary on a tile do the bees not forage from that tile?"* They do. The hive's
+own tile is searched and worked like any other — `best_flower_near` scans
+`hex::disc(hive_tile, SCOUT_SIGHT)` (`hive/forage.rs:882`) and `hex::disc`
+includes its centre, so there is no exclusion anywhere in that loop. Placing an
+apiary only clears fog (`app.rs:2275`); it does not strip the tile's flowers.
+
+So the blanket "nothing may perch on them" overstates the case on both sides:
+
+- A `Perch` is `{ pos, scale }` (`flora_art.rs:177`) — a screen anchor with no
+  simulation meaning. Bees drawn at one are not modelled as foraging there, so
+  letting a few drift into the nearer trees claims nothing false.
+- And even read as a claim about forage, it would not be false. Bees really do
+  work the trees around their own yard.
+
+**What the guard is actually still worth.** It stops the *whole* treeline —
+dozens of trees, the mutation check measured 108 perches — being handed to the
+bee layer at once, which would put a crowd of bees on scenery 95 m deep and at
+the wrong scale for that distance. That is worth keeping. The owner's framing
+was *"just a few though I suppose"*, which is the distinction: a handful in the
+near rank, not the lot.
+
+**If this is picked up**, the shape is to let the *near* pass only (`pass == 1`,
+`NEAR_DEPTH`) offer perches, keep the back rank at `None`, and cap the count
+hard rather than taking whatever the trees hand out. `Perch::scale` already
+carries the size a bee should be drawn at, so the perspective is solved; what is
+not solved is that the yard currently consumes no perches at all, so there is no
+consumer to hang this on yet. **Not urgent, and not a defect** — recorded so the
+next person does not read the guard as settled law.
+
 ### Deep water in the forage scene
 
 Owner report, not urgent. Open ocean well away from the coast still draws
