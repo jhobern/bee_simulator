@@ -244,3 +244,77 @@ pub fn pollen_legend_hues(cured: bool) -> [Color; 4] {
         Color::Rgb(r, g, b)
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cielab::{Cvd, delta_e, delta_e_cvd};
+
+    /// The terminal map's ground palette, held to the same bars the overworld's
+    /// is held to by `gui::terrain::every_ground_reads_apart_from_every_other_ground`:
+    /// ΔE₀₀ ≥ 10 for normal vision and ≥ 6 under protanopia and deuteranopia.
+    ///
+    /// The terminal had no such test, so nothing stopped two terrains becoming
+    /// one colour there — and S12 added `Moor` to this table without anything
+    /// checking it landed clear of the rest. (It did: its worst pair is Hill at
+    /// 13.7 normal, 10.6 deuteranopic.)
+    ///
+    /// Unlike the overworld's, this palette is one flat colour per terrain —
+    /// no elevation ramp and no per-tile jitter — so the whole thing is 21
+    /// pairs and they are all measured.
+    ///
+    /// **Two pairs fail the bars today and are listed below rather than fixed.**
+    /// Both predate S12 and neither is this package's to retune: the palette is
+    /// the owner's to choose, and nobody here can see the screen to judge a
+    /// replacement. They are pinned at the values measured on 2026-10-20 so
+    /// they cannot quietly get worse while the decision is pending.
+    #[test]
+    fn every_terrain_reads_apart_from_every_other_terrain() {
+        // (pair, normal, protan, deutan) — the floor each known-bad pair is
+        // held to, a touch under what it measures, so rounding cannot trip it.
+        let known: &[((Terrain, Terrain), f64, f64, f64)] = &[
+            // Two greens a shade apart: 58,104,48 against 78,124,52 is the
+            // same hue at the same chroma, 20 levels brighter. Worst pair in
+            // the table for normal vision, and the one a player is most likely
+            // to meet, grass and meadow being the island's two commonest
+            // grounds. Colour-blind vision is not the problem here — it reads
+            // 7.8 to everybody.
+            ((Terrain::Grass, Terrain::Meadow), 7.7, 7.7, 7.7),
+            // Green against warm grey: fine to normal vision at 19.9, and the
+            // classic red-green collapse otherwise. 4.6 to a deuteranope is
+            // the worst figure in the table under any vision.
+            ((Terrain::Grass, Terrain::Hill), 19.8, 6.8, 4.5),
+        ];
+        let mut worst: Option<((Terrain, Terrain), f64, &str)> = None;
+        for (n, &a) in Terrain::ALL.iter().enumerate() {
+            for &b in &Terrain::ALL[n + 1..] {
+                let (x, y) = (terrain_rgb(a), terrain_rgb(b));
+                let normal = delta_e(x, y);
+                let protan = delta_e_cvd(x, y, Cvd::Protanopia);
+                let deutan = delta_e_cvd(x, y, Cvd::Deuteranopia);
+                if let Some(&(_, kn, kp, kd)) =
+                    known.iter().find(|&&(p, ..)| p == (a, b) || p == (b, a))
+                {
+                    assert!(
+                        normal >= kn && protan >= kp && deutan >= kd,
+                        "{a:?}/{b:?} has got worse: {normal:.1} / p {protan:.1} / d {deutan:.1}, \
+                         was held at {kn:.1} / p {kp:.1} / d {kd:.1}"
+                    );
+                    continue;
+                }
+                for (bar, got, who) in [
+                    (10.0, normal, "at a glance"),
+                    (6.0, protan, "to a protanope"),
+                    (6.0, deutan, "to a deuteranope"),
+                ] {
+                    assert!(got >= bar, "{a:?}/{b:?} is {got:.1} apart {who}");
+                    if worst.is_none_or(|(_, w, _)| got - bar < w) {
+                        worst = Some(((a, b), got - bar, who));
+                    }
+                }
+            }
+        }
+        let (pair, margin, who) = worst.expect("the palette has more than one terrain in it");
+        println!("tightest clearing pair: {pair:?} by {margin:.1} {who}");
+    }
+}

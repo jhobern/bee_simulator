@@ -1136,6 +1136,81 @@ mod tests {
         );
     }
 
+    /// Does the coarse zoom's 1.45 shading strength still earn its keep?
+    ///
+    /// Run with `--release --ignored --nocapture`; it builds the real island.
+    ///
+    /// The strength was chosen while [`MapSummary::slope`] was returning the
+    /// pyramid's 0..1 height *code* where the relief maths wanted metres — a
+    /// factor of `ELEV_FULL_SCALE_M` (1600) too weak — so it was propping up a
+    /// units bug rather than compensating for honest averaging. With that
+    /// fixed (1b34ba2) the question is open again, so this measures it instead
+    /// of arguing about it: over every land cell of a window, how hard does
+    /// the shading actually bite at `lod == 1` against `lod > 1`?
+    ///
+    /// "How hard it bites" is the mean of `|shade - 1|`, since the multiplier
+    /// sits about 1.0 and brightening a north-west face is as much relief as
+    /// darkening a south-east one. The fine figure is the mean over the
+    /// `lod × lod` tiles a coarse cell stands for, so the two are the same
+    /// ground.
+    #[test]
+    #[ignore = "relief shading diagnostic; run with --release --ignored --nocapture"]
+    fn coarse_relief_bites_as_hard_as_the_close_view() {
+        use crate::sim::world::World;
+        use rand::{SeedableRng, rngs::StdRng};
+        let mut rng = StdRng::seed_from_u64(42);
+        let world = World::tasmania(42, &mut rng);
+        let mut summary = MapSummary::new();
+        summary.refresh(&world, Month::January);
+        // A window over the Central Highlands, which is where the island has
+        // slopes worth shading at all.
+        let (x0, y0, x1, y1) = (1100, 1200, 1700, 1800);
+        for strength in [1.45f32, 1.2, 1.0] {
+            println!("  strength {strength:.2}");
+            for lod in [2, 4, 8, 16] {
+                let fine = Relief::new(1.0);
+                let coarse = Relief::new(strength);
+                let (mut fsum, mut csum, mut n) = (0.0f64, 0.0f64, 0u64);
+                for cy in (y0 / lod)..(y1 / lod) {
+                    for cx in (x0 / lod)..(x1 / lod) {
+                        let Some(c) = sample_patch(&world, &summary, cx, cy, lod, Month::January)
+                        else {
+                            continue;
+                        };
+                        let (mut f, mut m) = (0.0f64, 0u32);
+                        for dy in 0..lod {
+                            for dx in 0..lod {
+                                let Some(p) = sample_patch(
+                                    &world,
+                                    &summary,
+                                    cx * lod + dx,
+                                    cy * lod + dy,
+                                    1,
+                                    Month::January,
+                                ) else {
+                                    continue;
+                                };
+                                f += (fine.shade(p.slope.0, p.slope.1) - 1.0).abs() as f64;
+                                m += 1;
+                            }
+                        }
+                        if m == 0 {
+                            continue;
+                        }
+                        fsum += f / m as f64;
+                        csum += (coarse.shade(c.slope.0, c.slope.1) - 1.0).abs() as f64;
+                        n += 1;
+                    }
+                }
+                let (f, c) = (fsum / n as f64, csum / n as f64);
+                println!(
+                    "    lod {lod:3}: fine {f:.4}  coarse {c:.4}  ratio {:.2}",
+                    c / f
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_single_tile_is_drawn_as_itself() {
         // At full detail a cell *is* a tile, so it is read straight from the
