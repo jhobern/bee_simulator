@@ -3962,7 +3962,7 @@ mod tests {
         // thinned until the hex grid steps over it, the fill stops at the
         // water and this fails.
         let w = island();
-        let start = tasmania::tile_of_lonlat(147.3570, -43.0770); // Dennes Point
+        let start = tasmania::tile_of_lonlat(147.357, -43.077); // Dennes Point
         let goal = tasmania::tile_of_lonlat(147.3315, -43.3470); // Adventure Bay
         let land = |p: (i32, i32)| w.get(p.0, p.1).is_some_and(|t| t.terrain != Terrain::Water);
         assert!(land(start), "Dennes Point is not land");
