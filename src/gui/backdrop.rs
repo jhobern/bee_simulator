@@ -26,7 +26,7 @@ use crate::geometry::hash01;
 use crate::sim::tasmania::VegClass;
 use crate::sim::world::{Terrain, World};
 
-use super::palette::{lerp, terrain_color};
+use super::palette::{ground_material, lerp, terrain_color};
 use super::yard::{SKY_HORIZON, dim};
 
 /// Scale a colour's channels, for the warm, strong near ground against the
@@ -150,7 +150,7 @@ impl Country {
     /// The ground colour of this country — **the same call the forage scene
     /// makes**, so a hive and the hedgerow it works stand on the same green.
     pub fn ground(&self) -> Color32 {
-        terrain_color(self.terrain)
+        ground_material(self.terrain)
     }
 
     /// What the ground cover is.
@@ -462,11 +462,15 @@ mod tests {
     /// is on a given tile, or walking from one to the other says the country
     /// changed when it did not.
     ///
-    /// `forage.rs` takes its `ground_base` from `palette::terrain_color` (see
+    /// `forage.rs` takes its `ground_base` from `palette::ground_material` (see
     /// `draw_forage`), and so does this. The test is here rather than across
     /// both modules because the forage scene's base is private to it; what is
     /// pinned is that the yard does not grow a second palette, which is
     /// exactly what the hard-coded `GROUND` constant was.
+    ///
+    /// It pins `ground_material` and not `terrain_color` deliberately: the two
+    /// differ on `Town`, because the map draws a town as grey shorthand and a
+    /// scene has to stand on the lawn that grey stands for.
     #[test]
     fn the_yard_takes_its_ground_from_the_shared_terrain_palette() {
         for t in Terrain::ALL {
@@ -481,8 +485,8 @@ mod tests {
             };
             assert_eq!(
                 c.ground(),
-                terrain_color(t),
-                "the yard's ground on {t:?} is not the map's"
+                ground_material(t),
+                "the yard's ground on {t:?} is not the shared one"
             );
         }
     }

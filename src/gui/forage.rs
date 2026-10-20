@@ -59,7 +59,7 @@ use crate::sim::world::{FlowerPatch, Terrain};
 use super::bee;
 use super::flower::Bloom;
 use super::overlay;
-use super::palette::{lerp, terrain_color};
+use super::palette::{ground_material, lerp, terrain_color};
 
 /// Cheap deterministic hash of `n` into `0.0..1.0`.
 fn hash01(n: u32) -> f32 {
@@ -713,7 +713,7 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
     let tile = app.world.get(tx, ty).cloned();
     let terrain = tile.as_ref().map(|t| t.terrain);
     let ground_base = terrain
-        .map(terrain_color)
+        .map(ground_material)
         .unwrap_or(Color32::from_rgb(96, 150, 74));
     let water = terrain == Some(Terrain::Water);
 
