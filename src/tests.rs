@@ -4467,7 +4467,7 @@ fn a_save_from_a_different_build_is_refused_with_a_plain_explanation() {
     let good = app.encode_save().expect("save should encode");
     App::decode_save(&good).expect("our own save should load");
 
-    for (delta, era) in [(-1i16, "older"), (1, "newer")] {
+    for (delta, era) in [(-2i16, "older"), (1, "newer")] {
         let mut other = good.clone();
         other[4] = (other[4] as i16 + delta) as u8;
         let Err(err) = App::decode_save(&other) else {
@@ -5643,4 +5643,39 @@ mod render_stamp_audit {
             );
         }
     }
+}
+
+/// A save from the build before S12 still opens, rather than being turned
+/// away at the door.
+///
+/// S12 recut the island from TASVEG, which moved `Terrain` on nearly every
+/// tile and rewrote `flora_sites`. The first response was to bump
+/// `SAVE_VERSION` and refuse version 17 outright, reasoning that forage
+/// levels are stored positionally and would otherwise land on the wrong
+/// patches. That reasoning inverted the owner's ruling: he had accepted *wrong
+/// forage levels*, and refusing the file instead throws away the apiary, the
+/// wallet and the clock as well — a strictly worse outcome than the one he
+/// agreed to.
+///
+/// It was also unnecessary. `apply_forage` already discards a forage list
+/// whose length does not match the regenerated world, so a 17 either restores
+/// its forage or starts at full bloom. The mis-landing it was guarding
+/// against could not happen.
+///
+/// The archived version-17 saves live outside the repository, so this stamps
+/// the version byte instead: what is being pinned is the floor in
+/// `decode_save`, not any particular file.
+#[test]
+fn a_save_from_before_the_island_was_recut_still_opens() {
+    let app = App::with_seed(7);
+    let mut old = app.encode_save().expect("save should encode");
+    old[4] = 17;
+    App::decode_save(&old).expect("a version-17 save should still load");
+
+    // The floor is a floor, not an invitation: older than 17 is still refused.
+    old[4] = 16;
+    let Err(err) = App::decode_save(&old) else {
+        panic!("a format below the floor must not be decoded");
+    };
+    assert!(err.contains("older"), "got: {err}");
 }
