@@ -591,21 +591,22 @@ mod budget {
     ///
     /// | tile | vertices | overdraw | build ms | tess ms |
     /// |---|---:|---:|---:|---:|
-    /// | Grass | 10,932 | 2.15 | 0.08 | 0.10 |
-    /// | Meadow | 10,952 | 2.16 | 0.08 | 0.09 |
-    /// | Forest | 10,808 | 2.08 | 0.10 | 0.13 |
-    /// | Water | 10,012 | 2.18 | 0.07 | 0.08 |
-    /// | Hill | 7,304 | 2.05 | 0.06 | 0.07 |
-    /// | Town | 9,636 | 2.06 | 0.07 | 0.08 |
+    /// | Meadow | 11,444 | 2.20 | 0.23 | 0.28 |
+    /// | Grass | 11,424 | 2.19 | 0.24 | 0.28 |
+    /// | Forest | 11,244 | 2.13 | 0.21 | 0.27 |
+    /// | Water | 10,404 | 2.23 | 0.21 | 0.25 |
+    /// | Town | 10,340 | 2.09 | 0.19 | 0.26 |
+    /// | Moor | 9,096 | 2.09 | 0.16 | 0.15 |
+    /// | Hill | 7,764 | 2.09 | 0.15 | 0.19 |
     ///
     /// against 3,420 vertices, 2.00 overdraw and 0.05 + 0.03 ms for the flat
     /// green band this replaced, and against the forage scene's 100,417
     /// vertices, 3.80 overdraw and 2.23 + 0.49 ms cold on the same machine.
-    /// A quarter of a millisecond a frame is why this scene still has no
+    /// Half a millisecond a frame is why this scene still has no
     /// geometry cache: there is nothing worth keying.
     ///
     /// The ceiling is 16,000, about 1.5x the worst measured frame, so that a
-    /// modest change does not have to argue with the test and a layer that
+    /// modest change does not have to argue with the test while a layer that
     /// quietly doubles does.
     ///
     /// What this frame does **not** include is the ambient bees: these apps
