@@ -257,7 +257,11 @@ Three complaints from the owner, in the order they should be taken. The first
 is a defect, the second supplies the reference the third needs, and the third
 is a judgement that should not be made before the second lands.
 
-**1. Hives hide each other. This is a defect, not a tuning question.**
+**All three are done on `work/yard-scene`.** What follows is kept as the
+record of what was measured and why, with the outcome noted under each. What
+is still open is listed at the end of the section.
+
+**1. Hives hide each other. This is a defect, not a tuning question. (Done.)**
 
 `YARD_SLOTS` (`src/sim/apiary.rs:241`) puts three of its eight slots on the
 same lateral line: `(0, 0)`, `(0, 4)` and `(0, -4)` — hives 1, 4 and 5.
@@ -281,12 +285,19 @@ nothing in the layout prevents that.
 This is not rare: **any apiary with four or more hives has hives drawn on top
 of each other**, and `MAX_HIVES_PER_APIARY` is 8.
 
-Fix by giving the eight slots distinct lateral positions, or by adding a
-lateral stagger that grows with depth. Check what else reads `YARD_SLOTS`
-first — it lives in `sim`, not `gui`, and `next_slot` hands positions out by
-index as hives are added.
+Fixed by rewriting `YARD_SLOTS` as `(column, depth)` with nine distinct
+columns filled centre-outward on alternating rows, and by reading a column as
+a **fixed screen column** of pitch `COLUMN_M` measured at the near row rather
+than as a ground offset scaled by each hive's own `px_per_metre` — the latter
+pulls the far row toward the middle until it hides behind the near one, and no
+choice of column index prevents that at every panel shape. Nothing persists a
+slot: `next_slot_offset` has two callers and both only test `is_none()`, so a
+hive's slot is its index in `Apiary::hives` and `SAVE_VERSION` did not move.
+Pinned by `a_hive_cannot_be_hidden_behind_another_one` (zero overlap area,
+n = 1..=8, five panel shapes); against the old table hives 1 and 4 overlapped
+by 2,570 px² of a 60.6 px stack.
 
-**2. The background should read as the tile the yard stands on.**
+**2. The background should read as the tile the yard stands on. (Done.)**
 
 Today the yard draws a flat green ground band and a sky gradient, and nothing
 about the tile reaches either. A yard on moor, under dry eucalypt and on
@@ -295,7 +306,18 @@ coastal pasture are drawn identically. The apiary knows its tile, the
 ground", and the forage scene already branches on terrain — so the data and the
 palette both exist.
 
-**3. Size — revisit only after (2).**
+Built as `src/gui/backdrop.rs`: `Country::read` samples the apiary's tile and a
+5x5 ring (24 `World::get` calls a frame, with `None` for unstored open sea
+counted as water, which is what makes a coastal yard read as coastal) and
+drives five layers — ridges, a sea strip, a treeline, graded ground from
+`palette::terrain_color`, and per-terrain ground cover. Measured at 1600x1000
+with eight hives, release: 7,764 to 11,444 vertices and under 0.5 ms a frame
+against 3,420 and 0.08 ms for the flat band it replaces, and against forage's
+100,417 vertices. No geometry cache: there is nothing worth keying at that
+price. `TURF_BUDGET` is the one knob for a weak machine and it genuinely binds
+— 300 marks is 6,172 vertices, 900 is 10,932, 1,100 is 12,592.
+
+**3. Size — revisit only after (2). (Done.)**
 
 The owner's reading is that the hives "are way too small", with the caveat that
 they may prove fine once there are trees behind them to judge them against.
@@ -323,7 +345,31 @@ Two independent knobs, multiplicative on apparent size:
 
 **Do not reach for `EYE_M`.** It is shared with the forage scene on purpose, so
 that "a hive and a hedgerow agree about how big a metre is"; changing it here
-silently desyncs the two scenes.
+silently desyncs the two scenes. It was not touched, and
+`the_nearest_hive_is_big_enough_to_read` asserts it still reads 1.6.
+
+Both knobs were taken. On a 1600x1000 panel the near row moved from 130.6 px/m
+to 257.8 px/m and the hive body from 54.1 px (3.4% of the panel's width) to
+106.7 px (6.7%) — 1.97x on each axis, 3.9x in area. That exposed an older
+defect: a hive's size is read off the panel's *height* while the eight columns
+have to fit across its *width*, so on a 420x900 panel the outermost of eight
+hives reached 477 px from the centre of a panel whose edge is 210 px away. It
+was already 93 px over before the size change. `fits_the_width` backs the
+whole yard away from the viewer instead of clamping anything in screen space,
+by scaling both band fractions by one factor — which leaves `FAR_BAND /
+NEAR_BAND` alone, so a narrow panel cannot bring the occlusion defect back.
+
+**Still open after this work:**
+
+* The yard carries its own copies of `gain`, the sky gradient and the light
+  model because sharing forage's would mean editing `src/gui/forage.rs`. This
+  is the `src/gui/air.rs` extraction below, and it is now wanted by two
+  scenes rather than one.
+* Whether 2x is the right size, and whether the hives want more foreground in
+  front of them, are taste calls that need eyes.
+* Columns are now 116 px apart at the near row while an ambient bee's sideways
+  swing reaches 213 px, so a hive's bees cross a neighbour's column. That is
+  what a real yard looks like; it is still an eyes call.
 
 **Carried over from G17 Phase B**, which was approved and then lost between
 sessions: extract `Air` into `src/gui/air.rs`, with acceptance being

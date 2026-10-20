@@ -235,18 +235,35 @@ pub struct Stores {
     pub packed_jars: u32,
 }
 
-/// Yard-slot offsets (in tiles) from the apiary's base position. Hives are laid
-/// out in a **readable cluster** a few tiles apart — legible on screen, not to
-/// real scale — while their foragers fan out across the surrounding landscape.
+/// Where each hive stands in the yard, as `(column, depth)`. Hives are laid
+/// out in a **readable cluster** — legible on screen, not to real scale —
+/// while their foragers fan out across the surrounding landscape.
+///
+/// `column` is a lateral column index, `-4..=4`, counted from the middle of
+/// the yard. `depth` runs south, which is *toward* the viewer, so `4` is the
+/// near row and `-4` the far one. [`crate::gui::yard`] projects both onto the
+/// ground plane; the terminal view ignores them.
+///
+/// **Every slot has its own column, and that is the point of the table.** The
+/// old layout put slots 1, 4 and 5 on column `0` at three depths, so a yard of
+/// four or more hives drew hives on top of one another: the nearest covered
+/// the ones behind it, and a short stack behind a tall one disappeared
+/// outright. Columns are filled from the middle outward and alternate near and
+/// far rows, so the first hive stands centre-front and each hive added after
+/// it takes the nearest free column on the other side.
+///
+/// Nothing is persisted from this table. The apiary stores only how many hives
+/// it holds; a hive's slot is its index in [`Apiary::hives`], so the layout can
+/// be changed freely without touching a save.
 pub const YARD_SLOTS: [(i32, i32); MAX_HIVES_PER_APIARY] = [
-    (0, 0),
-    (4, 0),
-    (-4, 0),
     (0, 4),
-    (0, -4),
-    (4, 4),
-    (-4, -4),
-    (4, -4),
+    (-1, -4),
+    (1, -4),
+    (-2, 4),
+    (2, 4),
+    (-3, -4),
+    (3, -4),
+    (-4, 4),
 ];
 
 /// A bounded yard that holds zero or more hives.

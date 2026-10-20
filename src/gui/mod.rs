@@ -5,6 +5,7 @@
 //! tick loop as `main.rs`, then renders it with hexagons instead of characters.
 //! No simulation logic lives here.
 
+mod backdrop;
 mod bee;
 mod cache;
 mod comb;
