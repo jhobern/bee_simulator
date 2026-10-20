@@ -13,6 +13,7 @@ pub mod app;
 #[cfg(test)]
 mod cielab;
 pub mod comb_palette;
+pub mod credits;
 pub mod geometry;
 pub mod keys;
 pub mod pollen;

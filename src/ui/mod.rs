@@ -88,6 +88,9 @@ pub fn render(frame: &mut Frame, app: &App) {
     if app.show_help {
         draw_help(frame);
     }
+    if app.show_about {
+        draw_about(frame);
+    }
     if app.show_log {
         draw_log(frame, app);
     }
@@ -414,7 +417,11 @@ fn draw_help(frame: &mut Frame) {
         kv("F5 / F9", "save / load game"),
         kv("$", "market: sell honey, jars & buy gear"),
         kv("s", "toggle hive settings sliders"),
-        kv("? ", "toggle this help"),
+        // Doubled up on one line rather than given its own row: the overlay
+        // is 40 lines of content and a 40-row terminal leaves 38 inside the
+        // border, so the comb legend is already within two lines of the
+        // bottom and one more key pushes its heading off the panel.
+        kv("? / A", "toggle this help / about & data sources"),
         kv("L", "colony event log"),
         kv("o", "operation dashboard \u{2014} all colonies"),
         kv("q / Esc", "quit (with confirm) or leave a view"),
@@ -471,6 +478,68 @@ fn draw_help(frame: &mut Frame) {
     let block = Block::bordered()
         .title(" Help \u{2014} press any key to close ")
         .border_style(Style::default().fg(Color::Rgb(150, 210, 250)))
+        .style(Style::default().bg(Color::Rgb(20, 20, 28)));
+    let para = Paragraph::new(lines).block(block).wrap(Wrap { trim: true });
+    frame.render_widget(para, rect);
+}
+
+/// A modal About overlay: what the island is made of and who surveyed it.
+///
+/// The terminal front end's half of the landscape data's attribution (see
+/// [`crate::credits`] for why a dialog the player can open is sufficient for
+/// all four sources and a splash screen is not required). Raised with `A`
+/// from the help overlay, which is where a player looking for "what is this"
+/// goes first.
+fn draw_about(frame: &mut Frame) {
+    let area = frame.area();
+    let w = 72.min(area.width);
+    let h = 30.min(area.height);
+    if w < 20 || h < 10 {
+        return;
+    }
+    let rect = Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - h) / 2,
+        width: w,
+        height: h,
+    };
+    frame.render_widget(Clear, rect);
+    let head = Style::default()
+        .fg(Color::Rgb(240, 210, 120))
+        .add_modifier(Modifier::BOLD);
+    let dim = Style::default().fg(Color::Rgb(205, 205, 215));
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "The island is Tasmania, and it is surveyed rather than invented.",
+            dim,
+        )),
+        Line::from(""),
+    ];
+    for source in crate::credits::SOURCES {
+        lines.push(Line::from(Span::styled(source.what, head)));
+        lines.push(Line::from(Span::styled(source.credit, dim)));
+        if let Some(url) = source.licence {
+            lines.push(Line::from(Span::styled(url, dim)));
+        }
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(Span::styled(
+        crate::credits::COPERNICUS_DISCLAIMER,
+        dim,
+    )));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        crate::credits::NO_ENDORSEMENT,
+        dim,
+    )));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "The full text is in the NOTICE file shipped with the game.",
+        dim,
+    )));
+    let block = Block::bordered()
+        .title(" About \u{2014} press any key to close ")
+        .border_style(Style::default().fg(Color::Rgb(240, 210, 120)))
         .style(Style::default().bg(Color::Rgb(20, 20, 28)));
     let para = Paragraph::new(lines).block(block).wrap(Wrap { trim: true });
     frame.render_widget(para, rect);

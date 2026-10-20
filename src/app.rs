@@ -66,7 +66,21 @@ const SAVE_MAGIC: &[u8; 4] = b"BEEB";
 /// from two bytes to one). Those still need this byte bumped, because a save
 /// that decodes cleanly into the wrong world is far worse than one that is
 /// turned away at the door.
-const SAVE_VERSION: u8 = 17;
+///
+/// **18 is S12's bump.** Nothing about the save *format* changed, but the
+/// island underneath it did: terrain is now cut from TASVEG rather than from
+/// Perlin noise, so `Terrain` moves on nearly every tile, a new `Moor`
+/// variant exists, the flora menus key off vegetation, and the towns come
+/// from the surveyed urban extent instead of from discs. Forage levels are
+/// stored positionally against `flora_sites`, and that list is now a
+/// different list, so a version-17 save decoded into a version-18 world
+/// would put a half-worked patch's level onto an unrelated patch.
+///
+/// There is deliberately **no migration machinery**. The owner has ruled
+/// that an old save loading with wrong forage levels is acceptable and that
+/// save-scumming to refill flowers is explicitly not a concern, so the cost
+/// of writing and testing a migration buys nothing anybody wants.
+const SAVE_VERSION: u8 = 18;
 
 /// How many numbered save slots the menu offers, alongside the quick save and
 /// the autosave. Five is enough to keep a few seasons or a few experiments
@@ -494,6 +508,13 @@ pub struct App {
     /// When true, the help overlay is shown; the next key dismisses it.
     /// Runtime-only, never persisted.
     pub show_help: bool,
+    /// When true, the About overlay — the landscape data's credits — is
+    /// shown; the next key dismisses it.
+    ///
+    /// This is where the terminal front end discharges the data licences'
+    /// obligation to inform the player rather than only the developer (see
+    /// [`crate::credits`]). Runtime-only, never persisted.
+    pub show_about: bool,
     /// While the player is relocating a frame, the index of the frame they
     /// picked up. The next frame they confirm on is swapped with it.
     /// Runtime-only, never persisted.
@@ -1089,6 +1110,7 @@ impl App {
             resource_tile: None,
             quit_prompt: false,
             show_help: false,
+            show_about: false,
             frame_swap: None,
             last_autosave_season: clock.season(),
             toast: None,
@@ -3512,9 +3534,21 @@ impl App {
             }
             return;
         }
-        // The help overlay is modal: the next key simply dismisses it.
+        // The About overlay is modal: the next key simply dismisses it. It
+        // is tested before the help because the help is what raises it.
+        if self.show_about {
+            self.show_about = false;
+            return;
+        }
+        // The help overlay is modal, and the next key dismisses it — except
+        // `A`, which trades it for the About overlay. That is the terminal's
+        // one route to the data credits, and it mirrors the GUI's "About &
+        // data sources" button sitting at the foot of the same help window.
         if self.show_help {
             self.show_help = false;
+            if matches!(key.code, KeyCode::Char('a') | KeyCode::Char('A')) {
+                self.show_about = true;
+            }
             return;
         }
         // The colony event-log overlay is modal too: any key closes it.
