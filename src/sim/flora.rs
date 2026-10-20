@@ -68,6 +68,20 @@ pub enum Species {
     /// Ivy (*Hedera helix*) — naturalised on old gardens and hedgerows, and
     /// the classic last forage of autumn.
     Ivy,
+    /// A town cottage garden — not one plant but a bed of them, which is why
+    /// it is the only entry in this table that is not a species at all.
+    ///
+    /// A garden's forage character is the thing no single species in the list
+    /// can say: something out across most of the year, and never very much of
+    /// it at once. Modelling it as one entry with a long window and a low
+    /// ceiling is a deliberate simplification over modelling a dozen garden
+    /// plants, and it is the shape rather than the botany that is being
+    /// claimed. See [`Species::window`] and [`Species::yield_shares`].
+    ///
+    /// Added at the end of the enum on purpose: `reseat_patch` mixes
+    /// `species as u64` into a patch's capacity seed, so inserting a variant
+    /// anywhere but the end would restate every existing patch on the island.
+    CottageGarden,
 }
 
 /// The rough shape a patch takes on the ground, which drives how the forage
@@ -83,6 +97,10 @@ pub enum GrowthForm {
     Rows,
     /// An open meadow of grass dotted with low flowers — clover, wildflowers.
     Meadow,
+    /// A cottage garden: mixed beds of unlike flowers around a house. None of
+    /// the four above can say it — a garden is neither a crop in rows nor an
+    /// open sward — so the town scene gets a form of its own.
+    Garden,
 }
 
 impl Species {
@@ -109,12 +127,13 @@ impl Species {
             Species::Flatweed => "Flatweed",
             Species::Canola => "Canola",
             Species::Ivy => "Ivy",
+            Species::CottageGarden => "Cottage garden",
         }
     }
 
     /// Every species, for menus, tests and colour tables. Order is the enum's
     /// own and carries no meaning.
-    pub const ALL: [Species; 21] = [
+    pub const ALL: [Species; 22] = [
         Species::Leatherwood,
         Species::WhiteClover,
         Species::BlueGum,
@@ -136,6 +155,7 @@ impl Species {
         Species::Flatweed,
         Species::Canola,
         Species::Ivy,
+        Species::CottageGarden,
     ];
 
     /// Blossom colour for the map and the resource side-view.
@@ -169,6 +189,11 @@ impl Species {
             Species::Flatweed => (246, 214, 70), // dandelion yellow
             Species::Canola => (244, 222, 70),   // bright crop yellow
             Species::Ivy => (190, 198, 130),     // greenish-yellow umbels
+            // A mixed bed has no one colour, and the map has room for one.
+            // This is the rose that leads the garden scene's palette (see
+            // `GARDEN_FLOWERS`), so the map symbol and the forage view agree
+            // about what a town hex is showing.
+            Species::CottageGarden => (198, 56, 84),
         }
     }
 
@@ -215,6 +240,7 @@ impl Species {
                 GrowthForm::Rows
             }
             Species::WhiteClover | Species::Wildflower | Species::Flatweed => GrowthForm::Meadow,
+            Species::CottageGarden => GrowthForm::Garden,
         }
     }
 
@@ -283,6 +309,13 @@ impl Species {
             // Canola is famously heavy in both — and granulates in the comb.
             Species::Canola => (0.9, 0.7),
             Species::Ivy => (0.7, 0.5),
+            // The owner's brief: "a lower peak than a monocrop", because
+            // variety is bought at the cost of mass. The monocrop ceiling is
+            // canola at (0.9, 0.7), the heaviest pair here; a garden is held
+            // to half its nectar and under two-thirds of its pollen, which
+            // puts it beside flatweed (0.45, 0.5) — the other plant in this
+            // table whose character is a long season rather than a big week.
+            Species::CottageGarden => (0.45, 0.42),
         }
     }
 
@@ -387,6 +420,19 @@ impl Species {
             // November ivy flow, turned round the calendar. Inferred, not
             // sourced from a Tasmanian record.
             Species::Ivy => W::new(1.2, 2.0, 3.8, 4.8),
+            // August to the end of May: bulbs and wallflower first, then the
+            // roses and perennials through the summer, then the salvias and
+            // the late daisies into autumn. Ten and a half months, against
+            // canola's two and a half, and the longest window in the table.
+            //
+            // **Not sourced, and not sourceable.** There is no herbarium
+            // record for "a garden". What is being claimed is the *shape* a
+            // mixed planting gives a colony — long and low where a crop is
+            // short and tall — and that shape is the owner's design intent
+            // rather than a phenological finding. The individual plants
+            // behind it are ordinary Tasmanian cottage-garden stock; which
+            // ones, and in what proportion, is not modelled.
+            Species::CottageGarden => W::new(7.0, 9.0, 14.0, 17.5),
         }
     }
 
@@ -693,6 +739,56 @@ fn veg_flora(veg: VegClass) -> &'static [(Species, f32)] {
         // thing to be.
         VegClass::Unmapped => veg_flora(VegClass::NativeGrassland),
     }
+}
+
+/// What grows in a town, which is not what the vegetation layer under the town
+/// says.
+///
+/// `Terrain::Town` is painted over whatever open ground a built-up polygon
+/// covers, and the tile keeps its underlying `VegClass`, so until now a town
+/// hex drew its flora from [`veg_flora`] — pasture clover and shelterbelt
+/// gums, on ground that is actually front gardens, street trees and back
+/// lanes. Towns now get a menu of their own, led by the
+/// [`Species::CottageGarden`] the owner asked for, with the plants that really
+/// do colonise a town's edges behind it: ivy on the old walls, flatweed and
+/// clover in the lawns, blackberry and gorse down the back lanes.
+///
+/// This is a menu change and nothing else. World-gen's second pass makes
+/// exactly the same RNG draws whatever the menu hands back (see
+/// `World::from_seed`), so which tiles flower, and in what order, is
+/// untouched — which is the property a save is keyed on.
+fn town_flora() -> &'static [(Species, f32)] {
+    use Species::*;
+    &[
+        (CottageGarden, 0.55),
+        (Ivy, 0.12),
+        (Flatweed, 0.10),
+        (WhiteClover, 0.10),
+        (Blackberry, 0.07),
+        (Gorse, 0.06),
+    ]
+}
+
+/// [`town_flora`] tilted by region and renormalised, the way [`flora_menu`]
+/// does it for the vegetation classes. Towns are not exempt from climate: the
+/// ivy that smothers an old wall in Hobart is thin on the plateau.
+pub fn town_menu(region: Region) -> &'static [(Species, f32)] {
+    static MENUS: OnceLock<Vec<Vec<(Species, f32)>>> = OnceLock::new();
+    let menus = MENUS.get_or_init(|| {
+        ALL_REGIONS
+            .iter()
+            .map(|&r| {
+                let tilted: Vec<(Species, f32)> = town_flora()
+                    .iter()
+                    .map(|&(s, w)| (s, w * region_tilt(r, s)))
+                    .filter(|&(_, w)| w > 0.0)
+                    .collect();
+                let total: f32 = tilted.iter().map(|(_, w)| w).sum();
+                tilted.into_iter().map(|(s, w)| (s, w / total)).collect()
+            })
+            .collect()
+    });
+    &menus[region as usize]
 }
 
 /// How a climate region bends its vegetation's menu: a multiplier per species,
@@ -1401,6 +1497,149 @@ mod tests {
             Species::Poppy.yield_shares().1 > 0.5,
             "poppy is rich in pollen"
         );
+    }
+
+    /// A cottage garden is long and low where a monocrop is short and tall.
+    ///
+    /// This is the whole point of the species: the owner asked for forage
+    /// "available through a wider part of the year ... but with a lower peak
+    /// than a monocrop". The monocrop ceiling is canola, the heaviest
+    /// `yield_shares` pair in the table. Both halves are asserted, because
+    /// either on its own is the wrong change — widening a window without
+    /// dropping the ceiling raises a plant's total yield instead of trading
+    /// mass for span, which is the opposite of what was asked for.
+    #[test]
+    fn a_garden_flowers_longer_and_lower_than_a_monocrop() {
+        let (g, c) = (Species::CottageGarden, Species::Canola);
+        let (gn, gp) = g.yield_shares();
+        let (cn, cp) = c.yield_shares();
+        // How many days of the year each is in flower at all, and how many at
+        // half strength or better. Walked day by day rather than month by
+        // month, because that is how the simulation reads the calendar.
+        let days = |sp: Species, bar: f32| {
+            (0..DAYS_PER_YEAR)
+                .filter(|&d| sp.bloom_at(day_coord(d)) >= bar)
+                .count()
+        };
+        // The year's whole nectar offering: the bloom curve under the
+        // species' own ceiling, which is what a patch actually hands a colony.
+        let year = |sp: Species| {
+            let (n, _) = sp.yield_shares();
+            (0..DAYS_PER_YEAR)
+                .map(|d| sp.bloom_at(day_coord(d)) * n)
+                .sum::<f32>()
+                / DAYS_PER_YEAR as f32
+        };
+        println!(
+            "garden: shares ({gn}, {gp}), {} of {DAYS_PER_YEAR} days open, {} at \
+             half or better, year-mean nectar {:.4}",
+            days(g, 0.01),
+            days(g, 0.5),
+            year(g),
+        );
+        println!(
+            "canola: shares ({cn}, {cp}), {} of {DAYS_PER_YEAR} days open, {} at \
+             half or better, year-mean nectar {:.4}",
+            days(c, 0.01),
+            days(c, 0.5),
+            year(c),
+        );
+        assert!(
+            gn <= cn * 0.6 && gp <= cp * 0.7,
+            "a garden's peak ({gn}, {gp}) is not clearly below a monocrop's ({cn}, {cp})"
+        );
+        assert!(
+            days(g, 0.01) >= days(c, 0.01) * 3,
+            "a garden is open {} days against a monocrop's {}, which is not a \
+             wider part of the year",
+            days(g, 0.01),
+            days(c, 0.01),
+        );
+        // And it is the longest window in the table, which is what "a garden
+        // has something out most of the season" has to mean if it means
+        // anything measurable.
+        let longest = Species::ALL
+            .iter()
+            .copied()
+            .max_by_key(|&sp| days(sp, 0.01))
+            .unwrap();
+        assert_eq!(longest, g, "{longest:?} is open longer than a garden is");
+        // Every month of the year has *something* in the garden except the
+        // depth of winter, which is the shoulder-season income a town yard is
+        // supposed to offer and nowhere else does.
+        for m in [Month::September, Month::December, Month::March, Month::May] {
+            assert!(
+                g.bloom(m) > 0.2,
+                "a garden is all but shut in {} ({:.2})",
+                m.name(),
+                g.bloom(m),
+            );
+        }
+        assert!(
+            g.bloom(Month::July) < 0.05,
+            "a garden should be bare in midwinter, not open all year"
+        );
+        // The trade has to cost something, or it is not a trade. A garden is
+        // open nearly four times as long as canola, so if its ceiling were
+        // not pulled down it would simply be the best plant in the game. It
+        // is not: measured over the whole year it lands third, under white
+        // gum (0.3375) and white clover (0.3167), with canola ninth from last
+        // at 0.1386 because canola's great weight is spent in ten days.
+        for rich in [Species::WhiteGum, Species::WhiteClover] {
+            assert!(
+                year(g) < year(rich),
+                "a garden yields {:.4} over a year, more than {} at {:.4}, \
+                 which makes variety a free win rather than a trade",
+                year(g),
+                rich.name(),
+                year(rich),
+            );
+        }
+    }
+
+    /// Towns grow gardens, and the town menu is a menu like any other.
+    #[test]
+    fn a_town_grows_a_garden_in_every_region() {
+        for r in REGIONS {
+            let menu = town_menu(r);
+            assert!(!menu.is_empty(), "{r:?} towns grow nothing");
+            let total: f32 = menu.iter().map(|(_, w)| w).sum();
+            assert!((total - 1.0).abs() < 1e-3, "{r:?} towns sum to {total}");
+            let (lead, w) = menu
+                .iter()
+                .copied()
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .unwrap();
+            assert_eq!(
+                lead,
+                Species::CottageGarden,
+                "{r:?} towns are led by {lead:?} at {w:.2}, not by gardens"
+            );
+            assert!(w > 0.4, "{r:?} towns are only {w:.2} garden");
+            // A town hex is open ground — `Terrain::Town` is only ever
+            // painted over grass, meadow or hill — so a menu of trees would
+            // leave `pick_species_form` with nothing to choose and send it
+            // down its fallback. Every entry has to be a ground plant.
+            for &(sp, _) in menu {
+                assert_ne!(
+                    sp.form(),
+                    GrowthForm::Tree,
+                    "{sp:?} is a tree, and a town hex is never a wooded tile"
+                );
+            }
+        }
+        // And no other vegetation class grows one: a garden is a town plant,
+        // not a plant that has got loose across the island.
+        for veg in VegClass::ALL.iter().copied().chain([VegClass::Unmapped]) {
+            for r in REGIONS {
+                assert!(
+                    !flora_menu(veg, r)
+                        .iter()
+                        .any(|&(s, _)| s == Species::CottageGarden),
+                    "{veg:?} in {r:?} grows a cottage garden"
+                );
+            }
+        }
     }
 
     #[test]
