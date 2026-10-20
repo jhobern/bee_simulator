@@ -132,6 +132,11 @@ pub fn species_hue(s: Species) -> (u8, u8, u8) {
         Species::Canola => (236, 206, 86),
         // Ivy pollen is a dull yellow-green.
         Species::Ivy => (190, 186, 120),
+        // A garden is a dozen plants and so a dozen loads; what comes back
+        // from one is a mid gold-tan that is nobody's in particular. Named as
+        // an average rather than claimed as a colour, which is the honest
+        // thing to do for an entry that is not a species.
+        Species::CottageGarden => (206, 170, 98),
     }
 }
 
@@ -262,6 +267,7 @@ impl Source {
             Source::Flower(Species::Flatweed) => 20,
             Source::Flower(Species::Canola) => 21,
             Source::Flower(Species::Ivy) => 22,
+            Source::Flower(Species::CottageGarden) => 23,
         }
     }
 
@@ -292,6 +298,7 @@ impl Source {
             20 => Source::Flower(Species::Flatweed),
             21 => Source::Flower(Species::Canola),
             22 => Source::Flower(Species::Ivy),
+            23 => Source::Flower(Species::CottageGarden),
             _ => return None,
         })
     }

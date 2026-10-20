@@ -1564,6 +1564,7 @@ fn draw_scene(
         GrowthForm::Bush => draw_bush(painter, rect, horizon, patch, blooming, fruiting, seed, air),
         GrowthForm::Rows => draw_rows(painter, rect, horizon, patch, blooming, seed, air),
         GrowthForm::Meadow => draw_meadow(painter, rect, horizon, patch, blooming, seed, air),
+        GrowthForm::Garden => draw_garden(painter, rect, horizon, patch, blooming, seed, air),
     }
 }
 
