@@ -59,7 +59,7 @@ use crate::sim::world::{FlowerPatch, Terrain};
 use super::bee;
 use super::flower::Bloom;
 use super::overlay;
-use super::palette::{ground_material, lerp, terrain_color};
+use super::palette::{ground_material, lerp};
 
 /// Cheap deterministic hash of `n` into `0.0..1.0`.
 fn hash01(n: u32) -> f32 {
@@ -3438,6 +3438,47 @@ const COTTAGE_BAND: f32 = 0.30;
 const COTTAGE_W_M: f32 = 5.6;
 const COTTAGE_EAVE_M: f32 = 2.4;
 const COTTAGE_RIDGE_M: f32 = 4.6;
+/// Where the cottage stands across the panel, as a fraction of its width.
+///
+/// Shared, because the path runs from the cottage door to the viewer's feet
+/// and the beds have to know where the path is in order to keep out of it. Two
+/// copies of this number drifting apart is exactly how grass ends up growing
+/// through a garden path.
+const COTTAGE_X_FRAC: f32 = 0.34;
+
+/// The garden path's half-width in metres, at the cottage door and again at
+/// the viewer's feet. It widens as it comes, because a path of fixed real
+/// width subtends more of the view the nearer it is.
+const PATH_TOP_HALF_M: f32 = 0.55;
+const PATH_FOOT_HALF_M: f32 = 0.9;
+/// How far a bed plant may stand inside the path's edge, in metres.
+///
+/// Not zero: a cottage garden's edging plants lean out over the path, and a
+/// bed that stops dead on a ruled line reads as a municipal flower display
+/// rather than as somebody's front garden. What this must not allow is a
+/// plant standing in the *middle* of the path, which is what the owner saw.
+const PATH_OVERHANG_M: f32 = 0.1;
+
+/// Where the cottage's centreline falls on the panel.
+fn cottage_x(rect: Rect) -> f32 {
+    rect.left() + rect.width() * COTTAGE_X_FRAC
+}
+
+/// The garden path's half-width in pixels at screen height `y`.
+///
+/// The path is a quad with its top edge at the cottage's base line and its
+/// bottom edge at the viewer's feet, so its width at any height between them
+/// is the straight interpolation between the two — which is not the same as
+/// scaling by [`px_per_metre`], because the path's real width changes too.
+/// Both the drawing and the bed planting read it from here.
+fn path_half(rect: Rect, horizon: f32, band: f32, y: f32) -> f32 {
+    let base = horizon + band * COTTAGE_BAND;
+    let foot = rect.bottom();
+    let top = PATH_TOP_HALF_M * px_per_metre(base, horizon);
+    let near = PATH_FOOT_HALF_M * px_per_metre(foot, horizon);
+    let t = ((y - base) / (foot - base).max(1e-3)).clamp(0.0, 1.0);
+    top + (near - top) * t
+}
 
 /// Where the garden's back fence runs, as a fraction of the ground band. It is
 /// *behind* the cottage, so it reads as the boundary the cottage stands
@@ -3537,6 +3578,16 @@ fn draw_garden(
         if x < rect.left() || x > rect.right() {
             continue;
         }
+        // Nothing grows out of the middle of the path. The test has to be
+        // depth-aware, because the path widens as it comes — a fixed column
+        // of screen would leave the near end overgrown and the far end bare.
+        // Rejecting the position rather than drawing the path last is the
+        // only order that works: a path drawn over the beds would also cover
+        // the plants standing *in front of* it, which are the ones nearest
+        // the viewer and the ones most obviously wrong to paint over.
+        if (x - cottage_x(rect)).abs() < path_half(rect, horizon, band, y) - PATH_OVERHANG_M * ppm {
+            continue;
+        }
         let kind = kinds[(c as usize * 7 + (i as usize % 3)) % kinds.len()];
         let h = kind.height_m * ppm * (0.78 + 0.44 * rnd(seed, i + 980));
         let lean = (rnd(seed, i + 1000) - 0.5) * 0.22 * h;
@@ -3580,7 +3631,7 @@ fn draw_garden(
 fn draw_cottage(painter: &Painter, rect: Rect, horizon: f32, band: f32, depth: f32, air: &Air) {
     let base = horizon + band * COTTAGE_BAND;
     let ppm = px_per_metre(base, horizon);
-    let cx = rect.left() + rect.width() * 0.34;
+    let cx = cottage_x(rect);
     let half = COTTAGE_W_M * 0.5 * ppm;
     let eave = base - COTTAGE_EAVE_M * ppm;
     let ridge = base - COTTAGE_RIDGE_M * ppm;
@@ -3613,6 +3664,31 @@ fn draw_cottage(painter: &Painter, rect: Rect, horizon: f32, band: f32, depth: f
             Stroke::new(1.0, Color32::from_black_alpha((26.0 * air.light) as u8)),
         );
     }
+    // Chimney, offset from the ridge so the roof is not symmetrical.
+    //
+    // Drawn *before* the gable and the roof planes, and run down to the eave
+    // line rather than to the roof surface, so the masonry is buried in the
+    // roof and the junction is covered by the roof itself. It used to stop at
+    // a fixed fraction of the way from ridge to eave — 0.42 — computed as if
+    // the chimney stood on the centreline. It does not: it is 1.5 m to one
+    // side, and a gabled roof falls away as you move off the ridge, so the
+    // roof under the chimney is 0.476 of the way down that fall and the
+    // chimney's foot stopped 12 cm short of it, hanging in the air. Solving
+    // for the roof height at the chimney's own x would close the gap but
+    // leave the two edges kissing, which cracks open again the moment any of
+    // these constants moves; burying it cannot.
+    let chx = cx + 1.5 * ppm;
+    let chw = 0.28 * ppm;
+    painter.add(Shape::convex_polygon(
+        vec![
+            pos2(chx - chw, ridge - 0.5 * ppm),
+            pos2(chx + chw, ridge - 0.5 * ppm),
+            pos2(chx + chw, eave),
+            pos2(chx - chw, eave),
+        ],
+        air.far(air.lit(Color32::from_rgb(150, 112, 96), 0.55), depth),
+        Stroke::NONE,
+    ));
     // The gable triangle, and the roof's eave overhang either side of it.
     let over = 0.35 * ppm;
     painter.add(Shape::convex_polygon(
@@ -3636,17 +3712,18 @@ fn draw_cottage(painter: &Painter, rect: Rect, horizon: f32, band: f32, depth: f
             Stroke::NONE,
         ));
     }
-    // Chimney, offset from the ridge so the roof is not symmetrical.
-    let chx = cx + 1.5 * ppm;
-    let chb = ridge + (eave - ridge) * 0.42;
+    // Soot and shadow where the stack comes through the roof. The buried base
+    // leaves no seam to see, and a stack rising out of a roof with nothing at
+    // its foot reads as pasted on.
+    let roof_at = |x: f32| ridge + (eave - ridge) * ((x - cx).abs() / (half + over)).min(1.0);
     painter.add(Shape::convex_polygon(
         vec![
-            pos2(chx - 0.28 * ppm, ridge - 0.5 * ppm),
-            pos2(chx + 0.28 * ppm, ridge - 0.5 * ppm),
-            pos2(chx + 0.28 * ppm, chb),
-            pos2(chx - 0.28 * ppm, chb),
+            pos2(chx - chw, roof_at(chx - chw)),
+            pos2(chx + chw, roof_at(chx + chw)),
+            pos2(chx + chw, roof_at(chx + chw) + 0.16 * ppm),
+            pos2(chx - chw, roof_at(chx - chw) + 0.16 * ppm),
         ],
-        air.far(air.lit(Color32::from_rgb(150, 112, 96), 0.55), depth),
+        Color32::from_black_alpha((50.0 * air.light) as u8),
         Stroke::NONE,
     ));
     // Door and windows. Glass is dark and takes a cool fill, which is what
@@ -3672,13 +3749,12 @@ fn draw_cottage(painter: &Painter, rect: Rect, horizon: f32, band: f32, depth: f
     if drawing("path") {
         let pale = air.far(air.lit(Color32::from_rgb(198, 186, 162), 0.6), depth * 0.5);
         let foot = rect.bottom();
-        let fppm = px_per_metre(foot, horizon);
         painter.add(Shape::convex_polygon(
             vec![
-                pos2(cx - 0.55 * ppm, base),
-                pos2(cx + 0.55 * ppm, base),
-                pos2(cx + 0.9 * fppm, foot),
-                pos2(cx - 0.9 * fppm, foot),
+                pos2(cx - path_half(rect, horizon, band, base), base),
+                pos2(cx + path_half(rect, horizon, band, base), base),
+                pos2(cx + path_half(rect, horizon, band, foot), foot),
+                pos2(cx - path_half(rect, horizon, band, foot), foot),
             ],
             pale,
             Stroke::NONE,
@@ -6380,6 +6456,27 @@ pub(crate) mod tests {
                 }
             }
         }
+        // And apart from what they are seen against. The town ground used to
+        // be the map's grey (202, 200, 206); it is now a mown lawn at
+        // (104, 148, 88), and a white daisy or a pale petal that stood out
+        // against grey can disappear against green. Measured against both the
+        // lawn and the beds' own foliage, since a flower head sits on a stem
+        // drawn in the latter.
+        for ground in [
+            ground_material(Terrain::Town),
+            Color32::from_rgb(72, 116, 62),
+        ] {
+            let g = rgb(ground);
+            for f in &GARDEN_FLOWERS {
+                let d = delta_e(rgb(f.color), g);
+                println!("{:>10} vs ground {g:?}  dE00 {d:5.1}", f.name);
+                assert!(
+                    d >= 20.0,
+                    "{} is only dE00 {d:.1} from the ground it stands on",
+                    f.name,
+                );
+            }
+        }
     }
 
     /// And that the separation survives being *drawn*: a palette that is
@@ -6601,6 +6698,237 @@ pub(crate) mod tests {
             mine > other * 3 + 20,
             "a tulip tile's garden shows {mine} tulip-pink triangles against {other} on a \
              wattle tile, so the tile's own plant is not in the beds",
+        );
+    }
+
+    /// The y-spans a set of triangles paints along the vertical line `x`,
+    /// merged and in order down the screen.
+    ///
+    /// This is how you ask a drawing whether one part of it is actually
+    /// resting on another, rather than hanging above it, without being able
+    /// to look: run a line down through both and see whether the paint is
+    /// continuous or whether the background shows through in between.
+    fn painted_spans(tris: &[[Pos2; 3]], x: f32) -> Vec<(f32, f32)> {
+        let mut spans: Vec<(f32, f32)> = Vec::new();
+        for t in tris {
+            // Where the line `x` crosses this triangle, if it does: the
+            // interval between the lowest and highest crossings of its edges.
+            let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+            for e in 0..3 {
+                let (a, b) = (t[e], t[(e + 1) % 3]);
+                let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
+                if x < x0 || x > x1 || (b.x - a.x).abs() < 1e-6 {
+                    continue;
+                }
+                let y = a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x);
+                lo = lo.min(y);
+                hi = hi.max(y);
+            }
+            if lo <= hi {
+                spans.push((lo, hi));
+            }
+        }
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut merged: Vec<(f32, f32)> = Vec::new();
+        for (lo, hi) in spans {
+            match merged.last_mut() {
+                // A hair of slack: adjacent fills that share an edge can
+                // tessellate to coordinates a fraction of a pixel apart, and
+                // that is not a hole anybody can see.
+                Some(last) if lo <= last.1 + 0.5 => last.1 = last.1.max(hi),
+                _ => merged.push((lo, hi)),
+            }
+        }
+        merged
+    }
+
+    /// Every drawn triangle with the colour it was drawn in, which neither
+    /// [`triangles`] nor [`triangle_colors`] gives on its own: finding a part
+    /// of the house by its colour and then asking where it is needs both.
+    fn tris_and_colors(shapes: &[egui::Shape]) -> Vec<([Pos2; 3], (u8, u8, u8))> {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, MEASURE)),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        let clipped: Vec<egui::epaint::ClippedShape> = shapes
+            .iter()
+            .map(|s| egui::epaint::ClippedShape {
+                clip_rect: Rect::EVERYTHING,
+                shape: s.clone(),
+            })
+            .collect();
+        let mut out = Vec::new();
+        for prim in ctx.tessellate(clipped, 1.0) {
+            if let egui::epaint::Primitive::Mesh(m) = prim.primitive {
+                for idx in m.indices.as_chunks::<3>().0 {
+                    let v = [
+                        m.vertices[idx[0] as usize],
+                        m.vertices[idx[1] as usize],
+                        m.vertices[idx[2] as usize],
+                    ];
+                    if v.iter().map(|v| v.color.a() as u32).max().unwrap_or(0) < 200 {
+                        continue;
+                    }
+                    let c = v
+                        .iter()
+                        .max_by_key(|v| {
+                            v.color.r() as u32 + v.color.g() as u32 + v.color.b() as u32
+                        })
+                        .map(|v| (v.color.r(), v.color.g(), v.color.b()))
+                        .unwrap_or((0, 0, 0));
+                    out.push(([v[0].pos, v[1].pos, v[2].pos], c));
+                }
+            }
+        }
+        out
+    }
+
+    /// The chimney stands on the roof rather than above it.
+    ///
+    /// Owner report: "the chimney on the house is also detached/floating".
+    /// The chimney is 1.5 m off the ridge and its foot used to be set at a
+    /// fixed fraction of the drop from ridge to eave, as if it stood on the
+    /// centreline — so on a roof that falls away sideways it stopped short of
+    /// the surface and hung there. Nothing we had could catch that, because
+    /// every test asked what was drawn and none asked whether the pieces
+    /// touched.
+    ///
+    /// So this one runs a line down through the chimney and asserts the paint
+    /// is unbroken from the top of the stack to the ground: if the stack
+    /// floats, the sky shows through the gap and the column comes back in two
+    /// pieces.
+    #[test]
+    fn the_chimney_stands_on_the_roof_it_comes_through() {
+        let (rect, horizon) = measure_rect();
+        let tris = triangles(&garden_passes(5, &["cottage"]));
+        let band = rect.bottom() - horizon;
+        let base = horizon + band * COTTAGE_BAND;
+        let ppm = px_per_metre(base, horizon);
+        let cx = cottage_x(rect);
+        // Down the stack's centre, and down each of its sides a hair inboard,
+        // because a rectangle on a slope meets the roof at three different
+        // heights and the lower side is where a gap opens first.
+        for (name, x) in [
+            ("centre", cx + 1.5 * ppm),
+            ("up-slope side", cx + 1.5 * ppm - 0.26 * ppm),
+            ("down-slope side", cx + 1.5 * ppm + 0.26 * ppm),
+        ] {
+            let spans = painted_spans(&tris, x);
+            let top = spans.first().copied().unwrap_or((0.0, 0.0)).0;
+            println!(
+                "{name}: {} painted span(s) from y={top:.1}, gaps {:?}",
+                spans.len(),
+                spans
+                    .windows(2)
+                    .map(|w| (w[1].0 - w[0].1) / ppm)
+                    .collect::<Vec<_>>(),
+            );
+            assert!(
+                top < base - COTTAGE_RIDGE_M * ppm,
+                "{name} finds no chimney above the ridge"
+            );
+            assert_eq!(
+                spans.len(),
+                1,
+                "the house is painted in {} pieces down its {name}, so the chimney is \
+                 standing clear of the roof",
+                spans.len(),
+            );
+        }
+    }
+
+    /// Nothing grows out of the middle of the garden path.
+    ///
+    /// Owner report: "there is grass growing through the path". The beds were
+    /// planted across the whole panel with no knowledge of the path at all,
+    /// and the path is drawn inside the cottage pass, before them.
+    ///
+    /// Measured as a fraction of the path's half-width at each plant's own
+    /// depth, because the path widens as it comes and a fixed column of
+    /// screen would be the wrong test at both ends. Edging plants leaning out
+    /// over the edge are wanted; a plant at the centreline is the defect.
+    #[test]
+    fn nothing_grows_in_the_middle_of_the_garden_path() {
+        let (rect, horizon) = measure_rect();
+        let band = rect.bottom() - horizon;
+        let cx = cottage_x(rect);
+        let beds = triangles(&garden_passes(5, &["beds"]));
+        assert!(beds.len() > 500, "only {} triangles of beds", beds.len());
+        // How far into the path the deepest intruder reaches, as a share of
+        // the path's half-width there: 0 is the centreline, 1 is the edge.
+        let mut worst = f32::INFINITY;
+        let mut inside = 0;
+        for t in &beds {
+            let c = pos2(
+                (t[0].x + t[1].x + t[2].x) / 3.0,
+                (t[0].y + t[1].y + t[2].y) / 3.0,
+            );
+            if c.y < horizon + band * COTTAGE_BAND || c.y > rect.bottom() {
+                continue;
+            }
+            let share = (c.x - cx).abs() / path_half(rect, horizon, band, c.y);
+            worst = worst.min(share);
+            inside += u32::from(share < 1.0);
+        }
+        println!(
+            "{inside} bed triangles over the path; the deepest reaches {worst:.3} of the \
+             way in from its edge (0 = centreline)"
+        );
+        assert!(
+            worst > 0.55,
+            "a bed plant reaches {worst:.3} of the way from the path's edge to its \
+             centreline, which is grass growing through the path"
+        );
+    }
+
+    /// The path and the front door are on the same line.
+    ///
+    /// Both are drawn from `cottage_x`, but they are drawn in different
+    /// places from different geometry, and a path that misses the door by
+    /// half a metre is the kind of thing only an eye catches. Measured
+    /// instead.
+    #[test]
+    fn the_path_runs_to_the_door() {
+        let (rect, horizon) = measure_rect();
+        let band = rect.bottom() - horizon;
+        let base = horizon + band * COTTAGE_BAND;
+        let ppm = px_per_metre(base, horizon);
+        // The path is drawn inside the cottage pass, so both have to be on
+        // for either to appear; the path is then everything below the
+        // cottage's ground line.
+        let all = tris_and_colors(&garden_passes(5, &["cottage", "path"]));
+        let path = bbox(
+            &all.iter()
+                .filter(|(t, _)| t.iter().all(|p| p.y > base + 2.0))
+                .map(|(t, _)| *t)
+                .collect::<Vec<_>>(),
+        );
+        // The door is found by its own colour rather than by re-deriving its
+        // position from the constants that drew it: it is the darkest fill on
+        // the house, and it is the only dark one that reaches the ground.
+        let dark = |c: &(u8, u8, u8)| (c.0 as u32 + c.1 as u32 + c.2 as u32) < 300;
+        let door = bbox(
+            &all.iter()
+                .filter(|(t, c)| {
+                    dark(c) && t.iter().any(|p| p.y > base - 0.1 * ppm) && t[0].y > base - ppm
+                })
+                .map(|(t, _)| *t)
+                .collect::<Vec<_>>(),
+        );
+        let off = (path.center().x - door.center().x).abs() / ppm;
+        println!(
+            "door centred at x={:.1} ({:.2} m wide), path at x={:.1}; offset {off:.3} m",
+            door.center().x,
+            door.width() / ppm,
+            path.center().x,
+        );
+        assert!(
+            off < 0.1,
+            "the path is {off:.2} m off the door, so it runs to the wall beside it"
         );
     }
 }
