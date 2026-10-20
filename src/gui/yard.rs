@@ -13,6 +13,7 @@ use crate::App;
 use crate::geometry::hash01;
 use crate::sim::interior::{BoxKind, Material};
 
+use super::backdrop;
 use super::bee;
 use super::overlay;
 use super::palette::lerp;
@@ -20,9 +21,7 @@ use super::palette::lerp;
 /// Base sky/ground/night colours; everything is dimmed toward `NIGHT` by the
 /// current daylight so the yard darkens with the overworld.
 const SKY_TOP: Color32 = Color32::from_rgb(96, 150, 206);
-const SKY_HORIZON: Color32 = Color32::from_rgb(158, 198, 226);
-const GROUND: Color32 = Color32::from_rgb(74, 108, 54);
-const GROUND_DK: Color32 = Color32::from_rgb(58, 90, 44);
+pub(super) const SKY_HORIZON: Color32 = Color32::from_rgb(158, 198, 226);
 /// What an unlit face of something in the yard turns toward.
 const SHADE: Color32 = Color32::from_rgb(40, 44, 60);
 const NIGHT: Color32 = Color32::from_rgb(14, 17, 30);
@@ -227,7 +226,7 @@ fn arc(rect: Rect, horizon: f32, spot: &Spot) -> Arc {
 
 /// Dim `c` toward night by the current daylight `light` (0 = midnight … 1 =
 /// full day), matching the overworld's day/night feel.
-fn dim(c: Color32, light: f32) -> Color32 {
+pub(super) fn dim(c: Color32, light: f32) -> Color32 {
     lerp(NIGHT, c, light.clamp(0.22, 1.0))
 }
 
@@ -272,9 +271,13 @@ pub fn draw_yard(ui: &mut egui::Ui, app: &App, sub_tick: f32) -> Option<usize> {
 
     let horizon = rect.top() + rect.height() * 0.62;
     draw_sky(&painter, rect, horizon, light);
-    draw_ground(&painter, rect, horizon, light);
 
     let apiary = &app.apiaries[app.sel_apiary.min(app.apiaries.len().saturating_sub(1))];
+    // Everything behind the hives comes from the tile the yard stands on and
+    // the ring of tiles around it, so a leatherwood site, a buttongrass moor
+    // and a Midlands paddock are three different pictures.
+    let country = backdrop::Country::read(&app.world, apiary.pos);
+    backdrop::draw(&painter, rect, horizon, light, &country);
     let n = apiary.hives.len();
     if n == 0 {
         painter.text(
@@ -678,26 +681,6 @@ fn draw_sky(painter: &Painter, rect: Rect, horizon: f32, light: f32) {
             0.0,
             col,
         );
-    }
-}
-
-fn draw_ground(painter: &Painter, rect: Rect, horizon: f32, light: f32) {
-    painter.rect_filled(
-        Rect::from_min_max(pos2(rect.left(), horizon), rect.right_bottom()),
-        0.0,
-        dim(GROUND, light),
-    );
-    // A scatter of darker tufts so the grass isn't a flat slab.
-    let rows = ((rect.bottom() - horizon) / 12.0) as i32;
-    for gy in 0..rows {
-        let y = horizon + gy as f32 * 12.0 + 6.0;
-        let cols = (rect.width() / 12.0) as i32;
-        for gx in 0..cols {
-            if hash01(gx, gy, 7) < 0.14 {
-                let x = rect.left() + gx as f32 * 12.0 + 6.0;
-                painter.circle_filled(pos2(x, y), 2.0, dim(GROUND_DK, light));
-            }
-        }
     }
 }
 
