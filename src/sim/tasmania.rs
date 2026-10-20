@@ -1,10 +1,14 @@
 //! The baked Tasmania land + water masks.
 //!
 //! `tasmania_mask.bin.zlib` (land/ocean) and `tasmania_water.bin.zlib` (inland
-//! rivers + lakes) are generated offline by `tools/bake_tasmania.py` from Natural Earth's
-//! public-domain vectors — `ne_10m_land` for the coastline, plus
+//! rivers + lakes) are generated offline by `tools/bake_tasmania.py`. The
+//! coastline is assembled from OpenStreetMap's `natural=coastline` ways
+//! (© OpenStreetMap contributors, ODbL — `tools/fetch_tas_coastline.py`),
+//! which replaced `ne_10m_land` because Natural Earth's 1:10m generalisation
+//! ends the Derwent estuary at -42.780, 5.6 km short of the Bridgewater
+//! causeway. The waterways are still Natural Earth's public-domain vectors —
 //! `ne_10m_rivers_lake_centerlines`, `ne_10m_rivers_australia` and
-//! `ne_10m_lakes` for the waterways (see the design doc §11.5). The Central
+//! `ne_10m_lakes` (see the design doc §11.5). The Central
 //! Plateau lake district (Great Lake, Arthurs, St Clair, ...) is missing from
 //! Natural Earth 1:10m, so those outlines come from OpenStreetMap
 //! (© OpenStreetMap contributors, ODbL — `tools/data/tas_highland_lakes.geojson`,

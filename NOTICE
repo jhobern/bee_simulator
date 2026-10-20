@@ -49,26 +49,31 @@ the Creative Commons Attribution 3.0 Australia licence.
 Licence: https://creativecommons.org/licenses/by/3.0/au/
 
 
-Lakes, rivers and creeks — OpenStreetMap
-----------------------------------------
+Coastline, lakes, rivers and creeks — OpenStreetMap
+---------------------------------------------------
 
-Lake polygons and the river and creek network are derived from OpenStreetMap
-water geometry, used under the Open Database Licence. Attribution is given as
-required by ODbL §4.3.
+The island's outline, its lake polygons and its river and creek network are
+derived from OpenStreetMap geometry, used under the Open Database Licence.
+The coastline is assembled from the ways tagged natural=coastline, which is
+also how the OpenStreetMap project's own published land polygons are made.
+Attribution is given as required by ODbL §4.3.
 
-    Water features © OpenStreetMap contributors, available under the Open
-    Database Licence
+    Coastline and water features © OpenStreetMap contributors, available
+    under the Open Database Licence
 
 Licence: https://opendatacommons.org/licenses/odbl/
 
 
-Coastline — Natural Earth
--------------------------
+River centrelines — Natural Earth
+---------------------------------
 
-The land mask and the trunk river centrelines come from Natural Earth's 1:10m
-physical vectors, which are in the public domain and ask for nothing.
+The trunk river centrelines, and two of the lakes, come from Natural Earth's
+1:10m physical vectors, which are in the public domain and ask for nothing.
+The land mask used to come from them as well; it no longer does, because that
+generalisation ends the Derwent estuary 5.6 km short of the Bridgewater
+causeway.
 
-    Coastline and river centrelines from Natural Earth (naturalearthdata.com),
+    River centrelines and lakes from Natural Earth (naturalearthdata.com),
     public domain
 
 Credited anyway, because a reader comparing this file against

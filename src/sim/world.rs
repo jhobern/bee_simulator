@@ -2436,10 +2436,20 @@ mod tests {
         // 817,026 sites by coincidence, seed 7 falls 6 to 818,284 and seed 42
         // rises 28 to 814,780. A land-mask change cannot be absorbed by draw
         // order and these numbers are the price of it.
+        //
+        // Restated a third time when the coastline was re-cut from the
+        // OpenStreetMap coastline instead of Natural Earth's 1:10m land
+        // polygons, for the same reason and on a far larger scale: 656 hexes
+        // net changed sides island-wide (2,633,487 land hexes to 2,632,831),
+        // and every one of them moves every pass-2 draw after it. Seed 3 goes
+        // 817,026 -> 817,740, seed 7 818,284 -> 821,450, seed 42 814,780 ->
+        // 815,286. The procedural records below did **not** move, and that is
+        // the thing worth checking: the Tasmania mask must not leak into the
+        // map that is made of noise.
         for (seed, len, hash) in [
-            (3u32, 817_026usize, 0xee7d_3f5d_146d_88c5u64),
-            (7, 818_284, 0x3468_b5c2_7bbf_16b5),
-            (42, 814_780, 0xa611_8fdf_5305_2c2d),
+            (3u32, 817_740usize, 0x1be6_7a8d_8b7b_85d6u64),
+            (7, 821_450, 0x4d4d_aac4_0e74_ec9b),
+            (42, 815_286, 0x0ca8_e151_b985_4cbc),
         ] {
             let world = World::from_seed(seed, MapKind::Tasmania);
             assert_eq!(world.flora_sites.len(), len, "Tasmania seed {seed}");
@@ -3397,18 +3407,18 @@ mod tests {
         // species the menu hands back, which is why the one is free and the
         // other is not.
         let a = World::from_seed(3, MapKind::Tasmania);
-        assert_eq!(a.flora_sites.len(), 817_026);
-        assert_eq!(&a.flora_sites[..4], &[2013, 2014, 2016, 4683]);
+        assert_eq!(a.flora_sites.len(), 817_740);
+        assert_eq!(&a.flora_sites[..4], &[2014, 2016, 2018, 4686]);
         assert_eq!(
             &a.flora_sites[a.flora_sites.len() - 4..],
-            &[7_071_910, 7_071_916, 7_074_581, 7_074_584]
+            &[7_100_963, 7_111_630, 7_239_855, 7_242_526]
         );
-        assert_eq!(flora_site_fingerprint(&a), 0xbb0d_661c_d087_3bef);
+        assert_eq!(flora_site_fingerprint(&a), 0x434f_807a_a008_0bb5);
 
         let b = World::from_seed(42, MapKind::Tasmania);
-        assert_eq!(b.flora_sites.len(), 814_780);
-        assert_eq!(&b.flora_sites[..4], &[2012, 2013, 2014, 4684]);
-        assert_eq!(flora_site_fingerprint(&b), 0x3ffc_0dfb_94d1_8dff);
+        assert_eq!(b.flora_sites.len(), 815_286);
+        assert_eq!(&b.flora_sites[..4], &[2013, 2014, 4683, 136_309]);
+        assert_eq!(flora_site_fingerprint(&b), 0x97f6_8172_123f_621d);
 
         // The site list is what a save is keyed on, but the RNG stream that
         // fills it is what decides every patch's size, and a change there would
@@ -3429,8 +3439,15 @@ mod tests {
         // site lists: 49 hexes that were open water became land, and pass 2
         // draws tile by tile in grid order, so everything after Bruny shifts.
         // Seed 3 keeps its count and seed 42 gains 28 sites.
-        assert_eq!(flora_fingerprint(&a), 0xd405_6bf8_223b_7f76);
-        assert_eq!(flora_fingerprint(&b), 0xc3ab_7ab9_2dbf_9bff);
+        //
+        // And a fourth time when the coastline moved to OpenStreetMap. The
+        // tail of seed 3's site list is the clearest sign of what changed:
+        // it used to end at index 7,074,584 and now ends at 7,242,526, which
+        // is further down the grid — the Derwent above Dowsing Point stopped
+        // being dry land, and the last flowering tiles of the island are no
+        // longer where they were.
+        assert_eq!(flora_fingerprint(&a), 0x1736_7167_1929_68ea);
+        assert_eq!(flora_fingerprint(&b), 0xfa94_d0fe_989e_baa7);
     }
 
     #[test]
@@ -3752,6 +3769,17 @@ mod tests {
         // water. The floor is what stops the opposite failure — a future bake
         // that silently loses the lakes would otherwise sail through a
         // ceiling-only test.
+        //
+        // The ceiling was 3.5 while the coastline was Natural Earth's, and it
+        // was loose on purpose: that coastline left the Derwent above Dowsing
+        // Point as dry land, which inflated the land denominator with ground
+        // that is really estuary. Re-cutting the coastline from OpenStreetMap
+        // took the figure from 3.172% to **2.972%** of 2,632,831 land hexes,
+        // so the ceiling comes down to 3.2. That is 0.23 points of headroom
+        // above the measured figure, which is more than the 0.20 points this
+        // change itself moved it; it is not tightened to the real 2.26%
+        // because the map is not there yet and a bound that already fails is
+        // not a bound.
         let (mut land, mut wet) = (0u64, 0u64);
         for (_, _, t) in island_land() {
             land += 1;
@@ -3761,7 +3789,7 @@ mod tests {
         }
         let pct = 100.0 * wet as f64 / land as f64;
         assert!(
-            (1.5..=3.5).contains(&pct),
+            (1.5..=3.2).contains(&pct),
             "inland water is {pct:.2}% of {land} land hexes; the real island is 2.26%"
         );
     }
@@ -3911,15 +3939,18 @@ mod tests {
         // counted. These are named, and they are the ones a player will look
         // for first.
         //
-        // The Derwent (at Bridgewater and at Hobart), Macquarie Harbour and
-        // Port Davey are deliberately absent from this list. They are dry land
-        // on the map today and that is known and recorded: no available source
-        // carries them as areal water — TASVEG's `OAQ` stops at its mapped
-        // extent and OpenStreetMap calls them sea, bounded by coastline ways
-        // rather than polygons — so the fix is a finer land mask, which is a
-        // new download and an island-wide change to which tiles are land. That
-        // is an owner decision which has not been made. Adding them here would
-        // make this test fail for something it is not testing.
+        // The four below the lakes are the estuaries this list used to
+        // disclaim. The disclaimer was half wrong, and the correction is
+        // worth more than the apology: measured against the built map before
+        // anything was changed, Macquarie Harbour, Port Davey and the Derwent
+        // at the Tasman Bridge were **already** open water on all 49 hexes of
+        // a seven-by-seven window. Only the Derwent above Dowsing Point was
+        // dry land, because Natural Earth's estuary ends at -42.780 and the
+        // real tidal water runs 5.6 km further north to the Bridgewater
+        // causeway. They are all named here now that the land mask is cut
+        // from the OpenStreetMap coastline, which carries that reach: at
+        // Bridgewater the same window reads 38 wet hexes of 49, against 13
+        // before.
         let named: &[(&str, f32, f32)] = &[
             ("the Tamar at Legana", 147.05, -41.34),
             ("the Huon at Huonville", 147.05, -43.03),
@@ -3928,6 +3959,10 @@ mod tests {
             ("Great Lake", 146.74, -41.88),
             ("Lake St Clair", 146.18, -42.10),
             ("Lake Pedder", 146.10, -42.93),
+            ("the Derwent at Bridgewater", 147.232, -42.743),
+            ("the Derwent at the Tasman Bridge", 147.343, -42.864),
+            ("Macquarie Harbour", 145.4, -42.3),
+            ("Port Davey", 145.93, -43.33),
         ];
         let w = island();
         for (name, lon, lat) in named {
@@ -3947,9 +3982,11 @@ mod tests {
     #[test]
     fn bruny_island_is_one_island_rather_than_two() {
         // The Neck, the sand spit between North and South Bruny, is missing
-        // from Natural Earth's coastline, so the shipped land mask had Bruny
-        // as two separate landmasses with 4.04 km of open water between their
-        // closest points — about 23 hexes where there is a road. The bake now
+        // from every coastline this bake has tried — Natural Earth dropped it
+        // outright, and OpenStreetMap's draws it too thin to survive an 87 m
+        // cell — so the unbridged land mask has Bruny as two separate
+        // landmasses with 4.04 km of open water between their closest points
+        // — about 23 hexes where there is a road. The bake now
         // bridges it as a deliberate, owner-approved special case for one
         // named landmark (`bridge_the_neck` in `tools/bake_tasmania.py`,
         // which records why it is not a precedent).
@@ -3963,7 +4000,14 @@ mod tests {
         // water and this fails.
         let w = island();
         let start = tasmania::tile_of_lonlat(147.357, -43.077); // Dennes Point
-        let goal = tasmania::tile_of_lonlat(147.3315, -43.3470); // Adventure Bay
+        // Adventure Bay township, on the western shore of the bay. The goal
+        // used to be 147.3315 -- a coordinate read off the bay itself, which
+        // Natural Earth's shoreline sat far enough east of to call land. The
+        // OpenStreetMap coastline does not: measured, that hex and all 48
+        // round it are open water. The township is land under both masks
+        // (Grass under each, measured), is still 30 km from Dennes Point down
+        // the far side of The Neck, and is what the test meant all along.
+        let goal = tasmania::tile_of_lonlat(147.322, -43.348); // Adventure Bay township
         let land = |p: (i32, i32)| w.get(p.0, p.1).is_some_and(|t| t.terrain != Terrain::Water);
         assert!(land(start), "Dennes Point is not land");
         assert!(land(goal), "Adventure Bay is not land");
