@@ -58,9 +58,92 @@ pub fn terrain_color(t: Terrain) -> Color32 {
     }
 }
 
+/// The colour of the ground **underfoot** in a first-person scene — the yard,
+/// the forage scene and the town garden.
+///
+/// This is deliberately not [`terrain_color`], and the difference is the whole
+/// point of the function. The map's colour is a *symbol*: on the overworld a
+/// town is pale grey because grey is what says "built up" next to pasture and
+/// forest, the way it would on a paper map. The scenes are not maps. They are
+/// standing on the ground, and nobody standing in a Tasmanian town is standing
+/// on grey — they are standing on somebody's lawn, which is the same reason
+/// [`super::backdrop::Country::turf`] already gives a town `Turf::Mown`.
+///
+/// Every other terrain *is* its map colour, because for every other terrain the
+/// symbol and the material are the same thing: pasture really is green and
+/// buttongrass moor really is that orange-brown. Town is the only one where the
+/// map is speaking in shorthand, so it is the only one listed here.
+pub fn ground_material(t: Terrain) -> Color32 {
+    match t {
+        // A mown suburban lawn: duller and a shade bluer than open pasture, so
+        // a town still does not look like a grazed paddock from the ground.
+        Terrain::Town => Color32::from_rgb(104, 148, 88),
+        _ => terrain_color(t),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ground in a town is something you could stand on, not the map's
+    /// shorthand for one.
+    ///
+    /// The defect this pins: both first-person scenes took their ground from
+    /// [`terrain_color`], so a town hex — map grey, RGB 202/200/206, with only
+    /// six levels between its lowest and highest channel — painted the whole
+    /// field, the lawn and the garden beds a flat grey, cottage and all.
+    #[test]
+    fn a_town_is_not_standing_on_grey() {
+        let g = ground_material(Terrain::Town);
+        let (r, gr, b) = (g.r() as i32, g.g() as i32, g.b() as i32);
+        let spread = [r, gr, b].iter().max().unwrap() - [r, gr, b].iter().min().unwrap();
+        assert!(
+            spread > 40,
+            "a town's ground is {r}/{gr}/{b}, only {spread} levels from its \
+             lowest channel to its highest — that is a grey, not a ground"
+        );
+        assert!(
+            gr > r && gr > b,
+            "a town's ground is {r}/{gr}/{b}, which is not green: a yard in a \
+             town stands on a mown lawn"
+        );
+    }
+
+    /// ...but a town still must not read as open pasture, or the one terrain
+    /// the player actually lives in stops being recognisable from the ground.
+    #[test]
+    fn a_town_lawn_is_not_a_grazed_paddock() {
+        let town = ground_material(Terrain::Town);
+        let grass = ground_material(Terrain::Grass);
+        let d = (town.r() as i32 - grass.r() as i32).abs()
+            + (town.g() as i32 - grass.g() as i32).abs()
+            + (town.b() as i32 - grass.b() as i32).abs();
+        assert!(
+            d > 30,
+            "a town lawn and a paddock are only {d} levels apart"
+        );
+    }
+
+    /// Town is the *only* terrain whose symbol and material differ. If a second
+    /// one ever needs to, that is a decision worth making on purpose.
+    #[test]
+    fn every_other_terrain_stands_on_its_own_map_colour() {
+        for t in [
+            Terrain::Grass,
+            Terrain::Meadow,
+            Terrain::Forest,
+            Terrain::Water,
+            Terrain::Hill,
+            Terrain::Moor,
+        ] {
+            assert_eq!(
+                ground_material(t),
+                terrain_color(t),
+                "{t:?} should stand on its own map colour"
+            );
+        }
+    }
 
     #[test]
     fn ocean_matches_unexplored_sea() {
