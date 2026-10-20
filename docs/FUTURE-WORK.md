@@ -175,24 +175,6 @@ carried the spit whole. Natural Earth's 1:10m generalisation had simply dropped
 the feature, long before any cell grid was involved. Expect the same class of
 surprise here: resolution is not the only thing a coastline can be missing.
 
-### Hypsometric tint — approved, sequenced after the landscape work
-
-An atlas-style height tint as an alternative to relief shading, selectable from
-`Settings` (`src/gui/mod.rs:386`, per-machine render preferences, deliberately
-unsaved). Must cover every `Terrain`.
-
-The reason it is worth having: relief shading shows only *slope*, so a high flat
-plateau and a low flat plain shade identically — and Tasmania's Central Plateau
-is exactly that case.
-
-### Relief exaggeration slider — approved
-
-`EXAGGERATION` in `src/gui/terrain.rs` is a compile-time constant. The owner
-wants it dialable without a rebuild. Note that `Relief::shade` clamps at
-0.72–1.30, so values much past 20 crush ordinary hillsides against the clamp and
-*lose* shape rather than showing more — the slider should not range far beyond
-it.
-
 ### Two terrain colours that do not read apart
 
 `ui/theme.rs` now has the contrast test the GUI always had
@@ -267,3 +249,8 @@ supports is a strength that varies with lod. That is a change rather than a
 correction, so it is left here rather than taken on the back of a verification
 pass. The diagnostic that produced the table is kept as an ignored test,
 `coarse_relief_bites_as_hard_as_the_close_view`.
+
+The table was measured at the default exaggeration. Exaggeration is now a
+slider, and `src/gui/world.rs` applies it at every lod, so whatever replaces
+the constant has to hold across the dial's range rather than at one point on
+it — and the two interact, because `shade` is not monotonic in slope.
