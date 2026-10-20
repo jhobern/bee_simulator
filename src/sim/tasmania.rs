@@ -364,27 +364,25 @@ impl Layer {
         VegClass::from_code(self.at(x, y))
     }
 
-    /// Whether any cell in the 3x3 block around hex `(x, y)`'s own cell is
-    /// non-zero. [`urban_at`] uses it to find the fringe: TASVEG has no
-    /// "fringe" class, and a ring one cell wide around the mapped urban
-    /// polygons is the closest honest stand-in for the ragged edge where
-    /// gardens give out into paddock.
+    /// Whether any of hex `(x, y)`'s six neighbours falls in a non-zero cell.
     ///
-    /// One cell is about 300 m east-west and 560 m north-south at the baked
-    /// 2296x1360, so this is a fringe of roughly the same width as a street
-    /// of houses backing onto a paddock — not the 2 km rings `TOWNS` drew.
+    /// [`urban_at`] uses it to find the fringe. TASVEG has no "fringe" class —
+    /// it maps what is built on, and stops — so the ragged edge where gardens
+    /// give out into paddock has to be derived, and one hex out from the
+    /// mapped polygons is the narrowest derivation there is.
+    ///
+    /// Deliberately a hex ring rather than a ring of layer cells. The baked
+    /// layer is 2296 x 1360 against the grid's 2670 x 2720, so it is coarser
+    /// than the grid in y by a factor of two; dilating in cell space put a
+    /// fringe two hex rows deep on every edge: 64,479 fringe hexes around
+    /// 26,111 built-up ones, taking urban ground to 3.44% of land against a
+    /// built-up 0.99%. Asking in hex space gives 33,832 and 2.28% — still a
+    /// large ring, because a ring round many small towns is mostly ring, but
+    /// it is now the one-tile skirt the class is meant to describe.
     fn any_near(&self, x: i32, y: i32) -> bool {
-        let c = hex::center(x, y);
-        let sx = ((c.x * self.px) as i32).clamp(0, self.cols - 1);
-        let sy = ((c.y * self.py) as i32).clamp(0, self.rows - 1);
-        for ny in (sy - 1).max(0)..=(sy + 1).min(self.rows - 1) {
-            for nx in (sx - 1).max(0)..=(sx + 1).min(self.cols - 1) {
-                if self.cells[(ny * self.cols + nx) as usize] != 0 {
-                    return true;
-                }
-            }
-        }
-        false
+        hex::neighbors(x, y)
+            .into_iter()
+            .any(|(nx, ny)| self.at(nx, ny) != 0)
     }
 }
 
@@ -822,165 +820,6 @@ impl UrbanClass {
     }
 }
 
-/// A town centre and the three rings around it (see [`TOWNS`]).
-pub struct Town {
-    pub name: &'static str,
-    pub lon: f32,
-    pub lat: f32,
-    /// Radius of the built-up core, in reference-grid tiles (≈340 m).
-    pub core: i32,
-    /// Radius of the suburban ring. Beyond it, `Fringe` out to `fringe`.
-    pub suburb: i32,
-    pub fringe: i32,
-}
-
-/// Tasmania's towns, as centres and footprints.
-///
-/// Centres are standard gazetteer coordinates. The radii are estimates from
-/// each town's built-up extent, in the same reference-grid tiles [`LANDMARKS`]
-/// uses: 18 is about 6 km, 4 about 1.4 km. They are the figures a landcover
-/// layer will one day correct — see [`urban_at`].
-///
-/// Towns deliberately overlap `LANDMARKS` (Devonport sits in the Spreyton
-/// apple country, Huonville in the Huon) and the town wins inside its own
-/// footprint, because a Devonport back garden is not an orchard. They are not
-/// meant to overlap *each other*; the one pair that does, Hobart and Kingston,
-/// really is one continuous run of houses down the Channel Highway, and
-/// [`urban_at`] hands each shared tile to whichever town calls it more
-/// built-up.
-///
-/// [`LANDMARKS`]: super::flora::LANDMARKS
-pub const TOWNS: &[Town] = &[
-    Town {
-        name: "Hobart",
-        lon: 147.33,
-        lat: -42.88,
-        core: 6,
-        suburb: 18,
-        fringe: 26,
-    },
-    Town {
-        name: "Kingston–Blackmans Bay",
-        lon: 147.31,
-        lat: -42.98,
-        core: 3,
-        suburb: 9,
-        fringe: 13,
-    },
-    Town {
-        name: "Launceston",
-        lon: 147.14,
-        lat: -41.43,
-        core: 5,
-        suburb: 14,
-        fringe: 20,
-    },
-    Town {
-        name: "Devonport",
-        lon: 146.35,
-        lat: -41.18,
-        core: 3,
-        suburb: 9,
-        fringe: 13,
-    },
-    Town {
-        name: "Burnie",
-        lon: 145.91,
-        lat: -41.06,
-        core: 3,
-        suburb: 8,
-        fringe: 12,
-    },
-    Town {
-        name: "Ulverstone",
-        lon: 146.18,
-        lat: -41.16,
-        core: 2,
-        suburb: 6,
-        fringe: 9,
-    },
-    Town {
-        name: "New Norfolk",
-        lon: 147.06,
-        lat: -42.78,
-        core: 2,
-        suburb: 5,
-        fringe: 8,
-    },
-    Town {
-        name: "Sorell",
-        lon: 147.57,
-        lat: -42.78,
-        core: 2,
-        suburb: 5,
-        fringe: 8,
-    },
-    Town {
-        name: "George Town",
-        lon: 146.83,
-        lat: -41.11,
-        core: 2,
-        suburb: 5,
-        fringe: 8,
-    },
-    Town {
-        name: "Smithton",
-        lon: 145.12,
-        lat: -40.84,
-        core: 2,
-        suburb: 5,
-        fringe: 8,
-    },
-    Town {
-        name: "Wynyard",
-        lon: 145.73,
-        lat: -40.99,
-        core: 2,
-        suburb: 5,
-        fringe: 8,
-    },
-    Town {
-        name: "Scottsdale",
-        lon: 147.52,
-        lat: -41.17,
-        core: 2,
-        suburb: 4,
-        fringe: 7,
-    },
-    Town {
-        name: "Longford",
-        lon: 147.12,
-        lat: -41.60,
-        core: 2,
-        suburb: 4,
-        fringe: 7,
-    },
-    Town {
-        name: "Deloraine",
-        lon: 146.66,
-        lat: -41.52,
-        core: 2,
-        suburb: 4,
-        fringe: 7,
-    },
-    Town {
-        name: "Huonville",
-        lon: 147.05,
-        lat: -43.03,
-        core: 2,
-        suburb: 4,
-        fringe: 7,
-    },
-    Town {
-        name: "Queenstown",
-        lon: 145.56,
-        lat: -42.08,
-        core: 2,
-        suburb: 5,
-        fringe: 8,
-    },
-];
-
 /// A town placed on the world grid: its centre and rings in **world space**,
 /// where every hex is 1.0 from each of its neighbours.
 ///
@@ -1025,26 +864,6 @@ impl TownSite {
         };
         Some((class, d2))
     }
-}
-
-/// Every [`TOWNS`] entry placed on the Tasmania grid. Radii are scaled from
-/// reference tiles onto the world grid, exactly as a landmark's are, so a town
-/// keeps its real footprint however finely the grid divides the island.
-pub fn town_sites() -> Vec<TownSite> {
-    TOWNS
-        .iter()
-        .map(|town| {
-            let (x, y) = tile_of_lonlat(town.lon, town.lat);
-            let scale = TAS_SCALE as f32;
-            TownSite {
-                name: town.name,
-                centre: hex::center(x, y),
-                core: town.core as f32 * scale,
-                suburb: town.suburb as f32 * scale,
-                fringe: town.fringe as f32 * scale,
-            }
-        })
-        .collect()
 }
 
 /// Radii of a procedural island's towns, in world units — a country town a
@@ -1138,37 +957,56 @@ fn place_procedural_towns(seed: u32) -> std::sync::Arc<[TownSite]> {
 
 /// Whether `(x, y)` is built-up, and how much.
 ///
-/// **This is the seam S12 replaces.** S13 implements it from [`TOWNS`], a
-/// table of real town centres and footprints, for exactly the same reason
+/// **This was the seam S12 replaces, and this is the replacement.** S13 wrote
+/// it against a hand-made table of town centres and radii, for the same reason
 /// `LANDMARKS` is a table: the places are real and the game is set in a real
-/// island. S12 Phase B replaces this body with a TASVEG landcover lookup and
-/// deletes the table. Nothing outside this function may know which it is.
+/// island. The table drew each town as three concentric discs, which is why
+/// the owner reported the cities rendering as grey circles — Hobart is not a
+/// 6 km disc, it is a long thin city squeezed between the Derwent and
+/// kunanyi, and no radius can say that. TASVEG can: its `FUM` (urban) and
+/// `FUR` (urban/residential) polygons are the surveyed built-up extent,
+/// 232 km² and 497 km², 729 km² or 1.06% of the state between them.
+///
+/// `FUM` maps to [`UrbanClass::Centre`] and `FUR` to [`UrbanClass::Suburb`],
+/// which is TASVEG's own distinction between built-up ground and the
+/// residential ground around it. [`UrbanClass::Fringe`] is not a TASVEG class
+/// and is derived as the one-cell ring around the mapped polygons (see
+/// [`Layer::any_near`]), which keeps S13's three-way enum intact without
+/// inventing a code the data does not have.
+///
+/// The procedural map has no landcover at all, so it keeps [`TownSite`] and
+/// its discs. A disc is the honest answer for an invented island: there is no
+/// survey to disagree with it.
 pub fn urban_at(seed: u32, x: i32, y: i32) -> Option<UrbanClass> {
     use std::sync::OnceLock;
-    static TAS: OnceLock<Vec<TownSite>> = OnceLock::new();
-    let p = hex::center(x, y);
-    // Hobart and Kingston share a fringe, so a tile can be claimed twice. The
-    // more built-up claim wins, and between equals the nearer centre does, so
-    // every tile belongs to exactly one town and the answer does not depend on
-    // the order of the table.
-    let settle = |best: &mut Option<(UrbanClass, f32)>, site: &TownSite| {
-        let Some((class, d2)) = site.class_at(p) else {
-            return;
-        };
-        if best.is_none_or(|(b, bd2)| (class.rank(), -d2) > (b.rank(), -bd2)) {
-            *best = Some((class, d2));
-        }
+    static TAS: OnceLock<Layer> = OnceLock::new();
+    let layer = TAS.get_or_init(urban_layer);
+    let class = match layer.at(x, y) {
+        2 => Some(UrbanClass::Centre),
+        1 => Some(UrbanClass::Suburb),
+        _ if layer.any_near(x, y) => Some(UrbanClass::Fringe),
+        _ => None,
     };
-    let mut best = None;
-    for site in TAS.get_or_init(town_sites) {
-        settle(&mut best, site);
-    }
-    if best.is_none() && x < PROC_BLOCK.0 && y < PROC_BLOCK.1 {
+    if class.is_none() && x < PROC_BLOCK.0 && y < PROC_BLOCK.1 {
+        // Procedural towns are placed in the grid's top-left block, which on
+        // the real island is open sea off the north-west corner, so the two
+        // schemes cannot collide. Hobart and Kingston are one continuous run
+        // of houses down the Channel Highway, which TASVEG simply maps as
+        // such; the disc resolver's tie-break between overlapping towns is
+        // still needed here because invented towns can overlap.
+        let mut best: Option<(UrbanClass, f32)> = None;
+        let p = hex::center(x, y);
         for site in procedural_towns(seed).iter() {
-            settle(&mut best, site);
+            let Some((c, d2)) = site.class_at(p) else {
+                continue;
+            };
+            if best.is_none_or(|(b, bd2)| (c.rank(), -d2) > (b.rank(), -bd2)) {
+                best = Some((c, d2));
+            }
         }
+        return best.map(|(c, _)| c);
     }
-    best.map(|(class, _)| class)
+    class
 }
 
 #[cfg(test)]
@@ -1517,64 +1355,141 @@ mod tests {
         );
     }
     #[test]
-    fn the_towns_stand_where_the_towns_stand() {
+    fn the_towns_stand_where_tasveg_maps_them() {
+        // The gazetteer coordinates S13's table was built from, now asked of
+        // the surveyed landcover instead. Each must be built-up ground —
+        // `Centre` or `Suburb`, i.e. a mapped TASVEG urban polygon and not
+        // merely the derived fringe — and still urban a kilometre out.
+        //
+        // A finding worth recording, because it is not what I expected.
+        // TASVEG's `FUM`/`FUR` split is *not* "CBD versus suburb": all three
+        // of these city gazetteer points land on `FUR`, so `urban_at` reads
+        // `Suburb` at the Hobart GPO. `FUM` is real and present — 35 `Centre`
+        // hexes within a kilometre and a half of the GPO, 48 at Launceston,
+        // 8 at Devonport, 8,349 island-wide — but it is mapped as patches
+        // inside the urban area rather than as a single core, so no single
+        // point can be relied on to be `Centre`. That is the data being
+        // honest about a city, and the test asserts what the data supports.
         for (name, lon, lat) in [
             ("Hobart", 147.33, -42.88),
             ("Launceston", 147.14, -41.43),
             ("Devonport", 146.35, -41.18),
         ] {
             let (x, y) = tile_of_lonlat(lon, lat);
-            assert_eq!(urban_at(7, x, y), Some(UrbanClass::Centre), "{name} centre");
-            // A kilometre out in each direction is still the town. Columns are
-            // only `COL_STEP` apart, so east and west take more of them to
-            // cover the same ground than north and south take rows.
+            assert!(
+                matches!(
+                    urban_at(7, x, y),
+                    Some(UrbanClass::Centre | UrbanClass::Suburb)
+                ),
+                "{name} reads {:?}",
+                urban_at(7, x, y)
+            );
+            // A kilometre out in each direction is still the town. Columns
+            // are only `COL_STEP` apart, so east and west take more of them
+            // to cover the same ground than north and south take rows.
             for (dx, dy) in [(7, 0), (-7, 0), (0, 6), (0, -6)] {
                 assert!(
                     urban_at(7, x + dx, y + dy).is_some(),
                     "{name} at ({dx}, {dy})"
                 );
             }
+            let centres = (-12..=12)
+                .flat_map(|dy| (-14..=14).map(move |dx| (dx, dy)))
+                .filter(|&(dx, dy)| urban_at(7, x + dx, y + dy) == Some(UrbanClass::Centre))
+                .count();
+            assert!(centres > 0, "{name} has no built-up core anywhere near it");
         }
-        // Hobart's rings, read outward from the GPO up the Derwent — north,
-        // because south is Kingston and the two towns share their fringe.
-        let (hx, hy) = tile_of_lonlat(147.33, -42.88);
-        assert_eq!(urban_at(7, hx, hy - 20), Some(UrbanClass::Suburb));
-        assert_eq!(urban_at(7, hx, hy - 44), Some(UrbanClass::Fringe));
-        assert_eq!(urban_at(7, hx, hy - 70), None, "open country above Hobart");
     }
 
     #[test]
-    fn town_footprints_do_not_overlap() {
-        let sites = town_sites();
-        for (i, a) in sites.iter().enumerate() {
-            for b in &sites[i + 1..] {
-                let d = a.centre.dist(b.centre);
-                assert!(
-                    d >= a.suburb + b.suburb,
-                    "{} and {} share built-up ground ({d:.1} apart)",
-                    a.name,
-                    b.name
-                );
-                // Only one pair's outermost ring touches at all, and it is the
-                // pair that touches on the ground: Kingston is one continuous
-                // run of houses down the Channel Highway from Hobart. Every
-                // other town stands clear.
-                let pair = [a.name, b.name];
-                if d < a.fringe + b.fringe {
-                    assert!(
-                        pair.contains(&"Hobart") && pair.contains(&"Kingston–Blackmans Bay"),
-                        "{} and {} share a fringe",
-                        a.name,
-                        b.name
-                    );
+    fn the_cities_are_not_grey_circles() {
+        // The defect this stage exists to fix. S13 drew each town as three
+        // concentric discs round a gazetteer point, and the owner reported
+        // the cities rendering as grey circles — which is exactly what they
+        // were. Hobart is not a disc: it is a long thin city wedged between
+        // the Derwent and kunanyi, and no radius can say that.
+        //
+        // Flood the built-up ground Hobart's GPO stands in and measure the
+        // blob. Measured: 2,470 hexes spanning 13.1 km east-west by 20.1 km
+        // north-south, filling 23% of its own bounding box. A disc fills
+        // 78.5% of its box by definition, so the fill fraction is the thing
+        // to assert: at 23% this cannot be a disc however the radii were
+        // chosen, and the bar is set at 50% so that it would still catch a
+        // disc half-clipped by the coastline.
+        let (x, y) = tile_of_lonlat(147.33, -42.88);
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![(x, y)];
+        seen.insert((x, y));
+        let (mut x0, mut x1, mut y0, mut y1) = (x, x, y, y);
+        while let Some((cx, cy)) = stack.pop() {
+            x0 = x0.min(cx);
+            x1 = x1.max(cx);
+            y0 = y0.min(cy);
+            y1 = y1.max(cy);
+            for (nx, ny) in hex::neighbors(cx, cy) {
+                if seen.contains(&(nx, ny)) {
+                    continue;
+                }
+                if matches!(
+                    urban_at(7, nx, ny),
+                    Some(UrbanClass::Centre | UrbanClass::Suburb)
+                ) {
+                    seen.insert((nx, ny));
+                    stack.push((nx, ny));
                 }
             }
         }
-        // Where they do share it, every tile still belongs to exactly one of
-        // them: the more built-up claim wins, and between equals the nearer
-        // centre does.
-        let (kx, ky) = tile_of_lonlat(147.31, -42.98);
-        assert_eq!(urban_at(7, kx, ky), Some(UrbanClass::Centre), "Kingston");
+        assert!(seen.len() > 1_000, "Hobart is only {} hexes", seen.len());
+        let a = hex::center(x0, y0);
+        let b = hex::center(x1, y1);
+        let (w, h) = (b.x - a.x, b.y - a.y);
+        assert!(h > w * 1.2, "Hobart is {w:.1} by {h:.1}, which is round");
+        // One hex covers `hex::COL_STEP` x 1.0 of world area.
+        let fill = seen.len() as f32 * hex::COL_STEP / (w * h);
+        assert!(
+            fill < 0.50,
+            "Hobart fills {:.0}% of its bounding box, which is disc-shaped",
+            fill * 100.0
+        );
+    }
+
+    #[test]
+    fn tasvegs_urban_ground_is_about_a_hundredth_of_the_island() {
+        // S13 assumed 0.5-1.5% of the island was built up and set its garden
+        // weights against that band. TASVEG says 1.06% of the state — `FUM`
+        // 232 km² plus `FUR` 497 km² — so the band held and none of S13's
+        // weights needed revisiting when the table went.
+        //
+        // Measured here against the game's own land definition rather than
+        // against the state's area: 8,349 `Centre` and 17,762 `Suburb` hexes
+        // out of 2,633,438 land hexes, which is 0.99%. The derived fringe
+        // adds 33,832 more, 1.28%, for 2.28% of land urban in some degree.
+        // The fringe is deliberately outside the band being asserted: it is
+        // not built-up ground and S13's weights were never about it.
+        let mask = land_mask();
+        let (mut land, mut built, mut fringe) = (0u32, 0u32, 0u32);
+        for y in 0..TAS_ROWS {
+            for x in 0..TAS_COLS {
+                if !mask[(y * TAS_COLS + x) as usize] {
+                    continue;
+                }
+                land += 1;
+                match urban_at(7, x, y) {
+                    Some(UrbanClass::Centre | UrbanClass::Suburb) => built += 1,
+                    Some(UrbanClass::Fringe) => fringe += 1,
+                    None => {}
+                }
+            }
+        }
+        let share = 100.0 * built as f32 / land as f32;
+        assert!(
+            (0.5..1.5).contains(&share),
+            "built-up ground is {share:.2}% of land, outside S13's assumed band"
+        );
+        assert!(
+            fringe > built,
+            "a one-hex ring round {built} built-up hexes gave only {fringe}"
+        );
     }
 
     #[test]
