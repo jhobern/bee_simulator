@@ -399,11 +399,25 @@ pub(crate) struct Settings {
     /// in the drawing — the vector path has to exist for `Full` whatever this
     /// says.
     pub bee_sprites: bool,
+
+    /// How hard the overworld's relief shading exaggerates the island's
+    /// height, in metres of rise over its whole range.
+    ///
+    /// A dial rather than a constant because the right answer is partly the
+    /// screen's: the measured default reads well here, but a dim panel or a
+    /// small window can want more bite, and a player who wants the map flatter
+    /// should not need a rebuild to get it. See
+    /// [`terrain::DEFAULT_EXAGGERATION`] for where the default comes from and
+    /// [`terrain::MAX_EXAGGERATION`] for why the dial stops where it does.
+    pub exaggeration: f32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { bee_sprites: true }
+        Self {
+            bee_sprites: true,
+            exaggeration: terrain::DEFAULT_EXAGGERATION,
+        }
     }
 }
 
@@ -1507,6 +1521,21 @@ impl GuiApp {
              geometry: three or four times fewer vertices on a busy frame. \
              Turn it off if bees look wrong, or to compare the two drawings.",
             );
+        ui.add(
+            egui::Slider::new(
+                &mut self.settings.exaggeration,
+                0.0..=terrain::MAX_EXAGGERATION,
+            )
+            .text("Relief exaggeration"),
+        )
+        .on_hover_text(
+            "How much the hill shading overstates the island's height. \
+             Tasmania is 1,600 m tall and a hex is 170 m across, so at true \
+             scale even a cliff is a gentle slope and the map shades almost \
+             flat; this is what gives the country its shape. 0 is a flat map. \
+             Past about 20 the steep ground saturates and starts losing shape \
+             rather than gaining it.",
+        );
         ui.separator();
         // The one route a player has to the landscape data's credits. See
         // `crate::credits` for why a dialog they can open is enough.
@@ -3311,6 +3340,7 @@ impl GuiApp {
                         &self.app,
                         &mut self.overview,
                         &mut self.summary,
+                        self.settings,
                         self.cam,
                         self.world_size,
                         sub,

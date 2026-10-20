@@ -24,6 +24,7 @@ use crate::units;
 
 use crate::sim::hex;
 
+use super::Settings;
 use super::flower;
 use super::hex::{HexView, draw_hex_flat};
 use super::overlay;
@@ -565,6 +566,7 @@ pub fn draw_overworld(
     app: &App,
     overview: &mut MapOverview,
     summary: &mut MapSummary,
+    settings: Settings,
     cam: Vec2,
     size: f32,
     sub_tick: f32,
@@ -668,7 +670,7 @@ pub fn draw_overworld(
         // average a whole block of country, so their slopes are gentler than
         // any single tile's — the shading is leaned on harder to compensate,
         // which keeps the island looking like the same island at every zoom.
-        let relief = Relief::new(if lod > 1 { 1.45 } else { 1.0 });
+        let relief = Relief::exaggerated(if lod > 1 { 1.45 } else { 1.0 }, settings.exaggeration);
         if lod > 1 {
             // Coarse cells read the cached pyramid rather than the tiles under
             // them, so bring it up to date first — a band at a time, on a timer.
@@ -1462,7 +1464,16 @@ mod lattice_cache_tests {
             ..Default::default()
         };
         let out = ctx.run_ui(input, |ui| {
-            draw_overworld(ui, app, overview, summary, cam, size, 0.0);
+            draw_overworld(
+                ui,
+                app,
+                overview,
+                summary,
+                Settings::default(),
+                cam,
+                size,
+                0.0,
+            );
         });
         let builds = ctx.data_mut(|d| {
             d.get_temp::<LatticeCache>(lattice_cache_id())
