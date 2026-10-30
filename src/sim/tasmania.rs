@@ -680,6 +680,16 @@ pub enum Region {
 }
 
 impl Region {
+    pub const ALL: [Region; 7] = [
+        Region::WestCoast,
+        Region::NorthWest,
+        Region::BassStrait,
+        Region::Highlands,
+        Region::Midlands,
+        Region::EastCoast,
+        Region::South,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
             Region::WestCoast => "West Coast",

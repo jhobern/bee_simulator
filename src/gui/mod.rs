@@ -324,6 +324,7 @@ enum PanelAction {
     OpenLog,
     /// Open the comb key.
     OpenLegend,
+    OpenCalendar,
     /// Place or lift the queen excluder above the selected frame's box.
     ToggleExcluder,
     /// Buy and place a new apiary on the cursor tile.
@@ -518,6 +519,14 @@ struct GuiApp {
     /// own key permanently beside the frame grid; the graphical view has no
     /// spare column for one, so it is a window the player raises with `k`.
     legend_open: bool,
+    /// Whether the flow calendar is open, and the region it shows (`None`
+    /// follows the selected apiary). GUI-only, not saved.
+    calendar_open: bool,
+    calendar_region: Option<crate::sim::Region>,
+    /// The flow calendar, built when first shown and kept until the world
+    /// changes: it is derived from the island's flora, which a game never
+    /// alters. Keyed by `(World::seed, App::worldgen_count)`.
+    calendar: Option<((u32, u32), crate::sim::calendar::FlowCalendar)>,
     /// Whether the help window is open: the view's keys and the game-wide ones.
     /// It replaced a permanent 220 px column of key hints, most of which the
     /// player stops reading after the first hour, so the space goes to the
@@ -603,6 +612,9 @@ impl GuiApp {
             settings_open: false,
             log_open: false,
             legend_open: false,
+            calendar_open: false,
+            calendar_region: None,
+            calendar: None,
             help_open: false,
             about_open: false,
             status_open: true,
@@ -1736,6 +1748,13 @@ impl GuiApp {
         if ui.button("💰 Shop — buy & sell").clicked() {
             open_shop = true;
         }
+        if ui
+            .button("📅 Flow calendar")
+            .on_hover_text("When each region's flowers yield nectar, month by month")
+            .clicked()
+        {
+            action = Some(PanelAction::OpenCalendar);
+        }
         if !on_dashboard
             && ui
                 .button("📋 Operation dashboard")
@@ -2288,6 +2307,7 @@ impl GuiApp {
                 PanelAction::OpenSettings => self.settings_open = true,
                 PanelAction::OpenLog => self.log_open = true,
                 PanelAction::OpenLegend => self.legend_open = true,
+                PanelAction::OpenCalendar => self.calendar_open = true,
                 PanelAction::ToggleExcluder => self.app.current_hive_mut().toggle_excluder(),
                 PanelAction::BuyApiary => self.app.buy_apiary(),
                 PanelAction::Save => self.app.save_game(),
@@ -3337,6 +3357,161 @@ impl GuiApp {
         self.legend_open = open;
     }
 
+    /// The flow calendar (ROADMAP §8): each flower's nectar, month by month,
+    /// in one region, shaded on one scale for the whole island so regions
+    /// compare at a glance.
+    fn calendar_window(&mut self, ctx: &egui::Context) {
+        use crate::sim::calendar::FlowCalendar;
+        use crate::sim::{Honey, Month, Region};
+        if !self.calendar_open {
+            return;
+        }
+        let key = (self.app.world.seed, self.app.worldgen_count);
+        if self.calendar.as_ref().is_none_or(|(k, _)| *k != key) {
+            self.calendar = Some((key, FlowCalendar::build(&self.app.world)));
+        }
+        let Some((_, cal)) = self.calendar.as_ref() else {
+            return;
+        };
+        let here = self.app.current_apiary().region();
+        let mut region = self.calendar_region.unwrap_or(here);
+        let now = self.app.clock.month() as usize;
+        let mut open = self.calendar_open;
+        egui::Window::new("📅 Flow calendar")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                egui::ComboBox::from_label("Region")
+                    .selected_text(region.name())
+                    .show_ui(ui, |ui| {
+                        for r in Region::ALL {
+                            let label = if r == here {
+                                format!("{} (this apiary)", r.name())
+                            } else {
+                                r.name().to_string()
+                            };
+                            ui.selectable_value(&mut region, r, label);
+                        }
+                    });
+                ui.label(
+                    RichText::new(
+                        "Nectar each flower offers across the region's flowering ground. \
+                         Shading is on one scale for the whole island.",
+                    )
+                    .weak(),
+                );
+                ui.separator();
+                let flow = cal.region(region);
+                let h = ui.text_style_height(&egui::TextStyle::Body);
+                let cell = vec2(h * 1.4, h);
+                let shade = |ui: &mut egui::Ui, c: (u8, u8, u8), v: f32, tip: String| {
+                    let (rect, resp) = ui.allocate_exact_size(cell, egui::Sense::hover());
+                    let a = (v.clamp(0.0, 1.0).sqrt() * 255.0) as u8;
+                    ui.painter().rect_filled(
+                        rect,
+                        2.0,
+                        Color32::from_rgba_unmultiplied(c.0, c.1, c.2, a),
+                    );
+                    ui.painter().rect_stroke(
+                        rect,
+                        2.0,
+                        egui::Stroke::new(0.5, Color32::from_gray(70)),
+                        egui::StrokeKind::Inside,
+                    );
+                    resp.on_hover_text(tip);
+                };
+                let strength = |v: f32| match v {
+                    v if v >= 0.6 => "a strong flow",
+                    v if v >= 0.3 => "a fair flow",
+                    v if v >= 0.08 => "a light flow",
+                    v if v > 0.0 => "a trickle",
+                    _ => "nothing",
+                };
+                egui::Grid::new("flow_calendar")
+                    .num_columns(13)
+                    .spacing([3.0, 3.0])
+                    .show(ui, |ui| {
+                        ui.label("");
+                        for m in 0..12 {
+                            let name = &Month::from_index(m as u64).name()[..1];
+                            let text = RichText::new(name).monospace();
+                            ui.label(if m == now {
+                                text.strong().color(Color32::from_rgb(240, 210, 120))
+                            } else {
+                                text.weak()
+                            });
+                        }
+                        ui.end_row();
+                        let peak = cal.peak().max(1e-6);
+                        let species = flow.species();
+                        for &s in &species {
+                            let variety = Honey::ALL
+                                .into_iter()
+                                .find(|h| h.species() == Some(s) && *h != Honey::Blend);
+                            let name = match variety {
+                                Some(h) => format!("{} ×{:.1}", s.name(), h.price_mul()),
+                                None => s.name().to_string(),
+                            };
+                            let label = ui.label(RichText::new(name));
+                            if variety.is_some() {
+                                label.on_hover_text(
+                                    "Sells as its own honey when a frame is 70% this flower",
+                                );
+                            }
+                            for m in 0..12 {
+                                let v = flow.nectar(s, m) / peak;
+                                let month = Month::from_index(m as u64).name();
+                                shade(
+                                    ui,
+                                    s.color(),
+                                    v,
+                                    format!("{} · {month}: {}", s.name(), strength(v)),
+                                );
+                            }
+                            ui.end_row();
+                        }
+                        if species.is_empty() {
+                            ui.label(RichText::new("No nectar flowers here").weak());
+                            ui.end_row();
+                        }
+                        let (nectar_top, pollen_top) =
+                            (cal.peak_total().max(1e-6), cal.peak_pollen().max(1e-6));
+                        let totals = [
+                            (
+                                "All nectar",
+                                (240, 190, 70),
+                                std::array::from_fn::<f32, 12, _>(|m| flow.total(m) / nectar_top),
+                            ),
+                            (
+                                "Pollen",
+                                (200, 160, 220),
+                                std::array::from_fn::<f32, 12, _>(|m| flow.pollen(m) / pollen_top),
+                            ),
+                        ];
+                        for (name, c, row) in totals {
+                            ui.label(RichText::new(name).strong());
+                            for (m, v) in row.into_iter().enumerate() {
+                                let month = Month::from_index(m as u64).name();
+                                shade(
+                                    ui,
+                                    c,
+                                    v,
+                                    format!(
+                                        "{name} · {month}: {:.0}% of the island's best",
+                                        v * 100.0
+                                    ),
+                                );
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+        self.calendar_region = (region != here).then_some(region);
+        self.calendar_open = open;
+    }
+
     /// The colony event log: the selected hive's rolling history of notices and
     /// alerts, newest first with an in-game timestamp. The TUI's `L` overlay.
     fn log_window(&mut self, ctx: &egui::Context) {
@@ -3629,6 +3804,7 @@ impl GuiApp {
         self.settings_window(&ctx);
         self.log_window(&ctx);
         self.legend_window(&ctx);
+        self.calendar_window(&ctx);
         self.help_window(&ctx);
         self.about_window(&ctx);
         self.busy_window(&ctx);
@@ -4328,6 +4504,33 @@ mod tests {
             gui.legend_window(ui.ctx());
         });
         assert!(gui.legend_open, "drawing the key must not close it");
+    }
+
+    /// The flow calendar is built once per world and redrawn from the cache,
+    /// and a new world gets a calendar of its own.
+    #[test]
+    fn the_flow_calendar_is_built_once_per_world() {
+        let mut gui = gui_with_two_hives();
+        gui.calendar_open = true;
+        let draw = |gui: &mut GuiApp| {
+            let ctx = egui::Context::default();
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                gui.calendar_window(ui.ctx());
+            });
+        };
+        draw(&mut gui);
+        let key = gui.calendar.as_ref().map(|(k, _)| *k);
+        assert!(key.is_some(), "opening the calendar builds it");
+        assert!(gui.calendar_open, "drawing must not close it");
+        draw(&mut gui);
+        assert_eq!(gui.calendar.as_ref().map(|(k, _)| *k), key);
+        gui.app.worldgen_count += 1;
+        draw(&mut gui);
+        assert_ne!(
+            gui.calendar.as_ref().map(|(k, _)| *k),
+            key,
+            "a new world needs a new calendar"
+        );
     }
 
     /// A window that already owns the keyboard keeps `k` to itself, exactly as

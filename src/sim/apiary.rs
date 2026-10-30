@@ -176,6 +176,32 @@ pub const JAR_BASE: f32 = 20.0; // $ per packed jar sold
 pub(crate) const MARKET_SPREAD: f32 = 0.25;
 const MARKET_STEP: f32 = 0.06;
 
+/// One winter's colony losses: the operation's winter mortality, the KPI a
+/// beekeeper is judged on (ROADMAP §8).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Winter {
+    /// The game year the winter closes (the year starts in September, so
+    /// each year ends with its winter; 1 is the first).
+    pub year: u64,
+    /// Colonies alive as the winter began.
+    pub colonies: u32,
+    /// Colonies that died out during it.
+    pub lost: u32,
+}
+
+impl Winter {
+    /// The share of the colonies going into the winter that were lost,
+    /// `0..=1`. Colonies made during the winter are not in the count, so the
+    /// losses are capped at it.
+    pub fn loss_rate(&self) -> f32 {
+        if self.colonies == 0 {
+            0.0
+        } else {
+            self.lost.min(self.colonies) as f32 / self.colonies as f32
+        }
+    }
+}
+
 /// The single, global honey market. Prices wander gently by a bounded random
 /// walk each day so the player can time their sales, but never swing wildly.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]

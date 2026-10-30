@@ -1215,6 +1215,27 @@ impl World {
         })
     }
 
+    /// What each flowering site has growing on it, parallel to
+    /// [`World::flora_sites`]: the cached plan when it is in step, otherwise
+    /// worked out afresh (a world straight from [`World::from_seed`] has not
+    /// planned yet).
+    pub(crate) fn site_plans(&self) -> std::borrow::Cow<'_, [TilePlants]> {
+        if self.flora_plan.len() == self.flora_sites.len() {
+            return std::borrow::Cow::Borrowed(&self.flora_plan);
+        }
+        let landmarks = if self.on_tasmania {
+            landmark_sites()
+        } else {
+            Vec::new()
+        };
+        std::borrow::Cow::Owned(
+            self.flora_sites
+                .par_iter()
+                .map(|&i| self.site_plants(&landmarks, i))
+                .collect(),
+        )
+    }
+
     /// Work out what each flowering site has growing on it and cache it in
     /// [`World::flora_plan`] (see there for why), unless that is already in
     /// step with the flowering index.
@@ -2336,7 +2357,7 @@ fn tile_flora_seed(seed: u32, i: u32) -> u64 {
 /// through [`store_units`] (L1). Without that a finer comb would quietly
 /// starve the island: the same tile would offer a quarter of the nectar while
 /// the bees went on eating the same honey.
-fn patch_cap(density: f32) -> f32 {
+pub(crate) fn patch_cap(density: f32) -> f32 {
     store_units(20.0 + density * 60.0)
 }
 
