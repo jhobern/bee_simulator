@@ -593,7 +593,7 @@ those trees. The beds needed no thinning: both trees stand behind the first bed.
 Pinned by `a_town_orchard_stands_its_trees_in_the_garden`. Whether it *reads*
 as an orchard garden is the owner's eye question.
 
-### Pyramid cold-build spike — measured, fix parked until the machine is free
+### Pyramid cold-build spike — fixed with rayon (about 8× faster)
 
 Diagnosed from an owner report of a lag spike on the first zoom-out past the
 merge threshold, absent on later zooms. `MapSummary::refresh` is called only when
@@ -601,34 +601,32 @@ merge threshold, absent on later zooms. `MapSummary::refresh` is called only whe
 month turn, and every ground-style switch. The `BAND_ROWS = 16` cap applies only
 to the incremental dirty-row path, and all three of those bypass it.
 
-**Measured** on Tasmania, seed 42, release build, 2670×2720 tiles, using an
-ignored test called `pyramid_full_rebuild_timings`:
+**Fix:** `resummarise` fans the finest level's rows across rayon
+(`par_chunks_mut`, filtered to the wanted rows). The finest level dominates the
+cost. The coarser levels still fold serially.
 
-- Each full re-derive took about 550 ms on one core. A quiet refresh took about
-  10 µs.
-- The finest level dominates: about 65 of the roughly 85 ms after the change
-  below.
+**Measured** on a quiet machine (22 cores) with the ignored test
+`pyramid_full_rebuild_timings`: Tasmania, seed 42, release build, 2670×2720
+tiles, 815k flower sites.
 
-**Tried, then parked** because the machine was busy training and later timings
-were too noisy to trust:
+| | cold build | month turn | style switch |
+|---|---|---|---|
+| Serial (before) | ~490 ms | ~485 ms | ~452 ms |
+| Rayon | ~65 ms | ~63 ms | ~60 ms |
 
-1. Fanning the finest level's rows across rayon with `par_chunks_mut`, filtered
-   to the wanted rows, cut the time to about 100 ms. Rayon is already a
-   dependency. That is only 5× on 22 cores, so something serial or
-   memory-bound remains.
-2. Hashing in the per-tile `world.flowers()` lookup. `World::flora_at` is a std
-   `HashMap<u32, u32>` holding 815k sites. It has no contention, because it is
-   read-only. SipHash cost was suspected but **unmeasured**. With every tile
-   explored, so every tile hashes, the run was not clearly slower than fogged,
-   but the machine was at load 28. The next step was an interleaved A/B with
-   `ahash::AHashMap`, which is already in Cargo.lock via egui. A dense
-   `Vec<u32>` index per tile is the other option.
+A quiet refresh stays at about 7 µs.
 
-The WIP diff, with the timing test and the rayon change, was saved outside the
-repo by the agent session that wrote it. To redo it: parallelise `resummarise`'s
-level-0 loop, time it, then A/B the hasher on a quiet machine. Run the full gates
-after, because `only_the_rows_that_changed_are_re_derived` and the seam tests
-cover this path.
+**Hasher A/B:** `World::flora_at` is read for every tile. Switching it from
+SipHash to ahash (done for the forage work, see ROADMAP §3) saved about 3%
+serially (~500 → ~485 ms) and nothing measurable under rayon. Hashing was not
+the bottleneck, so a dense per-tile index isn't worth its memory.
+
+**Still open:** about 63 ms is still a hitch of about 4 frames at a month turn
+or style switch. If that shows, spread the full re-derive over frames like the
+dirty-row path, and keep showing the old pyramid until the new one is done.
+`only_the_rows_that_changed_are_re_derived` and
+`a_change_sweeping_the_whole_map_is_caught_up_over_several_frames` cover the
+row filter (both fail with the filter removed).
 
 ### A few bees in the yard's backdrop trees — done, owner eye-check pending
 
