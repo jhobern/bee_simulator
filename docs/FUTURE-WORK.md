@@ -639,14 +639,27 @@ not solved is that the yard currently consumes no perches at all, so there is no
 consumer to hang this on yet. **Not urgent, and not a defect** — recorded so the
 next person does not read the guard as settled law.
 
-### Deep water in the forage scene
+### Deep water in the forage scene — fixed, owner eye-check pending
 
-Owner report, not urgent. Open ocean well away from the coast still draws
-lilypads and hills behind it, and foragers will fly there. Both halves want
-fixing: the scene should read as open ocean, and deep ocean should not be a valid
-forage target. `ground_at` already computes a usable depth signal — the share of
-the surrounding 5×5 that is wet, 0 for a creek thread and 1 for mid-bay — so no
-new data is needed.
+Owner report: open ocean far from the coast drew lilypads and hills behind it, and
+foragers seemed to fly there.
+
+- **Scene.** `gui/forage.rs` now classifies a water tile as a `Shore`:
+  - `Near`: some land in the 5×5, so the `ground_at` wet share is below 1.
+  - `InSight`: land within geometric sight. That means eye 1.6 m (`EYE_M`) plus
+    the land's elevation and a 20 m canopy, using a horizon of 3.57·√h km, capped
+    at 40 km.
+  - `OutOfSight`: anything else.
+
+  Only `Near` draws reeds, the near bank and rock/pad perches. `OutOfSight` drops
+  the backdrop hills. The result is memoised per tile, because the scene rebuilds
+  every tick.
+- **Foragers.** These were already right structurally: scouts skip water, and the
+  water crew drinks at `World::nearest_water`. A measurement over 642 real
+  destinations on seed 7 found every one in the shallows. The test
+  `the_water_crew_only_drinks_in_the_shallows` pins this, and needs no sim change.
+- **Still open.** The owner needs to look at a mid-Bass-Strait tile and a bay
+  tile and confirm the picture.
 
 ### Moving hives between apiaries
 
