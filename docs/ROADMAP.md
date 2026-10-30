@@ -433,48 +433,60 @@ These are attention multipliers that aren't hardware.
 
 ## 7. Honey by flower source (varietal honey)
 
-Leatherwood commands a premium. Purity depends on where a hive sits and when
-its honey is harvested.
+**Status: built.** Leatherwood commands a premium. Purity depends on where a
+hive sits and when its honey is harvested.
 
-### Decision: a per-box blend
-- **Each box keeps its own honey blend:** the amount of honey from each flower
-  species, stored as a short vector.
-  - When nectar is stored in a box, it adds to that box's blend under the
-    species it came from.
-  - When honey is eaten or moved, it is taken from the blend in proportion.
-  - Nectar moved between boxes (e.g. `clear_brood_nectar` moving it up from
-    brood frames) carries its blend with it.
-- **Why per box:** it rewards the real-world tactic of putting a fresh super
-  on just before a flow and pulling it off just after. It is cheap, and fits
-  the aggregate LOD tier.
-- **Considered and rejected:**
-  - Per-cell provenance: too costly, and complicates nectar movement.
-  - A per-hive blend: can't separate early-season honey from a late
-    leatherwood flow.
+### Decision: a per-frame blend (owner's choice; supersedes per-box)
+- **Each frame keeps its own honey mix** (`interior::HoneyMix`): the units of
+  honey from each flower, keyed by `pollen::Source::code` (0 = unrecorded).
+  - Nectar stored on a frame is credited to the flower the forager worked
+    (`Hive::store` → `fill_cell_from` → `Frame::set_at_from`, `Gain::From`).
+  - Honey eaten, ripened away or cut out leaves every flower's share in
+    proportion (`HoneyMix::lose`).
+  - Nectar carried off the brood frames (`clear_brood_nectar`) takes its
+    source frame's mix with it (`Gain::Like`).
+  - Frames moved between hives (bench, splits) carry the mix with them.
+  - Any write that bypasses `set_at` is caught by `rebuild_bits`, which
+    reconciles the mix to the honey actually on the frame; honey nobody
+    recorded (an old save, a test fixture) becomes "unrecorded" and grades as
+    blend.
+  - Saved with the frame (`#[serde(default)]`), so old saves load as blend.
+- **Why per frame:** a frame is what the player lifts, extracts or cuts, so
+  grading what is in their hand reads naturally. It still rewards putting a
+  fresh super on just before a flow.
+- **Approximation:** grading uses the whole frame's mix, open nectar
+  included.
 
 ### Variety threshold
-- A box's honey is sold as a variety only if **at least a set percentage** of
-  it comes from that species. Start at 70%, in line with `LANDMARK_PURITY`.
-  The threshold can be set per species, e.g. stricter for Leatherwood.
-- Below the threshold, the honey is sold as "Wildflower / blend".
-- Each box is graded separately at harvest. One hive can yield a box of
-  Leatherwood and a box of blend.
-- Price multipliers:
+- A frame sells as a variety if **at least 70%** (`LANDMARK_PURITY`) of its
+  honey came from that flower (`Honey::purity`, one place to make a variety
+  stricter). Otherwise it is "Wildflower blend".
+- Price multipliers (`Honey::price_mul`), applied to **every channel** — cut
+  comb, bulk and jars:
 
   | Honey | Multiplier |
   |---|---|
   | Leatherwood | ×2.5 |
+  | Tea-tree | ×1.8 |
   | Blue Gum, Lavender | ×1.5 |
   | Clover | ×1.2 |
   | Blend | ×1.0 |
+  | Canola | ×0.9 |
 
-- Each variety has its own retail demand curve.
+- Bulk honey and packed jars are kept **per variety** in `Stores`
+  (`honey_kinds`/`jar_kinds`, a `Varieties` breakdown beside the totals; the
+  rest of a total is blend, so old saves load as blend).
+- Packing fills the dearest variety's jars first.
+- **One shared retail round** (owner's choice): customers take the dearest
+  jars first, and a variety only changes the price, not demand.
 
 ### UI
-- The hive view shows each box's blend (e.g. "Leatherwood 78%"), and whether
-  it currently qualifies as a variety. Inspections reveal this.
-- Harvest results list the jars by variety.
-- Inventory is listed by variety.
+- Hive panel: the selected frame's variety with its share and multiplier,
+  or "no flower reaches 70%"; the tooltip lists the full breakdown
+  (`honey::breakdown`).
+- Harvest and comb-sale toasts name the variety.
+- Shop and the apiary supplies list bulk honey and jars by variety; the
+  sell and pack estimates use `App::bulk_value`/`App::packable`.
 
 ---
 
@@ -814,8 +826,8 @@ milestones or permits.
 4. **Queen failure + robbing** (§10).
 5. **Wild colonies** (§12).
 6. **Staff + standing orders** (§9).
-7. **Genetics phase 1** (§11, built), then **varietal honey** (§7), then the
-   **flow calendar + migration** (§8).
+7. **Genetics phase 1** (§11, built), then **varietal honey** (§7, built),
+   then the **flow calendar + migration** (§8).
 8. **Contracts / milestones** (§13).
 9. **Genetics phase 2**, then **varroa via mainland queens**.
 
@@ -842,7 +854,7 @@ milestones or permits.
 | Staff quitting | Never; only the player can let staff go. |
 | Harvest & selling | Harvest is one keeper job: remove supers, extract, pack jars. Selling is instant. |
 | Staff skill | Varies; affects speed, accuracy and mistakes. |
-| Varietal tracking | Blend per box. A box is a variety only if at least a set % (start at 70%) comes from that species (§7). |
+| Varietal tracking | Blend per frame (changed from per box). A frame is a variety only if at least 70% comes from that flower. Leatherwood ×2.5, Tea-tree ×1.8, Blue Gum/Lavender ×1.5, Clover ×1.2, Blend ×1.0, Canola ×0.9 on comb, bulk and jars alike. Stores keep bulk and jars per variety; one shared retail round, dearest jars first (§7). |
 | Hazards | Queen failure and robbing now. Varroa later, only through cheap mainland queens. |
 | Genetics | Buy graded queens first, breed your own later. |
 | Prestige | No prestige reset. |

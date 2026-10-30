@@ -219,6 +219,26 @@ impl ShopQty {
 }
 
 /// Which part of the shop list a row belongs under.
+/// The stores' honey and packed jars by variety ("Leatherwood 4.0 kg, 6
+/// jars · Wildflower blend 2.1 kg"), or `None` when there are none.
+fn varieties_line(stores: &crate::sim::Stores) -> Option<String> {
+    let parts: Vec<String> = crate::sim::Honey::ALL
+        .iter()
+        .filter_map(|&k| {
+            let (honey, jars) = (stores.honey_of(k), stores.jars_of(k));
+            let mut bits = Vec::new();
+            if honey > 0 {
+                bits.push(units::honey_mass(honey as f32));
+            }
+            if jars > 0 {
+                bits.push(format!("{jars} jar{}", if jars == 1 { "" } else { "s" }));
+            }
+            (!bits.is_empty()).then(|| format!("{} {}", k.name(), bits.join(", ")))
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 fn shop_section(row: ShopRow) -> &'static str {
     match row {
         ShopRow::SellBulk | ShopRow::PackJars => "Selling the crop",
@@ -1821,6 +1841,9 @@ impl GuiApp {
                 let s = &ap.stores;
                 hdr(ui, "Supplies");
                 kv(ui, "Bulk honey", units::honey_mass(s.honey as f32));
+                if let Some(line) = varieties_line(s) {
+                    ui.label(RichText::new(line).weak());
+                }
                 let tiers =
                     |arr: &[u16]| format!("{} pine · {} cedar · {} poly", arr[0], arr[1], arr[2]);
                 kv(ui, "Boxes", tiers(&s.boxes));
@@ -2126,6 +2149,28 @@ impl GuiApp {
                         units::honey_mass(nectar as f32)
                     ),
                 );
+                if capped + nectar > 0 {
+                    let mix = &hive.frames[sel].honey_mix;
+                    let kind = hive.frame_variety(sel);
+                    let text = match kind {
+                        crate::sim::Honey::Blend => format!(
+                            "Wildflower blend · no flower reaches {:.0}%",
+                            kind.purity() * 100.0
+                        ),
+                        k => format!(
+                            "{} {:.0}% · sells ×{:.1}",
+                            k.name(),
+                            k.share(mix) * 100.0,
+                            k.price_mul()
+                        ),
+                    };
+                    ui.label(RichText::new(text).weak()).on_hover_text(format!(
+                        "{}\nA frame sells under one flower's name when at least {:.0}% \
+                         of its honey came from it",
+                        crate::sim::honey::breakdown(mix),
+                        kind.purity() * 100.0
+                    ));
+                }
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(has_extractor && capped > 0, egui::Button::new("🍯 Extract"))
@@ -2294,6 +2339,7 @@ impl GuiApp {
             self.app.market.jar,
         );
         let stores = self.app.current_apiary().stores.clone();
+        let bulk_value = self.app.bulk_value(&stores);
         let region = self.app.current_apiary().region().name().to_string();
         let nuc_ready = self.app.nuc_precheck();
         let mut action: Option<ShopRow> = None;
@@ -2335,6 +2381,9 @@ impl GuiApp {
                     ))
                     .weak(),
                 );
+                if let Some(line) = varieties_line(&stores) {
+                    ui.label(RichText::new(line).weak());
+                }
                 ui.separator();
 
                 // How many a buy button takes at once. Stocking up an apiary
@@ -2403,7 +2452,7 @@ impl GuiApp {
                             ) = match *row {
                                 ShopRow::SellBulk => {
                                     let n = stores.honey;
-                                    let value = (n as f32 * mb).round() as u64;
+                                    let value = bulk_value;
                                     (
                                         "Sell bulk honey".into(),
                                         format!("{} » ${value}", units::honey_mass(n as f32)),
@@ -2413,7 +2462,7 @@ impl GuiApp {
                                     )
                                 }
                                 ShopRow::PackJars => {
-                                    let can = (stores.honey / HONEY_PER_JAR).min(stores.jars);
+                                    let can = App::packable(&stores);
                                     (
                                         "Pack jars".into(),
                                         format!(

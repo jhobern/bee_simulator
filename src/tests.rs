@@ -2834,6 +2834,104 @@ fn packing_bulk_selling_and_jar_trickle() {
     assert!(app.wallet > wallet1, "jar sales trickle into the wallet");
 }
 
+/// Fill the selected frame with `cells` cells of honey from `flower` (and the
+/// rest of its honey from clover), leaving the rest of the comb empty.
+fn stock_frame(app: &mut App, flower: crate::sim::flora::Species, of: usize, cells: usize) {
+    use crate::pollen::Source;
+    use crate::sim::flora::Species;
+    use crate::sim::interior::{CELL_UNITS, Cell, Gain, HoneyMix};
+    let fi = app.current_hive().selected_frame;
+    let f = &mut app.current_hive_mut().frames[fi];
+    for c in f.cells.iter_mut() {
+        *c = Cell::Comb;
+    }
+    for i in 0..cells {
+        f.cells[i] = Cell::CappedHoney(CELL_UNITS);
+    }
+    f.honey_mix = HoneyMix::default();
+    let n = cells as f32 * CELL_UNITS;
+    let main = n * of as f32 / cells as f32;
+    f.honey_mix.gain(main, Gain::From(Source::Flower(flower)));
+    f.honey_mix
+        .gain(n - main, Gain::From(Source::Flower(Species::WhiteClover)));
+    app.current_hive_mut().recount();
+}
+
+#[test]
+fn varietal_honey_keeps_its_name_and_price_from_frame_to_sale() {
+    use crate::sim::flora::Species;
+    use crate::sim::{HONEY_PER_JAR, Honey, TICKS_PER_DAY};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+    let mut app = App::new();
+    app.view = crate::app::ViewMode::Hive;
+    let fi = app.current_hive().selected_frame;
+
+    // 80 of 100 cells from leatherwood clears the 70% bar: it is extracted
+    // and stored as leatherwood.
+    stock_frame(&mut app, Species::Leatherwood, 80, 100);
+    assert_eq!(app.current_hive().frame_variety(fi), Honey::Leatherwood);
+    let units = app.current_hive().frame_honey(fi);
+    app.current_apiary_mut().stores.extractor = true;
+    app.on_key(key(KeyCode::Char('X')));
+    let s = &app.current_apiary().stores;
+    assert_eq!(s.honey_of(Honey::Leatherwood), units);
+    assert_eq!(s.honey_of(Honey::Blend), 0);
+
+    // 60% falls short of it: the next frame goes in as blend.
+    stock_frame(&mut app, Species::Leatherwood, 60, 100);
+    assert_eq!(app.current_hive().frame_variety(fi), Honey::Blend);
+    app.on_key(key(KeyCode::Char('X')));
+    assert_eq!(app.current_apiary().stores.honey_of(Honey::Blend), units);
+
+    // Bulk honey sells at each variety's multiplier.
+    let bulk = app.market.bulk;
+    let want = (units as f32 * bulk * 2.5 + units as f32 * bulk).round() as u64;
+    assert_eq!(app.bulk_value(&app.current_apiary().stores), want);
+
+    // Packing fills the dearest jars first: with jars for only part of the
+    // honey, all of them go to leatherwood.
+    let jars = units / HONEY_PER_JAR;
+    assert!(jars >= 2, "the test needs at least two jars of leatherwood");
+    app.current_apiary_mut().stores.jars = jars;
+    app.pack_jars();
+    let s = &app.current_apiary().stores;
+    assert_eq!(s.jars_of(Honey::Leatherwood), jars);
+    assert_eq!(s.jars_of(Honey::Blend), 0);
+    assert_eq!(s.honey_of(Honey::Blend), units, "blend left in bulk");
+
+    // Selling the bulk sells what is left at its own price.
+    let left = app.bulk_value(&app.current_apiary().stores);
+    let wallet0 = app.wallet;
+    app.sell_bulk_honey();
+    assert_eq!(app.wallet, wallet0 + left);
+    assert_eq!(app.current_apiary().stores.honey, 0);
+
+    // Retail customers take the dear jars first and pay their price. A
+    // blend jar on the shelf is left until they run out.
+    let s = &mut app.current_apiary_mut().stores;
+    s.add_jars(Honey::Blend, 1);
+    s.add_jars(Honey::Leatherwood, 20);
+    app.retail = 0.0;
+    let leather0 = app.current_apiary().stores.jars_of(Honey::Leatherwood);
+    let until_day = TICKS_PER_DAY - (app.clock.tick % TICKS_PER_DAY);
+    for _ in 0..until_day {
+        app.tick();
+    }
+    let s = &app.current_apiary().stores;
+    assert!(s.jars_of(Honey::Leatherwood) < leather0, "jars sold");
+    assert_eq!(s.jars_of(Honey::Blend), 1, "the dearer jars go first");
+
+    // Cut comb is graded the same way.
+    app.view = crate::app::ViewMode::Hive;
+    stock_frame(&mut app, Species::Leatherwood, 100, 100);
+    let n = app.current_hive().frame_honey(fi);
+    let wallet0 = app.wallet;
+    app.on_key(key(KeyCode::Char('c')));
+    let comb = (n as f32 * app.market.comb * 2.5).round() as u64;
+    assert_eq!(app.wallet, wallet0 + comb);
+}
+
 #[test]
 fn market_prices_drift_within_bounds() {
     use crate::sim::{BULK_BASE, COMB_BASE, JAR_BASE};

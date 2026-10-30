@@ -2,7 +2,7 @@ use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
 
 use crate::sim::scale::{comb_cells, per_store_unit, store_units};
-use crate::sim::{Hive, Region, Weather, region_of};
+use crate::sim::{Hive, Honey, Region, Varieties, Weather, region_of};
 
 /// The most hives a single apiary can hold (design §2 / §6.4).
 pub const MAX_HIVES_PER_APIARY: usize = 8;
@@ -238,6 +238,50 @@ pub struct Stores {
     /// Jars filled with honey, waiting to sell slowly on the market.
     #[serde(default)]
     pub packed_jars: u32,
+    /// Which varieties of `honey` are in the bulk store; see [`Varieties`].
+    #[serde(default)]
+    pub honey_kinds: Varieties,
+    /// Which varieties the `packed_jars` hold.
+    #[serde(default)]
+    pub jar_kinds: Varieties,
+}
+
+impl Stores {
+    /// Bulk honey of `kind`.
+    pub fn honey_of(&self, kind: Honey) -> u32 {
+        self.honey_kinds.of(kind, self.honey)
+    }
+
+    /// Packed jars of `kind`.
+    pub fn jars_of(&self, kind: Honey) -> u32 {
+        self.jar_kinds.of(kind, self.packed_jars)
+    }
+
+    pub fn add_honey(&mut self, kind: Honey, n: u32) {
+        self.honey = self.honey.saturating_add(n);
+        self.honey_kinds.add(kind, n);
+    }
+
+    /// Take up to `n` bulk honey of `kind`, returning how much came out.
+    pub fn take_honey(&mut self, kind: Honey, n: u32) -> u32 {
+        let n = n.min(self.honey_of(kind));
+        self.honey -= n;
+        self.honey_kinds.take(kind, n);
+        n
+    }
+
+    pub fn add_jars(&mut self, kind: Honey, n: u32) {
+        self.packed_jars = self.packed_jars.saturating_add(n);
+        self.jar_kinds.add(kind, n);
+    }
+
+    /// Take up to `n` packed jars of `kind`, returning how many came out.
+    pub fn take_jars(&mut self, kind: Honey, n: u32) -> u32 {
+        let n = n.min(self.jars_of(kind));
+        self.packed_jars -= n;
+        self.jar_kinds.take(kind, n);
+        n
+    }
 }
 
 /// Where each hive stands in the yard, as `(column, depth)`. Hives are laid

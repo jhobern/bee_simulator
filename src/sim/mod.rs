@@ -5,6 +5,7 @@ pub mod apiary;
 pub mod flora;
 pub mod hex;
 pub mod hive;
+pub mod honey;
 pub mod interior;
 pub mod observation;
 pub mod queen;
@@ -16,6 +17,7 @@ pub mod world;
 
 pub use apiary::*;
 pub use hive::*;
+pub use honey::{Honey, Varieties};
 pub use interior::{BoxKind, Material};
 pub use observation::{Concern, Estimate, Observation, Snapshot};
 pub use queen::{Queen, QueenGrade, QueenSource};
