@@ -524,42 +524,60 @@ hive sits and when its honey is harvested.
   dashboard ("this winter 1 of 20 lost · last winter 12% lost"), red above
   20%, with every year on hover.
 
-### Migration
+### Migration — built
 Move hives between apiaries to chase flows (e.g. Midlands clover in spring,
-then west-coast leatherwood in Jan–Feb).
+then west-coast leatherwood in Jan–Feb). `sim::migration`, driven from
+`App::book_move` / `App::step_moves`.
+
+**Owner's choices** (supersede the earlier sketch):
+- A move is a **scheduled overnight move that needs no keeper**. Keepers
+  (§4) don't exist yet; when they do, a move can become a keeper job.
+- **Vehicles are included.**
+- **No temporary sites**: hives move between yards the player owns.
 
 **Moving a hive:**
-1. Close it up at dusk, once the foragers are home.
-2. Load it.
-3. Drive overnight.
-4. Unload it at the new site.
+1. **Book** during the day: choose hives in the selected apiary, a vehicle and
+   a destination. The hives are tagged (`Hive::bound_for`) and their places at
+   the destination are held (`Apiary::inbound`, counted by `is_full`/`room`),
+   so nothing can fill the yard from under the move. Booked moves can be
+   cancelled until they leave.
+2. **Depart at dusk** (the first dark evening tick, `Clock::is_evening`): the
+   hives are closed up and lifted out of the yard. Any bee still out
+   (travelling or gathering) is shut out and lost. The fuel for the round trip
+   is charged now. If the money has gone by then, the move is called off.
+3. **On the road**, the hives are carried in the move (`Stage::OnRoad`). Their
+   colonies keep living (economy step, daily roll-over, winter tally, season
+   levy) but don't forage. Saved with the game.
+4. **Arrive** at the next sunrise, or later if loading, driving and unloading
+   run past it: `max(dawn, dusk + 2 × load per hive + km ÷ 60 km/h)`. The
+   hives are set down at the new yard; what they knew of the old landscape
+   (`known_flowers`, dance ads, bees' news) is forgotten, and the bees start
+   inside.
+5. **Reorientation:** for one day after arrival the hive forages at
+   `REORIENT_FACTOR` (0.5) of the weather's forage factor.
 
-- On the first day after a move, the bees reorient and forage less.
-- Moving during the day loses the foragers that are out.
-- The move is one keeper job with several stages, sitting in the queue like
-  any other.
+**Vehicles** (bought in the shop, under "Vehicles"; any number may be owned,
+each makes one move at a time). Numbers are placeholders for the balance pass:
 
-**Vehicles:**
+| Vehicle | Capacity | Price | Running cost | Loading |
+|---|---|---|---|---|
+| Ute | 2 hives | $900 | $0.25/km | 10 min/hive |
+| Truck | 8 hives | $2,400 | $0.60/km | 10 min/hive |
+| Truck + forklift | 24 hives | $5,500 | $0.80/km | 2 min/hive |
 
-| Vehicle | Capacity | Notes |
-|---|---|---|
-| Ute | 2 hives | |
-| Truck | 8 hives | |
-| Truck + forklift | 24 hives | Loads faster. |
-
-- Each vehicle has a purchase price and a per-km running cost, and is assigned
-  to a keeper.
-
-**Temporary sites:** a cheaper seasonal rental that covers only the flow
-months; the hives must be moved out afterwards.
-
-**Data:** a `Hive` moves between `Apiary::hives` vectors, and its
-`known_flowers` are reset.
+- Road distance is the hex distance × `KM_PER_HEX` × a 1.3 road factor. A
+  trip is charged both ways.
 
 ### UI
-- A calendar view.
-- A move action: choose the hives, a vehicle and a destination.
-- The map shows the route and an ETA.
+- The calendar view (above).
+- "🚚 Move hives…" in the status panel. It is greyed out with the reason
+  (no vehicle; no second apiary) until a move is possible. The window lists the
+  selected apiary's hives as tick boxes, a vehicle and a destination (with its
+  room), and shows the estimate (km, fuel, departure, opening time) or why it
+  can't be booked. Below are the booked and on-the-road moves, with Cancel on
+  the booked ones.
+- The map draws a booked move as a dashed route and a move on the road as a
+  solid one, with the vehicle travelling along it.
 
 ---
 
@@ -852,7 +870,7 @@ milestones or permits.
 5. **Wild colonies** (§12).
 6. **Staff + standing orders** (§9).
 7. **Genetics phase 1** (§11, built), then **varietal honey** (§7, built),
-   then the **flow calendar + migration** (§8).
+   then the **flow calendar + migration** (§8, built).
 8. **Contracts / milestones** (§13).
 9. **Genetics phase 2**, then **varroa via mainland queens**.
 
@@ -881,6 +899,7 @@ milestones or permits.
 | Staff skill | Varies; affects speed, accuracy and mistakes. |
 | Varietal tracking | Blend per frame (changed from per box). A frame is a variety only if at least 70% comes from that flower. Leatherwood ×2.5, Tea-tree ×1.8, Blue Gum/Lavender ×1.5, Clover ×1.2, Blend ×1.0, Canola ×0.9 on comb, bulk and jars alike. Stores keep bulk and jars per variety; one shared retail round, dearest jars first (§7). |
 | Flow calendar | Free and known from the start, for the whole island: a real beekeeper knows the district's flora (§8). |
+| Migration | A scheduled overnight move with no keeper: book by day, leave at dusk (losing foragers still out), open at dawn, forage at half rate for a day. Vehicles (ute, truck, truck + forklift) are bought; no temporary sites (§8). |
 | Winter mortality | KPI: % of the colonies alive as winter (Jun–Aug) begins that die out before spring, filed per year (§8). |
 | Hazards | Queen failure and robbing now. Varroa later, only through cheap mainland queens. |
 | Genetics | Buy graded queens first, breed your own later. |

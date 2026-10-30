@@ -246,6 +246,7 @@ fn shop_section(row: ShopRow) -> &'static str {
         ShopRow::Nuc => "Bees",
         ShopRow::Kit(_) => "Hive kits",
         ShopRow::Box(_) | ShopRow::HalfBox(_) | ShopRow::Lid(_) | ShopRow::Floor(_) => "Woodenware",
+        ShopRow::Vehicle(_) => "Vehicles",
     }
 }
 
@@ -325,6 +326,8 @@ enum PanelAction {
     /// Open the comb key.
     OpenLegend,
     OpenCalendar,
+    /// Open the hive-moving window.
+    OpenMoves,
     /// Place or lift the queen excluder above the selected frame's box.
     ToggleExcluder,
     /// Buy and place a new apiary on the cursor tile.
@@ -527,6 +530,12 @@ struct GuiApp {
     /// changes: it is derived from the island's flora, which a game never
     /// alters. Keyed by `(World::seed, App::worldgen_count)`.
     calendar: Option<((u32, u32), crate::sim::calendar::FlowCalendar)>,
+    /// The hive-moving window and its half-made booking: which apiary's hives
+    /// the ticks belong to, the ticks, the vehicle and the destination.
+    moves_open: bool,
+    move_pick: (usize, Vec<bool>),
+    move_vehicle: usize,
+    move_to: Option<usize>,
     /// Whether the help window is open: the view's keys and the game-wide ones.
     /// It replaced a permanent 220 px column of key hints, most of which the
     /// player stops reading after the first hour, so the space goes to the
@@ -614,6 +623,10 @@ impl GuiApp {
             legend_open: false,
             calendar_open: false,
             calendar_region: None,
+            moves_open: false,
+            move_pick: (0, Vec::new()),
+            move_vehicle: 0,
+            move_to: None,
             calendar: None,
             help_open: false,
             about_open: false,
@@ -1705,7 +1718,7 @@ impl GuiApp {
         };
 
         // --- Whole operation ------------------------------------------------
-        let hives: usize = a.apiaries.iter().map(|ap| ap.hives.len()).sum();
+        let hives = a.hive_count();
         let bees: usize = a
             .apiaries
             .iter()
@@ -1754,6 +1767,23 @@ impl GuiApp {
             .clicked()
         {
             action = Some(PanelAction::OpenCalendar);
+        }
+        let can_move = if a.vehicles.is_empty() {
+            Err("Buy a ute or truck in the shop to move hives")
+        } else if a.apiaries.len() < 2 {
+            Err("You need a second apiary to move hives to")
+        } else {
+            Ok(())
+        };
+        let move_btn = ui
+            .add_enabled(can_move.is_ok(), egui::Button::new("🚚 Move hives…"))
+            .on_hover_text("Book hives onto a vehicle to move to another apiary overnight");
+        let move_btn = match can_move {
+            Err(why) => move_btn.on_disabled_hover_text(why),
+            Ok(()) => move_btn,
+        };
+        if move_btn.clicked() {
+            action = Some(PanelAction::OpenMoves);
         }
         if !on_dashboard
             && ui
@@ -2308,6 +2338,7 @@ impl GuiApp {
                 PanelAction::OpenLog => self.log_open = true,
                 PanelAction::OpenLegend => self.legend_open = true,
                 PanelAction::OpenCalendar => self.calendar_open = true,
+                PanelAction::OpenMoves => self.moves_open = true,
                 PanelAction::ToggleExcluder => self.app.current_hive_mut().toggle_excluder(),
                 PanelAction::BuyApiary => self.app.buy_apiary(),
                 PanelAction::Save => self.app.save_game(),
@@ -2362,6 +2393,7 @@ impl GuiApp {
         let bulk_value = self.app.bulk_value(&stores);
         let region = self.app.current_apiary().region().name().to_string();
         let nuc_ready = self.app.nuc_precheck();
+        let vehicles = self.app.vehicles.clone();
         let mut action: Option<ShopRow> = None;
         let mut qty = self.shop_qty;
 
@@ -2557,6 +2589,17 @@ impl GuiApp {
                                     format!("${}", FLOOR_COST[t]),
                                     false,
                                     wallet >= FLOOR_COST[t],
+                                ),
+                                ShopRow::Vehicle(v) => (
+                                    v.name().into(),
+                                    format!(
+                                        "{} hives a trip · have {}",
+                                        v.capacity(),
+                                        vehicles.iter().filter(|&&o| o == v).count()
+                                    ),
+                                    format!("${}", v.cost()),
+                                    false,
+                                    wallet >= v.cost(),
                                 ),
                             };
                             let name_col = if sell {
@@ -3512,6 +3555,176 @@ impl GuiApp {
         self.calendar_open = open;
     }
 
+    /// Book hives onto a vehicle to move overnight to another apiary, and see
+    /// or call off the moves already booked (ROADMAP §8).
+    fn moves_window(&mut self, ctx: &egui::Context) {
+        use crate::sim::Clock;
+        use crate::sim::migration::Stage;
+        if !self.moves_open {
+            return;
+        }
+        let from = self.app.sel_apiary;
+        let n_hives = self.app.apiaries[from].hives.len();
+        if self.move_pick.0 != from || self.move_pick.1.len() != n_hives {
+            self.move_pick = (from, vec![false; n_hives]);
+        }
+        let when = |tick: u64| {
+            let c = Clock { tick };
+            let (h, m) = c.hhmm();
+            let days =
+                tick / crate::sim::TICKS_PER_DAY - self.app.clock.tick / crate::sim::TICKS_PER_DAY;
+            let day = match days {
+                0 => "",
+                1 => " tomorrow",
+                _ => " later",
+            };
+            format!("{h:02}:{m:02}{day}")
+        };
+        let picked: Vec<usize> = (self.move_pick.1.iter().enumerate())
+            .filter(|(_, on)| **on)
+            .map(|(i, _)| i)
+            .collect();
+        let to = self
+            .move_to
+            .filter(|&t| t != from && t < self.app.apiaries.len());
+        let est = to.map(|to| self.app.move_precheck(from, &picked, self.move_vehicle, to));
+        let mut book = false;
+        let mut cancel = None;
+        let mut open = self.moves_open;
+        let app = &self.app;
+        let (pick, vehicle, dest) = (
+            &mut self.move_pick.1,
+            &mut self.move_vehicle,
+            &mut self.move_to,
+        );
+        egui::Window::new("🚚 Move hives")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(380.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Hives move overnight: they are closed up at dusk, driven, and \
+                         opened at the new yard at dawn. Foragers still out at dusk are \
+                         lost, and the bees forage less for a day while they learn the \
+                         new site.",
+                    )
+                    .weak(),
+                );
+                ui.separator();
+                ui.label(RichText::new(format!("From {}", app.apiary_name(from))).strong());
+                for (i, hive) in app.apiaries[from].hives.iter().enumerate() {
+                    let label =
+                        format!("Hive {} · {}", i + 1, units::bees(hive.population() as f32));
+                    if hive.bound_for.is_some() {
+                        ui.add_enabled(false, egui::Checkbox::new(&mut true, label))
+                            .on_disabled_hover_text("Already booked on a move");
+                    } else {
+                        ui.checkbox(&mut pick[i], label);
+                    }
+                }
+                ui.add_space(4.0);
+                egui::ComboBox::from_label("Vehicle")
+                    .selected_text(
+                        app.vehicles
+                            .get(*vehicle)
+                            .map_or("—".to_string(), |v| v.name().to_string()),
+                    )
+                    .show_ui(ui, |ui| {
+                        for (i, v) in app.vehicles.iter().enumerate() {
+                            let busy = app.moves.iter().any(|m| m.vehicle == i);
+                            let text = format!(
+                                "{} ({} hives){}",
+                                v.name(),
+                                v.capacity(),
+                                if busy { " · booked" } else { "" }
+                            );
+                            ui.selectable_value(vehicle, i, text);
+                        }
+                    });
+                egui::ComboBox::from_label("To")
+                    .selected_text(
+                        to.map_or("choose an apiary".to_string(), |t| app.apiary_name(t)),
+                    )
+                    .show_ui(ui, |ui| {
+                        for t in (0..app.apiaries.len()).filter(|&t| t != from) {
+                            let text = format!(
+                                "{} · room for {}",
+                                app.apiary_name(t),
+                                app.apiaries[t].room()
+                            );
+                            ui.selectable_value(dest, Some(t), text);
+                        }
+                    });
+                match &est {
+                    None => {
+                        ui.label(RichText::new("Choose where to move them").weak());
+                    }
+                    Some(Err(why)) => {
+                        ui.label(RichText::new(why).color(Color32::from_rgb(230, 150, 90)));
+                    }
+                    Some(Ok(e)) => {
+                        ui.label(format!(
+                            "{:.0} km by road · ${} fuel · leaves {} · opens {}",
+                            e.km,
+                            e.cost,
+                            when(e.depart),
+                            when(e.arrive)
+                        ));
+                    }
+                }
+                if ui
+                    .add_enabled(matches!(est, Some(Ok(_))), egui::Button::new("Book"))
+                    .clicked()
+                {
+                    book = true;
+                }
+                if !app.moves.is_empty() {
+                    ui.separator();
+                    for mv in &app.moves {
+                        let v = app.vehicles.get(mv.vehicle).map_or("?", |v| v.name());
+                        ui.horizontal(|ui| {
+                            let route = format!(
+                                "{v}: {} hive{} {} → {}",
+                                mv.hives,
+                                if mv.hives == 1 { "" } else { "s" },
+                                app.apiary_name(mv.from),
+                                app.apiary_name(mv.to)
+                            );
+                            match &mv.stage {
+                                Stage::Booked => {
+                                    ui.label(format!("{route} · leaves at dusk"));
+                                    if ui.small_button("Cancel").clicked() {
+                                        cancel = Some(mv.id);
+                                    }
+                                }
+                                Stage::OnRoad { arrive, .. } => {
+                                    ui.label(format!(
+                                        "{route} · on the road, opens {}",
+                                        when(*arrive)
+                                    ));
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+        self.moves_open = open;
+        if book
+            && let Some(to) = to
+            && self
+                .app
+                .book_move(from, &picked, self.move_vehicle, to)
+                .is_ok()
+        {
+            self.move_pick.1.fill(false);
+        }
+        if let Some(id) = cancel {
+            self.app.cancel_move(id);
+        }
+    }
+
     /// The colony event log: the selected hive's rolling history of notices and
     /// alerts, newest first with an in-game timestamp. The TUI's `L` overlay.
     fn log_window(&mut self, ctx: &egui::Context) {
@@ -3805,6 +4018,7 @@ impl GuiApp {
         self.log_window(&ctx);
         self.legend_window(&ctx);
         self.calendar_window(&ctx);
+        self.moves_window(&ctx);
         self.help_window(&ctx);
         self.about_window(&ctx);
         self.busy_window(&ctx);
@@ -4504,6 +4718,54 @@ mod tests {
             gui.legend_window(ui.ctx());
         });
         assert!(gui.legend_open, "drawing the key must not close it");
+    }
+
+    /// The move window books what is ticked, forgets the ticks when another
+    /// apiary is selected, and draws a move at every stage.
+    #[test]
+    fn the_move_window_books_the_ticked_hives() {
+        use crate::sim::migration::{Stage, Vehicle};
+        let mut gui = gui_with_two_hives();
+        let mut far = crate::sim::Apiary::with_hive(gui.app.apiaries[0].hives[0].clone());
+        far.pos.0 += 20;
+        far.hives.push(far.hives[0].clone());
+        gui.app.apiaries.push(far);
+        gui.app.vehicles.push(Vehicle::Truck);
+        gui.app.wallet = 10_000;
+        gui.moves_open = true;
+        let draw = |gui: &mut GuiApp| {
+            let ctx = egui::Context::default();
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                gui.moves_window(ui.ctx());
+            });
+        };
+        draw(&mut gui);
+        assert_eq!(gui.move_pick, (0, vec![false, false]));
+        gui.move_pick.1[1] = true;
+        gui.move_to = Some(1);
+        draw(&mut gui);
+        assert!(gui.moves_open, "drawing must not close it");
+        assert_eq!(
+            gui.move_pick.1,
+            vec![false, true],
+            "redrawing keeps the ticks"
+        );
+        gui.app.book_move(0, &[1], 0, 1).unwrap();
+        draw(&mut gui);
+        gui.app.sel_apiary = 1;
+        draw(&mut gui);
+        assert_eq!(
+            gui.move_pick,
+            (1, vec![false, false]),
+            "ticks belong to one yard"
+        );
+        let cargo = vec![gui.app.apiaries[0].hives.remove(1)];
+        gui.app.moves[0].stage = Stage::OnRoad {
+            left: gui.app.clock.tick,
+            arrive: gui.app.clock.tick + 100,
+            cargo,
+        };
+        draw(&mut gui);
     }
 
     /// The flow calendar is built once per world and redrawn from the cache,

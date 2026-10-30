@@ -8,6 +8,7 @@ pub mod hex;
 pub mod hive;
 pub mod honey;
 pub mod interior;
+pub mod migration;
 pub mod observation;
 pub mod queen;
 pub mod scale;

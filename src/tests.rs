@@ -6089,3 +6089,256 @@ fn a_save_from_before_the_island_was_recut_still_opens() {
     };
     assert!(err.contains("older"), "got: {err}");
 }
+
+/// Two yards some way apart, three hives in the first, a truck and money.
+fn two_yards_and_a_truck(seed: u32) -> App {
+    use crate::sim::migration::Vehicle;
+    let mut app = App::with_seed(seed);
+    app.wallet = 20_000;
+    let spare = app.apiaries[0].hives[0].clone();
+    app.apiaries[0].hives.push(spare.clone());
+    app.apiaries[0].hives.push(spare);
+    let home = app.apiaries[0].pos;
+    app.cursor = app
+        .world
+        .tiles()
+        .find(|&(x, y, t)| {
+            crate::sim::hex::distance(home, (x, y)) == 40 && t.terrain != crate::sim::Terrain::Water
+        })
+        .map(|(x, y, _)| (x, y))
+        .expect("dry ground 40 tiles off");
+    app.buy_apiary();
+    assert_eq!(app.apiaries.len(), 2, "{:?}", app.toast());
+    app.sel_apiary = 0;
+    app.sel_hive = 0;
+    app.shop_do(crate::app::ShopRow::Vehicle(Vehicle::Truck));
+    assert_eq!(app.vehicles, vec![Vehicle::Truck]);
+    // Mid-morning, so the move waits for dusk.
+    let mut c = app.clock;
+    c.tick = c.next_sunrise() + 200;
+    app.clock = c;
+    app
+}
+
+#[test]
+fn a_move_leaves_at_dusk_and_opens_the_hives_at_the_new_yard_at_dawn() {
+    use crate::sim::BeeState;
+    use crate::sim::migration::{self, Stage};
+    let mut app = two_yards_and_a_truck(100);
+    let est = app
+        .move_precheck(0, &[0, 2], 0, 1)
+        .expect("the move can be booked");
+    let id = app.book_move(0, &[0, 2], 0, 1).unwrap();
+    assert_eq!(app.apiaries[1].inbound, 2);
+    assert_eq!(app.apiaries[1].room(), crate::sim::MAX_HIVES_PER_APIARY - 3);
+    let tagged: Vec<_> = app.apiaries[0].hives.iter().map(|h| h.bound_for).collect();
+    assert_eq!(tagged, vec![Some(id), None, Some(id)]);
+    assert!(
+        app.move_precheck(0, &[1], 0, 1).is_err(),
+        "the truck is taken"
+    );
+
+    // Nothing happens through the day.
+    let wallet = app.wallet;
+    while matches!(app.moves[0].stage, Stage::Booked) {
+        assert!(!app.clock.is_evening());
+        app.tick();
+        assert!(app.clock.tick <= est.depart, "it left late");
+    }
+    assert_eq!(app.clock.tick, est.depart);
+    assert!(app.clock.is_evening());
+    let cost = migration::trip_cost(crate::sim::migration::Vehicle::Truck, est.km);
+    assert!(cost > 0);
+    assert_eq!(wallet - app.wallet, est.cost);
+    assert_eq!(est.cost, cost);
+    assert_eq!(app.apiaries[0].hives.len(), 1);
+    assert_eq!(app.hive_count(), 4, "hives on the road still count");
+    assert!(app.apiaries[0].hives[0].bound_for.is_none());
+    for hive in app.moves[0].cargo() {
+        assert!(
+            hive.bees
+                .iter()
+                .all(|b| matches!(b.state, BeeState::InHive { .. })),
+            "every bee left aboard is shut in"
+        );
+    }
+
+    while !app.moves.is_empty() {
+        app.tick();
+        assert!(app.clock.tick <= est.arrive, "it arrived late");
+    }
+    assert_eq!(app.clock.tick, est.arrive);
+    assert!(app.clock.is_day(), "the hives are opened at dawn");
+    let yard = &app.apiaries[1];
+    assert_eq!((yard.hives.len(), yard.inbound), (3, 0));
+    let centre: crate::geometry::Vec2 = yard.pos.into();
+    for hive in &yard.hives[1..] {
+        assert_eq!(hive.pos, yard.pos);
+        assert_eq!(hive.water_source, app.world.nearest_water(yard.pos));
+        assert!(
+            hive.known_flowers.is_empty(),
+            "the old landscape is forgotten"
+        );
+        assert!(hive.bees.iter().all(|b| b.pos == centre));
+        assert_eq!(
+            hive.reorient_until,
+            app.clock.tick + crate::sim::TICKS_PER_DAY
+        );
+        assert!(hive.bound_for.is_none());
+    }
+}
+
+#[test]
+fn closing_up_a_hive_loses_the_foragers_that_are_out() {
+    use crate::sim::BeeState;
+    let mut app = App::with_seed(100);
+    let hive = &mut app.apiaries[0].hives[0];
+    let n = hive.bees.len();
+    assert!(n > 10);
+    let tile = hive.pos;
+    for b in &mut hive.bees[..4] {
+        b.state = BeeState::Gathering {
+            tile,
+            kind: crate::sim::Resource::Nectar,
+            ticks_since: 0,
+        };
+    }
+    let from: crate::geometry::Vec2 = tile.into();
+    for b in &mut hive.bees[4..7] {
+        b.state = BeeState::Traveling {
+            from,
+            to: from,
+            depart: 0,
+            arrive: 10,
+            purpose: crate::sim::Purpose::Scout,
+        };
+    }
+    hive.bees[7].state = BeeState::HoldingWater;
+    assert_eq!(hive.close_up(5), 7);
+    assert_eq!(hive.bees.len(), n - 7);
+    assert!(
+        hive.bees
+            .iter()
+            .all(|b| matches!(b.state, BeeState::InHive { .. }))
+    );
+}
+
+#[test]
+fn a_move_is_bounded_by_the_vehicle_the_yard_and_the_wallet() {
+    use crate::sim::migration::Vehicle;
+    let mut app = App::with_seed(100);
+    app.wallet = 20_000;
+    assert!(
+        app.move_precheck(0, &[0], 0, 1)
+            .unwrap_err()
+            .contains("ute"),
+        "no vehicle yet"
+    );
+    let mut app = two_yards_and_a_truck(100);
+    app.vehicles = vec![Vehicle::Ute];
+    assert!(
+        app.move_precheck(0, &[0, 1, 2], 0, 1).is_err(),
+        "a ute takes two"
+    );
+    assert!(
+        app.move_precheck(0, &[0, 1], 0, 0).is_err(),
+        "nowhere to go"
+    );
+    assert!(app.move_precheck(0, &[], 0, 1).is_err(), "nothing to take");
+    // Hold all but one slot at the far yard.
+    app.apiaries[1].inbound = crate::sim::MAX_HIVES_PER_APIARY - 2;
+    assert!(
+        app.move_precheck(0, &[0, 1], 0, 1).is_err(),
+        "no room for two"
+    );
+    assert!(app.move_precheck(0, &[0], 0, 1).is_ok(), "room for one");
+    app.apiaries[1].inbound = 0;
+    let est = app.move_precheck(0, &[0, 1], 0, 1).unwrap();
+    app.wallet = est.cost - 1;
+    assert!(
+        app.move_precheck(0, &[0, 1], 0, 1).is_err(),
+        "can't buy fuel"
+    );
+    app.wallet = est.cost;
+    let id = app.book_move(0, &[0, 1], 0, 1).unwrap();
+    assert!(
+        app.move_precheck(0, &[1, 2], 1, 1).is_err(),
+        "no second vehicle"
+    );
+    app.vehicles.push(Vehicle::Ute);
+    assert!(
+        app.move_precheck(0, &[1, 2], 1, 1).is_err(),
+        "hive 1 is booked"
+    );
+    assert!(app.move_precheck(0, &[2], 1, 1).is_ok());
+    // Calling it off frees the hives and the slots.
+    assert!(app.cancel_move(id));
+    assert!(app.moves.is_empty());
+    assert_eq!(app.apiaries[1].inbound, 0);
+    assert!(app.apiaries[0].hives.iter().all(|h| h.bound_for.is_none()));
+    // A move whose fuel money has gone by dusk is called off, not driven.
+    app.book_move(0, &[0, 1], 0, 1).unwrap();
+    app.wallet = 0;
+    while !app.moves.is_empty() {
+        app.tick();
+    }
+    assert_eq!(app.apiaries[0].hives.len(), 3);
+    assert_eq!(app.apiaries[1].inbound, 0);
+}
+
+#[test]
+fn a_hive_on_the_road_survives_a_save() {
+    use crate::sim::migration::Stage;
+    let mut app = two_yards_and_a_truck(100);
+    app.book_move(0, &[1], 0, 1).unwrap();
+    while matches!(app.moves[0].stage, Stage::Booked) {
+        app.tick();
+    }
+    // The colony aboard keeps living: its bees still eat.
+    let eaten = app.moves[0].cargo()[0].day.honey_adults;
+    for _ in 0..20 {
+        app.tick();
+    }
+    assert!(app.moves[0].cargo()[0].day.honey_adults > eaten);
+    let bees = app.moves[0].cargo()[0].bees.len();
+    let bytes = app.encode_save().unwrap();
+    let mut back = App::with_seed(100);
+    back.apply_snapshot(App::decode_save(&bytes).unwrap());
+    assert_eq!(back.vehicles, app.vehicles);
+    assert_eq!(back.moves.len(), 1);
+    assert_eq!(back.moves[0].cargo()[0].bees.len(), bees);
+    assert_eq!(back.apiaries[1].inbound, 1);
+    assert_eq!(back.hive_count(), 4);
+    while !back.moves.is_empty() {
+        back.tick();
+    }
+    assert_eq!(back.apiaries[1].hives.len(), 2);
+}
+
+#[test]
+fn a_hive_just_moved_forages_less_on_its_first_day() {
+    use crate::sim::{DAYS_PER_MONTH, TICKS_PER_DAY};
+    // A November day, from sunrise to just before midnight's tally.
+    let november = |seed| {
+        let mut app = App::with_seed(seed);
+        app.clock.tick = 2 * DAYS_PER_MONTH * TICKS_PER_DAY;
+        app.clock.tick = app.clock.next_sunrise();
+        app
+    };
+    let mut a = november(100);
+    let mut b = november(100);
+    b.apiaries[0].hives[0].reorient_until = b.clock.tick + TICKS_PER_DAY;
+    let take = |app: &mut App| {
+        while !(app.clock.tick + 1).is_multiple_of(TICKS_PER_DAY) {
+            app.tick();
+        }
+        let d = &app.apiaries[0].hives[0].day;
+        d.nectar_in + d.pollen_in
+    };
+    let (settled, moved) = (take(&mut a), take(&mut b));
+    assert!(settled > 0.0, "a November day should bring something in");
+    assert!(
+        moved < settled * 0.8,
+        "reorienting {moved} vs settled {settled}"
+    );
+}

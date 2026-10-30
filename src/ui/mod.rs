@@ -321,6 +321,13 @@ fn draw_shop(frame: &mut Frame, app: &App) {
                     false,
                     app.wallet >= FLOOR_COST[t],
                 ),
+                ShopRow::Vehicle(v) => (
+                    v.name().into(),
+                    format!("{} hives a trip", v.capacity()),
+                    Some(v.cost()),
+                    false,
+                    app.wallet >= v.cost(),
+                ),
             };
         let selected = i == app.shop_sel;
         let marker = if selected { "\u{25b8} " } else { "  " };

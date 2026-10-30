@@ -676,10 +676,12 @@ foragers seemed to fly there.
 - **Still open.** The owner needs to look at a mid-Bass-Strait tile and a bay
   tile and confirm the picture.
 
-### Moving hives between apiaries
+### Moving hives between apiaries — done
 
-Owner design intent, not scoped. See §2.1 for the decision that already leans on
-it.
+Built as overnight migration with vehicles: see ROADMAP §8 "Migration" and
+`src/sim/migration.rs`. Still open: owner eye-check of the "🚚 Move hives…"
+window and the map route, and the balance pass on vehicle prices and running
+costs.
 
 ### A lod-dependent relief strength — done, owner eye-check pending
 

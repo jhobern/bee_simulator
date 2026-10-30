@@ -454,6 +454,49 @@ impl Clock {
         self.light() > 0.0
     }
 
+    /// Whether it is dark on the evening side of midnight: after today's
+    /// sunset, before midnight.
+    pub fn is_evening(&self) -> bool {
+        !self.is_day() && self.time_of_day() > 0.5
+    }
+
+    /// The first tick after this one at which the sun is up.
+    pub fn next_sunrise(&self) -> u64 {
+        self.next_edge(true)
+    }
+
+    /// The first tick after this one at which the sun is down after a day.
+    pub fn next_dusk(&self) -> u64 {
+        self.next_edge(false)
+    }
+
+    fn next_edge(&self, rising: bool) -> u64 {
+        let day0 = self.tick - self.tick % TICKS_PER_DAY;
+        for d in 0..3 {
+            let mut c = *self;
+            c.tick = day0 + d * TICKS_PER_DAY;
+            let (sr, ss) = c.sun_times();
+            let at = if rising { sr } else { ss };
+            // Start at the analytic edge and step onto the exact tick, so the
+            // answer agrees with `is_day` tick for tick.
+            c.tick += (at * TICKS_PER_DAY as f32) as u64;
+            if c.is_day() == rising {
+                while c.is_day() == rising {
+                    c.tick -= 1;
+                }
+                c.tick += 1;
+            } else {
+                while c.is_day() != rising {
+                    c.tick += 1;
+                }
+            }
+            if c.tick > self.tick {
+                return c.tick;
+            }
+        }
+        unreachable!("the sun rises and sets every day")
+    }
+
     /// Clock time as (hours, minutes).
     pub fn hhmm(&self) -> (u32, u32) {
         let mins = (self.time_of_day() * 24.0 * 60.0) as u32 % (24 * 60);
@@ -1527,6 +1570,23 @@ mod tests {
             summer.ticks_until_dusk() > winter.ticks_until_dusk(),
             "summer should offer more foraging daylight than winter"
         );
+    }
+
+    #[test]
+    fn the_next_sunrise_and_dusk_are_the_edges_of_daylight() {
+        for (day, frac) in [(0, 0.1), (0, 0.5), (0, 0.95), (2, 0.3), (2, 0.8)] {
+            let c = clock_at(day, frac);
+            for (edge, rising) in [(c.next_sunrise(), true), (c.next_dusk(), false)] {
+                assert!(edge > c.tick && edge - c.tick <= TICKS_PER_DAY);
+                let mut at = c;
+                at.tick = edge;
+                assert_eq!(at.is_day(), rising);
+                at.tick = edge - 1;
+                if at.tick > c.tick {
+                    assert_eq!(at.is_day(), !rising);
+                }
+            }
+        }
     }
 
     #[test]

@@ -864,6 +864,33 @@ pub fn draw_overworld(
         }
     }
 
+    // Hive moves: a dashed route while booked, a solid one with the vehicle
+    // along it once on the road (ROADMAP §8).
+    for mv in &app.moves {
+        let (a, b) = (app.apiaries[mv.from].pos, app.apiaries[mv.to].pos);
+        let (a, b) = (view.tile_center(a.0, a.1), view.tile_center(b.0, b.1));
+        let col = Color32::from_rgb(255, 196, 90);
+        let w = (size * 0.12).max(1.5);
+        if mv.on_road() {
+            painter.line_segment([a, b], Stroke::new(w, col));
+            let at = a + (b - a) * mv.progress(app.clock.tick);
+            painter.text(
+                at,
+                egui::Align2::CENTER_CENTER,
+                "🚚",
+                egui::FontId::proportional((size * 1.2).max(12.0)),
+                Color32::WHITE,
+            );
+        } else {
+            painter.extend(Shape::dashed_line(
+                &[a, b],
+                Stroke::new(w, col),
+                (size * 0.6).max(4.0),
+                (size * 0.4).max(3.0),
+            ));
+        }
+    }
+
     // Apiary markers (the selected one highlighted) and their bees.
     // Two hex radii a tile is a little more than the true spacing, so the
     // margin errs on the side of watching.
