@@ -4,8 +4,8 @@ use std::time::Duration;
 // std's `Instant` panics in the browser; `web_time` is std's own on native.
 use web_time::Instant;
 
-use rand::SeedableRng;
 use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 
 use crate::keys::{KeyCode, KeyEvent, KeyEventKind};
@@ -17,8 +17,9 @@ use crate::sim::{
     APIARY_COST, Apiary, BOX_COST, BoxKind, Clock, EXTRACTOR_COST, FEED_COST, FEED_PACK,
     FLOOR_COST, HALF_BOX_COST, HIVE_LEVY, HONEY_PER_JAR, Hive, HiveSettings, JAR_PACK,
     JAR_PACK_COST, KIT_COST, LID_COST, MIN_APIARY_DIST, MapKind, Market, Material, Month, MsgLevel,
-    N_TIERS, NUC_COST, NUC_FRAMES, PATTY_COST, PATTY_PACK, QUEEN_COST, RETAIL_BASE, RETAIL_CAP,
-    RETAIL_DECAY, RETAIL_GAIN, Resource, SITE_FEE, Season, TICKS_PER_DAY, Terrain, Weather, World,
+    N_TIERS, NUC_COST, NUC_FRAMES, PATTY_COST, PATTY_PACK, QUEEN_COST, Queen, QueenGrade,
+    RETAIL_BASE, RETAIL_CAP, RETAIL_DECAY, RETAIL_GAIN, Resource, SITE_FEE, Season, TICKS_PER_DAY,
+    Terrain, Weather, World,
 };
 use crate::storage;
 
@@ -2600,16 +2601,19 @@ impl App {
         buy_queen_requested: bool,
     ) -> Result<bool, &'static str> {
         let slots: Vec<Option<usize>> = take.iter().map(|&fi| Some(fi)).collect();
-        self.perform_split_slots(&slots, buy_queen_requested)
+        self.perform_split_slots(&slots, buy_queen_requested.then_some(QueenGrade::Standard))
     }
 
     /// [`perform_split`](Self::perform_split) with each parent frame hung in a
     /// chosen slot of the nucleus box: `slots[i]` is the parent frame for
     /// nucleus slot `i`, or `None` to leave it as foundation.
+    ///
+    /// `queen` is the grade of queen to buy for the nucleus, if any; without
+    /// one (or the money for it) the nucleus rears a daughter of the parent's.
     pub fn perform_split_slots(
         &mut self,
         slots: &[Option<usize>],
-        buy_queen_requested: bool,
+        queen: Option<QueenGrade>,
     ) -> Result<bool, &'static str> {
         let a = self.sel_apiary;
         if self.apiaries[a].next_slot_offset().is_none() {
@@ -2618,9 +2622,9 @@ impl App {
         let Some(kit) = self.take_hive_woodenware(a) else {
             return Err("Split needs a spare box, lid and floor");
         };
-        let buy_queen = buy_queen_requested && self.wallet >= QUEEN_COST;
-        if buy_queen {
-            self.wallet -= QUEEN_COST;
+        let buy_queen = queen.filter(|g| self.wallet >= g.cost());
+        if let Some(grade) = buy_queen {
+            self.wallet -= grade.cost();
         }
 
         // The split's bees rejoin the apiary on its own tile so the whole yard
@@ -2630,11 +2634,33 @@ impl App {
         let now = self.clock.tick;
         let parent = self.sel_hive;
         let mut child = self.apiaries[a].hives[parent].split_into_slots(pos, now, slots);
-        if buy_queen {
-            child.requeen();
+        if let Some(grade) = buy_queen {
+            child.requeen(Queen::bought(grade, self.rng.random(), now));
         }
         self.hive_new_colony(a, child, kit);
-        Ok(buy_queen)
+        Ok(buy_queen.is_some())
+    }
+
+    /// Buy a queen of `grade` and introduce her to the selected hive, replacing
+    /// whatever queen it has (or ending its queenless spell). Returns a
+    /// player-facing reason when it can't be done.
+    pub fn buy_queen(&mut self, grade: QueenGrade) -> Result<(), &'static str> {
+        let (a, h) = (self.sel_apiary, self.sel_hive);
+        if self
+            .apiaries
+            .get(a)
+            .and_then(|ap| ap.hives.get(h))
+            .is_none()
+        {
+            return Err("No hive selected");
+        }
+        if self.wallet < grade.cost() {
+            return Err("Not enough money for a queen");
+        }
+        self.wallet -= grade.cost();
+        let queen = Queen::bought(grade, self.rng.random(), self.clock.tick);
+        self.apiaries[a].hives[h].requeen(queen);
+        Ok(())
     }
 
     /// Whether the selected apiary can take a bought nucleus colony right now:

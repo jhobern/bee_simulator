@@ -242,6 +242,35 @@ fn swatch(ui: &mut egui::Ui, c: crate::comb_palette::Rgb) {
         .rect_filled(rect, 2.0, Color32::from_rgb(c.0, c.1, c.2));
 }
 
+/// What the player knows about a hive's queen: where she came from, which
+/// line she is of, and how long she has been laying. Her traits stay hidden
+/// until there are records to reveal them (ROADMAP §6).
+fn queen_label(queen: &crate::sim::Queen, tick: u64) -> String {
+    use crate::sim::QueenSource;
+    let days = tick.saturating_sub(queen.born) / TICKS_PER_DAY;
+    let line = queen.line_tag();
+    match queen.source {
+        QueenSource::Stock => format!("Stock queen · {days}d"),
+        QueenSource::Bought(grade) => format!("{} queen · line {line} · {days}d", grade.name()),
+        QueenSource::Reared => format!(
+            "Reared queen · line {line}, gen {} · {days}d",
+            queen.generation
+        ),
+    }
+}
+
+fn queen_grade_blurb(grade: crate::sim::QueenGrade) -> &'static str {
+    match grade {
+        crate::sim::QueenGrade::Standard => {
+            "An ordinary mated queen. Most are average; some are better, some worse."
+        }
+        crate::sim::QueenGrade::Select => {
+            "From a breeder's selected lines: better on average, and more predictable. \
+             Her daughters drift back toward average unless you buy the line in again."
+        }
+    }
+}
+
 enum PanelAction {
     /// Spin the selected frame's honey into the apiary's bulk store.
     Extract,
@@ -267,6 +296,8 @@ enum PanelAction {
     Feed,
     /// Give the selected hive a pollen patty.
     Patty,
+    /// Buy a queen of this grade for the selected hive.
+    BuyQueen(crate::sim::QueenGrade),
     /// Open the colony-settings window.
     OpenSettings,
     /// Open the colony event-log window.
@@ -502,6 +533,7 @@ struct GuiApp {
     /// nucleus box, and whether to buy it a laying queen.
     split_slots: [Option<usize>; FRAMES_PER_BOX],
     split_buy_queen: bool,
+    split_queen_grade: crate::sim::QueenGrade,
     last: Instant,
     acc: Duration,
     /// The last sub-tick fraction worked out while running. Held across a pause
@@ -559,6 +591,7 @@ impl GuiApp {
             quitting: false,
             split_slots: [None; FRAMES_PER_BOX],
             split_buy_queen: false,
+            split_queen_grade: crate::sim::QueenGrade::Standard,
             last: Instant::now(),
             acc: Duration::ZERO,
             sub: 0.0,
@@ -1830,6 +1863,22 @@ impl GuiApp {
                     .color(Color32::from_rgb(240, 140, 200)),
             );
         }
+        ui.label(RichText::new(queen_label(&hive.queen, a.clock.tick)).weak());
+        ui.horizontal(|ui| {
+            ui.label("Requeen:");
+            for grade in crate::sim::QueenGrade::ALL {
+                if ui
+                    .add_enabled(
+                        a.wallet >= grade.cost(),
+                        egui::Button::new(format!("👑 {} ${}", grade.name(), grade.cost())),
+                    )
+                    .on_hover_text(queen_grade_blurb(grade))
+                    .clicked()
+                {
+                    action = Some(PanelAction::BuyQueen(grade));
+                }
+            }
+        });
 
         let brood_cells = (c.eggs + c.larvae + c.capped) as f32;
         kv(
@@ -2181,6 +2230,14 @@ impl GuiApp {
                     let (ai, hi) = (self.app.sel_apiary, self.app.sel_hive);
                     self.app.feed_patty(ai, hi);
                 }
+                PanelAction::BuyQueen(grade) => match self.app.buy_queen(grade) {
+                    Ok(()) => self.app.set_toast(format!(
+                        "Introduced a {} queen (${})",
+                        grade.name(),
+                        grade.cost()
+                    )),
+                    Err(why) => self.app.set_toast(why),
+                },
             }
         }
     }
@@ -2588,7 +2645,7 @@ impl GuiApp {
     /// rearranged within the nucleus, or dragged back home. Nothing moves in the
     /// sim until the split is confirmed; drives [`App::perform_split_slots`].
     fn draw_split_view(&mut self, ui: &mut egui::Ui) {
-        use crate::sim::{Hive, Material, QUEEN_COST};
+        use crate::sim::{Hive, Material, QUEEN_COST, QueenGrade};
 
         let full = ui.available_rect_before_wrap();
         let stack_w = (full.width() * 0.17).clamp(110.0, 190.0);
@@ -2779,20 +2836,38 @@ impl GuiApp {
             }
             ui.separator();
 
-            // Optionally buy the nucleus a laying queen.
+            // Optionally buy the nucleus a laying queen, at a chosen grade.
             let afford_queen = wallet >= QUEEN_COST;
             ui.add_enabled(
                 afford_queen,
-                egui::Checkbox::new(
-                    &mut self.split_buy_queen,
-                    format!("Buy a laying queen (${QUEEN_COST})"),
-                ),
+                egui::Checkbox::new(&mut self.split_buy_queen, "Buy a laying queen"),
             );
+            ui.add_enabled_ui(self.split_buy_queen && afford_queen, |ui| {
+                for grade in QueenGrade::ALL {
+                    if ui
+                        .add_enabled(
+                            wallet >= grade.cost(),
+                            egui::RadioButton::new(
+                                self.split_queen_grade == grade,
+                                format!("{} (${})", grade.name(), grade.cost()),
+                            ),
+                        )
+                        .on_hover_text(queen_grade_blurb(grade))
+                        .clicked()
+                    {
+                        self.split_queen_grade = grade;
+                    }
+                }
+            });
+            // A grade the wallet can no longer stand falls back to Standard.
+            if wallet < self.split_queen_grade.cost() {
+                self.split_queen_grade = QueenGrade::Standard;
+            }
             ui.label(
                 RichText::new(if self.split_buy_queen && afford_queen {
                     "The nucleus starts with a laying queen."
                 } else {
-                    "Queenless — it rears its own queen in ~half a season."
+                    "Queenless — it rears a daughter of this hive's queen in ~half a season."
                 })
                 .weak(),
             );
@@ -2829,7 +2904,7 @@ impl GuiApp {
         }
         if do_split {
             let slots = std::mem::replace(&mut self.split_slots, [None; FRAMES_PER_BOX]);
-            let buy = self.split_buy_queen;
+            let buy = self.split_buy_queen.then_some(self.split_queen_grade);
             match self.app.perform_split_slots(&slots, buy) {
                 Ok(true) => self
                     .app

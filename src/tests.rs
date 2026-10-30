@@ -2351,6 +2351,75 @@ fn perform_split_moves_a_frame_and_can_buy_a_queen() {
     assert_eq!(stores.floors[0], 0, "the floor was consumed");
 }
 
+/// Genetics phase 1: a split either rears a daughter of the parent's queen,
+/// from her line, or takes a bought queen of the chosen grade and price. A
+/// queen bought for a queenright hive replaces the one it had.
+#[test]
+fn a_split_rears_from_the_parents_line_or_takes_a_bought_grade() {
+    use crate::sim::interior::{CELL_UNITS, Cell};
+    use crate::sim::{QueenGrade, QueenSource, SELECT_QUEEN_COST};
+    let ready = |app: &mut App| {
+        let ap = app.current_apiary_mut();
+        ap.stores.boxes[0] = 1;
+        ap.stores.lids[0] = 1;
+        ap.stores.floors[0] = 1;
+        for c in app.current_hive_mut().frames[0].cells.iter_mut() {
+            *c = Cell::Honey(CELL_UNITS);
+        }
+        app.current_hive_mut().recount();
+    };
+
+    let mut app = App::new();
+    ready(&mut app);
+    let mother = app.current_hive().queen;
+    app.perform_split(&[0], false).expect("the split succeeds");
+    let reared = app.current_hive().queen;
+    assert_eq!(reared.source, QueenSource::Reared);
+    assert_eq!(
+        reared.line, mother.line,
+        "the nucleus rears from the parent's line"
+    );
+    assert_eq!(reared.generation, mother.generation + 1);
+    assert_eq!(
+        reared.born,
+        app.current_hive().queenless_until.unwrap(),
+        "she is born when she starts laying"
+    );
+
+    let mut app = App::new();
+    ready(&mut app);
+    app.wallet = SELECT_QUEEN_COST + 5;
+    let mut slots = [None; crate::sim::interior::FRAMES_PER_BOX];
+    slots[0] = Some(0);
+    assert!(
+        app.perform_split_slots(&slots, Some(QueenGrade::Select))
+            .expect("the split succeeds")
+    );
+    assert_eq!(
+        app.wallet, 5,
+        "a Select queen costs more than a Standard one"
+    );
+    assert_eq!(
+        app.current_hive().queen.source,
+        QueenSource::Bought(QueenGrade::Select)
+    );
+
+    // Requeening a queenright hive replaces her and takes the money.
+    app.wallet = SELECT_QUEEN_COST - 1;
+    assert!(
+        app.buy_queen(QueenGrade::Select).is_err(),
+        "not enough money"
+    );
+    let old = app.current_hive().queen;
+    app.buy_queen(QueenGrade::Standard)
+        .expect("a Standard queen is affordable");
+    assert_eq!(app.wallet, SELECT_QUEEN_COST - 1 - crate::sim::QUEEN_COST);
+    let new = app.current_hive().queen;
+    assert_eq!(new.source, QueenSource::Bought(QueenGrade::Standard));
+    assert_ne!(new.line, old.line, "a bought queen founds her own line");
+    assert!(!app.current_hive().is_queenless());
+}
+
 #[test]
 fn perform_split_slots_hangs_each_frame_in_its_chosen_slot() {
     use crate::sim::interior::{CELL_UNITS, Cell};
@@ -2372,7 +2441,7 @@ fn perform_split_slots_hangs_each_frame_in_its_chosen_slot() {
     slots[6] = Some(0);
     slots[7] = Some(0);
     let parent = app.sel_hive;
-    app.perform_split_slots(&slots, false)
+    app.perform_split_slots(&slots, None)
         .expect("the split succeeds");
 
     let child = app.current_hive();

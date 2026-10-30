@@ -427,6 +427,7 @@ fn a_congested_colony_throws_a_swarm_then_waits_out_the_cooldown() {
         b.dies = 30_000;
     }
     let before = hive.bees.len();
+    let mother = hive.queen;
 
     // Six days in (past the 5-day cooldown, Spring) and on an economy tick.
     let clock = Clock {
@@ -446,6 +447,11 @@ fn a_congested_colony_throws_a_swarm_then_waits_out_the_cooldown() {
         hive.bees.len()
     );
     assert_eq!(hive.last_swarm, clock.tick);
+    assert_eq!(
+        hive.queen,
+        mother.daughter(clock.tick),
+        "the old queen left with the swarm, and a daughter of hers took over"
+    );
 
     // Immediately afterwards the cooldown blocks a second split.
     let pop_after = hive.bees.len();
@@ -4652,5 +4658,98 @@ fn a_legacy_colony_lands_on_the_new_time_scale() {
     assert!(
         hive.bees[1].born < hive.bees[0].born,
         "the older bee must still be the older bee"
+    );
+}
+
+/// Genetics phase 1: a hardy queen's winter bees live longer than a frail
+/// queen's, from the same draws. Summer bees are untouched.
+#[test]
+fn a_hardy_queens_winter_bees_outlive_a_frail_ones() {
+    // March: the days are shortening, so a bee emerging into an empty nest is
+    // a winter bee.
+    let clock = Clock {
+        tick: 26 * TICKS_PER_DAY,
+    };
+    assert!(season_closing(&clock));
+    assert_eq!(clock.tick % ECON_INTERVAL, 0);
+    let mean_life = |hardiness: f32| -> f32 {
+        let mut rng = StdRng::seed_from_u64(31);
+        let mut hive = Hive::new((5, 5), 0, &mut rng);
+        hive.clear_brood_for_test();
+        hive.queenless_until = Some(u64::MAX);
+        hive.queen.traits.hardiness = hardiness;
+        for ci in 0..200 {
+            hive.set_cell(
+                BROOD_FRAMES[0],
+                ci,
+                Cell::Capped {
+                    age: CAPPED_TICKS - 1,
+                },
+            );
+        }
+        hive.now = clock.tick;
+        hive.economy_step(&clock, 15.0, &mut rng);
+        let lives: Vec<f32> = hive
+            .bees
+            .iter()
+            .filter(|b| b.born == clock.tick)
+            .map(|b| {
+                assert!(b.winter, "an empty nest in autumn rears winter bees");
+                (b.dies - b.born) as f32
+            })
+            .collect();
+        assert!(
+            lives.len() > 100,
+            "the capped frame emerged ({})",
+            lives.len()
+        );
+        lives.iter().sum::<f32>() / lives.len() as f32
+    };
+    let (frail, average, hardy) = (mean_life(-1.0), mean_life(0.0), mean_life(1.0));
+    assert!(
+        frail < average * 0.9 && hardy > average * 1.1,
+        "hardiness should move winter lifespan: {frail:.0} < {average:.0} < {hardy:.0}"
+    );
+}
+
+/// Genetics phase 1: a productive queen lays more than an unproductive one,
+/// on bare comb so the box is not what limits her (see the warning on the
+/// laying rate in `economy.rs`).
+#[test]
+fn a_productive_queen_lays_more() {
+    use crate::sim::scale::real_days;
+    let clock0 = 10 * TICKS_PER_DAY;
+    let laid = |productivity: f32| -> u32 {
+        let mut rng = StdRng::seed_from_u64(13);
+        let mut hive = Hive::new((5, 5), 0, &mut rng);
+        draw_all_comb(&mut hive);
+        for fi in 0..hive.frames.len() {
+            if !BROOD_FRAMES.contains(&fi) {
+                hive.frames[fi].cells.fill(Cell::Honey(CELL_UNITS));
+            }
+        }
+        hive.frames[BROOD_FRAMES[0]].cells[..60].fill(Cell::BeeBread(CELL_UNITS));
+        hive.recount();
+        let mid = real_days((NURSE_AGE_FIRST_DAYS + NURSE_AGE_LAST_DAYS) / 2.0);
+        for b in &mut hive.bees {
+            b.winter = false;
+            b.born = clock0 - mid;
+            b.dies = b.born + real_days(SUMMER_LIFE_MAX_DAYS);
+        }
+        hive.pollen_fresh = 1.0e6;
+        hive.queen.traits.productivity = productivity;
+        let mut tick = clock0;
+        for _ in 0..8 {
+            let clock = Clock { tick };
+            hive.economy_step(&clock, 25.0, &mut rng);
+            tick += ECON_INTERVAL;
+        }
+        hive.counts.eggs + hive.counts.larvae + hive.counts.capped
+    };
+    let (poor, average, good) = (laid(-1.0), laid(0.0), laid(1.0));
+    assert!(average > 50, "the colony should be laying ({average})");
+    assert!(
+        (poor as f32) < average as f32 * 0.92 && good as f32 > average as f32 * 1.08,
+        "productivity should move laying: {poor} < {average} < {good}"
     );
 }
