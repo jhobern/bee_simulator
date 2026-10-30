@@ -853,7 +853,7 @@ pub struct Hive {
     /// colony's real recruitment behaviour. Rebuilt continuously from foraging,
     /// so it is never persisted.
     #[serde(skip)]
-    flower_ads: std::collections::HashMap<(i32, i32), f32>,
+    flower_ads: ahash::AHashMap<(i32, i32), f32>,
     /// Interior-view animation only; rebuilt each tick while the hive view is
     /// open, so it is never persisted.
     #[serde(skip)]
@@ -889,6 +889,10 @@ pub struct Hive {
     /// span covers exactly the ticks since (see [`Hive::forage_gap`]).
     #[serde(skip)]
     pub(crate) foraged_to: u64,
+    /// How much of the ground around the hive is already all seen, so that
+    /// flights over it can skip lifting fog that isn't there.
+    #[serde(skip)]
+    pub(crate) seen_around: SeenAround,
     /// Number of water carriers currently loitering at the hive with water
     /// ready for cooling (recomputed each forage step).
     pub water: u32,
@@ -1010,6 +1014,67 @@ fn default_hive_temp() -> f32 {
 /// stepped once per this many ticks rather than every tick. See
 /// [`Hive::forage_span`].
 pub const LOD_STEP: u64 = 10;
+
+/// A disc about a hive in which every tile has been seen.
+///
+/// Every flight lifts the fog along its path, which means walking the hexes
+/// under it. Around an established hive that ground was all seen long ago, and
+/// the walk changes nothing; this lets a flight that stays inside the disc
+/// skip it. The disc only grows, a ring at a time as scouting finishes each
+/// one, and starts again if the world ever fogs a tile over or the hive moves.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SeenAround {
+    /// Rings known to be all seen: every tile closer than this, in hexes.
+    pub rings: i32,
+    /// [`super::World::refogged`] when the rings were counted.
+    refogged: u64,
+    /// The tile the rings were counted about.
+    pos: (i32, i32),
+    /// Next tick to look whether another ring has been finished.
+    next_look: u64,
+}
+
+impl SeenAround {
+    /// How often to look for a newly finished ring, in ticks.
+    const LOOK_EVERY: u64 = 100;
+    /// No further out than this: a forager's reach.
+    const MAX_RINGS: i32 = 48;
+
+    /// Bring the count up to date with `world` around `pos`.
+    pub fn update(&mut self, world: &super::World, pos: (i32, i32), tick: u64) {
+        if world.refogged() != self.refogged || pos != self.pos {
+            *self = SeenAround {
+                refogged: world.refogged(),
+                pos,
+                ..Default::default()
+            };
+        }
+        if tick < self.next_look {
+            return;
+        }
+        self.next_look = tick + Self::LOOK_EVERY;
+        while self.rings < Self::MAX_RINGS
+            && super::hex::ring(pos.0, pos.1, self.rings)
+                .iter()
+                .all(|&(x, y)| world.nothing_to_reveal(x, y))
+        {
+            self.rings += 1;
+        }
+    }
+
+    /// Whether every tile a straight flight from `a` to `b` crosses is seen,
+    /// for a hive centred on `center`.
+    ///
+    /// A tile `k` hexes out has its centre at least `k·√3/2` away (tile centres
+    /// are one apart), and a point lies within the circumradius (`1/√3`) of its
+    /// own tile's centre. So a point closer than `rings·√3/2 − 1/√3` lies in a
+    /// tile inside the disc, and a straight segment whose ends both do never
+    /// leaves it.
+    pub fn covers(&self, center: Vec2, a: Vec2, b: Vec2) -> bool {
+        let safe = self.rings as f32 * 0.866 - 0.578 - 0.01;
+        safe > 0.0 && center.dist(a) < safe && center.dist(b) < safe
+    }
+}
 
 // Foraging tuning.
 const FLIGHT_SPEED: f32 = 0.22;
@@ -1728,7 +1793,7 @@ impl Hive {
             bees: Vec::new(),
             settings: SeasonalSettings::default(),
             known_flowers: Vec::new(),
-            flower_ads: std::collections::HashMap::new(),
+            flower_ads: ahash::AHashMap::new(),
             hall_bees: Vec::new(),
             work_spots: Vec::new(),
             snap: Vec::new(),
@@ -1738,6 +1803,7 @@ impl Hive {
             log: Vec::new(),
             now,
             foraged_to: now,
+            seen_around: SeenAround::default(),
             water: 0,
             water_source: None,
             hive_temp: BROOD_IDEAL,

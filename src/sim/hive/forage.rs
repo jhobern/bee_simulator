@@ -69,6 +69,7 @@ impl Hive {
         let season = clock.season();
         let flight_speed = FLIGHT_SPEED * flight_mul.max(0.1);
         let center: Vec2 = self.pos.into();
+        self.seen_around.update(world, self.pos, tick);
         let want_pollen = rng.random::<f32>() < self.effective_pollen_ratio(season);
         // How much daylight is left before dusk; foragers won't set out on a
         // round trip they can't finish before dark.
@@ -135,7 +136,9 @@ impl Hive {
                     let prev_t = tick.saturating_sub(dt).saturating_sub(depart) as f32 / denom;
                     let prev = from.lerp(to, prev_t);
                     bee.pos = from.lerp(to, t);
-                    reveal_segment(world, prev, bee.pos, &mut trail);
+                    if !self.seen_around.covers(center, prev, bee.pos) {
+                        reveal_segment(world, prev, bee.pos, &mut trail);
+                    }
                     if tick >= arrive {
                         bee.pos = to;
                         let landed = at(arrive);
@@ -982,6 +985,65 @@ mod reveal_tests {
             }
         }
         v
+    }
+
+    /// A flight the seen disc says it covers really does stay on seen ground:
+    /// every hex a reveal would walk is inside the counted rings. Checked by
+    /// brute force over many flights, including ones grazing the edge.
+    #[test]
+    fn a_covered_flight_crosses_only_seen_ground() {
+        use crate::sim::hive::SeenAround;
+        use rand::SeedableRng;
+
+        let mut world = blank_world(41);
+        let hive = (20, 20);
+        for (x, y) in hex::disc(hive.0, hive.1, 9) {
+            world.reveal(x, y);
+        }
+        let mut seen = SeenAround::default();
+        seen.update(&world, hive, 0);
+        assert_eq!(seen.rings, 10, "rings 0 to 9 are all seen");
+
+        let center = hex::center(hive.0, hive.1);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+        let mut path = Vec::new();
+        let mut covered = 0;
+        for _ in 0..20_000 {
+            let mut pt = || {
+                let a = rng.random::<f32>() * std::f32::consts::TAU;
+                let r = rng.random::<f32>() * 10.0;
+                Vec2::new(center.x + r * a.cos(), center.y + r * a.sin())
+            };
+            let (a, b) = (pt(), pt());
+            if !seen.covers(center, a, b) {
+                continue;
+            }
+            covered += 1;
+            path.clear();
+            hex::line(a, b, &mut path);
+            for &t in &path {
+                assert!(
+                    hex::distance(t, hive) < seen.rings,
+                    "{a:?}->{b:?} crosses {t:?}, outside the seen disc"
+                );
+            }
+        }
+        assert!(covered > 1000, "too few flights covered: {covered}");
+
+        // Fogging a tile over again forgets the disc, which is counted afresh
+        // up to the hole: rings 0 to 2 are still all seen.
+        world.set_explored(hive.0 + 3, hive.1, false);
+        seen.update(&world, hive, 1);
+        assert_eq!(seen.rings, 3);
+
+        // So does moving the hive: one hex over, the hole is two rings out.
+        seen.update(&world, (hive.0 + 1, hive.1), 2);
+        assert_eq!(seen.rings, 2);
+
+        // And loading a save's fog, which may have seen less.
+        world.set_fog_bits(&[]);
+        seen.update(&world, (hive.0 + 1, hive.1), 3);
+        assert_eq!(seen.rings, 0);
     }
 
     #[test]

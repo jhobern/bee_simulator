@@ -5606,6 +5606,76 @@ fn sim_cost_report() {
     );
 }
 
+/// What the fast tier (ROADMAP §3) saves: CPU per game-day for a working
+/// operation, every hive detailed against every hive fast, and what that means
+/// for the speeds the GUI offers.
+///
+/// Both runs warm the same seeded operation identically (in the fast tier, to
+/// save time), so they measure the same days of the same colonies.
+#[test]
+#[ignore = "fast-tier cost report; run with --release --ignored --nocapture"]
+fn lod_cost_report() {
+    use crate::app::Speed;
+    use crate::sim::TICKS_PER_DAY;
+    use crate::sim::hive::Hive;
+    use rand::SeedableRng;
+    use std::time::Instant;
+
+    let hives: usize = std::env::var("LOD_HIVES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
+    let warm_days: u64 = std::env::var("LOD_WARM")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60);
+    const MEASURE_DAYS: u64 = 4;
+
+    let build = || -> App {
+        let mut app = App::with_seed(42);
+        let pos = app.apiaries[0].pos;
+        while app.apiaries[0].hives.len() < hives {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(app.apiaries[0].hives.len() as u64);
+            let mut hive = Hive::new(pos, app.clock.tick, &mut rng);
+            hive.water_source = app.world.nearest_water(pos);
+            app.apiaries[0].hives.push(hive);
+        }
+        for h in &mut app.apiaries[0].hives {
+            while h.boxes() < 2 && h.add_box() {}
+        }
+        app.watched = Some(Vec::new());
+        for _ in 0..warm_days * TICKS_PER_DAY {
+            app.tick();
+        }
+        app
+    };
+    let base = build();
+    let bees: usize = base.apiaries[0].hives.iter().map(|h| h.bees.len()).sum();
+    println!(
+        "hives={hives} agents={bees} month={:?} day={}",
+        base.clock.month(),
+        base.clock.total_days()
+    );
+    let mut per_tick = Vec::new();
+    for (name, watched) in [("detailed", None), ("fast", Some(Vec::new()))] {
+        let mut app = build();
+        app.watched = watched;
+        let t = Instant::now();
+        for _ in 0..MEASURE_DAYS * TICKS_PER_DAY {
+            app.tick();
+        }
+        let s = t.elapsed().as_secs_f64();
+        let us = s * 1e6 / (MEASURE_DAYS * TICKS_PER_DAY) as f64;
+        per_tick.push(us);
+        println!(
+            "{name}: {:.1} ms per game-day, {us:.1} us per tick, max speed {:.0}x",
+            s * 1e3 / MEASURE_DAYS as f64,
+            Speed::X1.tick_interval().unwrap().as_secs_f64() * 1e6 / us
+        );
+    }
+    println!("speed-up {:.2}x", per_tick[0] / per_tick[1]);
+}
+
 /// The test map is a fixture, but it is also a map the player can actually
 /// play: a hand-laid grid of 35 tiles is small enough that a careless
 /// assumption about map size (or about there being land in every direction)
