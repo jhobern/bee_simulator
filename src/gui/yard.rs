@@ -386,7 +386,7 @@ pub fn draw_yard(ui: &mut egui::Ui, app: &App, sub_tick: f32) -> Option<usize> {
     // the ring of tiles around it, so a leatherwood site, a buttongrass moor
     // and a Midlands paddock are three different pictures.
     let country = backdrop::Country::read(&app.world, apiary.pos);
-    backdrop::draw(&painter, rect, horizon, &air, &country);
+    let roosts = backdrop::draw(&painter, rect, horizon, &air, &country);
     let n = apiary.hives.len();
     if n == 0 {
         painter.text(
@@ -501,6 +501,30 @@ pub fn draw_yard(ui: &mut egui::Ui, app: &App, sub_tick: f32) -> Option<usize> {
         }
     }
     ui.data_mut(|d| d.insert_temp(traffic_id, traffic));
+
+    // A few bees working the near backdrop trees, behind everything else in
+    // the yard. They are not hive traffic: no lane leads to them and they do
+    // not fly, so they come and go with the colony's foraging rather than at
+    // the top of a loop.
+    if !roosts.is_empty() {
+        for spot in &spots {
+            let hi = spot.hi;
+            for j in 0..tree_bees(apiary.hives[hi].bees_foraging()) {
+                let ha = |k: u32| hash01(hi as i32, j as i32, 900 + k);
+                let roost = roosts[(ha(0) * roosts.len() as f32) as usize % roosts.len()];
+                let (at, face) = hover(roost, time, ha(1), ha(2));
+                draw_bee(
+                    &painter,
+                    at,
+                    TREE_BEE_R,
+                    time,
+                    (hi * 97 + 50 + j) as u64,
+                    light,
+                    face,
+                );
+            }
+        }
+    }
 
     for b in &behind {
         draw_bee(&painter, b.at, b.r, time, b.seed, light, b.face);
@@ -825,6 +849,40 @@ fn bee_count(foraging: usize) -> usize {
         .clamp(1.0, POOL as f32) as usize
 }
 
+/// How many bees one hive shows in the backdrop trees: none unless it has
+/// foragers out, and never more than [`TREE_BEES_MAX`].
+///
+/// The owner asked for "just a few". Scaled off the same slot count as the
+/// hive's traffic ([`bee_count`]), so a weak colony shows one and a strong one
+/// shows the cap.
+fn tree_bees(foraging: usize) -> usize {
+    bee_count(foraging).div_ceil(4).min(TREE_BEES_MAX)
+}
+
+/// See [`tree_bees`].
+const TREE_BEES_MAX: usize = 3;
+
+/// The radius a bee in the backdrop trees is drawn at, in pixels.
+///
+/// Not projected, because projection gives nothing visible. The yard's own
+/// bees are already over life: `0.08` of a 0.414 m box, about 33 mm. At the
+/// near treeline's scale that is 0.14 px for gums on pasture (4.2 px/m on a
+/// 1600x1000 panel), and still well under a pixel for the tallest stands. So
+/// this is a floor. It is a 3 px speck, deliberately well under the hive bees'
+/// 2.6 px radius, so it reads as an insect in the canopy rather than one the
+/// size of a branch.
+const TREE_BEE_R: f32 = 1.5;
+
+/// Where a tree bee is at `time`, and which way she faces: a slow figure of
+/// eight over the crown, so she reads as working it rather than pinned to it.
+fn hover(roost: backdrop::Roost, time: f32, phase: f32, pace: f32) -> (Pos2, f32) {
+    let w = 0.6 + 0.5 * pace;
+    let t = time * w + phase * std::f32::consts::TAU;
+    let at = roost.pos + vec2(t.sin() * roost.reach, (2.0 * t).sin() * roost.reach * 0.4);
+    // Facing follows the horizontal velocity, the derivative of `sin`.
+    (at, if t.cos() >= 0.0 { 1.0 } else { -1.0 })
+}
+
 /// How much of a bee's loop each leg takes up, matching the phase windows in
 /// [`bee_offset`]. Used to even out the two legs: a departure is on screen for
 /// slightly less of a loop than an arrival, so casting an equal number of each
@@ -1012,6 +1070,16 @@ fn bee_offset(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_foraging_hive_puts_a_few_bees_in_the_trees() {
+        assert_eq!(
+            tree_bees(0),
+            0,
+            "a hive with no one out still showed tree bees"
+        );
+        assert_eq!(tree_bees(1), 1, "a weak colony should show one");
+        assert_eq!(tree_bees(100_000), TREE_BEES_MAX);
+    }
 
     /// The yard and the forage scene are lit by the *same* light at the same
     /// minute.

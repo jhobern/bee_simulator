@@ -630,42 +630,31 @@ level-0 loop, time it, then A/B the hasher on a quiet machine. Run the full gate
 after, because `only_the_rows_that_changed_are_re_derived` and the seam tests
 cover this path.
 
-### A few bees in the yard's backdrop trees — owner-raised, deliberately open
+### A few bees in the yard's backdrop trees — done, owner eye-check pending
 
-`backdrop::treeline` passes `perch_scale: None`, so `draw_one_tree` pushes no
-[`Perch`]es and the backdrop's anchor vector is dropped. The guard is
-`no_bee_is_invited_into_the_treeline`, and the reasoning in the code is that the
-trees stand 60–95 m off, "well outside the yard the bees work".
+The owner asked for this (*"If you have an apiary on a tile do the bees not
+forage from that tile? … just a few though I suppose"*). He chose the shape:
+bees hover in the trees, up to 3 per hive, only while the hive has foragers out.
 
-**The owner pushed back on that, and he is right.** In his words: *"If you have
-an apiary on a tile do the bees not forage from that tile?"* They do. The hive's
-own tile is searched and worked like any other — `best_flower_near` scans
-`hex::disc(hive_tile, SCOUT_SIGHT)` (`hive/forage.rs:882`) and `hex::disc`
-includes its centre, so there is no exclusion anywhere in that loop. Placing an
-apiary only clears fog (`app.rs:2275`); it does not strip the tile's flowers.
-
-So the blanket "nothing may perch on them" overstates the case on both sides:
-
-- A `Perch` is `{ pos, scale }` (`flora_art.rs:177`) — a screen anchor with no
-  simulation meaning. Bees drawn at one are not modelled as foraging there, so
-  letting a few drift into the nearer trees claims nothing false.
-- And even read as a claim about forage, it would not be false. Bees really do
-  work the trees around their own yard.
-
-**What the guard is actually still worth.** It stops the *whole* treeline —
-dozens of trees, the mutation check measured 108 perches — being handed to the
-bee layer at once, which would put a crowd of bees on scenery 95 m deep and at
-the wrong scale for that distance. That is worth keeping. The owner's framing
-was *"just a few though I suppose"*, which is the distinction: a handful in the
-near rank, not the lot.
-
-**If this is picked up**, the shape is to let the *near* pass only (`pass == 1`,
-`NEAR_DEPTH`) offer perches, keep the back rank at `None`, and cap the count
-hard rather than taking whatever the trees hand out. `Perch::scale` already
-carries the size a bee should be drawn at, so the perspective is solved; what is
-not solved is that the yard currently consumes no perches at all, so there is no
-consumer to hang this on yet. **Not urgent, and not a defect** — recorded so the
-next person does not read the guard as settled law.
+- **Spots.** `backdrop::draw` now returns `Roost`s: crown centres of the
+  treeline's **near rank only**. They are spread along the line and hard-capped
+  at `MAX_ROOSTS = 6`. The back rank offers none. The treeline still hands out
+  no blossom perches, so the old `no_bee_is_invited_into_the_treeline` guard
+  stands for that. `only_a_few_near_crowns_take_bees` pins the cap, and checks
+  against the painted shapes that every roost and both ends of its wander sit
+  over leaves. Three mutants were caught: no cap, roost at the base, and a 5×
+  wander.
+- **Bees.** `yard::tree_bees(foraging)` is `bee_count(foraging) / 4`, rounded
+  up, capped at 3. So a weak colony shows one and none show with no foragers.
+  The bees fly a slow figure of eight over a hashed roost, facing their
+  horizontal velocity. They are drawn behind the hive traffic and the stacks.
+- **Size is a floor, not a projection.** The yard's over-life bee (about
+  33 mm) projects to 0.14 px at a pasture windbreak's 4.2 px/m. So tree bees
+  use a fixed `TREE_BEE_R = 1.5` px, a 3 px speck, against the hive bees'
+  2.6 px minimum.
+- **Known compromise.** They are not lane traffic, so they appear and disappear
+  in place when the foraging count crosses a step, rather than flying in. The
+  owner should check whether that, or the speck size, reads wrong.
 
 ### Deep water in the forage scene — fixed, owner eye-check pending
 
