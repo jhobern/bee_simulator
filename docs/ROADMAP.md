@@ -132,8 +132,15 @@ In every option, the aggregate model also needs a **scouting term**: each
 day, an aggregate hive reveals fog at a rate set by its scout count, using the
 same "nearest fog first" rule as `scout_target`.
 
-**Status: parked.** No decision yet on the options above, the new speed
-tiers, or how the two tiers should behave. Revisit before starting §3.
+**Status: decided (2026-10-30), not yet built.**
+- **Map bees:** option 3, hybrid. Apiaries on screen run detailed when zoomed
+  in at ≤16×. Everything else runs aggregate, and the map draws cosmetic bees
+  along each hive's forage allocation. An open interior is always detailed.
+- **Speeds:** add both `X64` and `X256`.
+- **Fog:** aggregate hives use the scouting term above at the same rate as
+  real scouts, nearest fog first.
+- **Calibration:** the two tiers must agree within ±10% over a season on
+  income, population and stores.
 
 ---
 
@@ -713,7 +720,7 @@ milestones or permits.
 | Time while working | Keepers are busy and the game keeps running. No auto-pause by default. |
 | Being on site | A keeper must drive there or already be stationed there. |
 | Staff autonomy | Simple standing orders, based on each keeper's own beliefs and weaker than manual play. |
-| Simulation speed & LOD behaviour | **Parked.** Undecided: 64×/256× speeds, map bees and fog clearing in the aggregate tier (§3). |
+| Simulation speed & LOD behaviour | Add 64× and 256×. Hybrid tiers: detailed for on-screen apiaries when zoomed in at ≤16×, otherwise aggregate with cosmetic map bees. Aggregate hives clear fog at the scouts' rate. Tiers agree within ±10% over a season (§3). |
 | Staff quitting | Never; only the player can let staff go. |
 | Harvest & selling | Harvest is one keeper job: remove supers, extract, pack jars. Selling is instant. |
 | Staff skill | Varies; affects speed, accuracy and mistakes. |
