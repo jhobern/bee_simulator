@@ -492,12 +492,37 @@ hive sits and when its honey is harvested.
 
 ## 8. Flow calendar and migration
 
-### Flow calendar
-- A per-region chart of bloom timing and strength.
-- It is learned by keeping hives in a region for a season, or bought through
-  the forecast (§6).
-- **Winter mortality** becomes a KPI: the % of colonies lost each winter,
-  tracked year on year.
+### Flow calendar — built
+- A per-region chart of bloom timing and strength (`sim::calendar`), opened
+  from the status panel's "📅 Flow calendar" button.
+- **Free and known from the start** (owner's choice, superseding "learned or
+  bought"): a real beekeeper knows the district's honey flora, so it shows
+  the whole island regardless of fog.
+- Built from the world's flora: for every flowering site, the plant it
+  presents in each month (`TilePlants::presented`) and that plant's nectar
+  ceiling (`patch_cap × nectar share × bloom`), summed per region and
+  divided by the region's flowering sites so regions compare. It is the
+  season's offer, not today's standing crop.
+  - A test settles the live world into four months and checks every
+    region's patches hold what the calendar promised (within the capacity
+    jitter).
+  - Derived, never saved; the GUI builds it on first open and keeps it until
+    the world changes (keyed by world seed and `worldgen_count`).
+- The window: a region picker (defaulting to the selected apiary's), one row
+  per species that contributes, ordered by when it peaks through the
+  beekeeping year, shaded on one island-wide scale, with varieties marked by
+  their price multiplier; then "All nectar" and "Pollen" rows. The current
+  month is highlighted.
+
+### Winter mortality KPI — built
+- `App::winter` opens as the season turns to winter (Jun–Aug), counting the
+  living colonies; each deadout during it adds a loss; spring files it into
+  `App::winters`. Saved (`#[serde(default)]`).
+- `Winter::loss_rate` caps losses at the colonies that went in, so colonies
+  made during winter can't push it past 100%.
+- Shown under the economy line in the status panel and the operation
+  dashboard ("this winter 1 of 20 lost · last winter 12% lost"), red above
+  20%, with every year on hover.
 
 ### Migration
 Move hives between apiaries to chase flows (e.g. Midlands clover in spring,
@@ -855,6 +880,8 @@ milestones or permits.
 | Harvest & selling | Harvest is one keeper job: remove supers, extract, pack jars. Selling is instant. |
 | Staff skill | Varies; affects speed, accuracy and mistakes. |
 | Varietal tracking | Blend per frame (changed from per box). A frame is a variety only if at least 70% comes from that flower. Leatherwood ×2.5, Tea-tree ×1.8, Blue Gum/Lavender ×1.5, Clover ×1.2, Blend ×1.0, Canola ×0.9 on comb, bulk and jars alike. Stores keep bulk and jars per variety; one shared retail round, dearest jars first (§7). |
+| Flow calendar | Free and known from the start, for the whole island: a real beekeeper knows the district's flora (§8). |
+| Winter mortality | KPI: % of the colonies alive as winter (Jun–Aug) begins that die out before spring, filed per year (§8). |
 | Hazards | Queen failure and robbing now. Varroa later, only through cheap mainland queens. |
 | Genetics | Buy graded queens first, breed your own later. |
 | Prestige | No prestige reset. |

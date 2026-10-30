@@ -1,3 +1,4 @@
+pub mod calendar;
 #[cfg(test)]
 pub mod calibration;
 

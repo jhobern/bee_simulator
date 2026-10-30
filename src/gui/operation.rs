@@ -81,6 +81,45 @@ pub fn economy(ui: &mut egui::Ui, app: &App) {
         ui.label(RichText::new(format!("round {:.0} jars/day", app.retail_demand())).color(DIM))
             .on_hover_text("Jars a day your customers will take. Keep them supplied and it grows");
     });
+    winter_losses(ui, app);
+}
+
+/// Winter mortality, the KPI (ROADMAP §8): the winter under way, and the last
+/// one filed, with every year's figure on hover.
+fn winter_losses(ui: &mut egui::Ui, app: &App) {
+    let last = app.winters.last();
+    if app.winter.is_none() && last.is_none() {
+        return;
+    }
+    let mut parts = Vec::new();
+    if let Some(w) = app.winter {
+        parts.push(format!("this winter {} of {} lost", w.lost, w.colonies));
+    }
+    if let Some(w) = last {
+        parts.push(format!("last winter {:.0}% lost", w.loss_rate() * 100.0));
+    }
+    let history = app
+        .winters
+        .iter()
+        .map(|w| {
+            format!(
+                "Year {}: {:.0}% ({} of {} colonies)",
+                w.year,
+                w.loss_rate() * 100.0,
+                w.lost.min(w.colonies),
+                w.colonies
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tip = if history.is_empty() {
+        "Colonies lost over winter, out of those alive as it began".to_string()
+    } else {
+        format!("Colonies lost each winter, out of those alive as it began\n{history}")
+    };
+    let bad = last.is_some_and(|w| w.loss_rate() > 0.2);
+    ui.label(RichText::new(parts.join(" · ")).color(if bad { BAD } else { DIM }))
+        .on_hover_text(tip);
 }
 
 /// The compact form of [`economy`]: one row of wallet, debt and the cash and

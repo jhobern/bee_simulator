@@ -4284,6 +4284,48 @@ fn a_colony_that_runs_out_of_bees_is_lost_and_its_gear_comes_back() {
 }
 
 #[test]
+fn each_winter_files_its_colony_losses() {
+    use crate::sim::{DAYS_PER_MONTH, TICKS_PER_DAY, YEAR_START_MONTH};
+    let mut app = App::with_seed(100);
+    let spare = app.apiaries[0].hives[0].clone();
+    app.apiaries[0].hives.push(spare.clone());
+    app.apiaries[0].hives.push(spare);
+    // The first day of June in the first game year (which starts in
+    // September, so its winter closes it).
+    let first = |m: u64| (m + 12 - YEAR_START_MONTH) % 12 * DAYS_PER_MONTH * TICKS_PER_DAY;
+
+    app.clock.tick = first(5) - 1;
+    app.tick();
+    let w = app.winter.expect("winter opens its tally");
+    assert_eq!((w.year, w.colonies, w.lost), (1, 3, 0));
+
+    let doomed = &mut app.apiaries[0].hives[2];
+    doomed.bees.clear();
+    for f in &mut doomed.frames {
+        for c in &mut f.cells {
+            if c.is_brood() {
+                *c = crate::sim::interior::Cell::Comb;
+            }
+        }
+    }
+    doomed.recount();
+    app.tick();
+    assert_eq!(app.winter.map(|w| w.lost), Some(1));
+
+    // Spring files it, and it survives a save.
+    app.clock.tick = crate::sim::DAYS_PER_YEAR * TICKS_PER_DAY - 1;
+    app.tick();
+    assert!(app.winter.is_none());
+    assert_eq!(app.winters.len(), 1);
+    let rate = app.winters[0].loss_rate();
+    assert!((rate - 1.0 / 3.0).abs() < 1e-6, "lost one of three: {rate}");
+    let save = app.save_snapshot();
+    let mut back = App::with_seed(100);
+    back.apply_snapshot(save);
+    assert_eq!(back.winters, app.winters);
+}
+
+#[test]
 fn a_living_colony_is_never_collected() {
     let mut app = App::with_seed(100);
     assert!(!app.apiaries[0].hives[0].is_dead());

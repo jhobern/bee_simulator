@@ -21,7 +21,7 @@ use crate::sim::{
     RETAIL_BASE, RETAIL_CAP, RETAIL_DECAY, RETAIL_GAIN, Resource, SITE_FEE, Season, TICKS_PER_DAY,
     Terrain, Weather, World,
 };
-use crate::sim::{Honey, Stores};
+use crate::sim::{Honey, Stores, Winter};
 use crate::storage;
 
 /// Where a saved game is written to / read from. Binary format (see
@@ -615,6 +615,11 @@ pub struct App {
     /// The retail round the operation has built, in jars a day on top of
     /// [`RETAIL_BASE`]. Grows by supplying customers, slips when you don't.
     pub retail: f32,
+    /// Every winter's colony losses so far, oldest first.
+    pub winters: Vec<Winter>,
+    /// The winter under way, while it is: opened as winter begins and moved
+    /// into [`App::winters`] when spring comes.
+    pub winter: Option<Winter>,
     /// A monotonic clock started at launch, used to animate purely-decorative
     /// motion (the apiary yard's ambient bees) smoothly at render rate rather
     /// than in choppy sim ticks. Runtime-only, never persisted.
@@ -747,6 +752,11 @@ pub struct SaveGame {
     /// The retail round built up so far — hard-won, so it is persisted.
     #[serde(default)]
     retail: f32,
+    /// Winter losses (ROADMAP §8). Absent before the KPI existed.
+    #[serde(default)]
+    winters: Vec<Winter>,
+    #[serde(default)]
+    winter: Option<Winter>,
     #[serde(default)]
     market: Market,
     clock: Clock,
@@ -1182,6 +1192,8 @@ impl App {
             last_billed_season: clock.season(),
             ledger: Vec::new(),
             retail: 0.0,
+            winters: Vec::new(),
+            winter: None,
             anim_start: Instant::now(),
             worldgen_ms,
             worldgen_count: 1,
@@ -1313,6 +1325,8 @@ impl App {
             wallet: self.wallet,
             arrears: self.arrears,
             retail: self.retail,
+            winters: self.winters.clone(),
+            winter: self.winter,
             market: self.market,
             clock: self.clock,
             cursor: self.cursor,
@@ -1363,6 +1377,8 @@ impl App {
         self.wallet = save.wallet;
         self.arrears = save.arrears;
         self.retail = save.retail;
+        self.winters = save.winters;
+        self.winter = save.winter;
         self.market = save.market;
         // The comb grid is converted *before* `normalize_frames` gets a look
         // in: that one makes a wrongly-shaped frame safe by wiping it, so on
@@ -2065,7 +2081,8 @@ impl App {
         // Fees fall due as each season turns.
         let season = self.clock.season();
         if season != self.last_billed_season {
-            self.last_billed_season = season;
+            let was = std::mem::replace(&mut self.last_billed_season, season);
+            self.tally_winter(was, season);
             self.bill_season();
         }
         // Once per simulated day, nudge market prices and trickle out jar sales.
@@ -2178,6 +2195,28 @@ impl App {
         open || (!speed.is_fast_forward() && watched.is_none_or(|w| w.contains(&ai)))
     }
 
+    /// Open the winter's loss tally as winter begins, and file it as winter
+    /// ends.
+    fn tally_winter(&mut self, was: Season, now: Season) {
+        if now == Season::Winter {
+            let colonies = self
+                .apiaries
+                .iter()
+                .flat_map(|ap| &ap.hives)
+                .filter(|h| !h.is_dead())
+                .count() as u32;
+            self.winter = Some(Winter {
+                year: self.clock.total_days() / DAYS_PER_YEAR + 1,
+                colonies,
+                lost: 0,
+            });
+        } else if was == Season::Winter
+            && let Some(w) = self.winter.take()
+        {
+            self.winters.push(w);
+        }
+    }
+
     /// Clear out any colony that has died, returning its woodenware to the yard.
     ///
     /// Losing a colony is the sharp end of the whole operation: a hive left
@@ -2196,6 +2235,9 @@ impl App {
                 }
                 let (boxes, lid, floor) = self.apiaries[ai].hives[hi].woodenware();
                 self.apiaries[ai].hives.remove(hi);
+                if let Some(w) = &mut self.winter {
+                    w.lost += 1;
+                }
                 let stores = &mut self.apiaries[ai].stores;
                 for (deep, mat) in boxes {
                     let slot = if deep {
