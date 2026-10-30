@@ -53,8 +53,10 @@ use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, V
 use crate::App;
 use crate::app::Speed;
 use crate::sim::flora::{GrowthForm, Species};
+use crate::sim::hex;
+use crate::sim::tasmania::KM_PER_HEX;
 use crate::sim::time::{Clock, TICKS_PER_DAY};
-use crate::sim::world::{FlowerPatch, Terrain};
+use crate::sim::world::{FlowerPatch, Terrain, World};
 
 use super::air::{
     Air, AirKey, blob, desat, draw_blade, fill_ellipse, fill_ellipse_rot, gain, glow, hash01, rnd,
@@ -65,6 +67,7 @@ use super::flora_art::{Perch, bloom_color, bloom_shape, draw_blossom, draw_one_t
 use super::flower::Bloom;
 use super::overlay;
 use super::palette::{ground_material, lerp};
+use super::terrain::GroundStyle;
 
 /// The viewer's eye height above the ground, in metres.
 ///
@@ -179,6 +182,7 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
         .map(ground_material)
         .unwrap_or(Color32::from_rgb(96, 150, 74));
     let water = terrain == Some(Terrain::Water);
+    let shore = water.then(|| shore_cached(ui, &app.world, (tx, ty)));
 
     let explored = app.world.explored(tx, ty);
     let patch = app.world.flowers(tx, ty).copied();
@@ -214,7 +218,7 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
             patch.as_ref(),
             blooming,
             fruiting,
-            water,
+            shore,
             ground_base,
             air_key,
             ui.ctx().pixels_per_point(),
@@ -235,7 +239,7 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
                     patch.as_ref(),
                     blooming,
                     fruiting,
-                    water,
+                    shore,
                     ground_base,
                 )
             },
@@ -416,7 +420,7 @@ struct SceneKey {
     /// stamped only by `blooming` would keep showing January's berries in
     /// March.
     fruiting: bool,
-    water: bool,
+    water: Option<Shore>,
     ground: [u8; 4],
     air: AirKey,
     /// Physical pixels per point. The scene is tessellated when it is built,
@@ -434,7 +438,7 @@ impl SceneKey {
         patch: Option<&FlowerPatch>,
         blooming: bool,
         fruiting: bool,
-        water: bool,
+        water: Option<Shore>,
         ground: Color32,
         air: AirKey,
         ppp: f32,
@@ -486,27 +490,40 @@ fn build_scene(
     patch: Option<&FlowerPatch>,
     blooming: bool,
     fruiting: bool,
-    water: bool,
+    water: Option<Shore>,
     ground_base: Color32,
 ) -> Scene {
     let ppp = ctx.pixels_per_point();
     let layer = egui::LayerId::new(egui::Order::Background, egui::Id::new("forage_scene_build"));
     let p = Painter::new(ctx.clone(), layer, rect);
 
-    // The watering hole lays its own surface right up to the far bank, so the
-    // land behind it is only the ridges standing above the waterline.
-    draw_hills(&p, rect, horizon, air, seed);
-    if !water {
-        draw_ground(&p, rect, horizon, air, ground_base, seed);
+    // Water lays its own surface right up to the horizon, so the land behind
+    // it is only the ridges standing above the waterline — and only if there
+    // is a coast in sight to stand them on.
+    if water.is_none_or(|s| s != Shore::OutOfSight) {
+        draw_hills(&p, rect, horizon, air, seed);
     }
-    // Pick the scene from the flora growing here; with no flowers fall back to
-    // the terrain so a forest still shows trees and open ground a meadow.
-    let anchors = draw_scene(
-        &p, rect, horizon, patch, blooming, fruiting, terrain, seed, air,
-    );
+    let anchors = match water {
+        // Water isn't foraged for nectar — bees collect water here — so it
+        // gets its own scene rather than a plant, whatever (if anything) grows.
+        Some(shore) => draw_water(&p, rect, horizon, seed, air, shore),
+        None => {
+            draw_ground(&p, rect, horizon, air, ground_base, seed);
+            // Pick the scene from the flora growing here; with no flowers fall
+            // back to the terrain so a forest still shows trees and open
+            // ground a meadow.
+            draw_scene(
+                &p, rect, horizon, patch, blooming, fruiting, terrain, seed, air,
+            )
+        }
+    };
     let back = take_meshes(ctx, layer, ppp);
 
-    draw_foreground(&p, rect, air, seed, water);
+    // The near rim of growth is the bank the viewer crouches on; out on open
+    // water there is no bank.
+    if water.is_none_or(|s| s == Shore::Near) {
+        draw_foreground(&p, rect, air, seed, water.is_some());
+    }
     let front = take_meshes(ctx, layer, ppp);
 
     Scene {
@@ -1005,11 +1022,6 @@ fn draw_scene(
     seed: u32,
     air: &Air,
 ) -> Vec<Perch> {
-    // Water isn't foraged for nectar — bees collect water here — so it gets its
-    // own watering-hole scene rather than a plant, whatever (if anything) grows.
-    if terrain == Some(Terrain::Water) {
-        return draw_water(painter, rect, horizon, seed, air);
-    }
     // A town hex is somebody's front garden, whatever grows on it, so the
     // garden is the setting and the tile's own plant is drawn *into* it by
     // growth form (see `draw_garden`) rather than replacing it. That matters
@@ -3111,13 +3123,117 @@ fn draw_picket_fence(
     }
 }
 
+/// How much land a water tile's scene can see, which decides what is drawn
+/// on and beyond the water. The owner reported open sea well off the coast
+/// drawing lily pads, a reedy bank and hills behind them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shore {
+    /// Land within the surrounding 5×5 — the same neighbourhood
+    /// [`ground_at`](super::world::ground_at) reads the map's water depth
+    /// from: a bank, rocks and lily pads. The watering hole.
+    Near,
+    /// Open water, with a coast standing above the horizon.
+    InSight,
+    /// Open sea, with nothing above the horizon but sky.
+    OutOfSight,
+}
+
+/// What stands on a coast above its own ground, in metres: a tree line. Bare
+/// rock or heath would be lower, so this errs toward showing the coast.
+const SHORE_CANOPY_M: f32 = 20.0;
+/// How far out a scene looks for land, in kilometres. Tasmania's highest
+/// ground clears the horizon from much further than this, but past 40 km
+/// a coast is a faint line under the haze, not the ridges [`draw_hills`]
+/// paints, and the scan has to stop somewhere.
+const SHORE_SCAN_KM: f32 = 40.0;
+
+/// How far off the sea's horizon lies from a height of `h` metres, in
+/// kilometres: the geometric `√(2Rh)` with the usual allowance for standard
+/// refraction, `3.57 √h`.
+fn horizon_km(h: f32) -> f32 {
+    3.57 * h.max(0.0).sqrt()
+}
+
+/// What a water tile at `at` can see of land; see [`Shore`].
+///
+/// Searches square rings outward, as `World::nearest_water` does, and stops
+/// at the first land tile standing high enough to clear the horizon at its
+/// distance. A tile on ring `r` is at least `r / 2` hexes away, which is what
+/// lets the search stop once nothing further out could be in sight.
+fn shore_of(world: &World, at: (i32, i32)) -> Shore {
+    let share = super::world::ground_at(world, GroundStyle::default(), at.0, at.1)
+        .and_then(|(_, depth)| depth)
+        .unwrap_or(1.0);
+    if share < 1.0 {
+        return Shore::Near;
+    }
+    let eye = horizon_km(EYE_M);
+    let reach = (SHORE_SCAN_KM / KM_PER_HEX).ceil() as i32;
+    let visible = |x: i32, y: i32| {
+        world.get(x, y).is_some_and(|t| {
+            t.terrain != Terrain::Water && {
+                let km = hex::distance(at, (x, y)) as f32 * KM_PER_HEX;
+                km <= SHORE_SCAN_KM && km <= eye + horizon_km(t.elevation + SHORE_CANOPY_M)
+            }
+        })
+    };
+    for r in 1..=reach * 2 {
+        if (r / 2) as f32 * KM_PER_HEX > SHORE_SCAN_KM {
+            break;
+        }
+        let (x0, x1, y0, y1) = (at.0 - r, at.0 + r, at.1 - r, at.1 + r);
+        let ring = (x0..=x1)
+            .flat_map(|x| [(x, y0), (x, y1)])
+            .chain(((y0 + 1)..y1).flat_map(|y| [(x0, y), (x1, y)]));
+        for (x, y) in ring {
+            if visible(x, y) {
+                return Shore::InSight;
+            }
+        }
+    }
+    Shore::OutOfSight
+}
+
+/// [`shore_of`] for the tile on show, remembered between frames. Far out at
+/// sea the scan reads a few hundred thousand tiles before giving up, which is
+/// nothing once and far too much to repeat every frame.
+fn shore_cached(ui: &egui::Ui, world: &World, at: (i32, i32)) -> Shore {
+    let id = egui::Id::new("forage_shore");
+    // Keyed by the map's size as well, so a new world does not inherit the
+    // last one's answer for the same coordinates.
+    let key = (at, world.w, world.h);
+    if let Some((was, shore)) = ui
+        .data(|d| d.get_temp::<((i32, i32), i32, i32, Shore)>(id))
+        .map(|(a, w, h, s)| ((a, w, h), s))
+        && was == key
+    {
+        return shore;
+    }
+    let shore = shore_of(world, at);
+    ui.data_mut(|d| d.insert_temp(id, (at, world.w, world.h, shore)));
+    shore
+}
+
 /// A watering hole: still water under the sky, taking the sky's own colour at
 /// the far shore and darkening toward the viewer, with a reedy far bank, a
 /// glittering path of sun across the surface, and rocks and lily pads breaking
 /// it. Bees gather water here (to cool the nest and thin their stores) rather
 /// than nectar, so the perches — the rock tops and pads they alight on to drink
 /// — are what the bees work; those points are returned as the anchors.
-fn draw_water(painter: &Painter, rect: Rect, horizon: f32, seed: u32, air: &Air) -> Vec<Perch> {
+///
+/// All of that is the shallows. Out on open water (`shore` other than
+/// [`Shore::Near`]) there is no bank, no rock and no lily pad, so the scene is
+/// the surface, the sun on it and the swell, and it offers no perches: the
+/// water crew drinks at the shore (see
+/// `the_water_crew_only_drinks_in_the_shallows`), never out here.
+fn draw_water(
+    painter: &Painter,
+    rect: Rect,
+    horizon: f32,
+    seed: u32,
+    air: &Air,
+    shore: Shore,
+) -> Vec<Perch> {
     let deep = air.lit(Color32::from_rgb(30, 70, 104), 0.1);
     // Water is mostly a mirror: the far surface is very nearly the sky itself.
     let far = lerp(
@@ -3163,20 +3279,23 @@ fn draw_water(painter: &Painter, rect: Rect, horizon: f32, seed: u32, air: &Air)
 
     // A reedy far bank standing along the waterline, with its reflection
     // smeared into the water below it.
-    let reed = air.far(air.lit(Color32::from_rgb(68, 100, 62), 0.5), 0.45);
-    for i in 0..60u32 {
-        let x = rect.left() + rect.width() * rnd(seed, i + 900);
-        let h = 5.0 + 14.0 * rnd(seed, i + 940);
-        let lean = (rnd(seed, i + 960) - 0.5) * 7.0;
-        draw_blade(painter, pos2(x, horizon + 1.0), h, lean, 1.6, reed);
-        let mirror = Color32::from_rgba_unmultiplied(reed.r(), reed.g(), reed.b(), 70);
-        painter.line_segment(
-            [pos2(x, horizon + 1.0), pos2(x, horizon + h * 0.5)],
-            Stroke::new(1.2, mirror),
-        );
+    if shore == Shore::Near {
+        let reed = air.far(air.lit(Color32::from_rgb(68, 100, 62), 0.5), 0.45);
+        for i in 0..60u32 {
+            let x = rect.left() + rect.width() * rnd(seed, i + 900);
+            let h = 5.0 + 14.0 * rnd(seed, i + 940);
+            let lean = (rnd(seed, i + 960) - 0.5) * 7.0;
+            draw_blade(painter, pos2(x, horizon + 1.0), h, lean, 1.6, reed);
+            let mirror = Color32::from_rgba_unmultiplied(reed.r(), reed.g(), reed.b(), 70);
+            painter.line_segment(
+                [pos2(x, horizon + 1.0), pos2(x, horizon + h * 0.5)],
+                Stroke::new(1.2, mirror),
+            );
+        }
     }
 
-    // Gentle ripple lines catching the light across the surface.
+    // Gentle ripple lines catching the light across the surface — on open
+    // water, the swell.
     let ripple = air.lit(Color32::from_rgb(170, 206, 228), 0.9);
     for i in 0..44u32 {
         let fy = rnd(seed, i + 1000);
@@ -3191,6 +3310,9 @@ fn draw_water(painter: &Painter, rect: Rect, horizon: f32, seed: u32, air: &Air)
                 Color32::from_rgba_unmultiplied(ripple.r(), ripple.g(), ripple.b(), a),
             ),
         );
+    }
+    if shore != Shore::Near {
+        return Vec::new();
     }
 
     // Rocks and lily pads breaking the surface — the bees' perches. Nearer ones
@@ -6314,6 +6436,97 @@ pub(crate) mod tests {
         assert!(
             off < 0.1,
             "the path is {off:.2} m off the door, so it runs to the wall beside it"
+        );
+    }
+
+    // ---- Water: the shallows against the open sea ----
+
+    /// The owner reported open sea well off the coast drawing lily pads, a
+    /// reedy bank and hills behind them. Out of the shallows there is no bank
+    /// standing above the waterline and nothing for a bee to alight on.
+    #[test]
+    fn open_water_has_no_bank_and_no_perches() {
+        let (rect, horizon) = measure_rect();
+        let air = Air::new(1.0, 0.5, 0.9);
+        let water = |shore: Shore| {
+            let mut perches = Vec::new();
+            let shapes = frame_at(MEASURE, |pt| {
+                perches = draw_water(pt, rect, horizon, 13, &air, shore);
+            });
+            // Anything standing above the waterline: the reeds of a far bank.
+            let bank = triangles(&shapes)
+                .into_iter()
+                .filter(|t| t.iter().any(|p| p.y < horizon - 1.0))
+                .count();
+            (bank, perches.len())
+        };
+        let (bank, perches) = water(Shore::Near);
+        println!("shallows: {bank} triangles of bank, {perches} perches");
+        assert!(
+            bank > 0 && perches > 0,
+            "the shallows lost their bank or their perches"
+        );
+        for shore in [Shore::InSight, Shore::OutOfSight] {
+            let (bank, perches) = water(shore);
+            assert_eq!(bank, 0, "{shore:?} water draws a reedy bank on the horizon");
+            assert_eq!(
+                perches, 0,
+                "{shore:?} water offers {perches} rocks and lily pads"
+            );
+        }
+    }
+
+    /// Open water sees a coast when one would clear the horizon, and not
+    /// otherwise: a sea-level shore a few kilometres off is in sight, the same
+    /// shore 30 km off has sunk below the horizon, and a 500 m range at that
+    /// distance still stands above it.
+    #[test]
+    fn a_coast_is_in_sight_only_when_it_clears_the_horizon() {
+        let hexes = |km: f32| (km / KM_PER_HEX).round() as i32;
+        let n = hexes(35.0) * 2 + 20;
+        let mut world = World::flat(n, n, Terrain::Water, 0.0);
+        let land = (n / 2, n / 2);
+        let at = |km: f32| (land.0 + hexes(km), land.1);
+        world.get_mut(land.0, land.1).unwrap().terrain = Terrain::Grass;
+        assert_eq!(shore_of(&world, at(0.2)), Shore::Near);
+        assert_eq!(shore_of(&world, at(5.0)), Shore::InSight);
+        assert_eq!(shore_of(&world, at(30.0)), Shore::OutOfSight);
+        world.get_mut(land.0, land.1).unwrap().elevation = 500.0;
+        assert_eq!(shore_of(&world, at(30.0)), Shore::InSight);
+    }
+
+    /// The other half of the owner's report: no forager should fly out to open
+    /// water. Scouts never pick a water tile, and the water crew flies to the
+    /// hive's `nearest_water` — so on the real island, from land tiles right
+    /// across it, that has to be a tile in the shallows and never out at sea.
+    #[test]
+    fn the_water_crew_only_drinks_in_the_shallows() {
+        let world = World::from_seed(7, crate::sim::world::MapKind::Tasmania);
+        let mut checked = 0;
+        for (x, y, t) in world.tiles().step_by(997) {
+            if t.terrain == Terrain::Water {
+                continue;
+            }
+            let Some(w) = world.nearest_water((x, y)) else {
+                continue;
+            };
+            if world
+                .get(w.0, w.1)
+                .is_some_and(|t| t.terrain == Terrain::Water)
+            {
+                assert_eq!(
+                    shore_of(&world, w),
+                    Shore::Near,
+                    "a hive at {:?} sends its water crew to open water at {w:?}",
+                    (x, y),
+                );
+                checked += 1;
+            }
+        }
+        println!("{checked} water-crew destinations checked, all in the shallows");
+        assert!(
+            checked > 100,
+            "only {checked} destinations were open water at all"
         );
     }
 }

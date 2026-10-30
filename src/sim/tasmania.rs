@@ -100,6 +100,8 @@ const MAP_H_KM: f32 = (TAS_N - TAS_S) * KM_PER_DEG_LAT;
 /// unit — one hex — is ≈0.17 km at `TAS_SCALE == 2`.
 const WORLD_H: f32 = TAS_ROWS as f32;
 const WORLD_W: f32 = WORLD_H * (MAP_W_KM / MAP_H_KM);
+/// The ground one hex covers, in kilometres (≈0.173 km).
+pub const KM_PER_HEX: f32 = MAP_H_KM / WORLD_H;
 
 static MASK_ZLIB: &[u8] = include_bytes!("tasmania_mask.bin.zlib");
 static WATER_ZLIB: &[u8] = include_bytes!("tasmania_water.bin.zlib");
