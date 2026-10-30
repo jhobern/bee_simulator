@@ -3785,6 +3785,48 @@ struct Flights {
     /// This frame's conversion from the two tick counts to wall seconds, kept
     /// here so drawing can read it without being handed the speed as well.
     pace: Pace,
+    /// When the next flight in and the next flight out may begin.
+    arrivals: Stagger,
+    departures: Stagger,
+}
+
+/// Lets bees into or out of the scene one at a time.
+///
+/// The scene often learns of several comings and goings in one frame: at
+/// fast-forward a frame spans many ticks, and a hive in the fast tier
+/// (ROADMAP §3) reports a whole span's worth of them at once. Starting them all
+/// on that frame sends a clump of bees through the air together. The scene is
+/// cosmetic, so it spaces them out evenly across the time they built up over,
+/// which is about how far apart they really were. Each batch is spread across
+/// at most one flight's worth of time, so no bee is held back for more than
+/// one flight.
+#[derive(Clone, Copy, Default)]
+struct Stagger {
+    /// Earliest wall time the next flight may begin.
+    next: f64,
+    /// Wall time of the last batch, to measure what this one built up over.
+    last: f64,
+}
+
+impl Stagger {
+    /// Start times for `n` flights noticed at `now`, one after another.
+    /// `frame` is the time since the previous frame and `cap` the most one
+    /// batch may be spread across.
+    fn release(&mut self, now: f64, frame: f64, cap: f64, n: usize) -> Vec<f64> {
+        if n == 0 {
+            return Vec::new();
+        }
+        let window = (now - self.last).min(cap).max(frame.min(cap));
+        self.last = now;
+        let step = window / n as f64;
+        (0..n)
+            .map(|_| {
+                let t = now.max(self.next);
+                self.next = t + step;
+                t
+            })
+            .collect()
+    }
 }
 
 impl Flights {
@@ -3833,10 +3875,13 @@ impl Flights {
         }
         // After the reset above, which would otherwise put the pace back to 1x.
         self.pace = pace;
+        let frame = (now - self.last).max(0.0);
         self.last = now;
         let total = pace.flight;
 
         let mut here = HashSet::new();
+        // Bees that started flying in this frame, to be spaced out below.
+        let mut incoming = Vec::new();
         let mut add = |this: &mut Self, seed: u64, arrive_at: Option<f64>| {
             here.insert(seed);
             if let Some(v) = this.visits.get_mut(&seed) {
@@ -3850,6 +3895,9 @@ impl Flights {
             }
             let shown = this.shown < MAX_SHOWN;
             this.shown += shown as usize;
+            if shown && !fresh {
+                incoming.push(seed);
+            }
             let (pollen, pollen_from) = pollen.get(&seed).copied().unwrap_or((0.0, None));
             // A bee seated as the scene opened is settled already; one flying
             // in is settled once its flight is over.
@@ -3877,19 +3925,41 @@ impl Flights {
                 add(self, seed, Some(now - behind));
             }
         }
+        // A shuffled order, so which of a batch goes first is not down to the
+        // order the simulation happens to list its bees in.
+        let order = |seeds: &mut Vec<u64>| seeds.sort_by_key(|&s| (h(s, 71) * 1e9) as u64);
+        order(&mut incoming);
+        let cap = total as f64;
+        let starts = self.arrivals.release(now, frame, cap, incoming.len());
+        for (seed, start) in incoming.into_iter().zip(starts) {
+            if let Some(v) = self.visits.get_mut(&seed) {
+                v.arrive_at = Some(start);
+                v.settled_at = start + total as f64;
+            }
+        }
+
         let mut gone = 0;
+        let mut outgoing = Vec::new();
         self.visits.retain(|seed, v| {
             // The simulation is done with it, but it lingers on the blossom
             // until it has had its stay — which also means it has landed.
             let settled_for = now - v.settled_at;
             if !here.contains(seed) && v.leave_at.is_none() && settled_for >= pace.stay as f64 {
                 v.leave_at = Some(now);
+                if v.shown {
+                    outgoing.push(*seed);
+                }
             }
             let done = v.leave_at.is_some_and(|l| now - l > total as f64);
             gone += (done && v.shown) as usize;
             !done
         });
         self.shown -= gone;
+        order(&mut outgoing);
+        let starts = self.departures.release(now, frame, cap, outgoing.len());
+        for (seed, start) in outgoing.into_iter().zip(starts) {
+            self.visits.get_mut(&seed).unwrap().leave_at = Some(start);
+        }
     }
 }
 
@@ -4977,6 +5047,68 @@ pub(crate) mod tests {
             }
         }
         panic!("the bee never left");
+    }
+
+    /// Bees the simulation reports together — a fast-tier span's worth, or a
+    /// frame at 256x — still come and go one at a time, each within a flight
+    /// of when the simulation said.
+    #[test]
+    fn a_batch_comes_and_goes_one_at_a_time() {
+        let pace = Pace::new(Speed::X64.tick_interval());
+        let mut f = Flights::default();
+        let step = |f: &mut Flights, now: f64, resting: &[u64], inbound: &[(f32, u64)]| {
+            f.update(TILE, now, resting, inbound, &HashMap::new(), pace);
+        };
+        let seeds: Vec<u64> = (1..=8).collect();
+        step(&mut f, 0.0, &[], &[]);
+        let inbound: Vec<_> = seeds.iter().map(|&s| (0.0, s)).collect();
+        let t0 = 0.016;
+        step(&mut f, t0, &[], &inbound);
+        let mut starts: Vec<f64> = seeds
+            .iter()
+            .map(|s| f.visits[s].arrive_at.unwrap())
+            .collect();
+        starts.sort_by(f64::total_cmp);
+        assert!(
+            starts.windows(2).all(|w| w[1] > w[0]),
+            "arrivals start together: {starts:?}"
+        );
+        assert!(starts[0] >= t0 && starts[7] < t0 + pace.flight as f64);
+
+        // All gone from the simulation in one frame, once they have had their
+        // stay: they leave one by one too.
+        let mut now = t0;
+        while now < t0 + 2.0 * (pace.flight + pace.stay) as f64 {
+            now += 0.016;
+            step(&mut f, now, &seeds, &[]);
+        }
+        now += 0.016;
+        step(&mut f, now, &[], &[]);
+        let mut leaves: Vec<f64> = seeds
+            .iter()
+            .map(|s| f.visits[s].leave_at.unwrap())
+            .collect();
+        leaves.sort_by(f64::total_cmp);
+        assert!(
+            leaves.windows(2).all(|w| w[1] > w[0]),
+            "departures start together: {leaves:?}"
+        );
+        assert!(leaves[0] >= now && leaves[7] < now + pace.flight as f64);
+    }
+
+    /// Spacing bees out never builds a backlog: a steady stream, one batch a
+    /// fast-tier span, is let in about as fast as it comes.
+    #[test]
+    fn staggering_keeps_up_with_a_steady_stream() {
+        let mut s = Stagger::default();
+        let span = 0.031; // ten ticks at 64x
+        let mut now = 0.0;
+        let mut last = 0.0;
+        for _ in 0..1000 {
+            now += span;
+            last = *s.release(now, span, 0.5, 5).last().unwrap();
+        }
+        assert!(last - now < span, "{:.3}s behind", last - now);
     }
 
     #[test]

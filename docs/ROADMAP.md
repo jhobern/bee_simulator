@@ -111,7 +111,11 @@ real:
   from her `depart`/`arrive` ticks, so a coarse step doesn't make her jump.
 - Scouts lift the fog at the same rate, nearest fog first, because they are
   the same scouts.
-- The lag shows only as landings arriving in small batches.
+- The forage scene is cosmetic and puts looking pleasant before fidelity. A
+  fast hive reports a span's comings and goings at once (and at 256× so does
+  every frame), so the scene lets them in and out one at a time, spread over
+  the time they built up over and never held back more than one flight
+  (`Stagger` in `gui/forage.rs`). Bees never land in clumps.
 
 **Calibration:**
 - `the_fast_tier_keeps_pace_over_a_season` runs seeds 1 and 7 for a season,
