@@ -432,6 +432,35 @@ impl MapSummary {
     }
 }
 
+/// How hard to lean on the relief shading for a `lod × lod` block, so a
+/// merged hexagon's hillside bites as hard as the tiles it stands for.
+///
+/// A coarse slope is read from a pyramid level whose height is an average,
+/// and averaging flattens, so each level's slopes are gentler than the one
+/// below. The strength that compensates was measured, not tuned by eye: the
+/// mean of `|shade − 1|` over every land cell, coarse against the mean of the
+/// fine tiles beneath it, solved for a ratio of 1. On Tasmania (seed 42) it
+/// steps with the level read, not with `lod` itself. Lods sharing a level
+/// share a value to within 0.01:
+///
+/// | level read (lods) | 0 (2–6) | 1 (8–12) | 2 (16–24) | 3 (32–40) |
+/// |---|---|---|---|---|
+/// | Central Highlands | 1.20 | 1.50 | 2.16 | 3.42–3.72 |
+/// | whole island | 1.29 | 1.70 | 2.38 | 3.49–3.71 |
+///
+/// Those are at the default exaggeration. Across the slider's working range
+/// (6 to 24) the best value moves by about ±5%, small next to the spread
+/// between the two windows, so one table serves the whole dial. This replaced a
+/// flat 1.45, which overshot by 13% close in and bit at under half strength
+/// at the furthest zooms. `coarse_relief_holds_its_bite_at_every_zoom` pins it.
+pub fn relief_strength(lod: i32) -> f32 {
+    const BY_LEVEL: [f32; LEVELS] = [1.25, 1.6, 2.25, 3.6];
+    if lod <= 1 {
+        return 1.0;
+    }
+    BY_LEVEL[level_for(lod)]
+}
+
 /// Which level to read a `lod × lod` block from: one whose cells are between a
 /// quarter and a half of the block across.
 ///

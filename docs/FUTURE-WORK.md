@@ -694,28 +694,24 @@ foragers seemed to fly there.
 Owner design intent, not scoped. See §2.1 for the decision that already leans on
 it.
 
-### A lod-dependent relief strength
+### A lod-dependent relief strength — done, owner eye-check pending
 
-`src/gui/world.rs` passes `Relief::new(1.45)` for `lod > 1`. That constant was
-suspected of compensating for the elevation units bug that has since been fixed,
-so it was measured — mean |shade−1| over the Central Highlands, each coarse cell
-against the tiles it stands for:
+`src/gui/world.rs` used a flat `Relief::new(1.45)` for every `lod > 1`. The
+original 1.20/1.45/1.00 table showed no single constant fits. So the matching
+strength was then solved for directly: bisect until the mean |shade−1| of the
+coarse cells equals the mean over the tiles beneath them. That was done on
+Tasmania (seed 42), for lods 2–40, at exaggerations 6, 12, 18 and 24, over a
+Central Highlands window and over the whole island.
 
-| strength | lod 2 | lod 4 | lod 8 | lod 16 |
-|---|---|---|---|---|
-| **1.45** | 1.13× | 1.13× | 0.97× | 0.73× |
-| 1.20 | 1.00× | 1.00× | 0.84× | 0.51× |
-| 1.00 | 0.87× | 0.87× | 0.72× | 0.51× |
+- **It steps with the pyramid level read, not with lod.** Lods sharing a level
+  share a value to within 0.01. At ex 18, Highlands/island: level 0 (lods 2–6)
+  1.20/1.29; level 1 (8–12) 1.50/1.70; level 2 (16–24) 2.16/2.38; level 3
+  (32–40) 3.4–3.7. The flat 1.45 bit at only 0.44× the close view at lod 32.
+- **The exaggeration slider barely matters.** Across 6–24 the best value moves
+  by about ±5%, less than the spread between the two windows.
 
-**1.45 stays** — dropping toward 1.0 is too weak at every lod, so the suspicion
-was wrong. But no single constant serves: 1.45 overshoots by 13% at lod 2–4,
-where 1.20 is exact, and is near-perfect at lod 8. What the data actually
-supports is a strength that varies with lod. That is a change rather than a
-correction, so it is left here rather than taken on the back of a verification
-pass. The diagnostic that produced the table is kept as an ignored test,
-`coarse_relief_bites_as_hard_as_the_close_view`.
-
-The table was measured at the default exaggeration. Exaggeration is now a
-slider, and `src/gui/world.rs` applies it at every lod, so whatever replaces
-the constant has to hold across the dial's range rather than at one point on
-it — and the two interact, because `shade` is not monotonic in slope.
+`summary::relief_strength(lod)` now returns `[1.25, 1.6, 2.25, 3.6]` by level.
+`coarse_relief_holds_its_bite_at_every_zoom` pins the result: coarse/fine
+between 0.90 and 1.08 at lods 2/8/16/32 × ex 6/18/24, within a 0.85–1.15
+window. The flat 1.45 fails it (1.18 at lod 2). Still open: the owner should
+look at the far zooms, which are now visibly stronger.
