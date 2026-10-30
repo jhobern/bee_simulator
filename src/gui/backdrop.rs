@@ -236,7 +236,16 @@ impl Country {
 
 /// Draw everything behind the hives: ridges, treeline, any sea, the ground and
 /// its cover.
-pub(super) fn draw(painter: &Painter, rect: Rect, horizon: f32, air: &Air, c: &Country) {
+///
+/// Returns the few spots in the near rank of trees where a yard bee may be
+/// drawn working the canopy. See [`Roost`].
+pub(super) fn draw(
+    painter: &Painter,
+    rect: Rect,
+    horizon: f32,
+    air: &Air,
+    c: &Country,
+) -> Vec<Roost> {
     ridges(
         painter,
         rect,
@@ -248,10 +257,31 @@ pub(super) fn draw(painter: &Painter, rect: Rect, horizon: f32, air: &Air, c: &C
     if c.water > 0.08 {
         sea(painter, rect, horizon, air, c);
     }
-    treeline(painter, rect, horizon, air, c);
+    let roosts = treeline(painter, rect, horizon, air, c);
     ground(painter, rect, horizon, air, c);
     turf(painter, rect, horizon, air, c);
+    roosts
 }
+
+/// A spot in a near-rank backdrop tree where a few of the yard's bees can be
+/// drawn working the canopy.
+///
+/// The owner's point: bees forage the yard's own tile like any other, so the
+/// trees round it are not out of bounds to them. What still holds is that the
+/// treeline is scenery 60 to 95 m off. Handing all of it to the bee layer (the
+/// near and far ranks together offered 108 spots when measured) would put a
+/// crowd on it. So only the near rank offers spots, at most [`MAX_ROOSTS`] of
+/// them, spread along the line.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Roost {
+    /// The middle of the tree's crown.
+    pub(super) pos: egui::Pos2,
+    /// How far, in pixels, a bee may wander from `pos` and stay over leaves.
+    pub(super) reach: f32,
+}
+
+/// The most [`Roost`]s the treeline offers, however many trees it draws.
+pub(super) const MAX_ROOSTS: usize = 6;
 
 /// Hills standing behind the yard, washed out by the air between. How high
 /// they stand is the ring's mean height above the yard, so a yard on the
@@ -476,22 +506,21 @@ const BACK_DEPTH: f32 = 0.62;
 /// See [`BACK_DEPTH`].
 const NEAR_DEPTH: f32 = 0.38;
 
-fn treeline(painter: &Painter, rect: Rect, horizon: f32, air: &Air, c: &Country) {
+fn treeline(painter: &Painter, rect: Rect, horizon: f32, air: &Air, c: &Country) -> Vec<Roost> {
     let (tall_m, share) = c.treeline();
     if tall_m <= 0.1 {
-        return;
+        return Vec::new();
     }
     let h = treeline_px(rect, horizon, c);
     let canopy = c.canopy();
-    // Backdrop trees are **scenery**. They stand 60 to 95 m off, well outside
-    // the yard the bees work, so nothing may perch on them: `perch_scale` is
-    // `None`, which is what stops `draw_one_tree` pushing anything here, and
-    // the vector is local and dropped. `no_bee_is_invited_into_the_treeline`
-    // is the test. They do not flower either (`patch` is `None`): at this
-    // distance a blossom is a sub-pixel dot, and a leatherwood in flower 95 m
-    // away is not what tells a player the tile is in bloom — the forage view
-    // is.
+    // Backdrop trees do not flower (`patch` is `None`): at this distance a
+    // blossom is a sub-pixel dot, and a leatherwood in flower 95 m away is not
+    // what tells a player the tile is in bloom. The forage view does that. So
+    // `draw_one_tree` hands out no blossom perches here. The few bees the yard
+    // shows in these trees work the canopy at the near rank's crowns instead
+    // (see [`Roost`]), which this collects.
     let mut anchors: Vec<Perch> = Vec::new();
+    let mut crowns: Vec<Roost> = Vec::new();
     // Two passes: a hazier, lower rank behind a darker, nearer one, which is
     // the cheapest way to stop a treeline reading as one cut-out shape.
     for pass in 0..2 {
@@ -534,6 +563,16 @@ fn treeline(painter: &Painter, rect: Rect, horizon: f32, air: &Air, c: &Country)
             let x = rect.left() + rect.width() * f0;
             let th = h * scale * (0.62 + 0.62 * hash01(c.seed as i32, i as i32, salt + 1));
             let base = horizon + 1.0 - if back { h * 0.10 } else { 0.0 };
+            if !back && (rect.left()..=rect.right()).contains(&x) {
+                // `draw_one_tree` centres the crown `0.35 r` above the trunk's
+                // top and leans it by up to `0.125 r`. Leaf clumps reach about
+                // `0.9 r` from there, so a wander of `0.3 r` stays over leaves.
+                let r = th * CANOPY_FRAC;
+                crowns.push(Roost {
+                    pos: pos2(x, base - th * TRUNK_FRAC - r * 0.35),
+                    reach: r * 0.3,
+                });
+            }
             draw_one_tree(
                 painter,
                 x,
@@ -556,9 +595,12 @@ fn treeline(painter: &Painter, rect: Rect, horizon: f32, air: &Air, c: &Country)
     }
     debug_assert!(
         anchors.is_empty(),
-        "the treeline handed out {} bee perches 95 m from the yard",
+        "the treeline handed out {} blossom perches 95 m from the yard",
         anchors.len()
     );
+    // Spread along the line rather than the first few from the left.
+    let step = crowns.len().div_ceil(MAX_ROOSTS).max(1);
+    crowns.into_iter().step_by(step).take(MAX_ROOSTS).collect()
 }
 
 /// The ground running back to the horizon: the tile's own colour, warm and
@@ -1155,7 +1197,9 @@ mod tests {
                     relief: 0.4,
                     seed: 11,
                 };
-                let _ = frame_at(|pt| treeline(pt, rect, 550.0, &air, &c));
+                let _ = frame_at(|pt| {
+                    let _ = treeline(pt, rect, 550.0, &air, &c);
+                });
             }
         }
 
@@ -1194,6 +1238,59 @@ mod tests {
             "the positive control produced no perches, so the assertion above \
              proves nothing about the treeline"
         );
+    }
+
+    /// Only a few near crowns are offered to the yard's bees, and each one is
+    /// on leaves.
+    ///
+    /// The cap is the half of the old "no bee in the treeline" rule that still
+    /// holds: a dense line draws dozens of trees, and handing every one to the
+    /// bee layer would put a crowd on scenery 60 m off. "On leaves" is
+    /// measured off the painted shapes rather than trusted from the crown
+    /// arithmetic. The roost and both ends of its wander must sit inside a
+    /// shape drawn wholly above the horizon. Trunks and cast shadows reach the
+    /// ground, so they do not count, and nor does the solid band of canopy.
+    #[test]
+    fn only_a_few_near_crowns_take_bees() {
+        let (rect, horizon) = panel();
+        let air = Air::new(1.0, 0.5, 0.9);
+        for veg in [
+            VegClass::WetEucalypt,
+            VegClass::Rainforest,
+            VegClass::DryEucalypt,
+            VegClass::Scrub,
+            VegClass::Modified,
+            VegClass::Moorland,
+        ] {
+            for forest in [0.05, 0.4, 1.0] {
+                let c = country(Terrain::Grass, veg, forest, 0.0);
+                let mut roosts = Vec::new();
+                let shapes = frame_at(|pt| roosts = treeline(pt, rect, horizon, &air, &c));
+                if c.treeline().0 <= 0.1 {
+                    assert!(roosts.is_empty(), "{veg:?}: a treeless yard offered roosts");
+                    continue;
+                }
+                assert!(
+                    (1..=MAX_ROOSTS).contains(&roosts.len()),
+                    "{veg:?} at {forest}: {} roosts",
+                    roosts.len()
+                );
+                let leaves: Vec<Rect> = shapes
+                    .iter()
+                    .map(|s| s.visual_bounding_rect())
+                    .filter(|b| b.max.y < horizon && b.width() < rect.width() * 0.5)
+                    .collect();
+                for r in &roosts {
+                    for dx in [-r.reach, 0.0, r.reach] {
+                        let p = r.pos + egui::vec2(dx, 0.0);
+                        assert!(
+                            rect.contains(p) && leaves.iter().any(|b| b.contains(p)),
+                            "{veg:?} at {forest}: a bee at {p:?} is not over leaves"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// The treeline is drawn the height the projection says it is.
