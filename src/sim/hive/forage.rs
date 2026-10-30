@@ -21,7 +21,49 @@ impl Hive {
         rain: RainKind,
         rng: &mut impl Rng,
     ) {
+        self.forage_span(
+            clock,
+            world,
+            forage_factor,
+            flight_mul,
+            scout_mul,
+            rain,
+            1,
+            rng,
+        );
+    }
+
+    /// [`forage_step`](Self::forage_step) covering the `dt` ticks up to and
+    /// including `clock.tick` in one pass: the fast tier (ROADMAP §3).
+    ///
+    /// Every bee is still an individual on her own trip, but she is only looked
+    /// at once per span. Whatever fell due inside the span — an arrival, a
+    /// visit to a blossom, the end of a wait — happens at the tick it was due,
+    /// not at the end of the span, and the state that follows is timed from
+    /// there, so a trip takes as long as it does at `dt = 1` and the colony
+    /// loses no working time to the coarser step. What comes late is only the
+    /// *consequence*: a patch is drained, and news of it reaches the colony,
+    /// up to `dt - 1` ticks after it would have, and the weather and the dusk
+    /// are read once per span. At `dt = 1` this is exactly `forage_step`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forage_span(
+        &mut self,
+        clock: &Clock,
+        world: &mut World,
+        forage_factor: f32,
+        flight_mul: f32,
+        scout_mul: f32,
+        rain: RainKind,
+        dt: u64,
+        rng: &mut impl Rng,
+    ) {
         let tick = clock.tick;
+        let dt = dt.max(1);
+        self.foraged_to = tick;
+        // When something due at `due` actually happened: inside this span, so
+        // never before its first tick nor after `tick`.
+        let span_start = (tick + 1).saturating_sub(dt);
+        let at = |due: u64| due.clamp(span_start, tick);
         self.now = tick;
         let cfg = *self.settings.get(clock.season());
         let season = clock.season();
@@ -90,12 +132,13 @@ impl Hive {
                     // would otherwise skip the two corner tiles, leaving holes in
                     // the fog-of-war trail (glaring on the hex map, where such a
                     // diagonal jump spans a two-hex gap).
-                    let prev_t = tick.saturating_sub(1).saturating_sub(depart) as f32 / denom;
+                    let prev_t = tick.saturating_sub(dt).saturating_sub(depart) as f32 / denom;
                     let prev = from.lerp(to, prev_t);
                     bee.pos = from.lerp(to, t);
                     reveal_segment(world, prev, bee.pos, &mut trail);
                     if tick >= arrive {
                         bee.pos = to;
+                        let landed = at(arrive);
                         match purpose {
                             Purpose::ToFlower { tile, kind } => {
                                 // The bee is standing on it, so this is the one
@@ -128,17 +171,17 @@ impl Hive {
                                     bee.state = BeeState::Gathering {
                                         tile,
                                         kind,
-                                        ticks_since: 0,
+                                        ticks_since: (tick - landed) as u32,
                                     };
                                 } else {
-                                    send_home(bee, center, tick, flight_speed);
+                                    send_home(bee, center, landed, flight_speed);
                                 }
                             }
                             Purpose::ToWater { tile } => {
                                 bee.state = BeeState::Gathering {
                                     tile,
                                     kind: Resource::Water,
-                                    ticks_since: 0,
+                                    ticks_since: (tick - landed) as u32,
                                 };
                             }
                             Purpose::ToHive => {
@@ -173,7 +216,7 @@ impl Hive {
                                     };
                                     unloading_now += 1;
                                     bee.state = BeeState::Unloading {
-                                        until: tick + unload as u64,
+                                        until: landed + unload as u64,
                                     };
                                 }
                             }
@@ -221,12 +264,12 @@ impl Hive {
                                     bee.state = travel(
                                         bee.pos,
                                         tile.into(),
-                                        tick,
+                                        landed,
                                         flight_speed,
                                         Purpose::ToFlower { tile, kind },
                                     );
                                 } else {
-                                    send_home(bee, center, tick, flight_speed);
+                                    send_home(bee, center, landed, flight_speed);
                                 }
                             }
                         }
@@ -254,11 +297,16 @@ impl Hive {
                     if rain == RainKind::Light && kind != Resource::Water {
                         continue;
                     }
-                    let mut ts = ticks_since + 1;
+                    let mut ts = ticks_since + dt as u32;
                     let mut done = false;
                     let mut hopped = false;
-                    if ts >= GATHER_TIME {
-                        ts = 0;
+                    // The tick the last visit due in this span fell on: the
+                    // moment she sets off, if this visit fills her or empties
+                    // the blossom.
+                    let mut visited = tick;
+                    while ts >= GATHER_TIME && !done {
+                        ts -= GATHER_TIME;
+                        visited = tick - ts as u64;
                         let took = if kind == Resource::Water {
                             true // a river/lake is an effectively infinite source
                         } else if let Some(mut f) = world.forage_mut(tile.0, tile.1) {
@@ -319,14 +367,13 @@ impl Hive {
                                     bee.state = travel(
                                         bee.pos,
                                         next.into(),
-                                        tick,
+                                        visited,
                                         flight_speed,
                                         Purpose::ToFlower {
                                             tile: next,
                                             kind: k,
                                         },
                                     );
-                                    done = false;
                                     hopped = true;
                                 }
                             }
@@ -335,7 +382,7 @@ impl Hive {
                     if hopped {
                         // bee.state already redirected to the next patch
                     } else if done {
-                        send_home(bee, center, tick, flight_speed);
+                        send_home(bee, center, visited, flight_speed);
                     } else {
                         bee.state = BeeState::Gathering {
                             tile,
@@ -348,7 +395,7 @@ impl Hive {
                     if tick >= until {
                         bee.state = self.dispatch(
                             bee.pos,
-                            tick,
+                            at(until),
                             season,
                             forage_factor,
                             flight_speed,
@@ -428,9 +475,14 @@ impl Hive {
         // each step and forget patches whose recruitment has faded (or that are
         // no longer known/productive).
         if !self.flower_ads.is_empty() {
+            let decay = if dt == 1 {
+                WAGGLE_DECAY
+            } else {
+                WAGGLE_DECAY.powi(dt as i32)
+            };
             let known = &self.known_flowers;
             self.flower_ads.retain(|tile, ad| {
-                *ad *= WAGGLE_DECAY;
+                *ad *= decay;
                 *ad > 0.05
                     && known
                         .iter()
@@ -541,6 +593,16 @@ impl Hive {
             // Builder / house bee: works inside the hive.
             BeeState::InHive { until: tick + 45 }
         }
+    }
+
+    /// The span a forage step at `tick` has to cover: the ticks since the
+    /// foragers were last stepped, at most [`LOD_STEP`]. A hive that has never
+    /// been stepped (new, or just loaded) covers the one tick.
+    pub fn forage_gap(&self, tick: u64) -> u64 {
+        if self.foraged_to == 0 {
+            return 1;
+        }
+        tick.saturating_sub(self.foraged_to).clamp(1, LOD_STEP)
     }
 
     /// How well the colony believes it is supplied with forage: 0 when it knows

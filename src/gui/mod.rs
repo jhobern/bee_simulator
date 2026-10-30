@@ -636,13 +636,6 @@ impl GuiApp {
     /// not time the colony lived through, so it is dropped rather than caught
     /// up on.
     fn drive(&mut self) {
-        /// Most ticks one frame may run. Enough that the fastest speed still
-        /// keeps up on a slow display — 32× is 6.25 ms a tick, so a 60 ms
-        /// frame owes ten of them — but far too few to spend a hitch's worth
-        /// of backlog. The backlog itself is clamped to the same budget just
-        /// below, so a long stall is dropped rather than replayed.
-        const MAX_CATCH_UP: u32 = 10;
-
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(self.last);
         self.last = now;
@@ -655,6 +648,31 @@ impl GuiApp {
             GuiView::Overworld | GuiView::Forage => ViewMode::Overworld,
             GuiView::Operation => ViewMode::Operation,
         };
+        // Which yards are on screen, for the simulation's level of detail
+        // (ROADMAP §3). The map works its own set out as it draws; the forage
+        // scene watches every yard whose bees could be on its tile; an open
+        // hive is detailed whatever this says.
+        match self.view {
+            GuiView::Yard | GuiView::Bench => {
+                self.app.watched = Some(vec![self.app.sel_apiary]);
+            }
+            GuiView::Comb | GuiView::Split | GuiView::Operation => {
+                self.app.watched = Some(Vec::new());
+            }
+            GuiView::Forage => {
+                let tile = self.app.resource_tile.unwrap_or(self.app.cursor);
+                let near = (self.app.apiaries.iter().enumerate())
+                    .filter(|(_, ap)| sim_hex::distance(ap.pos, tile) <= world::WATCH_RANGE_TILES)
+                    .map(|(i, _)| i)
+                    .collect();
+                self.app.watched = Some(near);
+            }
+            GuiView::Overworld => {
+                if self.app.watched.is_none() {
+                    self.app.watched = Some(Vec::new());
+                }
+            }
+        }
 
         // A job that costs game time takes the frame over until it is done.
         // The backlog is dropped with it: the hours the trip took are the
@@ -672,9 +690,14 @@ impl GuiApp {
             // yanked back to the last whole tick.
             return;
         };
-        self.acc += elapsed.min(per * MAX_CATCH_UP);
+        // Most ticks one frame may run: enough that the speed keeps up on a
+        // slow display, but far too few to spend a hitch's worth of backlog.
+        // The backlog itself is clamped to the same budget, so a long stall is
+        // dropped rather than replayed.
+        let budget = self.app.speed.catch_up_budget();
+        self.acc += elapsed.min(per * budget);
         let mut steps = 0;
-        while self.acc >= per && steps < MAX_CATCH_UP {
+        while self.acc >= per && steps < budget {
             self.app.tick();
             self.acc -= per;
             steps += 1;
@@ -1003,6 +1026,12 @@ impl GuiApp {
                 }
                 if i.key_pressed(Key::Num6) {
                     speed_pick = Some(Speed::X32);
+                }
+                if i.key_pressed(Key::Num7) {
+                    speed_pick = Some(Speed::X64);
+                }
+                if i.key_pressed(Key::Num8) {
+                    speed_pick = Some(Speed::X256);
                 }
                 if i.key_pressed(Key::Equals) || i.key_pressed(Key::Plus) {
                     self.world_size = (self.world_size * 1.15).clamp(self.min_zoom, MAX_ZOOM);
@@ -1364,7 +1393,7 @@ impl GuiApp {
             ui.separator();
 
             // The time controls. ⏸ is a toggle, the multipliers are a
-            // one-of-five pick, and each shows which one the game is on.
+            // one-of-eight pick, and each shows which one the game is on.
             if ui
                 .selectable_label(self.app.speed == Speed::Paused, "\u{23f8}")
                 .on_hover_text("Pause / resume (Space)")
@@ -1379,6 +1408,8 @@ impl GuiApp {
                 Speed::X8,
                 Speed::X16,
                 Speed::X32,
+                Speed::X64,
+                Speed::X256,
             ]
             .into_iter()
             .enumerate()
@@ -1499,7 +1530,7 @@ impl GuiApp {
         ui.label("F1 — this help");
         ui.label("V — switch view");
         ui.label("Space — pause/resume");
-        ui.label("1–6 — speed 1×/2×/4×/8×/16×/32×");
+        ui.label("1–8 — speed 1×/2×/4×/8×/16×/32×/64×/256×");
         ui.label("O — operation dashboard (all colonies)");
         ui.label("K — the comb key");
         ui.label(format!(
@@ -3453,6 +3484,7 @@ impl GuiApp {
                         sub,
                     );
                     let view = hex::HexView::new(out.center, self.cam, self.world_size);
+                    self.app.watched = Some(out.watched);
 
                     // Drag to pan: shift the camera so the grabbed point follows.
                     if out.drag_delta != Vec2::ZERO {
@@ -4603,6 +4635,66 @@ mod tests {
                 "{view:?} shows no mass at all: {text:?}"
             );
         }
+    }
+
+    /// Each view tells the simulation which yards are on screen, so those run
+    /// in full and the rest in the fast tier (ROADMAP §3): the map watches the
+    /// yards it shows close up, the yard and bench their own, the forage scene
+    /// those in flying range of its tile, and the hive and dashboard none.
+    #[test]
+    fn each_view_says_which_yards_it_shows() {
+        let watched = |gui: &mut GuiApp| {
+            gui.drive();
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(1600.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                let _ = gui.draw(ui);
+            });
+            gui.app.watched.clone().expect("the GUI always says")
+        };
+        // Big enough to zoom out past single tiles and to pan away from home.
+        let mut gui = GuiApp::with_app(App::with_seed_map(
+            1,
+            crate::sim::world::MapKind::Procedural { w: 400, h: 300 },
+        ));
+        let home = gui.app.apiaries[0].pos;
+
+        gui.view = GuiView::Overworld;
+        gui.cam = cam_on(home.0, home.1);
+        gui.world_size = 30.0;
+        assert_eq!(watched(&mut gui), vec![0], "zoomed in on the yard");
+        let away = if home.0 < 200 {
+            home.0 + 150
+        } else {
+            home.0 - 150
+        };
+        gui.cam = cam_on(away, home.1);
+        assert_eq!(watched(&mut gui), Vec::<usize>::new(), "panned away");
+        gui.cam = cam_on(home.0, home.1);
+        gui.world_size = gui.min_zoom;
+        assert_eq!(watched(&mut gui), Vec::<usize>::new(), "zoomed right out");
+
+        gui.view = GuiView::Yard;
+        assert_eq!(watched(&mut gui), vec![0]);
+        gui.view = GuiView::Comb;
+        assert_eq!(watched(&mut gui), Vec::<usize>::new());
+
+        gui.view = GuiView::Forage;
+        gui.app.resource_tile = Some(home);
+        assert_eq!(watched(&mut gui), vec![0], "foraging at home");
+        let far = (away, home.1);
+        gui.app.resource_tile = Some(far);
+        assert_eq!(
+            watched(&mut gui),
+            Vec::<usize>::new(),
+            "out of flying range"
+        );
     }
 
     /// The hive readout has to speak the beekeeper's units: a mass of honey, a

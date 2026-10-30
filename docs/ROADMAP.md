@@ -64,6 +64,87 @@ fixing this.
 
 ### Design
 
+**Status: built (2026-10-31).** What was built differs from the count-based
+sketch further down, for a reason found while building it.
+
+**Why the fast tier keeps its bees.** A hive's roster (`Hive::bees`) is not
+only the foragers: it is the colony's whole adult population. Economy adds
+bees to it at emergence, removes them when they die, and counts them for
+cluster heat, nurses and water duty. Folding the foragers into counts would
+mean a second population model, plus a lossy conversion every time a hive
+crosses tiers.
+
+So the fast tier keeps every bee and steps her less often:
+- **Detailed:** foragers are stepped every tick (`Hive::forage_step`),
+  exactly as before.
+- **Fast:** foragers are stepped once every `LOD_STEP` (10) ticks
+  (`Hive::forage_span`, with `dt` from `Hive::forage_gap`).
+  - Every event inside the span is **anchored at the tick it falls due**:
+    landing, each flower visit, the end of unloading, and the next dispatch.
+    So a bee stepped in spans does the same work as one stepped every tick.
+    Only the consequences, depletion and news reaching the hive, lag by up to
+    nine ticks.
+  - Hives are staggered across the span (`(ai·7 + hi) % LOD_STEP`), so the
+    cost is spread evenly over the ticks.
+  - Weather, dusk and the pollen need are read once per span.
+- **Switching tiers** is trivial and lossless: both tiers hold the same
+  states, and `forage_gap` makes the first step after a switch cover exactly
+  the ticks since the last one.
+
+**Which tier (`App::hive_detailed`):**
+- An open hive is always detailed.
+- Otherwise, at 16× and slower, a hive is detailed if the front end lists its
+  apiary in `App::watched`. At 32×, 64× and 256× (`Speed::is_fast_forward`),
+  every hive that isn't open runs fast.
+- The GUI sets `watched` every frame:
+  - Map: apiaries within `WATCH_RANGE_TILES` (24, the default scout range) of
+    the screen, when zoomed in to one tile a hexagon.
+  - Forage scene: apiaries within that range of its tile.
+  - Yard and bench: the selected apiary.
+  - Hive and dashboard: none.
+- A front end that sets nothing (`None`, as the terminal view does) gets
+  every hive detailed.
+
+**Map bees and fog** need no special case, since a fast hive's bees are
+real:
+- The map still draws each forager gliding along her flight. It interpolates
+  from her `depart`/`arrive` ticks, so a coarse step doesn't make her jump.
+- Scouts lift the fog at the same rate, nearest fog first, because they are
+  the same scouts.
+- The lag shows only as landings arriving in small batches.
+
+**Calibration:**
+- `the_fast_tier_keeps_pace_over_a_season` runs seeds 1 and 7 for a season,
+  once all detailed and once all fast. Over the season, income, population,
+  stores and explored tiles agree within ±10%. At the time of writing they
+  were within 1–8%, and seed 7's population was the widest gap.
+- That test is a blunt instrument. Season income is limited by flower supply,
+  not bee time, so even dropping the anchoring moved income by only about 3%.
+- The precise checks are:
+  - `a_span_lands_a_forager_where_single_ticks_would`: one forager, stepped
+    every tick and in spans, through landing, five visits, the flight home,
+    unloading and resting, must pass through identical states.
+  - `a_fast_hive_steps_its_foragers_once_a_span`: counts steps, not time.
+  - `each_view_says_which_yards_it_shows`.
+
+**What it doesn't speed up:** economy still walks every hive's roster on
+every tick (deaths, the home count for heat, water carriers). The fast tier
+cuts the per-tick forage work by about 10× for unwatched hives. Economy's
+O(bees) per-tick loops are now the next cost. **The speed-up has not been
+timed:** the machine was busy when this was built, so measure it before
+tuning `LOD_STEP`.
+
+**New speeds:** `X64` and `X256` (keys 7 and 8 in the GUI). The frame pump's
+catch-up budget is now per speed (`Speed::catch_up_budget`), so that 256× can
+actually run 256×. The terminal view, out of scope, still caps at 32×.
+
+**Still open:**
+- Wild colonies (§12) need a genuinely aggregate, count-based forager model,
+  since they have no roster. The sketch below is the starting point for that.
+- A debug readout of each hive's tier (`App::hive_detailed` has the answer).
+
+### Original sketch (superseded for player hives)
+
 **Two fidelity tiers per colony:**
 - **Detailed:** the current agent model. Used for any hive open in the
   interior view, and optionally for every hive at the apiary shown on the map.
@@ -104,8 +185,9 @@ nothing to regrow. The same seed still builds the same world. Pinned by
 time.
 
 ### UI
-- The speed selector gains 64× and 256× in both front-ends.
-- An optional debug readout shows each hive's tier.
+- The speed selector gains 64× and 256× (GUI built; the terminal view is out
+  of scope).
+- An optional debug readout shows each hive's tier (not built).
 
 ### Map bees and the fog in the aggregate tier
 Today the overworld shows real forager and scout agents flying out from each
@@ -132,13 +214,13 @@ In every option, the aggregate model also needs a **scouting term**: each
 day, an aggregate hive reveals fog at a rate set by its scout count, using the
 same "nearest fog first" rule as `scout_target`.
 
-**Status: decided (2026-10-30), not yet built.**
+**Decided (2026-10-30), then built as above:**
 - **Map bees:** option 3, hybrid. Apiaries on screen run detailed when zoomed
-  in at ≤16×. Everything else runs aggregate, and the map draws cosmetic bees
-  along each hive's forage allocation. An open interior is always detailed.
+  in at ≤16×, and an open interior is always detailed. Because the fast tier
+  keeps its bees, the map bees elsewhere are real, not cosmetic.
 - **Speeds:** add both `X64` and `X256`.
-- **Fog:** aggregate hives use the scouting term above at the same rate as
-  real scouts, nearest fog first.
+- **Fog:** fast hives clear fog at the same rate as real scouts, nearest fog
+  first.
 - **Calibration:** the two tiers must agree within ±10% over a season on
   income, population and stores.
 
@@ -605,8 +687,9 @@ variance and the varroa risk.
 Wild colonies are never inspected and their comb is never seen.
 - **State:** a handful of numbers: population, stores, a brood estimate, the
   queen's age and traits, and cavity size.
-- **Foraging:** uses the aggregate forager model (§3), so it depletes the same
-  forage tiles as your hives.
+- **Foraging:** uses an aggregate forager model, so it depletes the same
+  forage tiles as your hives. This is the count-based sketch in §3, which is
+  not yet built; player hives' fast tier keeps real bees.
 - **Update rate:** once a day, not every tick.
 - **Population cap:** a per-region cavity limit stops the map filling up.
 - **New games:** a few wild colonies already exist.
@@ -690,7 +773,7 @@ milestones or permits.
 
 ## 14. Suggested build order
 
-1. **LOD + 64×/256× speeds** (§3). Needed for performance.
+1. **LOD + 64×/256× speeds** (§3, built; speed-up not yet timed).
 2. **Keepers, job queues and attention** (§4). Changes how actions cost time.
 3. **Instruments shop** (§5) and **record keeping** (§6).
 4. **Queen failure + robbing** (§10).
@@ -720,7 +803,7 @@ milestones or permits.
 | Time while working | Keepers are busy and the game keeps running. No auto-pause by default. |
 | Being on site | A keeper must drive there or already be stationed there. |
 | Staff autonomy | Simple standing orders, based on each keeper's own beliefs and weaker than manual play. |
-| Simulation speed & LOD behaviour | Add 64× and 256×. Hybrid tiers: detailed for on-screen apiaries when zoomed in at ≤16×, otherwise aggregate with cosmetic map bees. Aggregate hives clear fog at the scouts' rate. Tiers agree within ±10% over a season (§3). |
+| Simulation speed & LOD behaviour | Add 64× and 256×. Hybrid tiers: detailed for on-screen apiaries when zoomed in at ≤16×, otherwise a fast tier. Built as coarse steps of the real bees, so map bees and fog need no stand-ins. Tiers agree within ±10% over a season (§3). |
 | Staff quitting | Never; only the player can let staff go. |
 | Harvest & selling | Harvest is one keeper job: remove supers, extract, pack jars. Selling is instant. |
 | Staff skill | Varies; affects speed, accuracy and mistakes. |

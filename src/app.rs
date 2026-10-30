@@ -16,8 +16,8 @@ use crate::sim::time::DAYS_PER_YEAR;
 use crate::sim::{
     APIARY_COST, Apiary, BOX_COST, BoxKind, Clock, EXTRACTOR_COST, FEED_COST, FEED_PACK,
     FLOOR_COST, HALF_BOX_COST, HIVE_LEVY, HONEY_PER_JAR, Hive, HiveSettings, JAR_PACK,
-    JAR_PACK_COST, KIT_COST, LID_COST, MIN_APIARY_DIST, MapKind, Market, Material, Month, MsgLevel,
-    N_TIERS, NUC_COST, NUC_FRAMES, PATTY_COST, PATTY_PACK, QUEEN_COST, Queen, QueenGrade,
+    JAR_PACK_COST, KIT_COST, LID_COST, LOD_STEP, MIN_APIARY_DIST, MapKind, Market, Material, Month,
+    MsgLevel, N_TIERS, NUC_COST, NUC_FRAMES, PATTY_COST, PATTY_PACK, QUEEN_COST, Queen, QueenGrade,
     RETAIL_BASE, RETAIL_CAP, RETAIL_DECAY, RETAIL_GAIN, Resource, SITE_FEE, Season, TICKS_PER_DAY,
     Terrain, Weather, World,
 };
@@ -350,6 +350,8 @@ pub enum Speed {
     X8,
     X16,
     X32,
+    X64,
+    X256,
 }
 
 impl Speed {
@@ -364,10 +366,36 @@ impl Speed {
             Speed::X8 => Some(Duration::from_micros(25_000)),
             Speed::X16 => Some(Duration::from_micros(12_500)),
             // 32× exists to make performance work visible: a game-day in
-            // about 12 seconds. A 60 ms frame owes ten ticks at this rate,
-            // which is why the frame pump's catch-up budget is ten.
+            // about 12 seconds. A 60 ms frame owes ten ticks at this rate
+            // (see `catch_up_budget`).
             Speed::X32 => Some(Duration::from_micros(6_250)),
+            // The fast-forward speeds, for getting through a quiet stretch:
+            // a game-day in about six seconds, and in about a second and a
+            // half. Above 16× every hive but an open one runs in the fast
+            // tier (see `App::hive_detailed`).
+            Speed::X64 => Some(Duration::from_nanos(3_125_000)),
+            Speed::X256 => Some(Duration::from_nanos(781_250)),
         }
+    }
+
+    /// Most ticks a front end's frame pump should run in one frame at this
+    /// speed: enough that a 60 ms frame on a slow display still keeps up, and
+    /// never fewer than ten, the budget every speed up to 32× was sized for.
+    /// The pump clamps its backlog to the same budget, so a hitch is dropped
+    /// rather than replayed.
+    pub fn catch_up_budget(self) -> u32 {
+        const SLOW_FRAME: Duration = Duration::from_millis(60);
+        self.tick_interval().map_or(0, |per| {
+            (SLOW_FRAME.as_secs_f64() / per.as_secs_f64())
+                .ceil()
+                .max(10.0) as u32
+        })
+    }
+
+    /// Whether this is one of the speeds above 16×, where only the hive open
+    /// in the interior view is stepped in full (ROADMAP §3).
+    pub fn is_fast_forward(self) -> bool {
+        matches!(self, Speed::X32 | Speed::X64 | Speed::X256)
     }
 
     pub fn label(self) -> &'static str {
@@ -379,6 +407,8 @@ impl Speed {
             Speed::X8 => "8x",
             Speed::X16 => "16x",
             Speed::X32 => "32x",
+            Speed::X64 => "64x",
+            Speed::X256 => "256x",
         }
     }
 }
@@ -625,6 +655,11 @@ pub struct App {
     /// Whether the player has opted to buy the new nucleus a laying queen (so it
     /// isn't queenless). Runtime-only.
     pub split_buy_queen: bool,
+    /// The apiaries the front end currently has on screen in enough detail to
+    /// see individual bees, set afresh every frame. `None` means the front end
+    /// has no opinion (the terminal, the tests), and every hive is stepped in
+    /// full at the ordinary speeds. See [`App::hive_detailed`]. Runtime-only.
+    pub watched: Option<Vec<usize>>,
     rng: StdRng,
 }
 
@@ -1150,6 +1185,7 @@ impl App {
             worldgen_ms,
             worldgen_count: 1,
             last_saved_tick: clock.tick,
+            watched: None,
             build_tier: 0,
             shop_mode: false,
             shop_sel: 0,
@@ -2053,6 +2089,7 @@ impl App {
         let (sa, sh) = (self.sel_apiary, self.sel_hive);
         let interior_open = self.view == ViewMode::Hive;
         let mut sel_banner = None;
+        let tick = self.clock.tick;
         for (ai, ap) in self.apiaries.iter_mut().enumerate() {
             let climate = ap.region().climate();
             // The yard's own ground height, so the lapse rate in
@@ -2072,15 +2109,29 @@ impl App {
             let rain = ap.weather.sky.rain_kind();
             for (hi, hive) in ap.hives.iter_mut().enumerate() {
                 hive.economy_step(&self.clock, temp, &mut self.rng);
-                hive.forage_step(
-                    &self.clock,
-                    &mut self.world,
-                    ff,
-                    flight,
-                    scout,
-                    rain,
-                    &mut self.rng,
+                // A fast-tier hive's foragers are stepped once every
+                // `LOD_STEP` ticks, staggered so the yards don't all come due
+                // on the same tick; a detailed one's every tick.
+                let detailed = Self::detailed(
+                    self.speed,
+                    self.watched.as_deref(),
+                    interior_open && ai == sa && hi == sh,
+                    ai,
                 );
+                let phase = (ai as u64 * 7 + hi as u64) % LOD_STEP;
+                if detailed || (tick + phase).is_multiple_of(LOD_STEP) {
+                    let dt = hive.forage_gap(tick);
+                    hive.forage_span(
+                        &self.clock,
+                        &mut self.world,
+                        ff,
+                        flight,
+                        scout,
+                        rain,
+                        dt,
+                        &mut self.rng,
+                    );
+                }
                 if interior_open && ai == sa && hi == sh {
                     hive.interior_step(&self.clock, ff, &mut self.rng);
                 }
@@ -2103,6 +2154,26 @@ impl App {
         if self.clock.tick.is_multiple_of(TICKS_PER_DAY) {
             self.roll_hive_days();
         }
+    }
+
+    /// Whether the hive at `(ai, hi)` is stepped in full this tick, or in the
+    /// fast tier (ROADMAP §3).
+    ///
+    /// The hive open in the interior view always is. Otherwise, above 16× none
+    /// are; at 16× and below, those in an apiary the front end has on screen
+    /// close enough to see bees are, and the rest run fast. A front end that
+    /// says nothing about what it shows gets every hive in full.
+    pub fn hive_detailed(&self, ai: usize, hi: usize) -> bool {
+        Self::detailed(
+            self.speed,
+            self.watched.as_deref(),
+            self.view == ViewMode::Hive && ai == self.sel_apiary && hi == self.sel_hive,
+            ai,
+        )
+    }
+
+    fn detailed(speed: Speed, watched: Option<&[usize]>, open: bool, ai: usize) -> bool {
+        open || (!speed.is_fast_forward() && watched.is_none_or(|w| w.contains(&ai)))
     }
 
     /// Clear out any colony that has died, returning its woodenware to the yard.

@@ -2881,6 +2881,88 @@ fn a_colony_learns_only_when_the_bee_gets_home() {
     assert!(told, "a returning forager should bring the bad news home");
 }
 
+/// A fast-tier span lands a forager where single ticks would have: she
+/// arrives part-way through the span and spends the rest of it gathering, so
+/// stepping her ten ticks at a time loses none of her time at the flower.
+///
+/// Without that anchoring each landing, visit and unload would wait for the
+/// end of its span, and a forager stepped in spans would do less work.
+///
+/// Her trip out, five visits, the flight home and unloading involve no
+/// chance. Spans draw from the random stream less often than ticks, though,
+/// so once she is home the weather is made foul (`forage_factor` 0). That
+/// makes every dispatch after it a certain "stay in", and keeps the two runs
+/// comparable through her later rests.
+#[test]
+fn a_span_lands_a_forager_where_single_ticks_would() {
+    let patch = (3, 5);
+    let start = TICKS_PER_DAY / 2;
+    let run = |spans: bool| {
+        let mut rng = StdRng::seed_from_u64(4);
+        let mut hive = Hive::new((5, 5), 0, &mut rng);
+        hive.bees.clear();
+        let mut world = one_patch_world(patch, 20.0);
+        hive.learn_flowers(&world, &[patch]);
+        hive.bees.push(Bee {
+            pos: Vec2::from((5, 5)),
+            state: BeeState::Traveling {
+                from: Vec2::from((5, 5)),
+                to: Vec2::from(patch),
+                depart: start - 20,
+                arrive: start + 3,
+                purpose: Purpose::ToFlower {
+                    tile: patch,
+                    kind: Resource::Nectar,
+                },
+            },
+            carry: 0.0,
+            carry_kind: Resource::Nectar,
+            born: 0,
+            dies: 100_000,
+            news: None,
+            winter: false,
+        });
+        hive.foraged_to = start;
+        let mut trace = Vec::new();
+        for tick in start + 1..=start + 24 * LOD_STEP {
+            if spans && !(tick - start).is_multiple_of(LOD_STEP) {
+                continue;
+            }
+            let clock = Clock { tick };
+            let dt = hive.forage_gap(tick);
+            let weather = if tick > start + 16 * LOD_STEP {
+                0.0
+            } else {
+                1.0
+            };
+            hive.forage_span(
+                &clock,
+                &mut world,
+                weather,
+                1.0,
+                1.0,
+                RainKind::None,
+                dt,
+                &mut rng,
+            );
+            if (tick - start).is_multiple_of(LOD_STEP) {
+                trace.push(format!(
+                    "{:?} carry {:.2}",
+                    hive.bees[0].state, hive.bees[0].carry
+                ));
+            }
+        }
+        trace
+    };
+    let ticks = run(false);
+    assert!(
+        ticks.iter().any(|t| t.starts_with("Unloading"))
+            && ticks.last().unwrap().starts_with("InHive"),
+        "the trace should reach home and rest: {ticks:#?}"
+    );
+    assert_eq!(run(true), ticks);
+}
+
 #[test]
 fn regrowth_goes_unnoticed_until_a_bee_looks_again() {
     let mut rng = StdRng::seed_from_u64(12);
