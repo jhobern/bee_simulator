@@ -1010,11 +1010,12 @@ fn draw_scene(
     if terrain == Some(Terrain::Water) {
         return draw_water(painter, rect, horizon, seed, air);
     }
-    // A town hex is somebody's front garden, whatever the vegetation layer
-    // under it says, so the scene is taken from the terrain here rather than
-    // from the plant's growth form. Town is only ever painted over open
-    // ground (`World::from_seed` pass 2), so this never swallows a wooded
-    // tile.
+    // A town hex is somebody's front garden, whatever grows on it, so the
+    // garden is the setting and the tile's own plant is drawn *into* it by
+    // growth form (see `draw_garden`) rather than replacing it. That matters
+    // because a landmark crop never passes through the vegetation layer: an
+    // orchard footprint puts apple trees on 2,653 town hexes, and those want
+    // trees in the garden, not a garden instead of the trees.
     if terrain == Some(Terrain::Town) {
         return draw_garden(painter, rect, horizon, patch, blooming, seed, air);
     }
@@ -1029,6 +1030,15 @@ fn draw_scene(
         GrowthForm::Meadow => draw_meadow(painter, rect, horizon, patch, blooming, seed, air),
         GrowthForm::Garden => draw_garden(painter, rect, horizon, patch, blooming, seed, air),
     }
+}
+
+/// The leaf colour a tree of this patch's species wears: its own canopy tint
+/// where it has one, a plain leaf green where it does not.
+fn tree_tint(patch: Option<&FlowerPatch>) -> Color32 {
+    patch
+        .and_then(|p| p.species.canopy_tint())
+        .map(|(r, g, b)| Color32::from_rgb(r, g, b))
+        .unwrap_or(Color32::from_rgb(66, 132, 72))
 }
 
 /// A little forest: a receding back row of small, hazy trees, a scattered mid
@@ -1047,10 +1057,7 @@ fn draw_forest(
 ) -> Vec<Perch> {
     let ground = horizon;
     let span = rect.width().min(rect.height());
-    let tint = patch
-        .and_then(|p| p.species.canopy_tint())
-        .map(|(r, g, b)| Color32::from_rgb(r, g, b))
-        .unwrap_or(Color32::from_rgb(66, 132, 72));
+    let tint = tree_tint(patch);
     let mut anchors = Vec::new();
 
     // Distant back row, small and washed into the haze just above the horizon.
@@ -2747,6 +2754,20 @@ const FENCE_BAND: f32 = 0.20;
 const PICKET_M: f32 = 0.95;
 const PICKET_GAP_M: f32 = 0.26;
 
+/// Where a garden's trees stand when the tile's own plant is a tree: `(band,
+/// across)`, as fractions of the ground band and of the panel width. One over
+/// the back fence and one inside it, both on the far side of the panel from
+/// the cottage so neither stands in front of the house. Both are behind the
+/// first bed (0.36), so the beds need not thin round a trunk.
+const GARDEN_TREES: [(f32, f32); 2] = [(0.12, 0.80), (0.26, 0.64)];
+/// A garden fruit tree in metres: trunk to the crown's centre, and the
+/// crown's radius. An apple on a vigorous rootstock stands 4–5 m with a crown
+/// about 4 m across; [`draw_one_tree`] masses its clumps round a centre
+/// `0.35 r` above the trunk top, so 2.2 m and 1.8 m give a tree about 4.6 m
+/// tall — the cottage's own ridge height — on a trunk under a metre clear.
+const GARDEN_TREE_TRUNK_M: f32 = 2.2;
+const GARDEN_TREE_CROWN_M: f32 = 1.8;
+
 /// A cottage with a flowering garden: the town scene.
 ///
 /// Town is the richest forage on the island as measured — 56.3% of its 44,639
@@ -2759,10 +2780,13 @@ const PICKET_GAP_M: f32 = 0.26;
 /// The beds are planted in clumps rather than as a confetti of single plants,
 /// because a garden bed is a drift of one thing next to a drift of another;
 /// scattering the kinds evenly makes every bed the same colour at a glance,
-/// which is the opposite of what a mixed garden looks like. When the tile's
-/// own patch is in bloom its species joins the beds as a sixth kind, so a
-/// town hex growing clover shows clover among the roses rather than instead
-/// of them.
+/// which is the opposite of what a mixed garden looks like.
+///
+/// The garden is a setting, and the tile's own plant is drawn into it by its
+/// growth form. A tree stands as trees ([`GARDEN_TREES`]), which is how a
+/// town hex under an orchard footprint shows its apples; anything else joins
+/// the beds as a sixth kind when it is in bloom, so a town hex growing clover
+/// shows clover among the roses rather than instead of them.
 fn draw_garden(
     painter: &Painter,
     rect: Rect,
@@ -2775,7 +2799,36 @@ fn draw_garden(
     let band = rect.bottom() - horizon;
     let mut anchors = Vec::new();
     let depth_at = |f: f32| (1.0 - f).powf(1.5) * 0.9;
+    let trees = patch.filter(|p| p.species.form() == GrowthForm::Tree);
+    // Each garden tree is drawn in its place in the depth order — the one over
+    // the back fence before the fence, the one inside it before the cottage —
+    // so nothing nearer is painted over by something further off.
+    let tree = |k: usize, anchors: &mut Vec<Perch>| {
+        let Some(p) = trees.filter(|_| drawing("trees")) else {
+            return;
+        };
+        let (f, fx) = GARDEN_TREES[k];
+        let base = horizon + band * f;
+        let ppm = px_per_metre(base, horizon);
+        let jitter = (rnd(seed, k as u32 + 1100) - 0.5) * 0.04;
+        draw_one_tree(
+            painter,
+            rect.left() + rect.width() * (fx + jitter),
+            base,
+            GARDEN_TREE_TRUNK_M * ppm * (0.9 + 0.2 * rnd(seed, k as u32 + 1110)),
+            GARDEN_TREE_CROWN_M * ppm,
+            tree_tint(Some(p)),
+            Some(p),
+            blooming,
+            seed ^ (k as u32 + 1).wrapping_mul(7919),
+            air,
+            depth_at(f),
+            Some(0.5 + 0.7 * f),
+            anchors,
+        );
+    };
 
+    tree(0, &mut anchors);
     if drawing("fence") {
         draw_picket_fence(
             painter,
@@ -2787,27 +2840,30 @@ fn draw_garden(
             air,
         );
     }
+    tree(1, &mut anchors);
     if drawing("cottage") {
         draw_cottage(painter, rect, horizon, band, depth_at(COTTAGE_BAND), air);
     }
 
     // The kinds growing here: the standing planting, plus whatever the tile's
-    // own patch is carrying when it is in season.
-    let own = patch.filter(|_| blooming).map(|p| GardenFlower {
-        name: "the tile's own plant",
-        color: bloom_color(p),
-        bloom: bloom_shape(p),
-        height_m: match p.species.form() {
-            GrowthForm::Tree => 1.3,
-            GrowthForm::Bush => 1.0,
-            _ => 0.55,
-        },
-    });
+    // own patch is carrying when it is in season — unless it is a tree, which
+    // stands in the garden above rather than in the beds.
+    let own = patch
+        .filter(|p| blooming && p.species.form() != GrowthForm::Tree)
+        .map(|p| GardenFlower {
+            name: "the tile's own plant",
+            color: bloom_color(p),
+            bloom: bloom_shape(p),
+            height_m: match p.species.form() {
+                GrowthForm::Bush => 1.0,
+                _ => 0.55,
+            },
+        });
     let kinds: Vec<GardenFlower> = GARDEN_FLOWERS.iter().copied().chain(own).collect();
     // Out of season the beds are still there and still green — a garden does
     // not vanish in June — but nothing is in flower and the bees have nothing
     // to work, which is the same rule every other scene follows.
-    let flowering = own.is_some();
+    let flowering = patch.is_some() && blooming;
 
     if !drawing("beds") {
         return anchors;
@@ -5817,9 +5873,8 @@ pub(crate) mod tests {
         let (rect, horizon) = measure_rect();
         let p = patch_of(Species::WhiteClover, 0.6);
         let (town, _) = garden(Some(&p), true, 11);
-        // Above the horizon there is nothing but sky in a plant scene — the
-        // trees of `draw_forest` aside, which a town hex can never be, since
-        // town is only painted over open ground.
+        // Above the horizon there is nothing but sky in a meadow scene; on a
+        // clover town hex the only thing standing up against it is the house.
         let sky = |shapes: &[egui::Shape]| {
             triangles(shapes)
                 .into_iter()
@@ -5936,6 +5991,99 @@ pub(crate) mod tests {
             "a tulip tile's garden shows {mine} tulip-pink triangles against {other} on a \
              wattle tile, so the tile's own plant is not in the beds",
         );
+    }
+
+    /// A town hex carrying a tree crop shows that tree in the garden. The owner
+    /// reported "Town · Apple blossom" drawing nothing but garden flowers:
+    /// an orchard landmark puts apples on 2,653 town hexes, and the town
+    /// scene drew the garden *instead of* them. Now the garden is the setting
+    /// and the trees stand in it, and the blossoms the bees are sent to are
+    /// the ones on those trees.
+    #[test]
+    fn a_town_orchard_stands_its_trees_in_the_garden() {
+        let (rect, horizon) = measure_rect();
+        let apple = patch_of(Species::AppleBlossom, 0.7);
+        let clover = patch_of(Species::WhiteClover, 0.7);
+        let pass = |p: &FlowerPatch, blooming: bool, passes: &[&'static str]| {
+            let _g = super::only_passes(passes);
+            garden(Some(p), blooming, 9)
+        };
+
+        let (shapes, perches) = pass(&apple, true, &["trees"]);
+        let tris = triangles(&shapes);
+        assert!(!tris.is_empty(), "a town apple hex draws no tree");
+        assert!(
+            perches.len() >= 6,
+            "the garden's apple trees offer only {} blossoms to the bees",
+            perches.len(),
+        );
+        let crowns = bbox(&tris);
+        for p in &perches {
+            assert!(
+                crowns.expand(1.0).contains(p.pos),
+                "a bee is sent to {:?}, outside the trees at {crowns:?}",
+                p.pos,
+            );
+        }
+        assert!(
+            triangles(&pass(&clover, true, &["trees"]).0).is_empty(),
+            "a clover town hex grows a tree it does not have",
+        );
+
+        // Sized in metres, as the cottage is: the nearer tree, from its base
+        // to the top of its crown, against the 4.6 m a garden apple stands.
+        let (f, _) = GARDEN_TREES[1];
+        let base = horizon + (rect.bottom() - horizon) * f;
+        let ppm = px_per_metre(base, horizon);
+        let near = {
+            let _g = super::only_passes(&["trees"]);
+            let (rect, horizon) = measure_rect();
+            let air = Air::new(1.0, 0.5, 0.9);
+            frame_at(MEASURE, |pt| {
+                let band = rect.bottom() - horizon;
+                let (f, fx) = GARDEN_TREES[1];
+                let base = horizon + band * f;
+                let ppm = px_per_metre(base, horizon);
+                draw_one_tree(
+                    pt,
+                    rect.left() + rect.width() * fx,
+                    base,
+                    GARDEN_TREE_TRUNK_M * ppm,
+                    GARDEN_TREE_CROWN_M * ppm,
+                    tree_tint(Some(&apple)),
+                    Some(&apple),
+                    false,
+                    9,
+                    &air,
+                    0.0,
+                    None,
+                    &mut Vec::new(),
+                );
+            })
+        };
+        let tall_m = bbox(&triangles(&near)).height() / ppm;
+        println!("garden apple tree: {tall_m:.2} m tall at {ppm:.1} px/m");
+        assert!(
+            (3.8..=5.5).contains(&tall_m),
+            "a garden apple tree draws {tall_m:.2} m tall, not the 4-5 m one stands",
+        );
+
+        // Neither tree stands in front of the house.
+        let house = bbox(&triangles(&pass(&apple, true, &["cottage"]).0));
+        assert!(
+            crowns.left() > house.right(),
+            "the trees reach left to {:.0} px, across the cottage that ends at {:.0} px",
+            crowns.left(),
+            house.right(),
+        );
+
+        // Out of season the trees stand in leaf and offer nothing.
+        let (bare, none) = pass(&apple, false, &["trees"]);
+        assert!(
+            !triangles(&bare).is_empty(),
+            "a town apple tree vanishes out of season"
+        );
+        assert!(none.is_empty(), "an apple tree out of bloom offers blossom");
     }
 
     /// The y-spans a set of triangles paints along the vertical line `x`,

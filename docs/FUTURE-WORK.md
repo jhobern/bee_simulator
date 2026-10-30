@@ -101,6 +101,11 @@ manner" agree.
 
 ## 3. Constraints that still bind
 
+- **Ignore the terminal view (`src/ui/`).** Owner's ruling: it is stale, and
+  work on it is wasted time and energy. Do not extend it, bring it to parity
+  with the GUI, or treat a GUI change as incomplete because the terminal view
+  lacks it. Only keep it compiling and its existing tests passing.
+
 - **Elevation must never drive a terrain class.** 65.7% of land above 600 m is
   forest, while Highland treeless vegetation is already 99.9% above 600 m.
   Vegetation encodes "alpine"; elevation does not encode "treeless".
@@ -220,7 +225,11 @@ the feature, long before any cell grid was involved. The OpenStreetMap coastline
 carries more of it but still not all: `bridge_the_neck` now adds 37 mask cells
 where it added 86, and the flood-fill test still fails without it.
 
-### Two terrain colours that do not read apart
+### Two terrain colours that do not read apart — set aside
+
+**Do not pick this up.** `ui/theme.rs` is the terminal view's palette, and the
+owner has ruled the terminal view out of scope (§3). Kept only as a record of
+what the pinned figures mean.
 
 `ui/theme.rs` now has the contrast test the GUI always had
 (`every_terrain_reads_apart_from_every_other_terrain`, same bars: ΔE 10 at a
@@ -450,12 +459,8 @@ proportion it was saved at.
 
 **Still open:**
 
-* The terminal resource view (`src/ui/resource.rs`) draws `GrowthForm::Garden`
-  as a meadow — no cottage, no mixed beds. Low priority, that view being a
-  fallback, but it is a known divergence from the egui scene.
-* A town tile whose plant happened to be a tree would draw the garden rather
-  than the tree, because the branch is on terrain. The town menu has no tree in
-  it, so this cannot currently happen, but the asymmetry is real.
+* A town tile whose plant is a tree — wrongly thought impossible here — is now
+  drawn; see "A town orchard draws a garden" below.
 * Whether five kinds read as "various" or as clutter, and whether the cottage
   sits right in the frame, are eye questions and are the owner's.
 
@@ -503,7 +508,7 @@ this cannot be done by quietly re-tuning existing species, and even the clean
 route — a new garden species with its own menu — must be measured against the
 golden index rather than assumed safe.
 
-### A town orchard draws a garden, not an orchard — owner-reported, measured
+### A town orchard draws a garden, not an orchard — fixed
 
 Owner report: *"'Town · Apple blossom' still just has garden flowers."*
 Screenshot of tile (1480, 1124) confirms it — the header names Apple blossom and
@@ -579,9 +584,14 @@ that setting rather than instead of it. Points to settle while doing it:
 **Sequencing.** This touches `draw_scene` and `draw_garden`, which is the same
 blast radius as the in-flight `Air` extraction. It must wait for that to land.
 
-**Related, same root.** `src/ui/resource.rs` draws `GrowthForm::Garden` as a
-meadow — the terminal view has no ASCII cottage. Whoever makes the garden
-composable should do that at the same time.
+**Landed.** `draw_garden` is now the setting and dispatches the tile's own plant
+by growth form: a tree stands as two garden trees (`GARDEN_TREES` — one over the
+back fence, one inside it, both clear of the cottage), sized in metres through
+`px_per_metre` (measured 4.2 m against a 4–5 m garden apple); any other form
+joins the beds as before. A tree tile's perches now include the blossoms on
+those trees. The beds needed no thinning: both trees stand behind the first bed.
+Pinned by `a_town_orchard_stands_its_trees_in_the_garden`. Whether it *reads*
+as an orchard garden is the owner's eye question.
 
 ### Pyramid cold-build spike
 
