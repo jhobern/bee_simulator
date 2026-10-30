@@ -139,7 +139,10 @@ impl Hive {
                 break;
             }
             self.day.bees_emerged += 1;
-            let lifespan = birth_lifespan(winter_bee, rng);
+            let mut lifespan = birth_lifespan(winter_bee, rng);
+            if winter_bee {
+                lifespan = (lifespan as f32 * self.queen.winter_life_factor()) as u64;
+            }
             self.bees.push(Bee {
                 pos: center,
                 state: BeeState::InHive { until: tick },
@@ -221,7 +224,8 @@ impl Hive {
         self.pollen_short = laying_season && self.pollen_fill() < POLLEN_SHORT_FILL;
         if self.queenless_until.is_none() {
             let nurses = self.nurse_drive(clock);
-            let rate = MAX_EGGS_DAY * drive * pollen_ok * nurses * food_ok;
+            let rate =
+                MAX_EGGS_DAY * drive * pollen_ok * nurses * food_ok * self.queen.lay_factor();
             self.lay_debt += rate * dt_days;
             let want = debt_units(self.lay_debt);
             if want > 0 {
@@ -628,6 +632,9 @@ impl Hive {
                 self.bees.truncate(keep);
                 self.last_swarm = tick;
                 self.swarms_issued += 1;
+                // The old queen left with the swarm; the bees that stayed
+                // carry on under a daughter from her line.
+                self.queen = self.queen.daughter(tick);
                 self.note(
                     MsgLevel::Alert,
                     format!("Swarm issued \u{2014} {leaving} bees left with the queen"),

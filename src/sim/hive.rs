@@ -6,6 +6,7 @@ use crate::pollen;
 
 use super::interior::*;
 use super::observation::{Observation, Snapshot};
+use super::queen::{Queen, QueenGrade};
 use super::scale::{
     AGENTS_PER_BROOD_CELL, REAL_BEES_PER_AGENT, REAL_CELLS_PER_SIM_CELL, REAL_DAYS_PER_GAME_DAY,
     comb_cells, real_days, store_units, ticks_to_real_days,
@@ -911,6 +912,12 @@ pub struct Hive {
     /// player can end it early by buying a queen. `None` = queenright.
     #[serde(default)]
     pub queenless_until: Option<u64>,
+    /// The colony's queen and her hidden traits (see [`crate::sim::queen`]).
+    /// While the colony is queenless this is the queen it is rearing, who
+    /// starts laying when `queenless_until` runs out. Saves from before queens
+    /// existed load with an average stock queen.
+    #[serde(default)]
+    pub queen: Queen,
     /// How many swarms this colony has thrown (shown in the panel).
     #[serde(default)]
     pub swarms_issued: u32,
@@ -1728,6 +1735,7 @@ impl Hive {
             brood_loss_debt: 0.0,
             last_swarm: 0,
             queenless_until: None,
+            queen: Queen::default(),
             swarms_issued: 0,
             obs: Observation::default(),
             pollen_short: false,
@@ -1777,6 +1785,7 @@ impl Hive {
         }
         hive.queen_frame = BROOD_FRAMES[0];
         hive.selected_frame = BROOD_FRAMES[0];
+        hive.queen = Queen::bought(QueenGrade::Standard, rng.random(), now);
         hive.recount();
         hive
     }
@@ -1852,11 +1861,12 @@ impl Hive {
     }
 
     /// Install a laying queen at once (the player bought one), ending any
-    /// queenless period immediately.
-    pub fn requeen(&mut self) {
-        if self.queenless_until.take().is_some() {
-            self.note(MsgLevel::Notice, "A mated queen was introduced");
-        }
+    /// queenless period immediately. In a queenright colony she replaces the
+    /// queen that was there.
+    pub fn requeen(&mut self, queen: Queen) {
+        self.queenless_until = None;
+        self.queen = queen;
+        self.note(MsgLevel::Notice, "A mated queen was introduced");
     }
 
     /// Read the colony's true state — the one place the simulation's ground
@@ -1913,6 +1923,9 @@ impl Hive {
     /// middle and food to the sides. Ineligible or repeated frames are skipped.
     pub fn split_into_slots(&mut self, pos: (i32, i32), now: u64, slots: &[Option<usize>]) -> Hive {
         let mut child = Hive::new_split(pos, now);
+        // The nucleus rears its queen from the parent's eggs, so she is her
+        // daughter, and starts laying when the queenless spell runs out.
+        child.queen = self.queen.daughter(child.queenless_until.unwrap_or(now));
         let center: Vec2 = pos.into();
 
         // Half the workforce leaves with the split (round up so a tiny colony

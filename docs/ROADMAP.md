@@ -532,6 +532,32 @@ Grades differ in the mean and spread of three hidden traits:
 
 Traits are revealed gradually through record keeping (§6).
 
+**Status: built** (`src/sim/queen.rs`). What exists:
+- Every `Hive` has a `Queen { id, line, generation, born, source, traits }`.
+  Traits run `-1..=1`, with 0 an ordinary queen. Saves from before this load
+  with an average Stock queen.
+- **Grades:** Standard ($120, `QUEEN_COST`) has trait mean 0 and sd 0.35.
+  Select ($250, `SELECT_QUEEN_COST`) has mean 0.35 and sd 0.15. A bought
+  nucleus comes with a Standard queen. The starting colony has an average
+  Stock queen, which is what the calibration suite measures against.
+- **Productivity** scales the laying rate by ±15% (`PRODUCTIVITY_LAY`).
+- **Hardiness** scales winter-bee lifespan by ±15% (`HARDINESS_WINTER_LIFE`).
+  Food efficiency is not wired yet: winter honey goes on cluster heat, which
+  the queen does not touch.
+- **Temper** is stored but has no effect until keepers exist (§4).
+- **Lineage:** a split rears a daughter of the parent's queen, who starts
+  laying when the queenless spell ends. After a swarm, the colony that stays
+  gets a daughter of the queen that left. A daughter keeps the line, lands
+  half-way between her mother and average (drones count as average until
+  phase 2), and has sd 0.15 of her own chance. So a Select line drifts back
+  unless it is bought in again.
+- **GUI only:** a "Requeen: Standard / Select" pair in the hive panel, which
+  replaces a queenright hive's queen, and a grade choice in the split window.
+  The panel shows source, line, generation and age. Traits stay hidden, since
+  §6 does not exist yet. The terminal UI still buys a Standard queen on a
+  split.
+- Not done: `marked`, record-keeping reveal (§6), mainland queens (§10).
+
 Later, the mainland supplier (§10) offers cheaper queens with higher trait
 variance and the varroa risk.
 
@@ -663,7 +689,7 @@ milestones or permits.
 4. **Queen failure + robbing** (§10).
 5. **Wild colonies** (§12).
 6. **Staff + standing orders** (§9).
-7. **Genetics phase 1** (§11), then **varietal honey** (§7), then the
+7. **Genetics phase 1** (§11, built), then **varietal honey** (§7), then the
    **flow calendar + migration** (§8).
 8. **Contracts / milestones** (§13).
 9. **Genetics phase 2**, then **varroa via mainland queens**.
