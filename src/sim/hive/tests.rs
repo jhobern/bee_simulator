@@ -1,4 +1,5 @@
 use super::*;
+use crate::sim::Honey;
 use crate::sim::hive::interior_anim::COURT_FAR;
 use crate::sim::interior::{FRAME_COLS, is_honey_frame};
 use crate::sim::time::{Clock, RainKind};
@@ -4834,4 +4835,117 @@ fn a_productive_queen_lays_more() {
         (poor as f32) < average as f32 * 0.92 && good as f32 > average as f32 * 1.08,
         "productivity should move laying: {poor} < {average} < {good}"
     );
+}
+
+/// Every frame's honey mix totals the nectar and honey its cells hold.
+fn assert_mix_matches_comb(hive: &Hive, when: &str) {
+    for (fi, f) in hive.frames.iter().enumerate() {
+        let comb: f32 = f.cells.iter().map(|&c| honey_units(c)).sum();
+        let mix = f.honey_mix.total();
+        assert!(
+            (mix - comb).abs() <= 0.5 + comb * 1e-3,
+            "{when}: frame {fi} mix {mix} but comb holds {comb}"
+        );
+    }
+}
+
+fn units_from(hive: &Hive, s: crate::sim::flora::Species) -> f32 {
+    let code = pollen::Source::Flower(s).code();
+    hive.frames.iter().map(|f| f.honey_mix.units_of(code)).sum()
+}
+
+#[test]
+fn honey_remembers_its_flower_as_it_is_stored_eaten_and_ripened() {
+    use crate::sim::flora::Species;
+    let mut rng = StdRng::seed_from_u64(3);
+    let mut hive = Hive::new((10, 10), 0, &mut rng);
+    assert!(hive.add_box());
+    draw_all_comb(&mut hive);
+    let lw = Some(pollen::Source::Flower(Species::Leatherwood));
+    let gum = Some(pollen::Source::Flower(Species::WhiteGum));
+    assert_eq!(hive.store(Resource::Nectar, 900, lw), 900);
+    assert_eq!(hive.store(Resource::Nectar, 300, gum), 300);
+    assert_eq!(hive.store(Resource::Pollen, 300, gum), 300);
+    assert_mix_matches_comb(&hive, "stored");
+    assert!((units_from(&hive, Species::Leatherwood) - 900.0).abs() < 0.01);
+    assert!((units_from(&hive, Species::WhiteGum) - 300.0).abs() < 0.01);
+
+    // A couple of days of eating and ripening takes from both alike.
+    let mut clock = Clock::new();
+    for _ in 0..2000 {
+        clock.tick += 1;
+        hive.economy_step(&clock, 20.0, &mut rng);
+    }
+    assert_mix_matches_comb(&hive, "after two days");
+    let (lw, gum) = (
+        units_from(&hive, Species::Leatherwood),
+        units_from(&hive, Species::WhiteGum),
+    );
+    assert!(lw + gum < 1199.0, "the colony should have eaten some");
+    let share = lw / (lw + gum);
+    assert!((0.70..0.80).contains(&share), "leatherwood share {share}");
+}
+
+#[test]
+fn nectar_carried_off_the_brood_frames_keeps_its_flower() {
+    use crate::sim::flora::Species;
+    let mut rng = StdRng::seed_from_u64(3);
+    let mut hive = Hive::new((10, 10), 0, &mut rng);
+    assert!(hive.add_box());
+    draw_all_comb(&mut hive);
+    for &fi in &BROOD_FRAMES {
+        hive.frames[fi].cells.fill(Cell::Nectar(CELL_UNITS));
+        hive.frames[fi].honey_mix = HoneyMix::default();
+    }
+    hive.recount();
+    for &fi in &BROOD_FRAMES {
+        let n = hive.frames[fi].honey_mix.total();
+        hive.frames[fi].honey_mix = HoneyMix::default();
+        hive.frames[fi]
+            .honey_mix
+            .gain(n, Gain::From(pollen::Source::Flower(Species::Leatherwood)));
+    }
+    let moved = hive.clear_brood_nectar(CELL_UNITS as u32 * 10);
+    assert_eq!(moved, CELL_UNITS as u32 * 10);
+    assert_mix_matches_comb(&hive, "moved");
+    let upstairs: f32 = hive
+        .honey_store_order()
+        .into_iter()
+        .map(|fi| hive.frames[fi].honey_mix.total())
+        .sum();
+    assert!(upstairs > 0.0);
+    for fi in hive.honey_store_order() {
+        let mix = &hive.frames[fi].honey_mix;
+        assert_eq!(
+            Honey::grade(mix),
+            if mix.total() > 0.0 {
+                Honey::Leatherwood
+            } else {
+                Honey::Blend
+            },
+            "frame {fi} took the moved nectar as unknown"
+        );
+    }
+}
+
+#[test]
+fn a_frame_keeps_its_honey_mix_through_a_save() {
+    use crate::sim::flora::Species;
+    let mut rng = StdRng::seed_from_u64(3);
+    let mut hive = Hive::new((10, 10), 0, &mut rng);
+    draw_all_comb(&mut hive);
+    hive.store(
+        Resource::Nectar,
+        200,
+        Some(pollen::Source::Flower(Species::TeaTree)),
+    );
+    let fi = (0..hive.frames.len())
+        .find(|&fi| hive.frames[fi].honey_mix.total() > 0.0)
+        .unwrap();
+    let mut bytes = Vec::new();
+    let mut ser = rmp_serde::Serializer::new(&mut bytes).with_struct_map();
+    serde::Serialize::serialize(&hive.frames[fi], &mut ser).unwrap();
+    let back: Frame = rmp_serde::from_slice(&bytes).unwrap();
+    assert_eq!(back.honey_mix, hive.frames[fi].honey_mix);
+    assert_eq!(Honey::grade(&back.honey_mix), Honey::TeaTree);
 }

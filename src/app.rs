@@ -21,6 +21,7 @@ use crate::sim::{
     RETAIL_BASE, RETAIL_CAP, RETAIL_DECAY, RETAIL_GAIN, Resource, SITE_FEE, Season, TICKS_PER_DAY,
     Terrain, Weather, World,
 };
+use crate::sim::{Honey, Stores};
 use crate::storage;
 
 /// Where a saved game is written to / read from. Binary format (see
@@ -1376,6 +1377,7 @@ impl App {
                 // Honey in the shed is counted in store units like any other,
                 // so it is worth fewer grams a unit on a finer grid.
                 ap.stores.honey = (ap.stores.honey as f32 * ratio).round() as u32;
+                ap.stores.honey_kinds.scale(ratio);
             }
         }
         for ap in &mut self.apiaries {
@@ -3194,8 +3196,10 @@ impl App {
             self.set_toast("No extracted honey to sell \u{2014} extract a frame first (X)");
             return;
         }
-        let earned = (honey as f32 * self.market.bulk).round() as u64;
-        self.current_apiary_mut().stores.honey = 0;
+        let earned = self.bulk_value(&self.current_apiary().stores);
+        let s = &mut self.current_apiary_mut().stores;
+        s.honey = 0;
+        s.honey_kinds.clear();
         self.wallet += earned;
         self.set_toast(format!(
             "Sold {} of bulk honey for ${earned}",
@@ -3203,10 +3207,20 @@ impl App {
         ));
     }
 
+    /// What `stores`' bulk honey would fetch at today's price, each variety at
+    /// its own multiplier.
+    pub fn bulk_value(&self, stores: &Stores) -> u64 {
+        Honey::ALL
+            .iter()
+            .map(|&k| stores.honey_of(k) as f32 * self.market.bulk * k.price_mul())
+            .sum::<f32>()
+            .round() as u64
+    }
+
     /// Pack as many jars as the apiary's bulk honey and empty jars allow.
     pub fn pack_jars(&mut self) {
         let s = self.current_apiary().stores.clone();
-        let possible = (s.honey / HONEY_PER_JAR).min(s.jars);
+        let possible = Self::packable(&s);
         if possible == 0 {
             self.set_toast(format!(
                 "Need {} of honey + an empty jar per jar packed",
@@ -3215,10 +3229,32 @@ impl App {
             return;
         }
         let s = &mut self.current_apiary_mut().stores;
-        s.honey -= possible * HONEY_PER_JAR;
-        s.jars -= possible;
-        s.packed_jars = s.packed_jars.saturating_add(possible);
-        self.set_toast(format!("Packed {possible} jar(s) of honey"));
+        // The dearest honey goes into the jars first: they are the dearest way
+        // to sell it.
+        let mut packed = Vec::new();
+        for kind in Honey::ALL {
+            let n = (s.honey_of(kind) / HONEY_PER_JAR).min(s.jars);
+            if n == 0 {
+                continue;
+            }
+            s.take_honey(kind, n * HONEY_PER_JAR);
+            s.jars -= n;
+            s.add_jars(kind, n);
+            packed.push(format!("{n} {}", kind.name()));
+        }
+        self.set_toast(format!("Packed jars: {}", packed.join(", ")));
+    }
+
+    /// How many jars `s` could pack, each variety filling jars of its own.
+    pub fn packable(s: &Stores) -> u32 {
+        let mut jars = s.jars;
+        let mut n = 0;
+        for kind in Honey::ALL {
+            let k = (s.honey_of(kind) / HONEY_PER_JAR).min(jars);
+            jars -= k;
+            n += k;
+        }
+        n
     }
 
     /// Sell the selected frame's capped honey as cut comb: immediate premium
@@ -3228,14 +3264,19 @@ impl App {
             return;
         }
         let fi = self.current_hive().selected_frame;
+        let kind = self.current_hive().frame_variety(fi);
         let n = self.current_hive_mut().sell_comb_frame(fi);
         if n == 0 {
             self.set_toast("No capped honey on this frame to sell");
             return;
         }
-        let earned = (n as f32 * self.market.comb).round() as u64;
+        let earned = (n as f32 * self.market.comb * kind.price_mul()).round() as u64;
         self.wallet += earned;
-        self.set_toast(format!("Sold frame {} as comb for ${earned}", fi + 1));
+        self.set_toast(format!(
+            "Sold frame {} as {} comb for ${earned}",
+            fi + 1,
+            kind.name()
+        ));
     }
 
     /// Extract the selected frame's honey (needs an extractor): the honey pools
@@ -3249,16 +3290,17 @@ impl App {
             return;
         }
         let fi = self.current_hive().selected_frame;
+        let kind = self.current_hive().frame_variety(fi);
         let n = self.current_hive_mut().extract_frame(fi);
         if n == 0 {
             self.set_toast("No capped honey on this frame to extract");
             return;
         }
-        let s = &mut self.current_apiary_mut().stores;
-        s.honey = s.honey.saturating_add(n);
+        self.current_apiary_mut().stores.add_honey(kind, n);
         self.set_toast(format!(
-            "Extracted {} of honey from frame {} into bulk",
+            "Extracted {} of {} honey from frame {} into bulk",
             crate::units::honey_mass(n as f32),
+            kind.name(),
             fi + 1
         ));
     }
@@ -3273,18 +3315,18 @@ impl App {
         let mut demand = (RETAIL_BASE + self.retail).floor() as u32;
         let mut sold = 0u32;
         let mut earned = 0u64;
-        for ap in &mut self.apiaries {
-            if demand == 0 {
-                break;
+        // Customers take the dearest jars on the shelf first: a variety is
+        // what a local round is built on.
+        for kind in Honey::ALL {
+            for ap in &mut self.apiaries {
+                if demand == 0 {
+                    break;
+                }
+                let n = ap.stores.take_jars(kind, demand);
+                demand -= n;
+                sold += n;
+                earned += (n as f32 * price * kind.price_mul()).round() as u64;
             }
-            let n = ap.stores.packed_jars.min(demand);
-            if n == 0 {
-                continue;
-            }
-            ap.stores.packed_jars -= n;
-            demand -= n;
-            sold += n;
-            earned += (n as f32 * price).round() as u64;
         }
         // Supplying customers builds the round; the diminishing-returns term
         // keeps a local trade local, so volume beyond it still has to go bulk.

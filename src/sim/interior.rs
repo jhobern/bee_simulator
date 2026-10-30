@@ -790,6 +790,12 @@ pub struct Frame {
     /// comb loses only the memory of which flower its stores came from.
     #[serde(default)]
     pub pollen: Vec<u8>,
+    /// What the nectar and honey on this frame was gathered from.
+    ///
+    /// Kept per frame because a frame is what is harvested and what moves
+    /// between hives. [`Frame::set_at`] keeps it in step with the cells.
+    #[serde(default)]
+    pub honey_mix: HoneyMix,
     /// Derived search index over `cells`, never saved and rebuilt on load.
     ///
     /// Maintained by [`Frame::set_at`]. Writing `cells` directly leaves it
@@ -841,8 +847,121 @@ impl Clone for Frame {
             rows: self.rows,
             cocoons: self.cocoons.clone(),
             pollen: self.pollen.clone(),
+            honey_mix: self.honey_mix.clone(),
             bits: self.bits.clone(),
             generation: next_generation(),
+        }
+    }
+}
+
+/// Nectar and honey a cell holds, in units: what a frame's [`HoneyMix`]
+/// accounts for. Syrup is not honey and never becomes it.
+pub fn honey_units(c: Cell) -> f32 {
+    match c {
+        Cell::Nectar(a) | Cell::Honey(a) | Cell::CappedHoney(a) => a,
+        _ => 0.0,
+    }
+}
+
+/// Where the nectar or honey a cell write adds came from.
+#[derive(Clone, Copy, Debug)]
+pub enum Gain<'a> {
+    /// Not known: stores a hive starts with, or a test put in.
+    Unknown,
+    /// Gathered from one flower.
+    From(crate::pollen::Source),
+    /// Moved from another frame, so made up as that frame's honey is.
+    Like(&'a HoneyMix),
+}
+
+/// How much of a frame's nectar and honey came from each source, in units.
+///
+/// It totals what the frame's cells hold. A source code is
+/// [`crate::pollen::Source::code`]; `0` is honey of unknown origin, such as the
+/// stores a colony arrives with or a save written before honey was traced.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HoneyMix(Vec<(u8, f32)>);
+
+impl HoneyMix {
+    /// Below this a share is rounding left over from a drained frame.
+    const CRUMB: f32 = 1e-3;
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Units of nectar and honey accounted for.
+    pub fn total(&self) -> f32 {
+        self.0.iter().map(|&(_, n)| n).sum()
+    }
+
+    /// Units from `code`.
+    pub fn units_of(&self, code: u8) -> f32 {
+        self.0
+            .iter()
+            .find(|&&(c, _)| c == code)
+            .map_or(0.0, |&(_, n)| n)
+    }
+
+    /// Each source with its units, largest first. Unknown honey is `None`.
+    pub fn parts(&self) -> Vec<(Option<crate::pollen::Source>, f32)> {
+        let mut v: Vec<_> = self
+            .0
+            .iter()
+            .map(|&(c, n)| (crate::pollen::Source::from_code(c), n))
+            .collect();
+        v.sort_by(|a, b| b.1.total_cmp(&a.1));
+        v
+    }
+
+    fn add(&mut self, code: u8, n: f32) {
+        match self.0.iter_mut().find(|(c, _)| *c == code) {
+            Some((_, m)) => *m += n,
+            None => self.0.push((code, n)),
+        }
+    }
+
+    /// Add `n` units, from where `gain` says.
+    pub fn gain(&mut self, n: f32, gain: Gain<'_>) {
+        match gain {
+            Gain::Unknown => self.add(0, n),
+            Gain::From(src) => self.add(src.code(), n),
+            Gain::Like(other) => {
+                let t = other.total();
+                if t <= 0.0 {
+                    self.add(0, n);
+                } else {
+                    for &(c, m) in &other.0 {
+                        self.add(c, n * m / t);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Take `n` units out of every source in proportion.
+    pub fn lose(&mut self, n: f32) {
+        let t = self.total();
+        self.scale(if t > 0.0 { (t - n).max(0.0) / t } else { 0.0 });
+    }
+
+    fn scale(&mut self, k: f32) {
+        for (_, m) in &mut self.0 {
+            *m *= k;
+        }
+        self.0.retain(|&(_, m)| m > Self::CRUMB);
+    }
+
+    /// Make the mix total `honey` again after cells were written round it:
+    /// keep the proportions if there are any, else call it all unknown.
+    pub fn reconcile(&mut self, honey: f32) {
+        let t = self.total();
+        if t > 0.0 {
+            self.scale(honey / t);
+        } else if honey > Self::CRUMB {
+            self.0 = vec![(0, honey)];
+        } else {
+            self.0.clear();
         }
     }
 }
@@ -1077,6 +1196,8 @@ struct FrameSave {
     cocoons: Vec<u8>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pollen: Vec<u8>,
+    #[serde(default, skip_serializing_if = "HoneyMix::is_empty")]
+    honey_mix: HoneyMix,
 }
 
 impl From<Frame> for FrameSave {
@@ -1087,6 +1208,7 @@ impl From<Frame> for FrameSave {
             rows: f.rows,
             cocoons: f.cocoons,
             pollen: f.pollen,
+            honey_mix: f.honey_mix,
         }
     }
 }
@@ -1115,6 +1237,7 @@ impl From<FrameSave> for Frame {
             rows: s.rows,
             cocoons: s.cocoons,
             pollen: s.pollen,
+            honey_mix: s.honey_mix,
             // Left empty, exactly as `#[serde(skip)]` left it before this
             // conversion existed: the planes are derived state and every load
             // path rebuilds them through `Hive::recount`. Building them here
@@ -1147,6 +1270,7 @@ impl Frame {
             rows,
             cocoons: Vec::new(),
             pollen: Vec::new(),
+            honey_mix: HoneyMix::default(),
             bits,
             generation: next_generation(),
         }
@@ -1225,6 +1349,9 @@ impl Frame {
     /// being loaded, a frame being resized, a test poking `cells` directly.
     pub fn rebuild_bits(&mut self) {
         self.bits = FrameBits::build(&self.cells);
+        // A write that went round `set_at` went round the mix as well.
+        let honey: f32 = self.cells.iter().map(|&c| honey_units(c)).sum();
+        self.honey_mix.reconcile(honey);
         // This is the recovery point after a write that went round `set_at`,
         // so it is also where such a write's effect on the picture is
         // declared. `Hive::recount` calls it for every frame, which is what
@@ -1251,7 +1378,19 @@ impl Frame {
     /// that moves stores or brood around goes through here (via
     /// `Hive::set_cell`, which also keeps `CombCounts` in step).
     pub fn set_at(&mut self, ci: usize, c: Cell) {
+        self.set_at_from(ci, c, Gain::Unknown);
+    }
+
+    /// [`Frame::set_at`], saying where any nectar or honey the write adds came
+    /// from. Any it takes away comes out of every source in proportion.
+    pub fn set_at_from(&mut self, ci: usize, c: Cell, gain: Gain<'_>) {
         let old = self.cells[ci];
+        let delta = honey_units(c) - honey_units(old);
+        if delta > 0.0 {
+            self.honey_mix.gain(delta, gain);
+        } else if delta < 0.0 {
+            self.honey_mix.lose(-delta);
+        }
         self.cells[ci] = c;
         self.bits.update(ci, old, c);
         // Unconditional, including for a set that puts back what was already

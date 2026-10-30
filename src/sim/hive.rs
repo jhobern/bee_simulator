@@ -2322,10 +2322,15 @@ impl Hive {
     /// writes `frames[fi].cells[ci]` instead has to call [`Hive::recount`]
     /// afterwards or both will drift.
     fn set_cell(&mut self, fi: usize, ci: usize, cell: Cell) {
+        self.set_cell_from(fi, ci, cell, Gain::Unknown);
+    }
+
+    /// [`Hive::set_cell`], saying where any nectar the write adds came from.
+    fn set_cell_from(&mut self, fi: usize, ci: usize, cell: Cell, gain: Gain<'_>) {
         let old = self.frames[fi].cells[ci];
         Self::tally(&mut self.counts, old, false);
         Self::tally(&mut self.counts, cell, true);
-        self.frames[fi].set_at(ci, cell);
+        self.frames[fi].set_at_from(ci, cell, gain);
     }
 
     /// [`Hive::set_cell`] by `(x, y)`.
@@ -2418,6 +2423,13 @@ impl Hive {
                 .map(|c| if c.is_nectar() { c.amount() } else { 0.0 })
                 .sum::<f32>()
                 .round() as u32
+        })
+    }
+
+    /// What frame `fi`'s honey would sell as if harvested now.
+    pub fn frame_variety(&self, fi: usize) -> crate::sim::Honey {
+        self.frames.get(fi).map_or(crate::sim::Honey::Blend, |f| {
+            crate::sim::Honey::grade(&f.honey_mix)
         })
     }
 
@@ -3539,6 +3551,21 @@ impl Hive {
         from: Option<pollen::Source>,
         want: u32,
     ) -> u32 {
+        let gain = from.map_or(Gain::Unknown, Gain::From);
+        self.fill_cell_from(fi, ci, kind, from, gain, want)
+    }
+
+    /// [`Hive::fill_cell`], saying where nectar put in came from when that is
+    /// not simply `from` (nectar moved between frames carries its own mix).
+    fn fill_cell_from(
+        &mut self,
+        fi: usize,
+        ci: usize,
+        kind: Resource,
+        from: Option<pollen::Source>,
+        gain: Gain<'_>,
+        want: u32,
+    ) -> u32 {
         let c = self.frames[fi].cells[ci];
         // Pollen packs denser than an open store, so its cells hold more units
         // before they are full — a load tops one up, it does not finish it.
@@ -3569,7 +3596,7 @@ impl Hive {
                 }
                 self.set_cell(fi, ci, Cell::Pollen(amt));
             }
-            _ => self.set_cell(fi, ci, Cell::Nectar(amt)),
+            _ => self.set_cell_from(fi, ci, Cell::Nectar(amt), gain),
         }
         placed
     }
@@ -3769,7 +3796,7 @@ impl Hive {
     /// and exercised as such by the equivalence tests.
     #[cfg(test)]
     fn store_open_food(&mut self, syrup: bool) -> bool {
-        self.store_open_food_units(syrup, 1) > 0
+        self.store_open_food_units(syrup, None, 1) > 0
     }
 
     /// Store up to `want` units of nectar (or syrup) in one cell, returning how
@@ -3779,7 +3806,12 @@ impl Hive {
     /// not depend on how full a cell is, and the chosen cell stays the
     /// outermost part-full cell of its frame — becoming one if it started as
     /// comb — until it is full.
-    fn store_open_food_units(&mut self, syrup: bool, want: u32) -> u32 {
+    fn store_open_food_units(
+        &mut self,
+        syrup: bool,
+        from: Option<pollen::Source>,
+        want: u32,
+    ) -> u32 {
         let same = if syrup {
             OpenStore::Syrup
         } else {
@@ -3802,7 +3834,7 @@ impl Hive {
             );
             placed
         } else {
-            self.fill_cell(fi, ci, Resource::Nectar, None, want)
+            self.fill_cell(fi, ci, Resource::Nectar, from, want)
         }
     }
 
@@ -3846,8 +3878,10 @@ impl Hive {
                 let Some((dfi, dci)) = self.honey_store_spot(OpenStore::Nectar) else {
                     return moved;
                 };
+                // The nectar carries what it was gathered from up with it.
+                let mix = self.frames[fi].honey_mix.clone();
                 self.drain_cell(fi, ci, 1);
-                self.fill_cell(dfi, dci, Resource::Nectar, None, 1);
+                self.fill_cell_from(dfi, dci, Resource::Nectar, None, Gain::Like(&mix), 1);
                 moved += 1;
             }
         }
@@ -3876,7 +3910,7 @@ impl Hive {
     pub fn feed_syrup(&mut self, n: u32) -> u32 {
         let mut placed = 0;
         while placed < n {
-            let got = self.store_open_food_units(true, n - placed);
+            let got = self.store_open_food_units(true, None, n - placed);
             if got == 0 {
                 break;
             }
@@ -3901,7 +3935,7 @@ impl Hive {
         while placed < n {
             let got = match kind {
                 Resource::Pollen => self.store_pollen_units(pollen_r, from, n - placed),
-                _ => self.store_open_food_units(false, n - placed),
+                _ => self.store_open_food_units(false, from, n - placed),
             };
             if got == 0 {
                 break;
