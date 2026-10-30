@@ -3438,33 +3438,164 @@ fn save_slots_keep_separate_games() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Every speed the UI offers can actually be reached, and 32x fits the
-/// frame pump's budget.
+/// Every speed fits the frame pump's budget, and the slow ones keep the
+/// budget of ten they were sized for.
 ///
-/// `drive` runs at most `MAX_CATCH_UP` ticks a frame, so a speed whose
+/// `drive` runs at most `catch_up_budget` ticks a frame, so a speed whose
 /// interval is shorter than a frame divided by that budget would silently
-/// run slow — the clock would claim 32x and deliver less. The cap was sized
-/// for 16x and had to be raised when 32x was added; this is what notices if
-/// a faster tier is ever added without raising it again.
+/// run slow — the clock would claim 256x and deliver less. A budget much
+/// bigger than a frame needs would instead replay a hitch as a burst of
+/// simulated time at the slow speeds.
 #[test]
-fn the_fastest_speed_fits_a_frame() {
+fn every_speed_fits_a_frame() {
     use crate::app::Speed;
 
-    let per = Speed::X32
-        .tick_interval()
-        .expect("32x is not a paused speed");
-    // A slow display: 60 ms a frame, the figure MAX_CATCH_UP is sized for.
-    const MAX_CATCH_UP: f64 = 10.0;
+    // A slow display: 60 ms a frame.
     let frame = std::time::Duration::from_millis(60);
-    let needed = frame.as_secs_f64() / per.as_secs_f64();
-    assert!(
-        needed <= MAX_CATCH_UP,
-        "32x needs {needed:.1} ticks a frame but the pump allows {MAX_CATCH_UP}"
-    );
-    assert_eq!(Speed::X32.label(), "32x");
-    // Twice 16x, as each tier before it doubles.
-    let sixteen = Speed::X16.tick_interval().unwrap();
-    assert_eq!(sixteen.as_micros(), per.as_micros() * 2);
+    for speed in [
+        Speed::X1,
+        Speed::X2,
+        Speed::X4,
+        Speed::X8,
+        Speed::X16,
+        Speed::X32,
+        Speed::X64,
+        Speed::X256,
+    ] {
+        let per = speed.tick_interval().expect("not a paused speed");
+        let needed = frame.as_secs_f64() / per.as_secs_f64();
+        let budget = speed.catch_up_budget();
+        assert!(
+            needed <= budget as f64,
+            "{} needs {needed:.1} ticks a frame but the pump allows {budget}",
+            speed.label()
+        );
+        assert!(
+            budget == 10 || (budget as f64) < needed + 1.0,
+            "{} allows {budget} ticks a frame but needs only {needed:.1}",
+            speed.label()
+        );
+    }
+    assert_eq!(Speed::X32.catch_up_budget(), 10);
+    // Twice 16x, as each tier before it doubles; and the fast-forwards are
+    // 2x and 8x on from that.
+    let us = |s: Speed| s.tick_interval().unwrap().as_nanos();
+    assert_eq!(us(Speed::X16), us(Speed::X32) * 2);
+    assert_eq!(us(Speed::X32), us(Speed::X64) * 2);
+    assert_eq!(us(Speed::X64), us(Speed::X256) * 4);
+}
+
+/// The fast tier steps a hive's foragers once every [`LOD_STEP`] ticks, each
+/// step covering the whole span, while a detailed hive is stepped every tick;
+/// and an open hive is detailed even at fast-forward.
+///
+/// This is the work the tier saves, counted rather than timed.
+///
+/// [`LOD_STEP`]: crate::sim::LOD_STEP
+#[test]
+fn a_fast_hive_steps_its_foragers_once_a_span() {
+    use crate::app::{Speed, ViewMode};
+    use crate::sim::LOD_STEP;
+
+    let mut app = App::with_seed(5);
+    for _ in 0..50 {
+        app.tick();
+    }
+    // Steps taken and ticks covered over `n` ticks.
+    let steps = |app: &mut App, n: u64| {
+        let (mut steps, mut covered) = (0, 0);
+        for _ in 0..n {
+            let before = app.apiaries[0].hives[0].foraged_to;
+            app.tick();
+            let after = app.apiaries[0].hives[0].foraged_to;
+            if after != before {
+                steps += 1;
+                covered += after - before;
+            }
+        }
+        (steps, covered)
+    };
+
+    // Nobody watching: one step a span, and no tick left out.
+    app.watched = Some(Vec::new());
+    steps(&mut app, LOD_STEP); // line up on the hive's phase
+    assert_eq!(steps(&mut app, 3 * LOD_STEP), (3, 3 * LOD_STEP));
+
+    // On screen at 16x: every tick.
+    app.speed = Speed::X16;
+    app.watched = Some(vec![0]);
+    assert_eq!(steps(&mut app, 3 * LOD_STEP), (3 * LOD_STEP, 3 * LOD_STEP));
+    // On screen but fast-forwarding: back to spans.
+    app.speed = Speed::X64;
+    steps(&mut app, LOD_STEP);
+    assert_eq!(steps(&mut app, 3 * LOD_STEP), (3, 3 * LOD_STEP));
+    // ...unless the hive is open.
+    app.view = ViewMode::Hive;
+    app.sel_apiary = 0;
+    app.sel_hive = 0;
+    assert_eq!(steps(&mut app, 3 * LOD_STEP), (3 * LOD_STEP, 3 * LOD_STEP));
+}
+
+/// The fast tier and the detailed one tell the same story over a season: the
+/// same colony, run once with every hive detailed and once with every hive
+/// fast, ends within ten per cent on what it brought in, how many bees it has,
+/// what it has stored and how much of the map its scouts uncovered (ROADMAP §3
+/// sets the ±10% bar).
+///
+/// The two runs share a seed but not a random stream — the fast tier draws in
+/// a different order — so they are two samples of one colony, not one run
+/// twice; the tolerance covers that as well as any drift.
+#[test]
+fn the_fast_tier_keeps_pace_over_a_season() {
+    use crate::sim::{DAYS_PER_SEASON, TICKS_PER_DAY};
+
+    struct Season {
+        income: f32,
+        population: f32,
+        honey: f32,
+        pollen: f32,
+        explored: f32,
+    }
+    let run = |seed: u32, fast: bool| {
+        let mut app = App::with_seed(seed);
+        if fast {
+            app.watched = Some(Vec::new());
+        }
+        let mut income = 0.0;
+        let mut step = TICKS_PER_DAY - app.clock.tick % TICKS_PER_DAY;
+        for _ in 0..DAYS_PER_SEASON {
+            for _ in 0..step {
+                app.tick();
+            }
+            step = TICKS_PER_DAY;
+            let day = app.apiaries[0].hives[0].day_stats(&app.clock);
+            income += day.counters.nectar_in + day.counters.pollen_in;
+        }
+        let last = app.apiaries[0].hives[0].day_stats(&app.clock);
+        Season {
+            income,
+            population: last.population as f32,
+            honey: (last.honey + last.nectar) as f32,
+            pollen: (last.pollen + last.bread) as f32,
+            explored: app.world.explored_count() as f32,
+        }
+    };
+    for seed in [1, 7] {
+        let (d, f) = (run(seed, false), run(seed, true));
+        for (what, d, f) in [
+            ("income", d.income, f.income),
+            ("population", d.population, f.population),
+            ("honey and nectar", d.honey, f.honey),
+            ("pollen and bread", d.pollen, f.pollen),
+            ("explored tiles", d.explored, f.explored),
+        ] {
+            eprintln!("seed {seed} {what}: detailed {d:.0}, fast {f:.0}");
+            assert!(
+                (f - d).abs() <= 0.10 * d.max(1.0),
+                "seed {seed}: {what} is {f:.0} in the fast tier but {d:.0} in detail"
+            );
+        }
+    }
 }
 
 /// A new game really is new: a fresh world on the chosen map and seed, one

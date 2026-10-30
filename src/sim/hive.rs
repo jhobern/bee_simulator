@@ -885,6 +885,10 @@ pub struct Hive {
     /// called from methods that don't take the clock (box edits, frame swaps).
     #[serde(skip)]
     now: u64,
+    /// The last tick the foragers were stepped to, so a fast-tier hive's next
+    /// span covers exactly the ticks since (see [`Hive::forage_gap`]).
+    #[serde(skip)]
+    pub(crate) foraged_to: u64,
     /// Number of water carriers currently loitering at the hive with water
     /// ready for cooling (recomputed each forage step).
     pub water: u32,
@@ -1001,6 +1005,11 @@ pub struct Hive {
 fn default_hive_temp() -> f32 {
     BROOD_IDEAL
 }
+
+/// Ticks between looks at a fast-tier hive's foragers (ROADMAP §3): every bee is
+/// stepped once per this many ticks rather than every tick. See
+/// [`Hive::forage_span`].
+pub const LOD_STEP: u64 = 10;
 
 // Foraging tuning.
 const FLIGHT_SPEED: f32 = 0.22;
@@ -1728,6 +1737,7 @@ impl Hive {
             banner_pending: None,
             log: Vec::new(),
             now,
+            foraged_to: now,
             water: 0,
             water_source: None,
             hive_temp: BROOD_IDEAL,

@@ -140,7 +140,17 @@ pub struct Overworld {
     pub hover_pos: Option<Pos2>,
     /// Screen centre of the map, so the caller can do zoom maths.
     pub center: Pos2,
+    /// Apiaries the map is showing close enough to watch their bees: zoomed in
+    /// to one tile a hexagon, with the yard on screen or near enough that its
+    /// foragers fly into view. These run in the detailed tier (see
+    /// [`crate::app::App::hive_detailed`]).
+    pub watched: Vec<usize>,
 }
+
+/// How far from a yard, in tiles, its foragers can be seen: a colony's
+/// default scouting range. An apiary this far off the edge of the map still
+/// counts as on screen, since its bees fly into view.
+pub(super) const WATCH_RANGE_TILES: i32 = 24;
 
 /// How many tiles across each drawn hexagon should stand for, given the zoom
 /// (`size`, a hex radius in pixels) and how many tiles the viewport covers.
@@ -855,8 +865,15 @@ pub fn draw_overworld(
     }
 
     // Apiary markers (the selected one highlighted) and their bees.
+    // Two hex radii a tile is a little more than the true spacing, so the
+    // margin errs on the side of watching.
+    let watch = rect.expand(size * 2.0 * WATCH_RANGE_TILES as f32);
+    let mut watched = Vec::new();
     for (i, ap) in app.apiaries.iter().enumerate() {
         let c = view.tile_center(ap.pos.0, ap.pos.1);
+        if lod == 1 && watch.contains(c) {
+            watched.push(i);
+        }
         if cull.contains(c) {
             let col = if i == app.sel_apiary {
                 Color32::from_rgb(255, 214, 64)
@@ -991,6 +1008,7 @@ pub fn draw_overworld(
         drag_delta: resp.drag_delta(),
         hover_pos: resp.hover_pos(),
         center: rect.center(),
+        watched,
     }
 }
 
