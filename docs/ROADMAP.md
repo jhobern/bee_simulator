@@ -95,9 +95,13 @@ models apart.
 - Above 16×, the interior and map animation can drop to sampled frames.
 - At 256×, every hive that isn't being viewed runs in the aggregate tier.
 
-**Loose end:** at the start of a new game, flora patches settle, which costs
-about 570 ms over the first three days. Either pre-settle during generation,
-or run regrowth less often for tiles far from any hive.
+**Loose end (done):** at the start of a new game, flora patches used to settle
+for about 570 ms over the first three days: 19.9M patch steps across 814k
+sites. Patches are now laid at full capacity, and the first settle puts each
+one exactly on the day's ceiling (`World::lay_patch`), so a fresh island has
+nothing to regrow. The same seed still builds the same world. Pinned by
+`a_fresh_island_has_nothing_to_regrow`, which counts patch steps rather than
+time.
 
 ### UI
 - The speed selector gains 64× and 256× in both front-ends.
@@ -665,8 +669,10 @@ milestones or permits.
 9. **Genetics phase 2**, then **varroa via mainland queens**.
 
 ### Smaller deferred items
-- Taper seasonal laying (`egg_rate` per season) when balancing population.
-- Fix the flora settle cost at new-game start (§3).
+- ~~Taper seasonal laying (`egg_rate` per season)~~: done. The queen's rate is
+  `MAX_EGGS_DAY × day-length drive × pollen × nurses × food`
+  (`hive/economy.rs`). `egg_rate` is kept only so old saves load.
+- ~~Fix the flora settle cost at new-game start (§3)~~: done. See §3.
 - Balance pass on costs and income once keepers and staff exist.
 
 ---

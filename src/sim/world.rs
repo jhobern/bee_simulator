@@ -1023,9 +1023,9 @@ impl World {
     }
 
     /// Queue every flowering patch unconditionally, for callers with no month in
-    /// hand — world-gen, and rebuilding the flora index. Patches are laid down
-    /// part-stocked, so they genuinely all have regrowth owing; the first few
-    /// regeneration steps settle whatever turns out not to.
+    /// hand — world-gen, and rebuilding the flora index. Until the calendar is
+    /// first set nobody knows which patches are off their ceiling; the first
+    /// [`World::settle_flora`] rebuilds the queue with only the ones that are.
     pub fn queue_all_flora(&mut self) {
         let (sites, flora, active) = (&self.flora_sites, &mut self.flora, &mut self.active);
         active.clear();
@@ -1056,7 +1056,20 @@ impl World {
         // ceiling -- as `FlowerPatch::forced_bloom` does, which would see the
         // test map's blossom wound to nothing on the first day of a month its
         // plant does not flower in.
-        let (was_n, was_p) = f.targets(from);
+        let was = f.targets(from);
+        Self::rescale_patch(f, was, to);
+    }
+
+    /// Lay a patch nobody has foraged onto its ceiling at `to`, the first time
+    /// the calendar is set. A patch is built standing at its full capacity, so
+    /// this is a reflow from "everything in flower": whatever share of
+    /// capacity it holds carries onto the day's ceiling. A fresh patch lands
+    /// exactly at rest; one somebody emptied by hand stays empty.
+    fn lay_patch(f: &mut FlowerPatch, to: f32) {
+        Self::rescale_patch(f, (f.max_nectar, f.max_pollen), to);
+    }
+
+    fn rescale_patch(f: &mut FlowerPatch, (was_n, was_p): (f32, f32), to: f32) {
         let (now_n, now_p) = f.targets(to);
         // A patch that wasn't blooming has no draw-down to carry, so it
         // simply takes up its new ceiling.
@@ -1249,8 +1262,9 @@ impl World {
             let was = f.look();
             // Carry the draw-down onto the new ceiling before anything else,
             // so only genuinely-foraged patches need regrowing.
-            if let Some(from) = from {
-                Self::reflow_patch(f, from, to);
+            match from {
+                Some(from) => Self::reflow_patch(f, from, to),
+                None => Self::lay_patch(f, to),
             }
             let sp = plan[n].presented(to);
             if f.species != sp {
@@ -1824,8 +1838,8 @@ impl World {
             rows: Default::default(),
         };
         world.place_hive(start);
-        // Patches are laid down part-stocked, so they all start with regrowth
-        // owing and belong on the queue.
+        // No date yet, so no ceilings to compare against: queue everything and
+        // let the first settle lay each patch on its ceiling and drop it.
         world.queue_all_flora();
         world
     }
@@ -2364,15 +2378,21 @@ fn make_patch(rng: &mut impl Rng, species: Species, min_d: f32, max_d: f32) -> F
     // actual capacities so the tile panel's N/P figures stay truthful.
     let pollen_ratio = max_pollen / (max_nectar + max_pollen).max(1e-3);
     let color = species.color();
-    // Start partway to the species' full bloom; regenerate() then settles each
-    // patch to wherever its bloom window currently sits.
+    // Nobody has foraged a new island, so the patch stands at full capacity
+    // and the first settle lays it exactly onto the day's ceiling (see
+    // `World::lay_patch`). It used to start at a random 30-80% instead, which
+    // left every site on the island regrowing for the first three days. The
+    // two draws that set those levels are still taken, so every later draw --
+    // and with it the world a seed builds -- is unchanged.
+    let _ = rng.random_range(0.3..0.8f32);
+    let _ = rng.random_range(0.3..0.8f32);
     FlowerPatch {
         species,
         density,
         pollen_ratio,
-        nectar: max_nectar * rng.random_range(0.3..0.8),
+        nectar: max_nectar,
         max_nectar,
-        pollen: max_pollen * rng.random_range(0.3..0.8),
+        pollen: max_pollen,
         max_pollen,
         color,
         regrowing: true,
@@ -2394,6 +2414,40 @@ pub fn season_flower_desc(season: Season) -> &'static str {
 mod tests {
     use super::super::tasmania::tile_of_lonlat;
     use super::*;
+
+    /// A fresh island has no regrowth owing.
+    ///
+    /// Nobody has foraged a new world, so every patch should already stand at
+    /// its seasonal ceiling. Patches used to be laid down at a random 30–80% of
+    /// full capacity instead. That put every site on the island on the
+    /// regrowth queue, and the first three game-days spent about 570 ms
+    /// relaxing all of them up to where they should have started (ROADMAP §3,
+    /// "loose end"). Measured as work rather than time: the number of patch
+    /// steps the queue takes over those three days.
+    #[test]
+    fn a_fresh_island_has_nothing_to_regrow() {
+        use crate::sim::time::Clock;
+        let mut rng = StdRng::seed_from_u64(5);
+        let mut world = World::tasmania(5, &mut rng);
+        let mut clock = Clock::new();
+        let sites = world.flora_sites.len();
+        let mut steps = 0usize;
+        let end = clock.tick + 3 * crate::sim::time::TICKS_PER_DAY;
+        while clock.tick < end {
+            if clock.tick.is_multiple_of(25) {
+                world.settle_flora(clock.total_days());
+                steps += world.active.len();
+            }
+            world.regenerate(&clock);
+            clock.tick += 1;
+        }
+        println!("{sites} sites, {steps} patch steps over three days");
+        assert!(
+            steps < sites / 10,
+            "a world nobody has foraged spent {steps} patch steps regrowing ({sites} sites)"
+        );
+    }
+
     use crate::sim::flora::month_day;
     use crate::sim::time::{Clock, DAYS_PER_MONTH, TICKS_PER_DAY};
     use rand::{SeedableRng, rngs::StdRng};
@@ -3092,13 +3146,17 @@ mod tests {
             w.flowers_at(0).unwrap().nectar / ceiling
         };
 
+        // The draws sit well clear of `REST_TOLERANCE`. A patch at rest that
+        // loses less than about half a percent of its capacity a step is snapped
+        // back to its ceiling, so a draw of 0.005 of the ceiling read as no draw
+        // at all once patches began life at rest rather than part-stocked.
         let idle = settle(0.0);
-        let light = settle(0.005);
-        let heavy = settle(0.015);
+        let light = settle(0.02);
+        let heavy = settle(0.06);
 
         assert!(idle > 0.95, "an unworked patch sits at its bloom ceiling");
-        // The margin here used to be 0.95, which is *exactly* the equilibrium
-        // this draw settles at: regrowth closes a tenth of the gap each step,
+        // The margin here used to be 0.95, which was *exactly* the equilibrium
+        // the old draw of 0.005 settled at: regrowth closes a tenth of the gap each step,
         // so a draw of 0.005 of the ceiling per step rests at 1 - 0.005/0.1 of
         // it. Asserting strictly below 0.95 of an idle patch therefore tested
         // which way the last float bit rounded, not the model, and the daily
