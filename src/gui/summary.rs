@@ -25,6 +25,7 @@
 //! of the whole island.
 
 use egui::Color32;
+use rayon::prelude::*;
 
 use super::palette::shadowed;
 use super::terrain::GroundStyle;
@@ -396,15 +397,24 @@ impl MapSummary {
     fn resummarise(&mut self, world: &World, style: GroundStyle, month: Month, rows: &[i32]) {
         self.version = next_version();
         let (w, h) = (self.levels[0].w, self.levels[0].h);
+        let mut wanted = vec![false; h.max(0) as usize];
         for &ry in rows {
-            if ry < 0 || ry >= h {
-                continue;
-            }
-            for rx in 0..w {
-                let cell = summarise_tiles(world, style, month, rx * 2, ry * 2);
-                self.levels[0].cells[(ry as usize) * (w as usize) + rx as usize] = cell;
+            if (0..h).contains(&ry) {
+                wanted[ry as usize] = true;
             }
         }
+        // Rows of the finest level are independent, and a full sweep of the
+        // island is half a second on one core, so they are fanned out.
+        self.levels[0]
+            .cells
+            .par_chunks_mut(w as usize)
+            .enumerate()
+            .filter(|(ry, _)| wanted[*ry])
+            .for_each(|(ry, row)| {
+                for (rx, cell) in row.iter_mut().enumerate() {
+                    *cell = summarise_tiles(world, style, month, rx as i32 * 2, ry as i32 * 2);
+                }
+            });
         let mut rows = rows.to_vec();
         let mut parents = Vec::with_capacity(rows.len());
         for l in 1..self.levels.len() {
@@ -587,6 +597,34 @@ mod tests {
     use crate::gui::terrain;
     use crate::sim::MapKind;
     use crate::sim::world::Terrain;
+
+    /// What the cold build, a month turn and a style switch each cost on the
+    /// real island, every one of them a full re-derive inside one frame.
+    #[test]
+    #[ignore = "pyramid timing diagnostic; run with --release --ignored --nocapture"]
+    fn pyramid_full_rebuild_timings() {
+        use rand::{SeedableRng, rngs::StdRng};
+        use std::time::Instant;
+        let mut rng = StdRng::seed_from_u64(42);
+        let w = World::tasmania(42, &mut rng);
+        println!("  world {}x{} sites {}", w.w, w.h, w.flora_at.len());
+        for _ in 0..3 {
+            let mut s = MapSummary::new();
+            let t = Instant::now();
+            s.refresh(&w, GroundStyle::Natural, Month::January);
+            let cold = t.elapsed();
+            let t = Instant::now();
+            s.refresh(&w, GroundStyle::Natural, Month::February);
+            let month = t.elapsed();
+            let t = Instant::now();
+            s.refresh(&w, GroundStyle::Hypsometric, Month::February);
+            let style = t.elapsed();
+            let t = Instant::now();
+            s.refresh(&w, GroundStyle::Hypsometric, Month::February);
+            let quiet = t.elapsed();
+            println!("  cold {cold:?}  month {month:?}  style {style:?}  quiet {quiet:?}");
+        }
+    }
 
     fn world(w: i32, h: i32) -> World {
         World::flat(w, h, Terrain::Grass, 800.0)
