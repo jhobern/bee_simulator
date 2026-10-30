@@ -687,8 +687,10 @@ pub fn draw_overworld(
         // The fixed north-west lamp the relief is shaded by. Coarse cells
         // average a whole block of country, so their slopes are gentler than
         // any single tile's — the shading is leaned on harder to compensate,
-        // which keeps the island looking like the same island at every zoom.
-        let relief = Relief::exaggerated(if lod > 1 { 1.45 } else { 1.0 }, settings.exaggeration);
+        // and harder again the coarser the level read, which keeps the island
+        // looking like the same island at every zoom.
+        let relief =
+            Relief::exaggerated(super::summary::relief_strength(lod), settings.exaggeration);
         if lod > 1 {
             // Coarse cells read the cached pyramid rather than the tiles under
             // them, so bring it up to date first — a band at a time, on a timer.
@@ -1323,6 +1325,76 @@ mod tests {
                 println!(
                     "    lod {lod:3}: fine {f:.4}  coarse {c:.4}  ratio {:.2}",
                     c / f
+                );
+            }
+        }
+    }
+
+    /// A merged hexagon's hillside bites as hard as the tiles it stands for,
+    /// at every level of the pyramid and across the exaggeration slider.
+    ///
+    /// The measure is `coarse_relief_bites_as_hard_as_the_close_view`'s: mean
+    /// `|shade − 1|` over the land cells of a Central Highlands window, each
+    /// coarse cell against the mean of the tiles beneath it. A flat 1.45 fails
+    /// it at both ends, reading 1.13 close in and 0.44 at lod 32.
+    #[test]
+    fn coarse_relief_holds_its_bite_at_every_zoom() {
+        use super::super::summary::relief_strength;
+        use crate::sim::world::World;
+        use rand::{SeedableRng, rngs::StdRng};
+        let mut rng = StdRng::seed_from_u64(42);
+        let world = World::tasmania(42, &mut rng);
+        let mut summary = MapSummary::new();
+        summary.refresh(&world, GroundStyle::Natural, Month::January);
+        let (x0, y0, x1, y1) = (1216, 1280, 1600, 1664);
+        for lod in [2, 8, 16, 32] {
+            let mut fine_slopes = Vec::new();
+            let mut coarse_slopes = Vec::new();
+            for cy in (y0 / lod)..(y1 / lod) {
+                for cx in (x0 / lod)..(x1 / lod) {
+                    let sample = |x, y, l| {
+                        sample_patch(
+                            &world,
+                            &summary,
+                            GroundStyle::Natural,
+                            x,
+                            y,
+                            l,
+                            Month::January,
+                        )
+                    };
+                    let Some(c) = sample(cx, cy, lod) else {
+                        continue;
+                    };
+                    let tiles: Vec<_> = (0..lod * lod)
+                        .filter_map(|k| sample(cx * lod + k % lod, cy * lod + k / lod, 1))
+                        .map(|p| p.slope)
+                        .collect();
+                    if !tiles.is_empty() {
+                        coarse_slopes.push(c.slope);
+                        fine_slopes.push(tiles);
+                    }
+                }
+            }
+            assert!(
+                coarse_slopes.len() > 20,
+                "lod {lod}: too little land in the window"
+            );
+            use super::super::terrain::{DEFAULT_EXAGGERATION, MAX_EXAGGERATION};
+            for ex in [6.0, DEFAULT_EXAGGERATION, MAX_EXAGGERATION] {
+                let fine = Relief::exaggerated(1.0, ex);
+                let coarse = Relief::exaggerated(relief_strength(lod), ex);
+                let bite = |r: &Relief, s: &(f32, f32)| (r.shade(s.0, s.1) - 1.0).abs() as f64;
+                let f: f64 = fine_slopes
+                    .iter()
+                    .map(|v| v.iter().map(|s| bite(&fine, s)).sum::<f64>() / v.len() as f64)
+                    .sum();
+                let c: f64 = coarse_slopes.iter().map(|s| bite(&coarse, s)).sum();
+                let ratio = c / f;
+                println!("lod {lod:2} ex {ex:4.1}: coarse/fine {ratio:.3}");
+                assert!(
+                    (0.85..=1.15).contains(&ratio),
+                    "lod {lod} at exaggeration {ex}: coarse relief bites {ratio:.2}x the close view"
                 );
             }
         }
