@@ -330,12 +330,18 @@ impl TileGrid {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Fog {
     bits: Vec<u8>,
+    /// Bumped whenever a seen tile is fogged over again, which play never
+    /// does but tests and a restored overlay can. Lets a cache of "all of
+    /// this is already seen" (see [`World::refogged`]) know to start again.
+    #[serde(skip)]
+    refogged: u64,
 }
 
 impl Fog {
     fn new(tiles: usize) -> Self {
         Self {
             bits: vec![0u8; tiles.div_ceil(8)],
+            refogged: 0,
         }
     }
 
@@ -352,6 +358,7 @@ impl Fog {
             if seen {
                 *b |= 1 << (i & 7);
             } else {
+                self.refogged += (*b >> (i & 7)) as u64 & 1;
                 *b &= !(1 << (i & 7));
             }
         }
@@ -400,7 +407,7 @@ pub struct World {
     /// by [`World::reindex_flora`]; it is serialised with the rest rather than
     /// skipped so a deserialised `World` can be used without a rebuild step.
     #[serde(default)]
-    pub(crate) flora_at: HashMap<u32, u32>,
+    pub(crate) flora_at: HashMap<u32, u32, ahash::RandomState>,
     /// The game-day the presented species were last reseated for; the seasonal
     /// swap only runs when this falls behind the clock.
     #[serde(default)]
@@ -710,6 +717,18 @@ impl World {
         self.idx(x, y).is_some_and(|i| self.fog.seen(i))
     }
 
+    /// Whether revealing `(x, y)` would change nothing: it is seen already, or
+    /// off the map where there is nothing to see.
+    pub fn nothing_to_reveal(&self, x: i32, y: i32) -> bool {
+        self.idx(x, y).is_none_or(|i| self.fog.seen(i))
+    }
+
+    /// How many times seen ground has been fogged over again. Unchanged means
+    /// everything seen at the last reading is still seen.
+    pub fn refogged(&self) -> u64 {
+        self.fog.refogged
+    }
+
     /// Set (or clear) the fog on one tile, stamping the row if it moved. Use
     /// [`World::reveal`] for the game's own scouting, which also reports a
     /// newly-found forage site.
@@ -730,6 +749,7 @@ impl World {
     /// that want a known landscape the player can already see all of, or none
     /// of.
     pub fn set_all_explored(&mut self, seen: bool) {
+        self.fog.refogged += !seen as u64;
         self.fog.bits.fill(if seen { 0xff } else { 0 });
         let spare = self.tile_count() % 8;
         // Leave the padding bits of the last byte clear, so the fog block a
@@ -753,6 +773,7 @@ impl World {
     /// somehow grew) are left unexplored.
     pub fn set_fog_bits(&mut self, bits: &[u8]) {
         let want = self.tile_count().div_ceil(8);
+        self.fog.refogged += 1;
         self.fog.bits.clear();
         self.fog.bits.extend(bits.iter().take(want).copied());
         self.fog.bits.resize(want, 0);
@@ -1310,7 +1331,7 @@ impl World {
             on_tasmania: false,
             flora_sites: Vec::new(),
             flora: Vec::new(),
-            flora_at: HashMap::new(),
+            flora_at: HashMap::default(),
             flora_day: None,
             flora_plan: Vec::new(),
             active: Vec::new(),

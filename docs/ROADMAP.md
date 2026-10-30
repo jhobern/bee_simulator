@@ -131,12 +131,43 @@ real:
   - `a_fast_hive_steps_its_foragers_once_a_span`: counts steps, not time.
   - `each_view_says_which_yards_it_shows`.
 
-**What it doesn't speed up:** economy still walks every hive's roster on
-every tick (deaths, the home count for heat, water carriers). The fast tier
-cuts the per-tick forage work by about 10× for unwatched hives. Economy's
-O(bees) per-tick loops are now the next cost. **The speed-up has not been
-timed:** the machine was busy when this was built, so measure it before
-tuning `LOD_STEP`.
+**Timings** (`lod_cost_report`, an ignored test: one apiary of 16 two-box
+hives, about 28k bees, warmed 60 days into December, 4 days measured, release
+build on a quiet machine. `LOD_HIVES`/`LOD_WARM` change the set-up.)
+
+| | detailed µs/tick | fast µs/tick | fast max speed |
+|---|---|---|---|
+| As built | ~1320 | ~453 | ~430× |
+| + seen disc, ahash | ~940 | ~370 | ~540× |
+
+256× needs at most ~780 µs per tick for the sim alone, so a fast apiary of
+this size has headroom; a watched one does not. Expect ±30% between runs.
+
+Where the time goes (per tick, measured with temporary timers, now removed):
+- **Forage dominates.** Before the tuning: detailed ~1200 (bee loop ~1010,
+  dispatch ~130), fast ~360 (bee loop ~270, dispatch ~90).
+- **Economy is not the main cost**, at ~95 µs in either tier, despite walking
+  every roster each tick. Regen is ~12.
+- The fast tier only cuts the bee loop about 4×, not 10×. Event work (landings,
+  visits, hops, dispatches) is the same in both tiers. A coarse travel step
+  also costs about 3× a fine one, because it walks a 10-tick stretch of hexes
+  to lift the fog.
+
+What was done about it:
+- **`SeenAround`** (`hive.rs`): each hive keeps a count of the rings around it
+  that are all seen, and a flight that stays inside them skips
+  `reveal_segment`. It resets when any tile is fogged over (`World::refogged`;
+  only tests and loading a save do that) or the hive moves. This cut the bee
+  loop by about 30% in both tiers. `a_covered_flight_crosses_only_seen_ground`
+  checks the geometry by brute force.
+- **ahash** for `Hive::flower_ads` (read for every known flower on every
+  dispatch) and `World::flora_at` (every flower lookup). Dispatch fell about
+  24%, and the flower memory update fell about 35%. The save format is
+  unchanged.
+
+The bee loop is now about 24 ns per bee per tick in the detailed tier, and
+about 65 ns per bee-step in the fast tier. Going further would need a
+structural change, such as an event queue so idle bees aren't visited at all.
 
 **New speeds:** `X64` and `X256` (keys 7 and 8 in the GUI). The frame pump's
 catch-up budget is now per speed (`Speed::catch_up_budget`), so that 256× can
@@ -777,7 +808,7 @@ milestones or permits.
 
 ## 14. Suggested build order
 
-1. **LOD + 64×/256× speeds** (§3, built; speed-up not yet timed).
+1. **LOD + 64×/256× speeds** (§3, built and timed: fast tier ~2.5×).
 2. **Keepers, job queues and attention** (§4). Changes how actions cost time.
 3. **Instruments shop** (§5) and **record keeping** (§6).
 4. **Queen failure + robbing** (§10).
