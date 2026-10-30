@@ -898,6 +898,14 @@ pub struct Hive {
     pub water: u32,
     /// Nearest water tile to the hive (cached; water crew fly here).
     pub water_source: Option<(i32, i32)>,
+    /// The overnight move this hive is booked onto, by
+    /// [`crate::sim::migration::Move::id`], while it waits for dusk.
+    #[serde(default)]
+    pub bound_for: Option<u32>,
+    /// Until this tick the colony is relearning where home is after a move,
+    /// and forages at [`crate::sim::migration::REORIENT_FACTOR`].
+    #[serde(default)]
+    pub reorient_until: u64,
     /// Internal brood-nest temperature (°C). Has thermal inertia: it drifts
     /// toward the outside temperature, is warmed by the cluster's body heat, and
     /// cooled by fanning and evaporating water. Brood health tracks this.
@@ -1806,6 +1814,8 @@ impl Hive {
             seen_around: SeenAround::default(),
             water: 0,
             water_source: None,
+            bound_for: None,
+            reorient_until: 0,
             hive_temp: BROOD_IDEAL,
             brood_temp: BROOD_IDEAL,
             brood_loss_debt: 0.0,
@@ -1997,6 +2007,48 @@ impl Hive {
     /// slot `i`, or `None` to leave that slot as bare foundation. Lets the
     /// player arrange the nucleus the way a beekeeper would, brood in the
     /// middle and food to the sides. Ineligible or repeated frames are skipped.
+    /// Shut the entrance for a move: every bee out foraging is shut out and
+    /// lost, the rest are inside. Returns how many were lost.
+    pub fn close_up(&mut self, now: u64) -> usize {
+        let before = self.bees.len();
+        self.bees.retain(|b| {
+            !matches!(
+                b.state,
+                BeeState::Traveling { .. } | BeeState::Gathering { .. }
+            )
+        });
+        for bee in &mut self.bees {
+            bee.state = BeeState::InHive { until: now };
+        }
+        self.water = 0;
+        before - self.bees.len()
+    }
+
+    /// Set the hive down at a new site and open it up. Everything the colony
+    /// knew about the old landscape is no use here, and the foragers spend
+    /// until `reorient_until` learning where home is.
+    pub fn relocate(
+        &mut self,
+        pos: (i32, i32),
+        water_source: Option<(i32, i32)>,
+        now: u64,
+        reorient_until: u64,
+    ) {
+        self.pos = pos;
+        self.water_source = water_source;
+        self.known_flowers.clear();
+        self.flower_ads.clear();
+        let center: Vec2 = pos.into();
+        for bee in &mut self.bees {
+            bee.pos = center;
+            bee.state = BeeState::InHive { until: now };
+            bee.news = None;
+        }
+        self.reset_interior_anim();
+        self.bound_for = None;
+        self.reorient_until = reorient_until;
+    }
+
     pub fn split_into_slots(&mut self, pos: (i32, i32), now: u64, slots: &[Option<usize>]) -> Hive {
         let mut child = Hive::new_split(pos, now);
         // The nucleus rears its queen from the parent's eggs, so she is her

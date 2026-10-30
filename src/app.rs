@@ -12,6 +12,7 @@ use crate::keys::{KeyCode, KeyEvent, KeyEventKind};
 use crate::sim::flora::{Species, day_coord};
 use crate::sim::hex;
 use crate::sim::interior::{FRAME_COLS, FRAME_ROWS};
+use crate::sim::migration::{self, Move, Stage, Vehicle};
 use crate::sim::time::DAYS_PER_YEAR;
 use crate::sim::{
     APIARY_COST, Apiary, BOX_COST, BoxKind, Clock, EXTRACTOR_COST, FEED_COST, FEED_PACK,
@@ -414,6 +415,17 @@ impl Speed {
     }
 }
 
+/// What a booked move would cost and its timing, for the booking dialog.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MoveEstimate {
+    pub km: f32,
+    /// Fuel for the round trip, charged as the vehicle leaves.
+    pub cost: u64,
+    pub depart: u64,
+    /// When the hives open up at the new yard.
+    pub arrive: u64,
+}
+
 /// One selectable row in the market/supplies overlay. Market actions come
 /// first, then buyable woodenware by tier. Built by [`App::shop_rows`] so the
 /// renderer and input handler agree on ordering.
@@ -441,6 +453,8 @@ pub enum ShopRow {
     Lid(usize),
     /// Buy a floor of the given tier.
     Floor(usize),
+    /// Buy a vehicle for moving hives.
+    Vehicle(Vehicle),
 }
 
 impl ShopRow {
@@ -458,6 +472,7 @@ impl ShopRow {
             ShopRow::HalfBox(t) => format!("{} half box", Material::from_tier(t).name()),
             ShopRow::Lid(t) => format!("{} lid", Material::from_tier(t).name()),
             ShopRow::Floor(t) => format!("{} floor", Material::from_tier(t).name()),
+            ShopRow::Vehicle(v) => v.name().to_lowercase(),
         }
     }
 
@@ -473,6 +488,7 @@ impl ShopRow {
             ShopRow::Box(t) => Some(BOX_COST[t]),
             ShopRow::HalfBox(t) => Some(HALF_BOX_COST[t]),
             ShopRow::Lid(t) => Some(LID_COST[t]),
+            ShopRow::Vehicle(v) => Some(v.cost()),
             ShopRow::Floor(t) => Some(FLOOR_COST[t]),
         }
     }
@@ -483,7 +499,7 @@ impl ShopRow {
     pub fn stackable(self) -> bool {
         !matches!(
             self,
-            ShopRow::SellBulk | ShopRow::PackJars | ShopRow::BuyExtractor
+            ShopRow::SellBulk | ShopRow::PackJars | ShopRow::BuyExtractor | ShopRow::Vehicle(_)
         )
     }
 }
@@ -620,6 +636,11 @@ pub struct App {
     /// The winter under way, while it is: opened as winter begins and moved
     /// into [`App::winters`] when spring comes.
     pub winter: Option<Winter>,
+    /// Vehicles owned, for moving hives (ROADMAP §8).
+    pub vehicles: Vec<Vehicle>,
+    /// Hive moves booked or on the road.
+    pub moves: Vec<Move>,
+    next_move_id: u32,
     /// A monotonic clock started at launch, used to animate purely-decorative
     /// motion (the apiary yard's ambient bees) smoothly at render rate rather
     /// than in choppy sim ticks. Runtime-only, never persisted.
@@ -757,6 +778,13 @@ pub struct SaveGame {
     winters: Vec<Winter>,
     #[serde(default)]
     winter: Option<Winter>,
+    /// Migration (ROADMAP §8). Absent before hives could be moved.
+    #[serde(default)]
+    vehicles: Vec<Vehicle>,
+    #[serde(default)]
+    moves: Vec<Move>,
+    #[serde(default)]
+    next_move_id: u32,
     #[serde(default)]
     market: Market,
     clock: Clock,
@@ -1194,6 +1222,9 @@ impl App {
             retail: 0.0,
             winters: Vec::new(),
             winter: None,
+            vehicles: Vec::new(),
+            moves: Vec::new(),
+            next_move_id: 0,
             anim_start: Instant::now(),
             worldgen_ms,
             worldgen_count: 1,
@@ -1327,6 +1358,9 @@ impl App {
             retail: self.retail,
             winters: self.winters.clone(),
             winter: self.winter,
+            vehicles: self.vehicles.clone(),
+            moves: self.moves.clone(),
+            next_move_id: self.next_move_id,
             market: self.market,
             clock: self.clock,
             cursor: self.cursor,
@@ -1379,6 +1413,9 @@ impl App {
         self.retail = save.retail;
         self.winters = save.winters;
         self.winter = save.winter;
+        self.vehicles = save.vehicles;
+        self.moves = save.moves;
+        self.next_move_id = save.next_move_id;
         self.market = save.market;
         // The comb grid is converted *before* `normalize_frames` gets a look
         // in: that one makes a wrongly-shaped frame safe by wiping it, so on
@@ -1386,6 +1423,11 @@ impl App {
         if (save.frame_cols, save.frame_rows) != (FRAME_COLS, FRAME_ROWS) {
             let ratio = (FRAME_COLS * FRAME_ROWS) as f32
                 / (save.frame_cols * save.frame_rows).max(1) as f32;
+            for mv in &mut self.moves {
+                for hive in mv.cargo_mut() {
+                    hive.migrate_comb_scale(save.frame_cols, save.frame_rows);
+                }
+            }
             for ap in &mut self.apiaries {
                 for hive in &mut ap.hives {
                     hive.migrate_comb_scale(save.frame_cols, save.frame_rows);
@@ -1396,22 +1438,26 @@ impl App {
                 ap.stores.honey_kinds.scale(ratio);
             }
         }
-        for ap in &mut self.apiaries {
-            for hive in &mut ap.hives {
-                debug_assert!(
-                    hive.frames_are_the_right_shape(),
-                    "the comb-scale conversion left a frame for normalize_frames to wipe"
-                );
-                hive.normalize_frames();
-                // A save from before S2 holds brood ages and bee lifespans on
-                // the old, inconsistent time scale; put them on this one before
-                // anything reads them.
-                if save.life_cycle < 1 {
-                    hive.migrate_life_cycle(save.clock.tick);
-                }
-                // Some tallies (fed syrup) aren't saved; rebuild them all.
-                hive.recount();
+        let cargo = self.moves.iter_mut().flat_map(|m| m.cargo_mut());
+        for hive in self
+            .apiaries
+            .iter_mut()
+            .flat_map(|ap| ap.hives.iter_mut())
+            .chain(cargo)
+        {
+            debug_assert!(
+                hive.frames_are_the_right_shape(),
+                "the comb-scale conversion left a frame for normalize_frames to wipe"
+            );
+            hive.normalize_frames();
+            // A save from before S2 holds brood ages and bee lifespans on
+            // the old, inconsistent time scale; put them on this one before
+            // anything reads them.
+            if save.life_cycle < 1 {
+                hive.migrate_life_cycle(save.clock.tick);
             }
+            // Some tallies (fed syrup) aren't saved; rebuild them all.
+            hive.recount();
         }
         self.clock = save.clock;
         self.cursor = save.cursor;
@@ -2008,10 +2054,14 @@ impl App {
     /// hives have stepped. Diagnostic only (see [`crate::sim::stats`]):
     /// nothing in the simulation reads these counters.
     fn roll_hive_days(&mut self) {
-        for ap in &mut self.apiaries {
-            for hive in &mut ap.hives {
-                hive.roll_day();
-            }
+        let cargo = self.moves.iter_mut().flat_map(|m| m.cargo_mut());
+        for hive in self
+            .apiaries
+            .iter_mut()
+            .flat_map(|ap| ap.hives.iter_mut())
+            .chain(cargo)
+        {
+            hive.roll_day();
         }
     }
 
@@ -2036,7 +2086,7 @@ impl App {
 
     /// What the operation owes each season as it currently stands.
     pub fn season_fees(&self) -> u64 {
-        let hives: u64 = self.apiaries.iter().map(|a| a.hives.len() as u64).sum();
+        let hives = self.hive_count() as u64;
         hives * HIVE_LEVY + self.apiaries.len() as u64 * SITE_FEE
     }
 
@@ -2051,7 +2101,7 @@ impl App {
     /// What the wallet cannot cover is carried as [`App::arrears`] rather than
     /// written off, so a loss-making year follows the player into the next one.
     fn bill_season(&mut self) {
-        let hives: usize = self.apiaries.iter().map(|a| a.hives.len()).sum();
+        let hives = self.hive_count();
         let yards = self.apiaries.len();
         let due = hives as u64 * HIVE_LEVY + yards as u64 * SITE_FEE + self.arrears;
         if due == 0 {
@@ -2128,6 +2178,13 @@ impl App {
             let rain = ap.weather.sky.rain_kind();
             for (hi, hive) in ap.hives.iter_mut().enumerate() {
                 hive.economy_step(&self.clock, temp, &mut self.rng);
+                // A hive just moved forages less while its bees learn the
+                // new site.
+                let ff = if tick < hive.reorient_until {
+                    ff * migration::REORIENT_FACTOR
+                } else {
+                    ff
+                };
                 // A fast-tier hive's foragers are stepped once every
                 // `LOD_STEP` ticks, staggered so the yards don't all come due
                 // on the same tick; a detailed one's every tick.
@@ -2169,6 +2226,7 @@ impl App {
         if let Some((level, msg)) = sel_banner {
             self.set_banner(level, msg);
         }
+        self.step_moves();
         self.collect_deadouts();
         if self.clock.tick.is_multiple_of(TICKS_PER_DAY) {
             self.roll_hive_days();
@@ -2203,6 +2261,7 @@ impl App {
                 .apiaries
                 .iter()
                 .flat_map(|ap| &ap.hives)
+                .chain(self.moves.iter().flat_map(|m| m.cargo()))
                 .filter(|h| !h.is_dead())
                 .count() as u32;
             self.winter = Some(Winter {
@@ -2264,6 +2323,12 @@ impl App {
                 }
             }
         }
+        self.clamp_selection();
+    }
+
+    /// Pull the hive selection back inside the selected apiary after hives
+    /// have left it, and out of the hive view if none are left.
+    fn clamp_selection(&mut self) {
         let hives = self
             .apiaries
             .get(self.sel_apiary)
@@ -2272,6 +2337,276 @@ impl App {
         if hives == 0 && self.view == ViewMode::Hive {
             self.view = ViewMode::Apiary;
         }
+    }
+
+    /// Every colony the operation has: in a yard or on the road.
+    pub fn hive_count(&self) -> usize {
+        self.apiaries.iter().map(|a| a.hives.len()).sum::<usize>()
+            + self.moves.iter().map(|m| m.cargo().len()).sum::<usize>()
+    }
+
+    /// What a move would cost and when it would leave and arrive, or why it
+    /// can't be booked: no vehicle, no other yard, too many hives, no room.
+    pub fn move_precheck(
+        &self,
+        from: usize,
+        hives: &[usize],
+        vehicle: usize,
+        to: usize,
+    ) -> Result<MoveEstimate, String> {
+        if self.vehicles.is_empty() {
+            return Err("Buy a ute or truck in the shop to move hives".into());
+        }
+        if self.apiaries.len() < 2 {
+            return Err("You need a second apiary to move hives to".into());
+        }
+        let Some(&v) = self.vehicles.get(vehicle) else {
+            return Err("Choose a vehicle".into());
+        };
+        if self.moves.iter().any(|m| m.vehicle == vehicle) {
+            return Err(format!("The {} is already booked", v.name().to_lowercase()));
+        }
+        if to == from || to >= self.apiaries.len() || from >= self.apiaries.len() {
+            return Err("Choose another apiary to move to".into());
+        }
+        if hives.is_empty() {
+            return Err("Tick the hives to move".into());
+        }
+        if hives.len() > v.capacity() {
+            return Err(format!(
+                "A {} carries {} hives",
+                v.name().to_lowercase(),
+                v.capacity()
+            ));
+        }
+        let yard = &self.apiaries[from].hives;
+        if hives
+            .iter()
+            .any(|&h| yard.get(h).is_none_or(|h| h.bound_for.is_some()))
+        {
+            return Err("A hive is already booked on another move".into());
+        }
+        let room = self.apiaries[to].room();
+        if hives.len() > room {
+            return Err(format!(
+                "Only room for {room} more at {}",
+                self.apiary_name(to)
+            ));
+        }
+        let km = migration::road_km(self.apiaries[from].pos, self.apiaries[to].pos);
+        let cost = migration::trip_cost(v, km);
+        if self.wallet < cost {
+            return Err(format!("Not enough money for the fuel (need ${cost})"));
+        }
+        let depart = if self.clock.is_evening() {
+            self.clock.tick
+        } else {
+            self.clock.next_dusk()
+        };
+        let arrive = migration::arrival(&self.clock, depart, v, hives.len(), km);
+        Ok(MoveEstimate {
+            km,
+            cost,
+            depart,
+            arrive,
+        })
+    }
+
+    /// Book hives `hives` of apiary `from` onto vehicle `vehicle` to move to
+    /// apiary `to` tonight. Their places in the new yard are held from now.
+    pub fn book_move(
+        &mut self,
+        from: usize,
+        hives: &[usize],
+        vehicle: usize,
+        to: usize,
+    ) -> Result<u32, String> {
+        let est = self.move_precheck(from, hives, vehicle, to)?;
+        let mut hives = hives.to_vec();
+        hives.sort_unstable();
+        hives.dedup();
+        let id = self.next_move_id;
+        self.next_move_id += 1;
+        for &h in &hives {
+            self.apiaries[from].hives[h].bound_for = Some(id);
+        }
+        self.apiaries[to].inbound += hives.len();
+        self.moves.push(Move {
+            id,
+            vehicle,
+            from,
+            to,
+            hives: hives.len(),
+            km: est.km,
+            stage: Stage::Booked,
+        });
+        self.set_toast(format!(
+            "{} hive{} booked to move to {} tonight",
+            hives.len(),
+            if hives.len() == 1 { "" } else { "s" },
+            self.apiary_name(to)
+        ));
+        Ok(id)
+    }
+
+    /// Call off a move that hasn't left yet. Returns whether there was one.
+    pub fn cancel_move(&mut self, id: u32) -> bool {
+        let Some(i) = self.moves.iter().position(|m| m.id == id && !m.on_road()) else {
+            return false;
+        };
+        self.drop_booking(i);
+        true
+    }
+
+    /// Remove booked move `i`, untagging its hives and freeing its slots.
+    fn drop_booking(&mut self, i: usize) {
+        let mv = self.moves.remove(i);
+        for h in &mut self.apiaries[mv.from].hives {
+            if h.bound_for == Some(mv.id) {
+                h.bound_for = None;
+            }
+        }
+        let to = &mut self.apiaries[mv.to];
+        to.inbound = to.inbound.saturating_sub(mv.hives);
+    }
+
+    /// Send booked moves off at dusk, bring the ones on the road in at their
+    /// arrival, and keep the colonies aboard alive in between.
+    fn step_moves(&mut self) {
+        let now = self.clock.tick;
+        let evening = self.clock.is_evening();
+        let mut i = 0;
+        while i < self.moves.len() {
+            let gone = match self.moves[i].stage {
+                Stage::Booked => evening && self.depart(i),
+                Stage::OnRoad { arrive, .. } => {
+                    now >= arrive && {
+                        self.arrive(i);
+                        true
+                    }
+                }
+            };
+            if !gone {
+                i += 1;
+            }
+        }
+        for mv in &mut self.moves {
+            let Stage::OnRoad { cargo, .. } = &mut mv.stage else {
+                continue;
+            };
+            let temp = self.apiaries[mv.to].weather.temperature(&self.clock);
+            for hive in cargo {
+                hive.economy_step(&self.clock, temp, &mut self.rng);
+                let _ = hive.take_banner();
+            }
+        }
+    }
+
+    /// Close up and load move `i`'s hives. Returns whether the move was
+    /// dropped instead (nothing left to carry, or no money for the fuel).
+    fn depart(&mut self, i: usize) -> bool {
+        let (id, from, to, km) = {
+            let m = &self.moves[i];
+            (m.id, m.from, m.to, m.km)
+        };
+        let v = self.vehicles[self.moves[i].vehicle];
+        let cost = migration::trip_cost(v, km);
+        if self.wallet < cost {
+            self.drop_booking(i);
+            self.set_banner(
+                MsgLevel::Alert,
+                format!(
+                    "The move to {} is off: not enough money for the fuel (${cost})",
+                    self.apiary_name(to)
+                ),
+            );
+            return true;
+        }
+        let now = self.clock.tick;
+        let mut cargo = Vec::new();
+        let mut lost = 0;
+        let mut hi = self.apiaries[from].hives.len();
+        while hi > 0 {
+            hi -= 1;
+            if self.apiaries[from].hives[hi].bound_for != Some(id) {
+                continue;
+            }
+            let mut hive = self.apiaries[from].hives.remove(hi);
+            lost += hive.close_up(now);
+            cargo.push(hive);
+            if self.sel_apiary == from {
+                if self.sel_hive == hi && self.view == ViewMode::Hive {
+                    self.view = ViewMode::Apiary;
+                }
+                if self.sel_hive > hi {
+                    self.sel_hive -= 1;
+                }
+            }
+        }
+        self.clamp_selection();
+        cargo.reverse();
+        let booked = self.moves[i].hives;
+        let ap = &mut self.apiaries[to];
+        ap.inbound = ap.inbound.saturating_sub(booked - cargo.len().min(booked));
+        if cargo.is_empty() {
+            self.moves.remove(i);
+            return true;
+        }
+        self.wallet -= cost;
+        let n = cargo.len();
+        let arrive = migration::arrival(&self.clock, now, v, n, km);
+        self.moves[i].stage = Stage::OnRoad {
+            left: now,
+            arrive,
+            cargo,
+        };
+        self.set_toast(format!(
+            "The {} is away to {} with {n} hive{} (${cost} fuel){}",
+            v.name().to_lowercase(),
+            self.apiary_name(to),
+            if n == 1 { "" } else { "s" },
+            if lost > 0 {
+                format!(" \u{2014} {lost} foragers were still out")
+            } else {
+                String::new()
+            }
+        ));
+        false
+    }
+
+    /// Set move `i`'s hives down in their new yard and open them up.
+    fn arrive(&mut self, i: usize) {
+        let mv = self.moves.remove(i);
+        let Stage::OnRoad { cargo, .. } = mv.stage else {
+            return;
+        };
+        let now = self.clock.tick;
+        let pos = self.apiaries[mv.to].pos;
+        let water = self.world.nearest_water(pos);
+        let n = cargo.len();
+        let ap = &mut self.apiaries[mv.to];
+        ap.inbound = ap.inbound.saturating_sub(n);
+        for mut hive in cargo {
+            hive.relocate(pos, water, now, now + TICKS_PER_DAY);
+            ap.hives.push(hive);
+        }
+        self.set_toast(format!(
+            "{n} hive{} opened up at {} after the night's drive",
+            if n == 1 { "" } else { "s" },
+            self.apiary_name(mv.to)
+        ));
+    }
+
+    /// Buy a vehicle for moving hives.
+    fn buy_vehicle(&mut self, v: Vehicle) {
+        let cost = v.cost();
+        if self.wallet < cost {
+            self.set_toast(format!("Not enough money (need ${cost})"));
+            return;
+        }
+        self.wallet -= cost;
+        self.vehicles.push(v);
+        self.set_toast(format!("Bought a {} for ${cost}", v.name().to_lowercase()));
     }
 
     fn move_cursor(&mut self, dx: i32, dy: i32) {
@@ -3085,6 +3420,9 @@ impl App {
         for t in 0..N_TIERS {
             rows.push(ShopRow::Floor(t));
         }
+        for v in Vehicle::ALL {
+            rows.push(ShopRow::Vehicle(v));
+        }
         rows
     }
 
@@ -3112,6 +3450,7 @@ impl App {
             ShopRow::HalfBox(t) => self.buy_component(1, t),
             ShopRow::Lid(t) => self.buy_component(2, t),
             ShopRow::Floor(t) => self.buy_component(3, t),
+            ShopRow::Vehicle(v) => self.buy_vehicle(v),
         }
     }
 

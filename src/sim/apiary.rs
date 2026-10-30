@@ -364,6 +364,10 @@ pub struct Apiary {
     /// while a Midlands one basks (design §11.4).
     #[serde(default = "Weather::new")]
     pub weather: Weather,
+    /// Hives booked to move in overnight. Their yard slots are held for them,
+    /// so the yard can't be filled from under a move.
+    #[serde(default)]
+    pub inbound: usize,
 }
 
 impl Apiary {
@@ -375,6 +379,7 @@ impl Apiary {
             hives: vec![hive],
             stores: Stores::default(),
             weather: Weather::new(),
+            inbound: 0,
         }
     }
 
@@ -385,12 +390,17 @@ impl Apiary {
 
     /// Whether the apiary has reached its hive capacity.
     pub fn is_full(&self) -> bool {
-        self.hives.len() >= MAX_HIVES_PER_APIARY
+        self.hives.len() + self.inbound >= MAX_HIVES_PER_APIARY
+    }
+
+    /// Yard slots still free, counting those held for inbound hives.
+    pub fn room(&self) -> usize {
+        MAX_HIVES_PER_APIARY.saturating_sub(self.hives.len() + self.inbound)
     }
 
     /// The yard-slot offset the next added hive should occupy, or `None` when
     /// the apiary is full.
     pub fn next_slot_offset(&self) -> Option<(i32, i32)> {
-        YARD_SLOTS.get(self.hives.len()).copied()
+        YARD_SLOTS.get(self.hives.len() + self.inbound).copied()
     }
 }
