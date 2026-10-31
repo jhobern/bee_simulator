@@ -897,6 +897,12 @@ A colony counts as seen when:
 - **Map markers:** hanging swarms, discovered wild colonies and bait hives.
   Each marker shows how long ago it was seen.
 - **Actions:** explore and capture are in the keeper command and queue menus.
+  On the map, clicking a known swarm, colony or bait hive (or right-clicking
+  any tile) opens a menu of that tile's trips. Unavailable trips are greyed out
+  with the reason. Hovering the tile lists what is known there.
+- **Forage scene:** a swarm the player has seen hangs in its tile's scene as
+  a beard of bees on a bough, sized by the swarm.
+- **Congregation areas:** hovering one explains what it is and how busy it is.
 - **Alerts:** a newly seen hanging swarm is a time-limited, actionable
   notification.
 

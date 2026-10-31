@@ -23,6 +23,7 @@ mod sprite;
 mod stack;
 mod summary;
 mod terrain;
+mod tile_menu;
 mod wax;
 mod world;
 mod yard;
@@ -546,6 +547,8 @@ struct GuiApp {
     /// the ticks belong to, the ticks, the vehicle and the destination.
     moves_open: bool,
     wild_open: bool,
+    /// The map's tile menu, while one is open.
+    tile_menu: Option<tile_menu::TileMenu>,
     move_pick: (usize, Vec<bool>),
     move_vehicle: usize,
     move_to: Option<usize>,
@@ -638,6 +641,7 @@ impl GuiApp {
             calendar_region: None,
             moves_open: false,
             wild_open: false,
+            tile_menu: None,
             move_pick: (0, Vec::new()),
             move_vehicle: 0,
             move_to: None,
@@ -3778,19 +3782,8 @@ impl GuiApp {
                 app.apiary_name(ai)
             )
         };
-        // A job button: enabled with its price, or greyed with the reason.
         let job_button = |ui: &mut egui::Ui, label: &str, kind: JobKind| -> bool {
-            match app.job_precheck(kind) {
-                Ok(q) => ui
-                    .small_button(format!("{label} (${})", q.cost))
-                    .on_hover_text(format!("Done {}", app.when(q.ends)))
-                    .clicked(),
-                Err(why) => {
-                    ui.add_enabled(false, egui::Button::new(label).small())
-                        .on_disabled_hover_text(why);
-                    false
-                }
-            }
+            tile_menu::job_button(ui, app, label, kind)
         };
         egui::Window::new("🐝 Wild colonies")
             .open(&mut open)
@@ -3944,6 +3937,40 @@ impl GuiApp {
             self.app.cursor = p;
             self.cam = cam_on(p.0, p.1);
         }
+    }
+
+    /// The map's tile menu: the trips that can be booked to one tile (see
+    /// [`tile_menu`]). Only over the map.
+    fn tile_menu_window(&mut self, ctx: &egui::Context) {
+        let Some(menu) = self.tile_menu else { return };
+        if self.view != GuiView::Overworld {
+            self.tile_menu = None;
+            return;
+        }
+        let action = tile_menu::show(ctx, &self.app, menu);
+        self.on_tile_menu(menu, action);
+    }
+
+    /// Carry out what the player chose from the tile menu, and close it unless
+    /// they chose nothing.
+    fn on_tile_menu(&mut self, menu: tile_menu::TileMenu, action: Option<tile_menu::MenuAction>) {
+        self.tile_menu = match action {
+            None => Some(tile_menu::TileMenu {
+                fresh: false,
+                ..menu
+            }),
+            Some(tile_menu::MenuAction::Book(kind)) => {
+                self.app.book_job(kind);
+                None
+            }
+            Some(tile_menu::MenuAction::Look) => {
+                self.app.cursor = menu.tile;
+                self.app.resource_tile = Some(menu.tile);
+                self.view = GuiView::Forage;
+                None
+            }
+            Some(tile_menu::MenuAction::Close) => None,
+        };
     }
 
     /// The colony event log: the selected hive's rolling history of notices and
@@ -4163,7 +4190,10 @@ impl GuiApp {
                     // same as moving the cursor onto it and pressing `s`); a plain
                     // tile click moves the cursor there, and clicking the tile
                     // that's already selected opens its forage scene.
-                    if let Some(ai) = out.clicked_apiary {
+                    if let Some(menu) = out.menu {
+                        self.tile_menu = Some(menu);
+                        self.app.cursor = menu.tile;
+                    } else if let Some(ai) = out.clicked_apiary {
                         self.app.sel_apiary = ai.min(self.app.apiaries.len().saturating_sub(1));
                         let ap = &self.app.apiaries[self.app.sel_apiary];
                         self.app.cursor = ap.pos;
@@ -4241,6 +4271,7 @@ impl GuiApp {
         self.calendar_window(&ctx);
         self.moves_window(&ctx);
         self.wild_window(&ctx);
+        self.tile_menu_window(&ctx);
         self.help_window(&ctx);
         self.about_window(&ctx);
         self.busy_window(&ctx);
@@ -5016,6 +5047,84 @@ mod tests {
             gui.app.job_precheck(JobKind::Catch(id)).is_err(),
             "no spare hive: the Catch button is greyed with the reason"
         );
+    }
+
+    /// The map's tile menu outlives the click that opened it, closes on a
+    /// click elsewhere or Escape, goes when the map does, and books the trip
+    /// or opens the scene the player picks from it.
+    #[test]
+    fn the_tile_menu_books_looks_and_closes_when_it_should() {
+        let mut gui = gui_with_two_hives();
+        gui.view = GuiView::Overworld;
+        let menu = tile_menu::TileMenu {
+            tile: gui.app.apiaries[0].pos,
+            at: egui::pos2(300.0, 300.0),
+            fresh: true,
+        };
+        let ctx = egui::Context::default();
+        let click = |at: egui::Pos2| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            vec![egui::Event::PointerMoved(at), button(true), button(false)]
+        };
+        let frame = |gui: &mut GuiApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(800.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| gui.tile_menu_window(ui.ctx()));
+        };
+        let away = egui::pos2(20.0, 20.0);
+
+        gui.tile_menu = Some(menu);
+        frame(&mut gui, click(away));
+        assert!(gui.tile_menu.is_some(), "the opening click closed it");
+        frame(&mut gui, vec![]);
+        assert!(gui.tile_menu.is_some(), "an idle frame closed it");
+        frame(&mut gui, click(away));
+        assert!(gui.tile_menu.is_none(), "a click elsewhere left it open");
+
+        gui.tile_menu = Some(menu);
+        frame(&mut gui, vec![]);
+        frame(
+            &mut gui,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(gui.tile_menu.is_none(), "Escape left it open");
+
+        gui.tile_menu = Some(menu);
+        gui.view = GuiView::Yard;
+        frame(&mut gui, vec![]);
+        assert!(gui.tile_menu.is_none(), "it outlived the map");
+
+        // Booking from it books the trip; looking opens the tile's scene.
+        use crate::sim::wild::JobKind;
+        gui.view = GuiView::Overworld;
+        gui.app.wallet = 10_000;
+        let kind = JobKind::Explore(menu.tile);
+        gui.on_tile_menu(menu, Some(tile_menu::MenuAction::Book(kind)));
+        assert!(
+            gui.app.jobs.iter().any(|j| j.kind == kind),
+            "nothing booked"
+        );
+        assert!(gui.tile_menu.is_none());
+        gui.on_tile_menu(menu, Some(tile_menu::MenuAction::Look));
+        assert_eq!(gui.view, GuiView::Forage);
+        assert_eq!(gui.app.resource_tile, Some(menu.tile));
     }
 
     /// The flow calendar is built once per world and redrawn from the cache,

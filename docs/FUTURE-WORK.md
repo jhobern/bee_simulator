@@ -714,6 +714,10 @@ starts 8 days into spring, and holds every pending eye-check that a map can:
   congregation at (24,30) that swirls all day, all year. The wild colonies are
   fed (`Wild::fed`), so they live and swarm without forage, and they sit out
   of the showcase's reach.
+- **Tile actions and hovers:** hover (24,30) for the congregation's
+  explanation. Click the full bait at (11,30) for its menu (Collect, Explore,
+  Set a bait). Right-click any tile for one. Use "🔍 Look here" on the swarm
+  at (12,26) to see it hanging in the forage scene.
 - Also: the "🐝 Wild colonies…" window, the "Local drones" line in either
   yard's hive panel, and the greyed split button.
 
@@ -723,6 +727,10 @@ Built as ROADMAP §11 "Drone pool — built" describes. Still open:
 - Eye-check: DCA swirls over explored ground on spring/summer afternoons
   (thickening before a swarm), the "Nd ago" labels under wild markers when
   zoomed in, and the "Local drones" line in the hive panel.
+- Eye-check (added since): the DCA hover text, the map tile menu, and the
+  swarm in the forage scene. The swarm was checked once in an offscreen
+  render at 13:00. Still to check: dusk, night, and how much it sways and
+  shimmers in motion.
 - Balance pass on `MATING_RANGE`, `BACKGROUND`, `FERAL`, `DCA_*`.
 - The rest of genetics phase 2: unlock, rearing jobs, mating losses, surplus.
 
