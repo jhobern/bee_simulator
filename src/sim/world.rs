@@ -906,6 +906,32 @@ impl World {
         Some((i, self.flora[n].as_ref()))
     }
 
+    /// The flowering sites within `radius` hexes of `pos`, as `(x, y)`, in
+    /// tile-index order. Binary-searches each row's slice of the sorted
+    /// [`World::flora_sites`], so it costs a search per row plus the sites
+    /// found rather than a lookup per tile of the disc.
+    pub fn flora_near(&self, pos: (i32, i32), radius: i32) -> Vec<(i32, i32)> {
+        let mut out = Vec::new();
+        let (x0, x1) = ((pos.0 - radius).max(0), (pos.0 + radius).min(self.w - 1));
+        if x0 > x1 {
+            return out;
+        }
+        // The disc's furthest rows are straight up and down its own column.
+        let (y0, y1) = ((pos.1 - radius).max(0), (pos.1 + radius).min(self.h - 1));
+        for y in y0..=y1 {
+            let lo = (y * self.w + x0) as u32;
+            let hi = (y * self.w + x1) as u32;
+            let from = self.flora_sites.partition_point(|&i| i < lo);
+            for &i in self.flora_sites[from..].iter().take_while(|&&i| i <= hi) {
+                let at = ((i as i32) % self.w, y);
+                if crate::sim::hex::distance(at, pos) <= radius {
+                    out.push(at);
+                }
+            }
+        }
+        out
+    }
+
     /// Every flowering site's patch, in `flora_sites` order — the order saves
     /// store forage levels in.
     pub fn flora_slots(&self) -> &[Option<FlowerPatch>] {
@@ -2456,6 +2482,46 @@ pub fn season_flower_desc(season: Season) -> &'static str {
 mod tests {
     use super::super::tasmania::tile_of_lonlat;
     use super::*;
+
+    /// `flora_near` finds exactly the flowering tiles of the hex disc, odd
+    /// and even columns alike and clipped at the map's edges.
+    #[test]
+    fn flora_near_is_the_flowering_part_of_the_disc() {
+        let mut rng = StdRng::seed_from_u64(3);
+        let world = World::tasmania(3, &mut rng);
+        let site = |n: usize| {
+            let i = world.flora_sites[n * world.flora_sites.len() / 3] as i32;
+            (i % world.w, i / world.w)
+        };
+        let (a, b) = (site(1), site(2));
+        let odd = (a.0 | 1, a.1);
+        let edge = (world.w - 2, 1);
+        for &(pos, r) in &[(a, 16), (b, 5), (odd, 7), ((0, 0), 9), (edge, 12)] {
+            let mut want: Vec<_> = crate::sim::hex::disc(pos.0, pos.1, r)
+                .into_iter()
+                .filter(|&(x, y)| world.flowers(x, y).is_some())
+                .collect();
+            let mut got = world.flora_near(pos, r);
+            want.sort_unstable_by_key(|&(x, y)| (y, x));
+            got.sort_unstable_by_key(|&(x, y)| (y, x));
+            assert!(!want.is_empty() || r > 8, "{pos:?} has flowers to find");
+            assert_eq!(got, want, "{pos:?} r{r}");
+        }
+        // And on a map in bloom from edge to edge, every tile of the disc.
+        let mut full = world.clone();
+        let patch = *world.flora.iter().flatten().next().unwrap();
+        full.flora_sites = (0..(full.w * full.h) as u32).collect();
+        full.flora = vec![Some(patch); full.flora_sites.len()];
+        full.reindex_flora();
+        for &(pos, r) in &[(a, 16), (odd, 7), (edge, 12)] {
+            let mut want = crate::sim::hex::disc(pos.0, pos.1, r);
+            want.retain(|&(x, y)| full.idx(x, y).is_some());
+            let mut got = full.flora_near(pos, r);
+            want.sort_unstable_by_key(|&(x, y)| (y, x));
+            got.sort_unstable_by_key(|&(x, y)| (y, x));
+            assert_eq!(got, want, "in bloom {pos:?} r{r}");
+        }
+    }
 
     /// A fresh island has no regrowth owing.
     ///

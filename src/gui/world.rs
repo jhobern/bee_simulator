@@ -891,6 +891,72 @@ pub fn draw_overworld(
         }
     }
 
+    // Wild colonies, swarms and bait hives the player knows of, and dotted
+    // lines out to the jobs booked (ROADMAP §12). A colony or swarm is drawn
+    // where it was last seen, so one that has died or flown stays a ghost
+    // until somebody looks again.
+    {
+        let r = (size * 0.38).max(2.5);
+        let font = egui::FontId::proportional((size * 1.1).max(11.0));
+        for j in &app.jobs {
+            let Some(base) = app.apiaries.get(j.base) else {
+                continue;
+            };
+            let a = view.tile_center(base.pos.0, base.pos.1);
+            let b = view.tile_center(j.at.0, j.at.1);
+            if !cull.contains(a) && !cull.contains(b) {
+                continue;
+            }
+            painter.extend(Shape::dotted_line(
+                &[a, b],
+                Color32::from_rgb(150, 220, 140),
+                (size * 0.5).max(4.0),
+                (size * 0.06).max(1.0),
+            ));
+        }
+        for c in &app.wild.colonies {
+            let p = view.tile_center(c.pos.0, c.pos.1);
+            if c.seen.is_none() || !cull.contains(p) || !app.world.explored(c.pos.0, c.pos.1) {
+                continue;
+            }
+            painter.circle_filled(p, r, Color32::from_rgb(92, 60, 30));
+            painter.circle_stroke(p, r, Stroke::new(1.5, Color32::from_rgb(240, 190, 70)));
+            painter.circle_filled(p, r * 0.4, Color32::from_rgb(240, 190, 70));
+        }
+        for b in &app.wild.baits {
+            let p = view.tile_center(b.pos.0, b.pos.1);
+            if !cull.contains(p) {
+                continue;
+            }
+            let rect = egui::Rect::from_center_size(p, egui::vec2(r * 1.6, r * 1.6));
+            let fill = if b.seen_full {
+                Color32::from_rgb(240, 190, 70)
+            } else {
+                Color32::from_rgb(170, 150, 120)
+            };
+            painter.rect_filled(rect, 1.0, fill);
+            painter.rect_stroke(
+                rect,
+                1.0,
+                Stroke::new(1.0, Color32::from_rgb(60, 40, 12)),
+                egui::StrokeKind::Outside,
+            );
+        }
+        for s in &app.wild.swarms {
+            let p = view.tile_center(s.pos.0, s.pos.1);
+            if s.seen.is_none() || !cull.contains(p) {
+                continue;
+            }
+            painter.text(
+                p,
+                egui::Align2::CENTER_CENTER,
+                "🐝",
+                font.clone(),
+                Color32::WHITE,
+            );
+        }
+    }
+
     // Apiary markers (the selected one highlighted) and their bees.
     // Two hex radii a tile is a little more than the true spacing, so the
     // margin errs on the side of watching.

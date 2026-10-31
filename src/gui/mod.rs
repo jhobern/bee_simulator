@@ -328,6 +328,8 @@ enum PanelAction {
     OpenCalendar,
     /// Open the hive-moving window.
     OpenMoves,
+    /// Open the wild-colonies window.
+    OpenWild,
     /// Place or lift the queen excluder above the selected frame's box.
     ToggleExcluder,
     /// Buy and place a new apiary on the cursor tile.
@@ -533,6 +535,7 @@ struct GuiApp {
     /// The hive-moving window and its half-made booking: which apiary's hives
     /// the ticks belong to, the ticks, the vehicle and the destination.
     moves_open: bool,
+    wild_open: bool,
     move_pick: (usize, Vec<bool>),
     move_vehicle: usize,
     move_to: Option<usize>,
@@ -624,6 +627,7 @@ impl GuiApp {
             calendar_open: false,
             calendar_region: None,
             moves_open: false,
+            wild_open: false,
             move_pick: (0, Vec::new()),
             move_vehicle: 0,
             move_to: None,
@@ -1785,6 +1789,15 @@ impl GuiApp {
         if move_btn.clicked() {
             action = Some(PanelAction::OpenMoves);
         }
+        if ui
+            .button("🐝 Wild colonies…")
+            .on_hover_text(
+                "Swarms, wild colonies and bait hives: catch them, cut them out, explore",
+            )
+            .clicked()
+        {
+            action = Some(PanelAction::OpenWild);
+        }
         if !on_dashboard
             && ui
                 .button("📋 Operation dashboard")
@@ -2339,6 +2352,7 @@ impl GuiApp {
                 PanelAction::OpenLegend => self.legend_open = true,
                 PanelAction::OpenCalendar => self.calendar_open = true,
                 PanelAction::OpenMoves => self.moves_open = true,
+                PanelAction::OpenWild => self.wild_open = true,
                 PanelAction::ToggleExcluder => self.app.current_hive_mut().toggle_excluder(),
                 PanelAction::BuyApiary => self.app.buy_apiary(),
                 PanelAction::Save => self.app.save_game(),
@@ -3725,6 +3739,204 @@ impl GuiApp {
         }
     }
 
+    /// Swarms, wild colonies and bait hives the player knows of, the trips to
+    /// catch them, and the jobs booked (ROADMAP §12).
+    fn wild_window(&mut self, ctx: &egui::Context) {
+        use crate::sim::wild::JobKind;
+        if !self.wild_open {
+            return;
+        }
+        let mut open = self.wild_open;
+        let mut book = None;
+        let mut cancel = None;
+        let mut goto = None;
+        let app = &self.app;
+        let now = app.clock.tick;
+        let warn = Color32::from_rgb(230, 150, 90);
+        let km = |p: (i32, i32)| {
+            let (ai, d) = app.nearest_yard(p);
+            format!(
+                "{:.1} km from {}",
+                d as f32 * crate::sim::tasmania::KM_PER_HEX,
+                app.apiary_name(ai)
+            )
+        };
+        let ago = |tick: u64| {
+            let days = (now.saturating_sub(tick)) / crate::sim::TICKS_PER_DAY;
+            match days {
+                0 => "seen today".to_string(),
+                1 => "seen yesterday".to_string(),
+                n => format!("seen {n} days ago"),
+            }
+        };
+        // A job button: enabled with its price, or greyed with the reason.
+        let job_button = |ui: &mut egui::Ui, label: &str, kind: JobKind| -> bool {
+            match app.job_precheck(kind) {
+                Ok(q) => ui
+                    .small_button(format!("{label} (${})", q.cost))
+                    .on_hover_text(format!("Done {}", app.when(q.ends)))
+                    .clicked(),
+                Err(why) => {
+                    ui.add_enabled(false, egui::Button::new(label).small())
+                        .on_disabled_hover_text(why);
+                    false
+                }
+            }
+        };
+        egui::Window::new("🐝 Wild colonies")
+            .open(&mut open)
+            .resizable(true)
+            .collapsible(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Feral colonies live in hollow trees and walls, and throw swarms in \
+                         spring that hang for a day or three before moving on. You notice \
+                         them near your yards and where your foragers work, or by going to \
+                         look. Trips leave from {} and are done one after another, in \
+                         daylight.",
+                        app.apiary_name(app.sel_apiary)
+                    ))
+                    .weak(),
+                );
+                egui::ScrollArea::vertical()
+                    .max_height(420.0)
+                    .show(ui, |ui| {
+                        ui.separator();
+                        ui.label(RichText::new("Swarms").strong());
+                        let mut any = false;
+                        for s in &app.wild.swarms {
+                            let Some(seen) = s.seen else { continue };
+                            any = true;
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .small_button("📍")
+                                    .on_hover_text("Show on the map")
+                                    .clicked()
+                                {
+                                    goto = Some(s.pos);
+                                }
+                                let whose = if s.from_player { "Your swarm" } else { "Swarm" };
+                                ui.label(format!(
+                                    "{whose} · {} · {} · {}",
+                                    units::bees(seen.bees),
+                                    km(s.pos),
+                                    ago(seen.at)
+                                ));
+                                if job_button(ui, "Catch", JobKind::Catch(s.id)) {
+                                    book = Some(JobKind::Catch(s.id));
+                                }
+                            });
+                        }
+                        if !any {
+                            ui.label(RichText::new("None seen").weak());
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("Wild colonies").strong());
+                        let mut any = false;
+                        for c in &app.wild.colonies {
+                            let Some(seen) = c.seen else { continue };
+                            any = true;
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .small_button("📍")
+                                    .on_hover_text("Show on the map")
+                                    .clicked()
+                                {
+                                    goto = Some(c.pos);
+                                }
+                                ui.label(format!(
+                                    "Colony · {} · {} · {}",
+                                    units::bees(seen.bees),
+                                    km(c.pos),
+                                    ago(seen.at)
+                                ));
+                                if job_button(ui, "Cut out", JobKind::CutOut(c.id)) {
+                                    book = Some(JobKind::CutOut(c.id));
+                                }
+                            });
+                        }
+                        if !any {
+                            ui.label(RichText::new("None found yet").weak());
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("Bait hives").strong());
+                        if app.wild.baits.is_empty() {
+                            ui.label(RichText::new("None set out").weak());
+                        }
+                        for b in &app.wild.baits {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .small_button("📍")
+                                    .on_hover_text("Show on the map")
+                                    .clicked()
+                                {
+                                    goto = Some(b.pos);
+                                }
+                                let state = if b.seen_full {
+                                    "bees going in and out"
+                                } else {
+                                    "empty when last seen"
+                                };
+                                ui.label(format!("Bait hive · {} · {state}", km(b.pos)));
+                                if job_button(ui, "Collect", JobKind::CollectBait(b.id)) {
+                                    book = Some(JobKind::CollectBait(b.id));
+                                }
+                            });
+                        }
+                        ui.separator();
+                        let c = app.cursor;
+                        ui.label(
+                            RichText::new(format!("At the cursor ({}, {})", c.0, c.1)).strong(),
+                        );
+                        ui.horizontal(|ui| {
+                            if job_button(ui, "Explore here", JobKind::Explore(c)) {
+                                book = Some(JobKind::Explore(c));
+                            }
+                            if job_button(ui, "Set a bait hive here", JobKind::PlaceBait(c)) {
+                                book = Some(JobKind::PlaceBait(c));
+                            }
+                        });
+                        ui.separator();
+                        ui.label(RichText::new("Booked").strong());
+                        if app.jobs.is_empty() {
+                            ui.label(RichText::new("Nothing booked").weak());
+                        }
+                        for j in &app.jobs {
+                            ui.horizontal(|ui| {
+                                let verb = j.kind.verb();
+                                if j.starts <= now {
+                                    ui.label(format!(
+                                        "{verb} · under way, done {}",
+                                        app.when(j.ends)
+                                    ));
+                                } else {
+                                    ui.label(format!("{verb} · done {}", app.when(j.ends)));
+                                    if ui.small_button("Cancel").clicked() {
+                                        cancel = Some(j.id);
+                                    }
+                                }
+                            });
+                        }
+                    });
+                if app.wallet < crate::sim::wild::BAIT_COST {
+                    ui.label(RichText::new("Short of money for most trips").color(warn));
+                }
+            });
+        self.wild_open = open;
+        if let Some(kind) = book {
+            self.app.book_job(kind);
+        }
+        if let Some(id) = cancel {
+            self.app.cancel_job(id);
+        }
+        if let Some(p) = goto {
+            self.app.cursor = p;
+            self.cam = cam_on(p.0, p.1);
+        }
+    }
+
     /// The colony event log: the selected hive's rolling history of notices and
     /// alerts, newest first with an in-game timestamp. The TUI's `L` overlay.
     fn log_window(&mut self, ctx: &egui::Context) {
@@ -4019,6 +4231,7 @@ impl GuiApp {
         self.legend_window(&ctx);
         self.calendar_window(&ctx);
         self.moves_window(&ctx);
+        self.wild_window(&ctx);
         self.help_window(&ctx);
         self.about_window(&ctx);
         self.busy_window(&ctx);
@@ -4766,6 +4979,34 @@ mod tests {
             cargo,
         };
         draw(&mut gui);
+    }
+
+    #[test]
+    fn the_wild_window_lists_what_is_known_and_the_jobs_booked() {
+        use crate::sim::wild::JobKind;
+        let mut gui = gui_with_two_hives();
+        let home = gui.app.apiaries[0].pos;
+        let now = gui.app.clock.tick;
+        let id = gui.app.wild.hang(
+            (home.0 + 3, home.1),
+            800.0,
+            crate::sim::Queen::default(),
+            now,
+            true,
+        );
+        gui.app.wild.look(now, |_| true);
+        gui.app.wallet = 10_000;
+        assert!(gui.app.book_job(JobKind::Explore(home)));
+        gui.wild_open = true;
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            gui.wild_window(ui.ctx());
+        });
+        assert!(gui.wild_open, "drawing must not close it");
+        assert!(
+            gui.app.job_precheck(JobKind::Catch(id)).is_err(),
+            "no spare hive: the Catch button is greyed with the reason"
+        );
     }
 
     /// The flow calendar is built once per world and redrawn from the cache,

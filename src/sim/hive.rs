@@ -937,6 +937,10 @@ pub struct Hive {
     /// How many swarms this colony has thrown (shown in the panel).
     #[serde(default)]
     pub swarms_issued: u32,
+    /// A swarm that has just left, as `(bees, queen)`, waiting for the App to
+    /// hang it in a tree near the yard (ROADMAP §12). Taken the same tick.
+    #[serde(skip)]
+    pub swarm_out: Option<(usize, Queen)>,
     /// What the player *knows* about this colony: the last hands-on reading and
     /// any instruments fitted. Deliberately separate from the state above, which
     /// is the truth and is never shown to the player directly outside the
@@ -1367,7 +1371,8 @@ const REAL_EGGS_PER_DAY: f32 = 1_750.0;
 /// for the comb (one sim cell is [`REAL_CELLS_PER_SIM_CELL`] of her cells).
 /// Before S2 this was a flat 500 a game-day behind a player slider, which is
 /// neither a real rate nor a thing a beekeeper can set.
-const MAX_EGGS_DAY: f32 = REAL_EGGS_PER_DAY * REAL_DAYS_PER_GAME_DAY / REAL_CELLS_PER_SIM_CELL;
+pub(crate) const MAX_EGGS_DAY: f32 =
+    REAL_EGGS_PER_DAY * REAL_DAYS_PER_GAME_DAY / REAL_CELLS_PER_SIM_CELL;
 
 // --- the four factors that regulate laying ---------------------------------
 //
@@ -1534,7 +1539,7 @@ const NURSE_HONEY_PER_LARVA_DAY: f32 = 0.36;
 /// Unlike the nurse rations above this *is* scaled (L1): its denominator is a
 /// bee agent, not a comb cell, so there is nothing to cancel the shrinking
 /// unit. 0.017 pollen units is ≈2.2 mg of bee bread a day for ten bees.
-const ADULT_POLLEN_PER_BEE_DAY: f32 = store_units(0.017);
+pub(crate) const ADULT_POLLEN_PER_BEE_DAY: f32 = store_units(0.017);
 /// Demand-driven forage steering. The player's "forage aim" slider sets the
 /// resting pollen/nectar bias, but the colony pulls the *effective* split
 /// toward whichever store is emptier relative to its target buffer — matching
@@ -1555,7 +1560,7 @@ const POLLEN_SHORT_FILL: f32 = 0.5;
 /// brood-rearing season: house bees keep the queen's nest clear of nectar, and
 /// an inspection may report the brood short of pollen. Below it the colony is
 /// winding down and backfills the nest for winter, as a real one does.
-const LAY_SEASON_DRIVE: f32 = 0.2;
+pub(crate) const LAY_SEASON_DRIVE: f32 = 0.2;
 const FOOD_TARGET_DAYS: f32 = 10.0;
 const FORAGE_AUTO_STRENGTH: f32 = 0.5;
 /// Honey/nectar burned to secrete the wax for one comb cell. Drawing fresh comb
@@ -1644,7 +1649,7 @@ struct BuildPlan {
 type BuildTarget = ((usize, usize), f32);
 
 /// Minimum ticks between swarms so a colony can't split repeatedly.
-const SWARM_COOLDOWN: u64 = 5 * TICKS_PER_DAY;
+pub(crate) const SWARM_COOLDOWN: u64 = 5 * TICKS_PER_DAY;
 /// How full a box's share of the colony must be to feel overcrowded. Crowding
 /// is judged against the cavity the colony actually has (its boxes), not the
 /// global cap directly — a honey-bound colony that can't grow to the cap must
@@ -1666,9 +1671,9 @@ const SWARM_LAY_ROOM_FRAC: f32 = 0.10;
 /// of honey and converted through [`comb_cells`] so it goes on meaning 0.9 kg
 /// when the grid is chopped finer; the half is there so the truncation back to
 /// a whole unit rounds rather than floors.
-const SWARM_FOOD_FLOOR: u32 = (comb_cells(180.0) * CELL_UNITS + 0.5) as u32;
+pub(crate) const SWARM_FOOD_FLOOR: u32 = (comb_cells(180.0) * CELL_UNITS + 0.5) as u32;
 /// Fraction of the colony that leaves with the old queen when it swarms.
-const SWARM_LEAVE_FRAC: f32 = 0.5;
+pub(crate) const SWARM_LEAVE_FRAC: f32 = 0.5;
 
 /// How long a freshly split colony goes without a laying queen before one
 /// quietly starts (half a season). Buying a queen clears it immediately.
@@ -1709,7 +1714,7 @@ fn birth_lifespan(winter_bee: bool, rng: &mut impl Rng) -> u64 {
 /// The day-length figure is S1's own astronomical one
 /// ([`day_length_hours`] at [`REF_LAT`]), so the drive is tied to the same sun
 /// the foragers fly under.
-fn laying_drive(clock: &Clock) -> f32 {
+pub(crate) fn laying_drive(clock: &Clock) -> f32 {
     let (level, trend) = photoperiod(clock);
     (LAY_DRIVE_DAYLIGHT * level + LAY_DRIVE_TREND * trend + LAY_DRIVE_FLOOR).clamp(0.0, 1.0)
 }
@@ -1823,6 +1828,7 @@ impl Hive {
             queenless_until: None,
             queen: Queen::default(),
             swarms_issued: 0,
+            swarm_out: None,
             obs: Observation::default(),
             pollen_short: false,
             lay_debt: 0.0,
@@ -1931,6 +1937,60 @@ impl Hive {
     pub fn new_split(pos: (i32, i32), now: u64) -> Self {
         let mut hive = Hive::empty(pos, now);
         hive.queenless_until = Some(now + QUEENLESS_TICKS);
+        hive.recount();
+        hive
+    }
+
+    /// A swarm hived into a box of bare foundation: `bees` adults and the
+    /// queen that left with them, and not a cell of comb, brood or stores.
+    /// Everything has to be drawn and gathered from scratch.
+    pub fn from_swarm(
+        pos: (i32, i32),
+        now: u64,
+        bees: usize,
+        queen: Queen,
+        rng: &mut impl Rng,
+    ) -> Self {
+        let mut hive = Hive::empty(pos, now);
+        hive.add_starter_bees(bees.min(MAX_POP), rng);
+        hive.queen = queen;
+        hive.recount();
+        hive
+    }
+
+    /// A wild colony cut out of its cavity: `bees` adults, `frames` of its
+    /// comb tied into frames (brood in the middle, food either side), and its
+    /// queen if she survived the job. A colony that lost her is queenless and
+    /// rearing a daughter, as a split is.
+    pub fn from_cutout(
+        pos: (i32, i32),
+        now: u64,
+        bees: usize,
+        frames: usize,
+        queen: Result<Queen, Queen>,
+        rng: &mut impl Rng,
+    ) -> Self {
+        let mut hive = Hive::empty(pos, now);
+        hive.add_starter_bees(bees.min(MAX_POP), rng);
+        let frames = frames.clamp(BROOD_FRAMES.len(), NUM_FRAMES);
+        let first = (BROOD_FRAMES[0] + 1).saturating_sub(frames.div_ceil(2));
+        let first = first.min(NUM_FRAMES - frames);
+        for fi in first..first + frames {
+            hive.frames[fi].cells.fill(Cell::Comb);
+            if BROOD_FRAMES.contains(&fi) {
+                hive.paint_brood_frame(fi, NUC_BROOD_RADIUS, rng);
+            } else {
+                hive.paint_food_frame(fi, rng);
+            }
+        }
+        match queen {
+            Ok(q) => hive.queen = q,
+            Err(mother) => {
+                let until = now + QUEENLESS_TICKS;
+                hive.queenless_until = Some(until);
+                hive.queen = mother.daughter(until);
+            }
+        }
         hive.recount();
         hive
     }

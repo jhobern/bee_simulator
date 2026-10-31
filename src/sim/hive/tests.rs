@@ -453,6 +453,11 @@ fn a_congested_colony_throws_a_swarm_then_waits_out_the_cooldown() {
         mother.daughter(clock.tick),
         "the old queen left with the swarm, and a daughter of hers took over"
     );
+    assert_eq!(
+        hive.swarm_out,
+        Some((before - hive.bees.len(), mother)),
+        "the swarm is handed out to hang near the yard, with the old queen"
+    );
 
     // Immediately afterwards the cooldown blocks a second split.
     let pop_after = hive.bees.len();

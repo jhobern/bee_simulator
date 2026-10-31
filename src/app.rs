@@ -14,6 +14,7 @@ use crate::sim::hex;
 use crate::sim::interior::{FRAME_COLS, FRAME_ROWS};
 use crate::sim::migration::{self, Move, Stage, Vehicle};
 use crate::sim::time::DAYS_PER_YEAR;
+use crate::sim::wild::{self, Job, JobKind, Wild};
 use crate::sim::{
     APIARY_COST, Apiary, BOX_COST, BoxKind, Clock, EXTRACTOR_COST, FEED_COST, FEED_PACK,
     FLOOR_COST, HALF_BOX_COST, HIVE_LEVY, HONEY_PER_JAR, Hive, HiveSettings, JAR_PACK,
@@ -24,6 +25,9 @@ use crate::sim::{
 };
 use crate::sim::{Honey, Stores, Winter};
 use crate::storage;
+
+mod wild_jobs;
+pub use wild_jobs::JobQuote;
 
 /// Where a saved game is written to / read from. Binary format (see
 /// [`App::encode_save`]), no longer the old human-readable JSON.
@@ -641,6 +645,11 @@ pub struct App {
     /// Hive moves booked or on the road.
     pub moves: Vec<Move>,
     next_move_id: u32,
+    /// Wild colonies, swarms and bait hives (ROADMAP §12).
+    pub wild: Wild,
+    /// Wild-colony trips booked, in the order they will be done.
+    pub jobs: Vec<Job>,
+    next_job_id: u32,
     /// A monotonic clock started at launch, used to animate purely-decorative
     /// motion (the apiary yard's ambient bees) smoothly at render rate rather
     /// than in choppy sim ticks. Runtime-only, never persisted.
@@ -785,6 +794,14 @@ pub struct SaveGame {
     moves: Vec<Move>,
     #[serde(default)]
     next_move_id: u32,
+    /// Wild colonies (ROADMAP §12). Absent before there were any, and then
+    /// seeded afresh on load.
+    #[serde(default)]
+    wild: Option<Wild>,
+    #[serde(default)]
+    jobs: Vec<Job>,
+    #[serde(default)]
+    next_job_id: u32,
     #[serde(default)]
     market: Market,
     clock: Clock,
@@ -1184,6 +1201,7 @@ impl App {
         // apiary gets its own.
         let mut home = Apiary::with_hive(hive);
         home.stores.extractor = true;
+        let wild = Wild::seeded(&world, world.hive_pos, &clock, seed as u64);
         App {
             world,
             seed,
@@ -1225,6 +1243,9 @@ impl App {
             vehicles: Vec::new(),
             moves: Vec::new(),
             next_move_id: 0,
+            wild,
+            jobs: Vec::new(),
+            next_job_id: 0,
             anim_start: Instant::now(),
             worldgen_ms,
             worldgen_count: 1,
@@ -1361,6 +1382,9 @@ impl App {
             vehicles: self.vehicles.clone(),
             moves: self.moves.clone(),
             next_move_id: self.next_move_id,
+            wild: Some(self.wild.clone()),
+            jobs: self.jobs.clone(),
+            next_job_id: self.next_job_id,
             market: self.market,
             clock: self.clock,
             cursor: self.cursor,
@@ -1416,6 +1440,20 @@ impl App {
         self.vehicles = save.vehicles;
         self.moves = save.moves;
         self.next_move_id = save.next_move_id;
+        self.wild = match save.wild {
+            Some(mut w) => {
+                w.reseed(save.seed as u64 ^ save.clock.tick);
+                w
+            }
+            None => Wild::seeded(
+                &self.world,
+                self.apiaries.first().map_or(self.world.hive_pos, |a| a.pos),
+                &save.clock,
+                save.seed as u64,
+            ),
+        };
+        self.jobs = save.jobs;
+        self.next_job_id = save.next_job_id;
         self.market = save.market;
         // The comb grid is converted *before* `normalize_frames` gets a look
         // in: that one makes a wrongly-shaped frame safe by wiping it, so on
@@ -1437,6 +1475,7 @@ impl App {
                 ap.stores.honey = (ap.stores.honey as f32 * ratio).round() as u32;
                 ap.stores.honey_kinds.scale(ratio);
             }
+            self.wild.scale_stores(ratio);
         }
         let cargo = self.moves.iter_mut().flat_map(|m| m.cargo_mut());
         for hive in self
@@ -2227,6 +2266,7 @@ impl App {
             self.set_banner(level, msg);
         }
         self.step_moves();
+        self.step_wild();
         self.collect_deadouts();
         if self.clock.tick.is_multiple_of(TICKS_PER_DAY) {
             self.roll_hive_days();

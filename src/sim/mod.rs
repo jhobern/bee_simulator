@@ -15,6 +15,7 @@ pub mod scale;
 pub mod stats;
 pub mod tasmania;
 pub mod time;
+pub mod wild;
 pub mod world;
 
 pub use apiary::*;

@@ -760,6 +760,58 @@ variance and the varroa risk.
 
 ## 12. Wild colonies (swarms on the map)
 
+### Built
+`sim::wild` holds the model and the job types. `App::step_wild` and the rest
+of `app/wild_jobs.rs` drive it: discovery, booking, and the jobs' outcomes.
+The GUI has a "🐝 Wild colonies…" window and map markers. Saves carry it
+(`#[serde(default)]`; older saves are seeded fresh). Here is how the build
+differs from the design below. The owner chose every option on 20 Oct 2026:
+
+- **Jobs have no keeper.** They are timed trips from the selected apiary,
+  run one after another, in daylight only. Each costs fuel at 0.3 $/km plus
+  a fee: a bait box is $60 and a cut-out is $120. The time is the round-trip
+  drive plus hours on site: catch, bait and collect take 1 h, explore 4 h and
+  a cut-out 6 h. A catch or cut-out takes a spare box, lid and floor, and
+  holds a yard slot (`inbound`). The kit and the money come back if the job
+  is cancelled before it starts, or if the swarm has gone.
+- **The model is count-based, not the §3 forager model.** Each colony has
+  summer and winter adults, three days of brood, stores, pollen, a cavity and
+  a queen. Every 100 ticks it drains up to 3 nectar per forager per day
+  (35% of the adults forage), scaled by its region's weather (daylight ×
+  warmth × sky). It drains from the flower patches within 16 hexes,
+  proportionally, never taking more than half of what is there in one pass.
+  Once a day it lays (using the player hive's drive and egg cap), emerges,
+  dies, eats and maybe swarms. A colony swarms when adults plus brood reach
+  0.9 × cavity in spring or summer, with twice the swarm food floor in
+  stores. Half its bees leave with the old queen and a daughter takes over.
+  It dies below 20 bees. Cavities hold 2,500–5,000 bees. Over a measured
+  year a colony fell to about 520 bees in winter and peaked at about 3,800.
+- **Sparse.** A new game has 3 colonies per region and 3 within 90 hexes of
+  home, none closer than 45, with at most 12 per region. The cost is about
+  0.19 s of release time per game year with 27 colonies, against ~4.8 s for
+  the whole game. That uses `World::flora_near`, which binary-searches each
+  row of the sorted site list. The disc-scan version cost twice as much.
+- **Your own swarms hang on the map too.** `Hive::swarm_out` hands the
+  swarm over, and it hangs 1–2 hexes from the yard. It is always seen and
+  raises an Alert banner ("… swarmed").
+- **Swarms** hang for 1–3 days. Then a bait hive within 15 hexes takes one
+  60% of the time; otherwise the swarm settles in a hollow (forest, town or
+  hill) within 20 hexes, if the region has room.
+- **Bait hives** can be set on any explored dry tile. One left full for 6
+  days goes wild.
+- **A cut-out** keeps the queen 70% of the time; otherwise the colony comes
+  home queenless with a daughter cell. It brings its comb (2–6 frames of
+  brood and stores), half its stores as Blend honey, and a 2-day setback.
+- **Discovery** happens in three ways, checked every 100 ticks. Anything
+  within 4 hexes of one of your yards is seen. So is anything within 2 hexes
+  of a flower patch your foragers worked in the last day. An Explore job
+  clears the fog within 6 hexes of its target and looks there. A dead colony
+  or a swarm that has moved on stays on the map as a ghost, marked as last
+  seen, until you look at that tile again.
+- **Deferred:** robbing (§10), the drone pool (§11 phase 2), and the "seen
+  N days ago" text on the map markers (the window shows it). The tunables
+  above are first guesses, so they belong in the balance pass.
+
 ### Lifecycle
 1. **Swarm issued.** Any colony's swarm (yours or a wild colony's) forms a
    **swarm cluster** on the map near its parent. It hangs there for 1–3 days.
@@ -867,7 +919,7 @@ milestones or permits.
 2. **Keepers, job queues and attention** (§4). Changes how actions cost time.
 3. **Instruments shop** (§5) and **record keeping** (§6).
 4. **Queen failure + robbing** (§10).
-5. **Wild colonies** (§12).
+5. **Wild colonies** (§12, built, with timed jobs in place of keepers).
 6. **Staff + standing orders** (§9).
 7. **Genetics phase 1** (§11, built), then **varietal honey** (§7, built),
    then the **flow calendar + migration** (§8, built).
@@ -906,4 +958,4 @@ milestones or permits.
 | Prestige | No prestige reset. |
 | Offline progress | No. |
 | Front-ends | Full TUI/GUI parity, including fast keyboard queueing. |
-| Wild colonies | Light simulation that competes for forage. Your own swarms become wild too. Capture by catching swarms, bait hives or cut-outs. Shown only once their tile is explored and they've been seen, by scouts, nearby keepers or an Explore job. |
+| Wild colonies (built) | Light simulation that competes for forage. Your own swarms become wild too. Capture by catching swarms, bait hives or cut-outs. Shown only once their tile is explored and they've been seen, by scouts, nearby keepers or an Explore job. |

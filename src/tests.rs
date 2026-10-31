@@ -6342,3 +6342,300 @@ fn a_hive_just_moved_forages_less_on_its_first_day() {
         "reorienting {moved} vs settled {settled}"
     );
 }
+
+// --- Wild colonies (ROADMAP §12) --------------------------------------------
+
+use crate::sim::hex;
+use crate::sim::wild::JobKind;
+
+/// A seeded game with a spare hive in the home yard, and nothing wild in it
+/// but what the test puts there.
+fn wild_game() -> App {
+    let mut app = App::with_seed(100);
+    app.wild = crate::sim::wild::Wild::default();
+    let s = &mut app.apiaries[0].stores;
+    s.boxes[0] += 1;
+    s.lids[0] += 1;
+    s.floors[0] += 1;
+    app
+}
+
+fn run_until(app: &mut App, tick: u64) {
+    while app.clock.tick < tick {
+        app.tick();
+    }
+}
+
+/// A swarm the player has seen, hanging `d` hexes from the home yard.
+fn seen_swarm(app: &mut App, d: i32) -> u32 {
+    let home = app.apiaries[0].pos;
+    let pos = (home.0 + d, home.1);
+    let now = app.clock.tick;
+    let id = app
+        .wild
+        .hang(pos, 900.0, crate::sim::Queen::default(), now, false);
+    app.wild.swarms.last_mut().unwrap().leaves = u64::MAX;
+    app.wild.look(now, |p| p == pos);
+    id
+}
+
+#[test]
+fn a_new_game_has_wild_colonies_out_of_reach_of_the_home_yard() {
+    use crate::sim::wild::{START_CLEAR, START_REACH};
+    let app = App::with_seed(100);
+    let home = app.apiaries[0].pos;
+    assert!(app.wild.colonies.len() >= 10, "{}", app.wild.colonies.len());
+    for c in &app.wild.colonies {
+        assert!(hex::distance(c.pos, home) >= START_CLEAR);
+        assert!(c.seen.is_none(), "nothing wild is known at the start");
+    }
+    assert!(
+        app.wild
+            .colonies
+            .iter()
+            .any(|c| hex::distance(c.pos, home) <= START_REACH),
+        "there is one within a day's drive"
+    );
+}
+
+#[test]
+fn a_swarm_from_your_own_hive_hangs_by_the_yard_and_raises_the_alarm() {
+    let mut app = wild_game();
+    let queen = app.apiaries[0].hives[0].queen;
+    app.apiaries[0].hives[0].swarm_out = Some((700, queen));
+    let next_look = app.clock.tick - app.clock.tick % 100 + 100;
+    run_until(&mut app, next_look);
+    let home = app.apiaries[0].pos;
+    assert_eq!(app.wild.swarms.len(), 1);
+    let s = &app.wild.swarms[0];
+    assert!(s.from_player);
+    assert_eq!(s.queen, queen, "she left with them");
+    assert_eq!(s.bees, 700.0);
+    assert!((1..=2).contains(&hex::distance(s.pos, home)));
+    assert!(s.seen.is_some(), "a swarm by the yard is seen");
+    let (_, msg) = app.banner().expect("an alert");
+    assert!(msg.contains("swarmed"), "{msg}");
+}
+
+#[test]
+fn catching_a_swarm_hives_it_with_its_queen_at_the_yard() {
+    let mut app = wild_game();
+    let id = seen_swarm(&mut app, 8);
+    let queen = app.wild.swarms[0].queen;
+    let (wallet, hives) = (app.wallet, app.apiaries[0].hives.len());
+    let boxes = app.apiaries[0].stores.boxes[0];
+    let q = app.job_precheck(JobKind::Catch(id)).unwrap();
+    assert!(q.cost > 0, "fuel isn't free");
+    assert!(app.book_job(JobKind::Catch(id)));
+    assert_eq!(app.wallet, wallet - q.cost);
+    assert_eq!(
+        app.apiaries[0].stores.boxes[0],
+        boxes - 1,
+        "a hive goes along"
+    );
+    assert_eq!(app.apiaries[0].inbound, 1, "its slot is held");
+    assert!(
+        !app.book_job(JobKind::Catch(id)),
+        "one trip per swarm is enough"
+    );
+    run_until(&mut app, q.ends - 1);
+    assert_eq!(app.apiaries[0].hives.len(), hives, "not done yet");
+    run_until(&mut app, q.ends);
+    assert_eq!(app.apiaries[0].hives.len(), hives + 1);
+    assert_eq!(app.apiaries[0].inbound, 0);
+    let hive = app.apiaries[0].hives.last().unwrap();
+    assert_eq!(hive.queen, queen);
+    assert_eq!(hive.population(), 900);
+    assert!(app.wild.swarms.is_empty());
+}
+
+#[test]
+fn a_swarm_gone_before_you_arrive_gives_the_hive_back() {
+    let mut app = wild_game();
+    let id = seen_swarm(&mut app, 8);
+    let q = app.job_precheck(JobKind::Catch(id)).unwrap();
+    let boxes = app.apiaries[0].stores.boxes[0];
+    let hives = app.apiaries[0].hives.len();
+    app.book_job(JobKind::Catch(id));
+    app.wild.swarms[0].leaves = app.clock.tick + 1;
+    run_until(&mut app, q.ends);
+    assert_eq!(app.apiaries[0].hives.len(), hives);
+    assert_eq!(app.apiaries[0].stores.boxes[0], boxes, "the box comes home");
+    assert_eq!(app.apiaries[0].inbound, 0);
+    assert!(app.toast().unwrap().contains("moved on"));
+}
+
+#[test]
+fn a_job_needs_a_spare_hive_and_room_to_bring_a_colony_home() {
+    let mut app = wild_game();
+    let id = seen_swarm(&mut app, 8);
+    app.apiaries[0].stores.boxes = [0; crate::sim::N_TIERS];
+    let why = app.job_precheck(JobKind::Catch(id)).unwrap_err();
+    assert!(why.contains("box, lid and floor"), "{why}");
+    let home = app.apiaries[0].pos;
+    assert!(
+        app.job_precheck(JobKind::Explore(home)).is_ok(),
+        "exploring brings nothing home"
+    );
+}
+
+#[test]
+fn cancelling_a_job_refunds_it_and_moves_the_next_one_up() {
+    let mut app = wild_game();
+    // Book at night, so neither has started.
+    let night = app.clock.next_dusk() + 10;
+    run_until(&mut app, night);
+    let home = app.apiaries[0].pos;
+    let wallet = app.wallet;
+    assert!(app.book_job(JobKind::Explore((home.0 + 10, home.1))));
+    assert!(app.book_job(JobKind::Explore((home.0 - 10, home.1))));
+    let first = app.jobs[0].clone();
+    let second_starts = app.jobs[1].starts;
+    assert_eq!(second_starts, first.ends, "one after another");
+    assert!(first.starts > app.clock.tick, "nobody works in the dark");
+    assert!(app.cancel_job(first.id));
+    assert_eq!(app.jobs.len(), 1);
+    assert_eq!(app.jobs[0].starts, first.starts, "moved up");
+    assert_eq!(app.wallet, wallet - app.jobs[0].paid, "refunded");
+}
+
+#[test]
+fn exploring_reveals_the_ground_and_finds_the_colony_in_it() {
+    let mut app = wild_game();
+    let home = app.apiaries[0].pos;
+    let spot = (home.0 + 30, home.1);
+    let clock = app.clock;
+    let mut seeded = crate::sim::wild::Wild::seeded(&app.world, home, &clock, 1);
+    let mut c = seeded.colonies.remove(0);
+    c.pos = (spot.0 + 2, spot.1);
+    app.wild.colonies.push(c);
+    assert!(!app.world.explored(spot.0, spot.1));
+    let q = app.job_precheck(JobKind::Explore(spot)).unwrap();
+    app.book_job(JobKind::Explore(spot));
+    run_until(&mut app, q.ends);
+    assert!(app.world.explored(spot.0, spot.1));
+    assert!(app.wild.colonies[0].seen.is_some());
+    assert!(app.toast().unwrap().contains("1 wild colony"));
+}
+
+#[test]
+fn a_cut_out_brings_the_colony_home_on_its_own_comb_with_some_honey() {
+    let mut app = wild_game();
+    let home = app.apiaries[0].pos;
+    let clock = app.clock;
+    let mut seeded = crate::sim::wild::Wild::seeded(&app.world, home, &clock, 1);
+    let mut c = seeded.colonies.remove(0);
+    c.pos = (home.0 + 6, home.1);
+    let bees = c.bees().round() as usize;
+    let id = c.id;
+    app.wild.colonies.push(c);
+    app.wild.look(app.clock.tick, |_| true);
+    let honey = app.apiaries[0].stores.honey;
+    let q = app.job_precheck(JobKind::CutOut(id)).unwrap();
+    assert!(q.cost >= crate::sim::wild::CUTOUT_COST);
+    app.book_job(JobKind::CutOut(id));
+    run_until(&mut app, q.ends);
+    assert!(app.wild.colonies.is_empty());
+    let hive = app.apiaries[0].hives.last().unwrap();
+    assert_eq!(hive.population(), bees);
+    assert!(hive.counts.drawn() > 0, "their comb came with them");
+    assert!(app.apiaries[0].stores.honey > honey, "and some honey");
+}
+
+#[test]
+fn a_bait_hive_set_out_and_collected_full_hives_its_swarm() {
+    let mut app = wild_game();
+    let home = app.apiaries[0].pos;
+    let spot = (home.0 + 3, home.1);
+    let q = app.job_precheck(JobKind::PlaceBait(spot)).unwrap();
+    assert!(q.cost >= crate::sim::wild::BAIT_COST);
+    app.book_job(JobKind::PlaceBait(spot));
+    run_until(&mut app, q.ends);
+    assert_eq!(app.wild.baits.len(), 1);
+    let id = app.wild.baits[0].id;
+    let queen = crate::sim::Queen::bought(crate::sim::QueenGrade::Standard, 5, 0);
+    app.wild.baits[0].caught = Some(crate::sim::wild::Caught {
+        bees: 600.0,
+        queen,
+        at: app.clock.tick,
+    });
+    let hives = app.apiaries[0].hives.len();
+    let q = app.job_precheck(JobKind::CollectBait(id)).unwrap();
+    app.book_job(JobKind::CollectBait(id));
+    run_until(&mut app, q.ends);
+    assert!(app.wild.baits.is_empty());
+    assert_eq!(app.apiaries[0].hives.len(), hives + 1);
+    assert_eq!(app.apiaries[0].hives.last().unwrap().queen, queen);
+}
+
+#[test]
+fn a_bait_hive_needs_explored_dry_ground() {
+    let app = wild_game();
+    let home = app.apiaries[0].pos;
+    let far = (home.0 + 200, home.1);
+    let why = app.job_precheck(JobKind::PlaceBait(far)).unwrap_err();
+    assert!(why.contains("explored"), "{why}");
+}
+
+#[test]
+fn wild_colonies_take_from_the_flowers_your_bees_work() {
+    let mut app = wild_game();
+    let home = app.apiaries[0].pos;
+    let nectar = |app: &App| -> f32 {
+        hex::disc(home.0, home.1, crate::sim::wild::FORAGE_RADIUS)
+            .iter()
+            .filter_map(|&(x, y)| app.world.flowers(x, y))
+            .map(|f| f.nectar)
+            .sum()
+    };
+    let before = nectar(&app);
+    assert!(before > 0.0);
+    let (got, _) = crate::sim::wild::drain(&mut app.world, home, 500.0, 100.0);
+    assert!((got - 500.0).abs() < 1.0, "{got}");
+    assert!((nectar(&app) - (before - got)).abs() < 1.0);
+}
+
+#[test]
+fn your_foragers_notice_a_wild_colony_near_the_flowers_they_work() {
+    let mut app = wild_game();
+    let home = app.apiaries[0].pos;
+    let clock = app.clock;
+    let mut seeded = crate::sim::wild::Wild::seeded(&app.world, home, &clock, 1);
+    let mut c = seeded.colonies.remove(0);
+    // Out of sight of the yard, off to one side of the patches being worked.
+    c.pos = (home.0 + 40, home.1);
+    app.wild.colonies.push(c);
+    let mut patch = None;
+    for _ in 0..(4 * crate::sim::TICKS_PER_DAY) {
+        app.tick();
+        let now = app.clock.tick;
+        patch = app.apiaries[0].hives[0]
+            .known_flowers
+            .iter()
+            .find(|m| now - m.seen < 50 && hex::distance(m.tile, home) >= 8)
+            .map(|m| m.tile);
+        if patch.is_some() {
+            break;
+        }
+    }
+    let patch = patch.expect("the foragers work something out of the yard");
+    assert!(app.wild.colonies[0].seen.is_none(), "nobody has been near");
+    app.wild.colonies[0].pos = (patch.0 + 2, patch.1);
+    let next_look = app.clock.tick - app.clock.tick % 100 + 100;
+    run_until(&mut app, next_look);
+    assert!(app.wild.colonies[0].seen.is_some());
+}
+
+#[test]
+fn wild_colonies_and_jobs_survive_a_save() {
+    let mut app = wild_game();
+    let id = seen_swarm(&mut app, 8);
+    app.book_job(JobKind::Catch(id));
+    let save = app.save_snapshot();
+    let json = serde_json::to_string(&save).unwrap();
+    let mut back = wild_game();
+    back.apply_snapshot(serde_json::from_str(&json).unwrap());
+    assert_eq!(back.wild.swarms.len(), 1);
+    assert_eq!(back.jobs.len(), 1);
+    assert_eq!(back.jobs[0].kind, JobKind::Catch(id));
+}
