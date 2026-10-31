@@ -1,6 +1,7 @@
 pub mod calendar;
 #[cfg(test)]
 pub mod calibration;
+pub mod drones;
 
 pub mod apiary;
 pub mod flora;
@@ -23,7 +24,7 @@ pub use hive::*;
 pub use honey::{Honey, Varieties};
 pub use interior::{BoxKind, Material};
 pub use observation::{Concern, Estimate, Observation, Snapshot};
-pub use queen::{Queen, QueenGrade, QueenSource};
+pub use queen::{Queen, QueenGrade, QueenSource, Traits};
 pub use tasmania::*;
 pub use time::*;
 pub use world::*;

@@ -30,6 +30,15 @@ pub const HARDINESS_WINTER_LIFE: f32 = 0.15;
 /// genes from her mother and half from the drones she mated with, so she
 /// averages half-way between the two, but sisters still differ.
 const DAUGHTER_SPREAD: f32 = 0.15;
+/// What feral survivors breed toward: colonies that live through Tasmanian
+/// winters unaided are hardy, and nobody has selected the sting out of them.
+pub const FERAL: Traits = Traits {
+    temper: -0.3,
+    productivity: 0.0,
+    hardiness: 0.3,
+};
+/// How far one wild queen strays from [`FERAL`].
+const FERAL_SPREAD: f32 = 0.2;
 
 /// The price tiers a queen supplier sells. Dearer queens come from better
 /// breeding lines, so their traits sit higher on average and vary less.
@@ -80,6 +89,8 @@ pub enum QueenSource {
     Bought(QueenGrade),
     /// Reared by the colony itself, from the eggs of its previous queen.
     Reared,
+    /// Came in with a wild colony: a caught swarm or a cut-out.
+    Wild,
 }
 
 /// A queen's hidden traits, each on the `-1.0..=1.0` scale described in the
@@ -136,20 +147,44 @@ impl Queen {
         }
     }
 
+    /// A wild colony's queen, founding her own line: [`FERAL`] give or take.
+    pub fn feral(seed: u64, now: u64) -> Queen {
+        let mut state = seed ^ 0xFE2A_1000;
+        let mut stray = |t: f32| (t + FERAL_SPREAD * normal(&mut state)).clamp(-1.0, 1.0);
+        let traits = Traits {
+            temper: stray(FERAL.temper),
+            productivity: stray(FERAL.productivity),
+            hardiness: stray(FERAL.hardiness),
+        };
+        let id = draw_id(&mut state);
+        Queen {
+            id,
+            line: id,
+            generation: 0,
+            born: now,
+            source: QueenSource::Wild,
+            traits,
+        }
+    }
+
     /// The queen a colony rears from this one's eggs, to start laying at tick
-    /// `now`. Her drones are unknown in phase 1, so they count as average: she
-    /// lands half-way between her mother and an ordinary queen, plus her own
-    /// share of chance. A good line reared from therefore drifts back toward
-    /// the average unless it is bought in again. Breeding against a known drone
-    /// pool is phase 2.
+    /// `now`, mated with the local drones, whose average is `drones` (see
+    /// `sim::drones`). Half her genes are her mother's and half her mates', so
+    /// she lands half-way between the two, plus her own share of chance. A
+    /// good line therefore holds only where its own drones fly thick.
     ///
-    /// Deterministic in the mother and the date, so a split and its reload
-    /// rear the same daughter.
-    pub fn daughter(&self, now: u64) -> Queen {
+    /// Deterministic in the mother, the date and the drones, so a split and
+    /// its reload rear the same daughter.
+    pub fn daughter(&self, now: u64, drones: Traits) -> Queen {
         let mut state = self.id ^ now.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let traits = self
-            .traits
-            .map(|t| 0.5 * t + DAUGHTER_SPREAD * normal(&mut state));
+        let mut mix = |mother: f32, drones: f32| {
+            (0.5 * mother + 0.5 * drones + DAUGHTER_SPREAD * normal(&mut state)).clamp(-1.0, 1.0)
+        };
+        let traits = Traits {
+            temper: mix(self.traits.temper, drones.temper),
+            productivity: mix(self.traits.productivity, drones.productivity),
+            hardiness: mix(self.traits.hardiness, drones.hardiness),
+        };
         Queen {
             id: draw_id(&mut state),
             line: self.line,
@@ -227,14 +262,14 @@ mod tests {
         for s in 0..2000 {
             let mut mother = Queen::bought(QueenGrade::Select, s, 0);
             mother.traits.hardiness = 0.8;
-            let d = mother.daughter(1000);
+            let d = mother.daughter(1000, Traits::default());
             assert_eq!(d.line, mother.line, "a daughter stays in her mother's line");
             assert_ne!(d.id, mother.id);
             assert_eq!(d.generation, 1);
             assert_eq!(d.source, QueenSource::Reared);
             assert_eq!(
                 d,
-                mother.daughter(1000),
+                mother.daughter(1000, Traits::default()),
                 "the same mother and day rear the same queen"
             );
             daughters.push(d.traits.hardiness);
@@ -245,5 +280,43 @@ mod tests {
             "with average drones a daughter lands half-way back ({mean:.2})"
         );
         assert!(sd > 0.1, "sisters still differ ({sd:.2})");
+    }
+
+    #[test]
+    fn a_daughter_takes_half_her_genes_from_the_drones() {
+        let mother = Queen::bought(QueenGrade::Standard, 1, 0);
+        let drones = Traits {
+            temper: 0.6,
+            productivity: -0.4,
+            hardiness: 0.2,
+        };
+        let n = 2000;
+        let mut sum = Traits::default();
+        for s in 0..n {
+            let mut m = mother;
+            m.id = s;
+            m.traits = Traits::default();
+            let t = m.daughter(1000, drones).traits;
+            sum.temper += t.temper / n as f32;
+            sum.productivity += t.productivity / n as f32;
+            sum.hardiness += t.hardiness / n as f32;
+        }
+        assert!((sum.temper - 0.3).abs() < 0.03, "{sum:?}");
+        assert!((sum.productivity + 0.2).abs() < 0.03, "{sum:?}");
+        assert!((sum.hardiness - 0.1).abs() < 0.03, "{sum:?}");
+    }
+
+    #[test]
+    fn a_feral_queen_is_hardy_and_hot() {
+        let qs: Vec<Queen> = (0..2000).map(|s| Queen::feral(s, 0)).collect();
+        let (temper, _) = mean_sd(&qs.iter().map(|q| q.traits.temper).collect::<Vec<_>>());
+        let (hardy, sd) = mean_sd(&qs.iter().map(|q| q.traits.hardiness).collect::<Vec<_>>());
+        assert!((temper - FERAL.temper).abs() < 0.03, "{temper}");
+        assert!((hardy - FERAL.hardiness).abs() < 0.03, "{hardy}");
+        assert!((sd - FERAL_SPREAD).abs() < 0.03, "{sd}");
+        assert!(
+            qs.iter()
+                .all(|q| q.source == QueenSource::Wild && q.line == q.id)
+        );
     }
 }

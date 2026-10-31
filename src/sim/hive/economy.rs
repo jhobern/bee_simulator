@@ -635,7 +635,7 @@ impl Hive {
                 // The old queen left with the swarm; the bees that stayed
                 // carry on under a daughter from her line.
                 self.swarm_out = Some((leaving, self.queen));
-                self.queen = self.queen.daughter(tick);
+                self.queen = self.queen.daughter(tick, self.drones.traits);
                 self.note(
                     MsgLevel::Alert,
                     format!("Swarm issued \u{2014} {leaving} bees left with the queen"),

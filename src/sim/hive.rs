@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use crate::geometry::Vec2;
 use crate::pollen;
 
+use super::drones::DronePool;
 use super::interior::*;
 use super::observation::{Observation, Snapshot};
 use super::queen::{Queen, QueenGrade};
@@ -941,6 +942,10 @@ pub struct Hive {
     /// hang it in a tree near the yard (ROADMAP §12). Taken the same tick.
     #[serde(skip)]
     pub swarm_out: Option<(usize, Queen)>,
+    /// The drones a queen reared here would mate with, refreshed daily from
+    /// the colonies around (`sim::drones`).
+    #[serde(default)]
+    pub drones: DronePool,
     /// What the player *knows* about this colony: the last hands-on reading and
     /// any instruments fitted. Deliberately separate from the state above, which
     /// is the truth and is never shown to the player directly outside the
@@ -1829,6 +1834,7 @@ impl Hive {
             queen: Queen::default(),
             swarms_issued: 0,
             swarm_out: None,
+            drones: DronePool::default(),
             obs: Observation::default(),
             pollen_short: false,
             lay_debt: 0.0,
@@ -1968,9 +1974,11 @@ impl Hive {
         bees: usize,
         frames: usize,
         queen: Result<Queen, Queen>,
+        drones: DronePool,
         rng: &mut impl Rng,
     ) -> Self {
         let mut hive = Hive::empty(pos, now);
+        hive.drones = drones;
         hive.add_starter_bees(bees.min(MAX_POP), rng);
         let frames = frames.clamp(BROOD_FRAMES.len(), NUM_FRAMES);
         let first = (BROOD_FRAMES[0] + 1).saturating_sub(frames.div_ceil(2));
@@ -1988,7 +1996,7 @@ impl Hive {
             Err(mother) => {
                 let until = now + QUEENLESS_TICKS;
                 hive.queenless_until = Some(until);
-                hive.queen = mother.daughter(until);
+                hive.queen = mother.daughter(until, drones.traits);
             }
         }
         hive.recount();
@@ -2113,7 +2121,10 @@ impl Hive {
         let mut child = Hive::new_split(pos, now);
         // The nucleus rears its queen from the parent's eggs, so she is her
         // daughter, and starts laying when the queenless spell runs out.
-        child.queen = self.queen.daughter(child.queenless_until.unwrap_or(now));
+        child.queen = self
+            .queen
+            .daughter(child.queenless_until.unwrap_or(now), self.drones.traits);
+        child.drones = self.drones;
         let center: Vec2 = pos.into();
 
         // Half the workforce leaves with the split (round up so a tiny colony
@@ -3231,6 +3242,13 @@ impl Hive {
     /// lay), provided stores are good and it is spring or summer. Crowding
     /// scales with the number of boxes, so adding a super — or swapping in empty
     /// brood frames to relieve the binding — heads off the swarm.
+    /// How full the boxes are with bees, against what they hold: the colony
+    /// is crowded enough to swarm at [`SWARM_CROWD_FRAC`].
+    pub fn crowding(&self) -> f32 {
+        let per_box = MAX_POP as f32 / MAX_BOXES as f32;
+        self.bees.len() as f32 / (self.boxes() as f32 * per_box).max(1.0)
+    }
+
     fn can_swarm(&self, tick: u64, season: Season) -> bool {
         if !matches!(season, Season::Spring | Season::Summer) {
             return false;

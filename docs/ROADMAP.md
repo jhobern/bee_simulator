@@ -727,8 +727,8 @@ Traits are revealed gradually through record keeping (§6).
 - **Lineage:** a split rears a daughter of the parent's queen, who starts
   laying when the queenless spell ends. After a swarm, the colony that stays
   gets a daughter of the queen that left. A daughter keeps the line, lands
-  half-way between her mother and average (drones count as average until
-  phase 2), and has sd 0.15 of her own chance. So a Select line drifts back
+  half-way between her mother and the local drone pool (phase 2 below), and
+  has sd 0.15 of her own chance. So a Select line drifts back
   unless it is bought in again.
 - **GUI only:** a "Requeen: Standard / Select" pair in the hive panel, which
   replaces a queenright hive's queen, and a grade choice in the split window.
@@ -749,6 +749,26 @@ variance and the varroa risk.
   **including wild colonies** (§12).
 - **Risk:** queens can be lost on their mating flights.
 - **Surplus:** extra queens can be sold.
+
+**Drone pool — built** (`src/sim/drones.rs`). Every daughter (split, swarm,
+failed cut-out, wild swarm) takes half her traits from her mother and half
+from the pool where she mates:
+- The pool is the weighted mean of every colony within `MATING_RANGE` 46
+  hexes (~8 km), yours (by apiary) and wild alike, plus a `BACKGROUND` of 2
+  colonies' worth of unseen ferals. A colony weighs adults / 2500.
+- `FERAL` stock (wild queens, the background) is hardier but hotter:
+  hardiness +0.3, temper −0.3, sd 0.2. Wild queens' traits now act on their
+  laying and winter losses too.
+- Pools are refreshed at each day rollover and saved, so a reload is exact.
+- The hive panel shows "Local drones: X% yours · Y% wild · Z% unknown".
+- **Drone congregation areas** (cosmetic): at most one per 24×24-hex block,
+  on land. Each colony's flying drones (spring/summer only, weight × laying
+  drive × crowding²) split among the DCAs within 24 hexes. The map draws
+  swirling dots over explored DCAs on afternoons (11:00–18:00). Measured: a
+  wild colony's drone output rises from 0.2 to 0.6–0.8 colonies' worth over
+  the 2–4 days before it swarms, so a thickening swirl foreshadows a swarm.
+- Still to do: the unlock, rearing jobs, mating-flight losses and surplus
+  sales. All the numbers above belong in the balance pass.
 
 ### Data
 - `Queen { age, traits: [f32; 3], lineage: Option<QueenId>, marked: bool }`
@@ -808,8 +828,9 @@ differs from the design below. The owner chose every option on 20 Oct 2026:
   clears the fog within 6 hexes of its target and looks there. A dead colony
   or a swarm that has moved on stays on the map as a ghost, marked as last
   seen, until you look at that tile again.
-- **Deferred:** robbing (§10), the drone pool (§11 phase 2), and the "seen
-  N days ago" text on the map markers (the window shows it). The tunables
+- Map markers carry "today" / "Nd ago" under them when zoomed in (grey once
+  3+ days old). Wild colonies feed the drone pool and DCAs (§11 phase 2).
+- **Deferred:** robbing (§10), by the owner's choice. The tunables
   above are first guesses, so they belong in the balance pass.
 
 ### Lifecycle

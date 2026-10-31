@@ -15,6 +15,7 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 
+use super::drones::DronePool;
 use super::hex;
 use super::hive::{
     ADULT_POLLEN_PER_BEE_DAY, FEED_PER_BEE_DAY, LAY_SEASON_DRIVE, MAX_EGGS_DAY, SWARM_COOLDOWN,
@@ -83,6 +84,30 @@ pub struct Sighting {
     pub bees: f32,
 }
 
+impl Sighting {
+    /// Whole days since this sighting, at tick `now`.
+    pub fn days_ago(&self, now: u64) -> u64 {
+        now.saturating_sub(self.at) / TICKS_PER_DAY
+    }
+
+    /// "seen today", "seen yesterday", "seen 4 days ago".
+    pub fn ago(&self, now: u64) -> String {
+        match self.days_ago(now) {
+            0 => "seen today".to_string(),
+            1 => "seen yesterday".to_string(),
+            n => format!("seen {n} days ago"),
+        }
+    }
+
+    /// The map's short form: "today", "1d ago", "4d ago".
+    pub fn ago_short(&self, now: u64) -> String {
+        match self.days_ago(now) {
+            0 => "today".to_string(),
+            n => format!("{n}d ago"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WildColony {
     pub id: u32,
@@ -108,6 +133,9 @@ pub struct WildColony {
     /// Nectar gathered since the day began.
     #[serde(default)]
     pub income: f32,
+    /// The drones its next queen would mate with, refreshed daily.
+    #[serde(default)]
+    pub drones: DronePool,
 }
 
 impl WildColony {
@@ -135,12 +163,13 @@ impl WildColony {
             stores: SWARM_FOOD_FLOOR as f32 * rng.random_range(2.0..5.0),
             pollen: 200.0,
             cavity,
-            queen: Queen::default(),
+            queen: Queen::feral(rng.random(), clock.tick),
             last_swarm: 0,
             lays_from: 0,
             dead: false,
             seen: None,
             income: 0.0,
+            drones: DronePool::default(),
         }
     }
 
@@ -415,7 +444,7 @@ impl Wild {
                 winter_die
             };
             c.summer *= 1.0 - summer_die.min(1.0);
-            c.winter *= 1.0 - winter_rate.min(1.0);
+            c.winter *= 1.0 - (winter_rate / c.queen.winter_life_factor()).min(1.0);
 
             // Eating.
             let adults = c.bees();
@@ -438,7 +467,13 @@ impl Wild {
                 let pollen = if c.pollen > 1.0 { 1.0 } else { 0.2 };
                 let room = (1.0 - c.crowd() / c.cavity).clamp(0.0, 1.0);
                 let nurses = (c.bees() / 1500.0).min(1.0);
-                let cells = MAX_EGGS_DAY * drive * food * pollen * room.sqrt() * nurses;
+                let cells = MAX_EGGS_DAY
+                    * c.queen.lay_factor()
+                    * drive
+                    * food
+                    * pollen
+                    * room.sqrt()
+                    * nurses;
                 c.stores -= (cells * BROOD_HONEY_PER_CELL).min(c.stores);
                 c.pollen -= (cells * BROOD_POLLEN_PER_CELL).min(c.pollen);
                 c.brood[0] = cells * AGENTS_PER_BROOD_CELL;
@@ -461,7 +496,7 @@ impl Wild {
                 // The new queen has to emerge and mate: about a week.
                 c.lays_from = tick + TICKS_PER_DAY;
                 swarms.push((c.pos, leaving, c.queen));
-                c.queen = c.queen.daughter(tick + TICKS_PER_DAY);
+                c.queen = c.queen.daughter(tick + TICKS_PER_DAY, c.drones.traits);
             }
 
             if c.bees() < DIES_BELOW {
@@ -556,6 +591,7 @@ impl Wild {
             dead: false,
             seen: None,
             income: 0.0,
+            drones: DronePool::default(),
         });
     }
 
@@ -833,6 +869,7 @@ mod tests {
             dead: false,
             seen: None,
             income: 0.0,
+            drones: DronePool::default(),
         }
     }
 
@@ -861,7 +898,11 @@ mod tests {
         assert_eq!(wild.swarms.len(), 1, "a full hollow in spring swarms");
         let s = &wild.swarms[0];
         assert_eq!(s.queen, queen, "the old queen leaves with the swarm");
-        assert_ne!(wild.colonies[0].queen.id, queen.id);
+        assert_eq!(
+            wild.colonies[0].queen,
+            queen.daughter(clock.tick + TICKS_PER_DAY, wild.colonies[0].drones.traits),
+            "a daughter, mated with the local drones"
+        );
         let d = hex::distance(s.pos, (0, 0));
         assert!((1..=3).contains(&d), "the swarm hangs close by, at {d}");
         assert!(s.bees > 1000.0);
