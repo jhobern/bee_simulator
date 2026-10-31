@@ -72,7 +72,7 @@ const FED_STORES: f32 = 4.0 * SWARM_FOOD_FLOOR as f32;
 const FED_POLLEN: f32 = 200.0;
 /// The test map's wild colonies: where, how many days since they were last
 /// seen, and whether they are dead. See [`Wild::test_fixture`].
-const TEST_COLONIES: [((i32, i32), u64, bool); 5] = [
+pub const TEST_COLONIES: [((i32, i32), u64, bool); 5] = [
     ((16, 30), 0, false),
     ((4, 24), 1, false),
     ((30, 33), 3, false),
@@ -80,9 +80,9 @@ const TEST_COLONIES: [((i32, i32), u64, bool); 5] = [
     ((6, 34), 5, true),
 ];
 /// The test map's hanging swarm.
-const TEST_SWARM: (i32, i32) = (12, 26);
+pub const TEST_SWARM: (i32, i32) = (12, 26);
 /// The test map's bait hives, and whether each holds a swarm.
-const TEST_BAITS: [((i32, i32), bool); 2] = [((11, 30), true), ((24, 25), false)];
+pub const TEST_BAITS: [((i32, i32), bool); 2] = [((11, 30), true), ((24, 25), false)];
 /// Days from egg to adult (21 real days).
 const BROOD_DAYS: usize = 3;
 /// Summer and winter bees' mean lives, in real days, as in the hive.

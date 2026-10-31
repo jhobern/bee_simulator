@@ -42,6 +42,7 @@
 //!   oversize is stated in metres so that perspective still shrinks them.
 
 mod pollinators;
+mod swarm;
 
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
@@ -291,6 +292,11 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
         // drawn *over* the bees, which is why the cached scene comes in two
         // halves rather than one.
         painter.extend(scene.front.iter().cloned());
+        // A swarm the player knows is hanging here, on a bough in the
+        // foreground.
+        if let Some(s) = hanging_swarm(app, (tx, ty)) {
+            swarm::draw(&painter, rect, &air, time, seed, s.bees);
+        }
     }
 
     // A gentle darkening at the edges settles the eye in the middle of the
@@ -313,6 +319,10 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
         ),
         None => format!("Forage · ({tx}, {ty}) · {terrain_name}"),
     };
+    let title = match hanging_swarm(app, (tx, ty)) {
+        Some(_) if explored => format!("{title} · a swarm is hanging here"),
+        _ => title,
+    };
     // Labels sit over a painted scene now, so they carry their own shadow.
     shadowed_text(
         &painter,
@@ -333,6 +343,13 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
 
     // Weather drawn in front, matching the map.
     overlay::precip(&painter, rect, app.weather().sky, time as f64);
+}
+
+/// The swarm hanging on `tile` that the player has seen there, if any.
+fn hanging_swarm(app: &App, tile: (i32, i32)) -> Option<&crate::sim::wild::Swarm> {
+    app.wild
+        .hanging()
+        .find(|s| s.pos == tile && s.seen.is_some())
 }
 
 /// The parts of the forage scene that stand still.
@@ -6712,6 +6729,62 @@ mod scene_cache_tests {
         app.resource_tile = Some(tile);
         app.view = crate::app::ViewMode::Resource;
         (app, tile)
+    }
+
+    /// **A swarm the player has seen hangs in the scene.** The test map's
+    /// swarm, once spotted, adds its bees and bough to its tile's forage
+    /// scene, names itself in the title, and is not there before it is seen.
+    #[test]
+    fn a_seen_swarm_hangs_in_its_forage_scene() {
+        use crate::sim::wild::TEST_SWARM;
+        let mut app = crate::App::with_seed_map(3, MapKind::TestMap);
+        for _ in 0..crate::sim::time::TICKS_PER_DAY {
+            app.tick();
+        }
+        app.resource_tile = Some(TEST_SWARM);
+        app.cursor = TEST_SWARM;
+        let frame = |app: &crate::App| -> (usize, String) {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(RECT),
+                time: Some(1.0),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                ui.scope(|ui| {
+                    ui.set_min_size(RECT.size());
+                    draw_forage(ui, app, 0.0);
+                });
+            });
+            let mut verts = 0;
+            let mut text = String::new();
+            for c in &out.shapes {
+                match &c.shape {
+                    Shape::Mesh(m) => verts += m.vertices.len(),
+                    Shape::Text(t) => text += t.galley.text(),
+                    _ => {}
+                }
+            }
+            (verts, text)
+        };
+        assert!(
+            hanging_swarm(&app, TEST_SWARM).is_some(),
+            "the swarm was not seen"
+        );
+        let (with, title) = frame(&app);
+        assert!(title.contains("a swarm is hanging here"), "{title}");
+        for s in &mut app.wild.swarms {
+            s.seen = None;
+        }
+        assert!(hanging_swarm(&app, TEST_SWARM).is_none());
+        let (without, title) = frame(&app);
+        assert!(!title.contains("swarm"), "{title}");
+        // Hundreds of bees at four vertices each, and the core.
+        assert!(
+            with >= without + 4 * super::swarm::SKIN,
+            "the swarm added {} vertices",
+            with as i64 - without as i64
+        );
     }
 
     /// Draw one headless frame of the forage scene into `ctx` at wall-clock

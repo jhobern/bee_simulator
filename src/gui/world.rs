@@ -146,6 +146,10 @@ pub struct Overworld {
     /// foragers fly into view. These run in the detailed tier (see
     /// [`crate::app::App::hive_detailed`]).
     pub watched: Vec<usize>,
+    /// A tile menu asked for: a right-click on any tile, or a click on a wild
+    /// colony, swarm or bait hive the player knows of. Takes precedence over
+    /// `clicked_tile`.
+    pub menu: Option<super::tile_menu::TileMenu>,
 }
 
 /// How far from a yard, in tiles, its foragers can be seen: a colony's
@@ -1189,6 +1193,15 @@ pub fn draw_overworld(
         (None, Some(p)) => Some(view.pick(p)),
         _ => None,
     };
+    let right = resp
+        .secondary_clicked()
+        .then(|| resp.interact_pointer_pos())
+        .flatten();
+    let menu = menu_for(
+        app,
+        right.map(|p| (view.pick(p), p)),
+        clicked_tile.zip(click_pos),
+    );
 
     Overworld {
         clicked_tile,
@@ -1197,6 +1210,7 @@ pub fn draw_overworld(
         hover_pos: resp.hover_pos(),
         center: rect.center(),
         watched,
+        menu,
     }
 }
 
@@ -1355,9 +1369,62 @@ fn tile_info(app: &App, x: i32, y: i32) -> Vec<String> {
             if n > 0 {
                 out.push(format!("{} foraging", units::bees(n as f32)));
             }
+            out.extend(dca_lines(app, (x, y)));
+            let known = super::tile_menu::known_at(app, (x, y));
+            if !known.is_empty() {
+                out.extend(known.into_iter().map(|k| k.line));
+                out.push("Click for trips here".into());
+            }
         }
     }
     out
+}
+
+/// The tile menu a click asks for, if any: a right-click on any tile of the
+/// map, or a plain click on a tile holding something wild the player knows of.
+/// Each click is the tile and where on screen it landed.
+fn menu_for(
+    app: &App,
+    right: Option<((i32, i32), Pos2)>,
+    left: Option<((i32, i32), Pos2)>,
+) -> Option<super::tile_menu::TileMenu> {
+    let known = |t: (i32, i32)| !super::tile_menu::known_at(app, t).is_empty();
+    right
+        .or(left.filter(|&(t, _)| known(t)))
+        .filter(|&(t, _)| app.world.get(t.0, t.1).is_some())
+        .map(|(tile, at)| super::tile_menu::TileMenu {
+            tile,
+            at: at + vec2(8.0, 8.0),
+            fresh: true,
+        })
+}
+
+/// What a congregation area over or beside `tile` is, and how busy it is: the
+/// swirl on the map explains nothing by itself.
+fn dca_lines(app: &App, tile: (i32, i32)) -> Vec<String> {
+    let Some(dca) = app
+        .congregations
+        .iter()
+        .filter(|d| hex::distance(d.pos, tile) <= 1)
+        .max_by(|a, b| a.drones.total_cmp(&b.drones))
+    else {
+        return Vec::new();
+    };
+    let busy = if dca_flight(dca, app.clock.time_of_day()) <= 0.0 {
+        "Quiet now: drones fly on warm afternoons"
+    } else if dca.drones >= 3.0 {
+        "Thick with drones: colonies nearby are crowded and may soon swarm"
+    } else if dca.drones >= 1.0 {
+        "Busy with drones"
+    } else {
+        "A few drones about"
+    };
+    vec![
+        "Drone congregation area".into(),
+        "Drones from colonies around gather here".into(),
+        "each year, where virgin queens fly to mate".into(),
+        busy.into(),
+    ]
 }
 
 #[cfg(test)]
@@ -1379,6 +1446,87 @@ mod tests {
     use super::*;
     use crate::sim::MapKind;
     use crate::sim::hex;
+
+    /// Hovering the test map's congregation area says what it is, beside it
+    /// too, and a tile well away from it says nothing of drones.
+    #[test]
+    fn the_hover_panel_explains_a_congregation_area() {
+        const TEST_DCA: (i32, i32) = World::TEST_DCA;
+        let mut app = App::with_seed_map(3, MapKind::TestMap);
+        app.tick();
+        let has = |p: (i32, i32)| {
+            tile_info(&app, p.0, p.1)
+                .iter()
+                .any(|l| l == "Drone congregation area")
+        };
+        assert!(has(TEST_DCA));
+        assert!(has((TEST_DCA.0 + 1, TEST_DCA.1)));
+        assert!(!has((TEST_DCA.0 + 3, TEST_DCA.1)));
+        let lines = tile_info(&app, TEST_DCA.0, TEST_DCA.1);
+        assert!(
+            lines.iter().any(|l| l.starts_with("Thick with drones")),
+            "the pinned area flies thick at any hour: {lines:?}"
+        );
+    }
+
+    /// A click on a bait hive opens its menu and a click on bare ground just
+    /// moves the cursor; a right-click opens one anywhere on the map.
+    #[test]
+    fn a_click_on_a_bait_hive_opens_its_menu() {
+        let mut app = App::with_seed_map(3, MapKind::TestMap);
+        for _ in 0..crate::sim::time::TICKS_PER_DAY {
+            app.tick();
+        }
+        let at = pos2(10.0, 10.0);
+        let bait = (11, 30);
+        let bare = (3, 4);
+        assert_eq!(
+            menu_for(&app, None, Some((bait, at))).map(|m| m.tile),
+            Some(bait)
+        );
+        assert_eq!(menu_for(&app, None, Some((bare, at))), None);
+        assert_eq!(
+            menu_for(&app, Some((bare, at)), None).map(|m| m.tile),
+            Some(bare)
+        );
+        assert_eq!(
+            menu_for(&app, Some((bait, at)), None).map(|m| m.tile),
+            Some(bait)
+        );
+        assert_eq!(
+            menu_for(&app, Some(((-1, 4), at)), None),
+            None,
+            "off the map"
+        );
+        assert!(menu_for(&app, None, Some((bait, at))).unwrap().fresh);
+    }
+
+    /// Hovering a bait hive says what it was doing when last seen, and that it
+    /// can be clicked.
+    #[test]
+    fn the_hover_panel_lists_a_bait_hive() {
+        let mut app = App::with_seed_map(3, MapKind::TestMap);
+        // Sightings are made as the day turns.
+        for _ in 0..crate::sim::time::TICKS_PER_DAY {
+            app.tick();
+        }
+        let lines = tile_info(&app, 11, 30);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "Bait hive · bees going in and out"),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l == "Click for trips here"),
+            "{lines:?}"
+        );
+        let plain = tile_info(&app, 3, 4);
+        assert!(
+            !plain.iter().any(|l| l == "Click for trips here"),
+            "{plain:?}"
+        );
+    }
     use crate::sim::world::Terrain;
 
     /// Grass with a round bay in one corner and a few creeks threading it —
