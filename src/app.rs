@@ -9,6 +9,7 @@ use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 
 use crate::keys::{KeyCode, KeyEvent, KeyEventKind};
+use crate::sim::drones::Congregation;
 use crate::sim::flora::{Species, day_coord};
 use crate::sim::hex;
 use crate::sim::interior::{FRAME_COLS, FRAME_ROWS};
@@ -650,6 +651,8 @@ pub struct App {
     /// Wild-colony trips booked, in the order they will be done.
     pub jobs: Vec<Job>,
     next_job_id: u32,
+    /// Where drones are gathering, refreshed daily (ROADMAP §11). Cosmetic.
+    pub congregations: Vec<Congregation>,
     /// A monotonic clock started at launch, used to animate purely-decorative
     /// motion (the apiary yard's ambient bees) smoothly at render rate rather
     /// than in choppy sim ticks. Runtime-only, never persisted.
@@ -1202,7 +1205,7 @@ impl App {
         let mut home = Apiary::with_hive(hive);
         home.stores.extractor = true;
         let wild = Wild::seeded(&world, world.hive_pos, &clock, seed as u64);
-        App {
+        let mut app = App {
             world,
             seed,
             map,
@@ -1261,7 +1264,10 @@ impl App {
             split_take: Vec::new(),
             split_buy_queen: false,
             rng,
-        }
+            congregations: Vec::new(),
+        };
+        app.refresh_drones();
+        app
     }
 
     // --- save / load ------------------------------------------------------
@@ -1512,6 +1518,9 @@ impl App {
         if self.speed != Speed::Paused {
             self.last_speed = self.speed;
         }
+        // The pools are saved, as the day's rearing used them; only the map's
+        // congregations are rebuilt.
+        self.refresh_congregations();
         self.mark_saved();
     }
 

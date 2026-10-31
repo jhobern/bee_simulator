@@ -450,7 +450,7 @@ fn a_congested_colony_throws_a_swarm_then_waits_out_the_cooldown() {
     assert_eq!(hive.last_swarm, clock.tick);
     assert_eq!(
         hive.queen,
-        mother.daughter(clock.tick),
+        mother.daughter(clock.tick, hive.drones.traits),
         "the old queen left with the swarm, and a daughter of hers took over"
     );
     assert_eq!(

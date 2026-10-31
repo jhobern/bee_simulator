@@ -2372,9 +2372,21 @@ fn a_split_rears_from_the_parents_line_or_takes_a_bought_grade() {
     let mut app = App::new();
     ready(&mut app);
     let mother = app.current_hive().queen;
+    let drones = app.current_hive().drones;
     app.perform_split(&[0], false).expect("the split succeeds");
     let reared = app.current_hive().queen;
     assert_eq!(reared.source, QueenSource::Reared);
+    assert_eq!(
+        app.current_hive().drones,
+        drones,
+        "the nucleus flies in the same air"
+    );
+    let until = app.current_hive().queenless_until.unwrap();
+    assert_eq!(
+        reared,
+        mother.daughter(until, drones.traits),
+        "she mated with the local drones"
+    );
     assert_eq!(
         reared.line, mother.line,
         "the nucleus rears from the parent's line"
@@ -6388,6 +6400,7 @@ fn a_new_game_has_wild_colonies_out_of_reach_of_the_home_yard() {
     for c in &app.wild.colonies {
         assert!(hex::distance(c.pos, home) >= START_CLEAR);
         assert!(c.seen.is_none(), "nothing wild is known at the start");
+        assert_eq!(c.queen.source, crate::sim::QueenSource::Wild, "feral stock");
     }
     assert!(
         app.wild
@@ -6638,4 +6651,144 @@ fn wild_colonies_and_jobs_survive_a_save() {
     assert_eq!(back.wild.swarms.len(), 1);
     assert_eq!(back.jobs.len(), 1);
     assert_eq!(back.jobs[0].kind, JobKind::Catch(id));
+}
+
+// --- the drone pool and congregation areas (ROADMAP §11 phase 2) ---------
+
+/// A game whose only wild colony stands `d` hexes east of the home yard, and
+/// whose home yard holds `extra` more copies of its hive.
+fn drone_game(d: i32, extra: usize) -> App {
+    let mut app = App::with_seed(100);
+    // November, when drones are flying in numbers.
+    app.clock.tick += 8 * crate::sim::TICKS_PER_DAY;
+    let home = app.apiaries[0].pos;
+    let mut c = app.wild.colonies[0].clone();
+    app.wild = crate::sim::wild::Wild::default();
+    c.pos = (home.0 + d, home.1);
+    app.wild.colonies.push(c);
+    let hive = app.apiaries[0].hives[0].clone();
+    for _ in 0..extra {
+        app.apiaries[0].hives.push(hive.clone());
+    }
+    app
+}
+
+#[test]
+fn a_queen_reared_in_your_yard_mates_with_its_drones_and_the_wild_ones() {
+    use crate::sim::drones::{BACKGROUND, COLONY_BEES, DronePool};
+    use crate::sim::queen::FERAL;
+    let mut app = drone_game(10, 3);
+    for h in &mut app.apiaries[0].hives {
+        h.queen.traits.productivity = 0.8;
+    }
+    app.refresh_drones();
+    let own: f32 = app.apiaries[0]
+        .hives
+        .iter()
+        .map(|h| h.bees.len() as f32 / COLONY_BEES)
+        .sum();
+    let wild = app.wild.colonies[0].bees() / COLONY_BEES;
+    let total = own + wild + BACKGROUND;
+    let pool = app.apiaries[0].hives[0].drones;
+    assert!((pool.own - own / total).abs() < 1e-4, "{pool:?}");
+    assert!((pool.wild - wild / total).abs() < 1e-4, "{pool:?}");
+    let mix = |mine: f32, theirs: f32, feral: f32| {
+        (mine * own + theirs * wild + feral * BACKGROUND) / total
+    };
+    let q = app.wild.colonies[0].queen.traits;
+    assert!((pool.traits.productivity - mix(0.8, q.productivity, FERAL.productivity)).abs() < 1e-4);
+    assert!((pool.traits.hardiness - mix(0.0, q.hardiness, FERAL.hardiness)).abs() < 1e-4);
+    assert!(
+        pool.traits.productivity > 0.1,
+        "your line's drones pull it up"
+    );
+    assert_eq!(app.apiaries[0].hives[3].drones, pool, "one yard, one pool");
+    assert_eq!(
+        app.wild.colonies[0].drones, pool,
+        "it mates in the same air"
+    );
+
+    // Out of range, the wild colony's drones don't reach.
+    let mut far = drone_game(crate::sim::drones::MATING_RANGE + 5, 0);
+    far.refresh_drones();
+    assert_eq!(far.apiaries[0].hives[0].drones.wild, 0.0);
+
+    // And the pool is refreshed each day by itself.
+    app.apiaries[0].hives[0].drones = DronePool::default();
+    let tomorrow =
+        app.clock.tick - app.clock.tick % crate::sim::TICKS_PER_DAY + crate::sim::TICKS_PER_DAY;
+    run_until(&mut app, tomorrow);
+    assert!(app.apiaries[0].hives[0].drones.own > 0.0);
+}
+
+#[test]
+fn drones_gather_near_a_crowded_colony_in_spring_and_not_in_winter() {
+    use crate::sim::drones::DCA_REACH;
+    use crate::sim::world::Terrain;
+    let mut app = drone_game(30, 0);
+    let c = &mut app.wild.colonies[0];
+    c.summer = 0.85 * c.cavity;
+    let at = c.pos;
+    assert_eq!(app.clock.season(), crate::sim::Season::Spring);
+    app.refresh_drones();
+    let thick = app.congregations.clone();
+    assert!(!thick.is_empty(), "drones are flying");
+    for dca in &thick {
+        let ground = app.world.get(dca.pos.0, dca.pos.1).unwrap().terrain;
+        assert_ne!(ground, Terrain::Water);
+        let near = hex::distance(dca.pos, at) <= DCA_REACH
+            || hex::distance(dca.pos, app.apiaries[0].pos) <= DCA_REACH;
+        assert!(near, "{dca:?}");
+    }
+    // Before it fills up, fewer drones.
+    app.wild.colonies[0].summer *= 0.4;
+    app.refresh_drones();
+    let sum = |v: &[crate::sim::drones::Congregation]| v.iter().map(|d| d.drones).sum::<f32>();
+    assert!(sum(&app.congregations) < 0.5 * sum(&thick));
+    // None in winter.
+    app.clock.tick += 36 * crate::sim::TICKS_PER_DAY;
+    assert_eq!(app.clock.season(), crate::sim::Season::Winter);
+    app.refresh_drones();
+    assert!(app.congregations.is_empty());
+}
+
+#[test]
+fn the_drone_pool_survives_a_save_and_the_congregations_come_back() {
+    let mut app = drone_game(12, 0);
+    app.wild.colonies[0].summer = 0.85 * app.wild.colonies[0].cavity;
+    app.refresh_drones();
+    let pool = app.apiaries[0].hives[0].drones;
+    let dcas = app.congregations.clone();
+    assert!(!dcas.is_empty());
+    let json = serde_json::to_string(&app.save_snapshot()).unwrap();
+    let mut back = wild_game();
+    back.apply_snapshot(serde_json::from_str(&json).unwrap());
+    assert_eq!(back.apiaries[0].hives[0].drones, pool);
+    assert_eq!(back.wild.colonies[0].drones, pool);
+    assert_eq!(back.congregations, dcas);
+}
+
+#[test]
+fn a_cut_out_that_loses_its_queen_rears_one_mated_with_the_local_drones() {
+    use crate::sim::drones::DronePool;
+    use crate::sim::{Hive, Queen, Traits};
+    use rand::SeedableRng;
+    let mother = Queen::feral(1, 0);
+    let pool = DronePool {
+        traits: Traits {
+            hardiness: -0.5,
+            ..Traits::default()
+        },
+        own: 0.0,
+        wild: 1.0,
+    };
+    let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+    let lost = Hive::from_cutout((0, 0), 0, 1500, 4, Err(mother), pool, &mut rng);
+    assert!(lost.is_queenless());
+    let until = lost.queenless_until.unwrap();
+    assert_eq!(lost.queen, mother.daughter(until, pool.traits));
+    assert_eq!(lost.drones, pool);
+    let kept = Hive::from_cutout((0, 0), 0, 1500, 4, Ok(mother), pool, &mut rng);
+    assert_eq!(kept.queen, mother);
+    assert!(!kept.is_queenless());
 }

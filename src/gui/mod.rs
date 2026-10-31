@@ -273,11 +273,21 @@ fn queen_label(queen: &crate::sim::Queen, tick: u64) -> String {
     match queen.source {
         QueenSource::Stock => format!("Stock queen · {days}d"),
         QueenSource::Bought(grade) => format!("{} queen · line {line} · {days}d", grade.name()),
+        QueenSource::Wild => format!("Wild queen · line {line} · {days}d"),
         QueenSource::Reared => format!(
             "Reared queen · line {line}, gen {} · {days}d",
             queen.generation
         ),
     }
+}
+
+/// Whose drones a queen reared here would mate with. The shares are known;
+/// what the drones carry is as hidden as the queens' own traits.
+fn drone_pool_label(pool: &crate::sim::drones::DronePool) -> String {
+    let pct = |f: f32| (f * 100.0).round() as u32;
+    let (own, wild) = (pct(pool.own), pct(pool.wild));
+    let unknown = 100u32.saturating_sub(own + wild);
+    format!("Local drones: {own}% yours · {wild}% wild · {unknown}% unknown")
 }
 
 fn queen_grade_blurb(grade: crate::sim::QueenGrade) -> &'static str {
@@ -1980,6 +1990,13 @@ impl GuiApp {
             );
         }
         ui.label(RichText::new(queen_label(&hive.queen, a.clock.tick)).weak());
+        ui.label(RichText::new(drone_pool_label(&hive.drones)).weak())
+            .on_hover_text(
+                "A queen reared here mates with the drones within about 8 km. \
+                 Her daughters take half their traits from them, so a yard full \
+                 of one line keeps that line; wild and unknown drones pull it \
+                 toward feral stock: hardy, but hot.",
+            );
         ui.horizontal(|ui| {
             ui.label("Requeen:");
             for grade in crate::sim::QueenGrade::ALL {
@@ -3761,14 +3778,6 @@ impl GuiApp {
                 app.apiary_name(ai)
             )
         };
-        let ago = |tick: u64| {
-            let days = (now.saturating_sub(tick)) / crate::sim::TICKS_PER_DAY;
-            match days {
-                0 => "seen today".to_string(),
-                1 => "seen yesterday".to_string(),
-                n => format!("seen {n} days ago"),
-            }
-        };
         // A job button: enabled with its price, or greyed with the reason.
         let job_button = |ui: &mut egui::Ui, label: &str, kind: JobKind| -> bool {
             match app.job_precheck(kind) {
@@ -3822,7 +3831,7 @@ impl GuiApp {
                                     "{whose} · {} · {} · {}",
                                     units::bees(seen.bees),
                                     km(s.pos),
-                                    ago(seen.at)
+                                    seen.ago(now)
                                 ));
                                 if job_button(ui, "Catch", JobKind::Catch(s.id)) {
                                     book = Some(JobKind::Catch(s.id));
@@ -3850,7 +3859,7 @@ impl GuiApp {
                                     "Colony · {} · {} · {}",
                                     units::bees(seen.bees),
                                     km(c.pos),
-                                    ago(seen.at)
+                                    seen.ago(now)
                                 ));
                                 if job_button(ui, "Cut out", JobKind::CutOut(c.id)) {
                                     book = Some(JobKind::CutOut(c.id));

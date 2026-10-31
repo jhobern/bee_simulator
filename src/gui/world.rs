@@ -19,6 +19,7 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2, pos2
 use crate::App;
 use crate::sim::hive::BeeState;
 use crate::sim::time::Month;
+use crate::sim::wild::Sighting;
 use crate::sim::world::{Terrain, World};
 use crate::units;
 
@@ -588,6 +589,40 @@ pub struct MapCaches<'a> {
 /// (0..1) the wall clock has advanced toward the next simulation tick, used to
 /// interpolate flying bees so they glide smoothly between ticks even at low
 /// speeds.
+/// How busy a congregation area is at `time_of_day` (0 = midnight), 0..=1:
+/// drones fly from late morning, most thickly from 13:00 to 16:00, and are
+/// home by 18:00.
+fn drone_flight(time_of_day: f32) -> f32 {
+    let h = time_of_day * 24.0;
+    let rise = ((h - 11.0) / 2.0).clamp(0.0, 1.0);
+    let fall = ((18.0 - h) / 2.0).clamp(0.0, 1.0);
+    rise.min(fall)
+}
+
+/// How long ago a wild colony or swarm was seen, under its marker: "today",
+/// "3d ago". Only drawn close enough in for the text to fit.
+fn seen_label(painter: &egui::Painter, at: egui::Pos2, seen: &Sighting, now: u64, size: f32) {
+    if size < 7.0 {
+        return;
+    }
+    let font = egui::FontId::proportional((size * 0.7).clamp(9.0, 13.0));
+    let text = seen.ago_short(now);
+    let stale = seen.days_ago(now) >= 3;
+    let col = if stale {
+        Color32::from_gray(185)
+    } else {
+        Color32::WHITE
+    };
+    painter.text(
+        at + egui::vec2(1.0, 1.0),
+        egui::Align2::CENTER_TOP,
+        &text,
+        font.clone(),
+        Color32::from_black_alpha(200),
+    );
+    painter.text(at, egui::Align2::CENTER_TOP, text, font, col);
+}
+
 pub fn draw_overworld(
     ui: &mut egui::Ui,
     app: &App,
@@ -891,6 +926,35 @@ pub fn draw_overworld(
         }
     }
 
+    // Drone congregation areas: a swirl of drones over open ground on spring
+    // and summer afternoons, thickest where the colonies around are filling
+    // toward swarming (ROADMAP §11). Cosmetic, and only over explored ground.
+    {
+        let flight = drone_flight(app.clock.time_of_day());
+        if flight > 0.0 {
+            let dot = (size * 0.07).max(1.0);
+            for dca in &app.congregations {
+                let c = view.tile_center(dca.pos.0, dca.pos.1);
+                if !cull.contains(c) || !app.world.explored(dca.pos.0, dca.pos.1) {
+                    continue;
+                }
+                let n = (dca.drones * 10.0 * flight).round().clamp(0.0, 60.0) as u64;
+                let alpha = (120.0 + 100.0 * flight) as u8;
+                let col = Color32::from_rgba_unmultiplied(40, 28, 12, alpha);
+                for i in 0..n {
+                    let mut st =
+                        i.wrapping_mul(0x9E37_79B9) ^ ((dca.pos.0 as u64) << 20) ^ dca.pos.1 as u64;
+                    let mut u = || crate::sim::flora::splitmix(&mut st) as f32 / u32::MAX as f32;
+                    let (r0, ph, sp, tilt) = (u(), u(), u(), u());
+                    let rr = size * (0.4 + 1.6 * r0);
+                    let a = std::f32::consts::TAU * ph + time as f32 * (1.5 + 2.5 * sp);
+                    let off = egui::vec2(a.cos() * rr, a.sin() * rr * (0.45 + 0.3 * tilt));
+                    painter.circle_filled(c + off, dot, col);
+                }
+            }
+        }
+    }
+
     // Wild colonies, swarms and bait hives the player knows of, and dotted
     // lines out to the jobs booked (ROADMAP §12). A colony or swarm is drawn
     // where it was last seen, so one that has died or flown stays a ghost
@@ -922,6 +986,15 @@ pub fn draw_overworld(
             painter.circle_filled(p, r, Color32::from_rgb(92, 60, 30));
             painter.circle_stroke(p, r, Stroke::new(1.5, Color32::from_rgb(240, 190, 70)));
             painter.circle_filled(p, r * 0.4, Color32::from_rgb(240, 190, 70));
+            if let Some(seen) = c.seen {
+                seen_label(
+                    &painter,
+                    p + egui::vec2(0.0, r * 1.2),
+                    &seen,
+                    app.clock.tick,
+                    size,
+                );
+            }
         }
         for b in &app.wild.baits {
             let p = view.tile_center(b.pos.0, b.pos.1);
@@ -954,6 +1027,15 @@ pub fn draw_overworld(
                 font.clone(),
                 Color32::WHITE,
             );
+            if let Some(seen) = s.seen {
+                seen_label(
+                    &painter,
+                    p + egui::vec2(0.0, r * 1.6),
+                    &seen,
+                    app.clock.tick,
+                    size,
+                );
+            }
         }
     }
 

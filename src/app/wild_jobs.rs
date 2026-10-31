@@ -2,6 +2,7 @@
 //! noticing what is out there, and the trips the beekeeper books to catch it.
 
 use super::*;
+use crate::sim::drones;
 use crate::sim::wild::{BaitHive, Caught};
 
 /// What booking a wild-colony job would come to.
@@ -20,6 +21,9 @@ impl App {
     /// just threw, look round, and finish any job that is done.
     pub(super) fn step_wild(&mut self) {
         let tick = self.clock.tick;
+        if tick.is_multiple_of(TICKS_PER_DAY) {
+            self.refresh_drones();
+        }
         self.wild.step(&self.clock, &mut self.world);
         for ai in 0..self.apiaries.len() {
             let pos = self.apiaries[ai].pos;
@@ -35,6 +39,49 @@ impl App {
             self.look_round();
         }
         self.step_jobs();
+    }
+
+    /// Every colony flying drones: the player's yards and the living wild.
+    /// Hives on the road fly none.
+    fn drone_sources(&self) -> Vec<drones::Source> {
+        let own = self.apiaries.iter().flat_map(|ap| {
+            ap.hives.iter().map(|h| drones::Source {
+                pos: ap.pos,
+                adults: h.bees.len() as f32,
+                crowding: h.crowding(),
+                traits: h.queen.traits,
+                own: true,
+            })
+        });
+        let wild = self.wild.living().map(|c| drones::Source {
+            pos: c.pos,
+            adults: c.bees(),
+            crowding: c.crowd() / c.cavity,
+            traits: c.queen.traits,
+            own: false,
+        });
+        own.chain(wild).collect()
+    }
+
+    /// Give every colony the drone pool its next queen would mate with, and
+    /// redraw the congregations.
+    pub(crate) fn refresh_drones(&mut self) {
+        let sources = self.drone_sources();
+        for ap in &mut self.apiaries {
+            let pool = drones::pool_at(ap.pos, &sources);
+            for h in &mut ap.hives {
+                h.drones = pool;
+            }
+        }
+        for c in self.wild.colonies.iter_mut().filter(|c| !c.dead) {
+            c.drones = drones::pool_at(c.pos, &sources);
+        }
+        self.congregations = drones::congregations(&self.world, &sources, &self.clock);
+    }
+
+    pub(super) fn refresh_congregations(&mut self) {
+        let sources = self.drone_sources();
+        self.congregations = drones::congregations(&self.world, &sources, &self.clock);
     }
 
     /// Notice whatever is near a yard or near a patch the foragers are
@@ -388,6 +435,7 @@ impl App {
                             c.bees().round() as usize,
                             c.comb_frames(),
                             queen,
+                            c.drones,
                             &mut self.rng,
                         );
                         hive.reorient_until = tick + wild::CUTOUT_SETBACK_DAYS * TICKS_PER_DAY;

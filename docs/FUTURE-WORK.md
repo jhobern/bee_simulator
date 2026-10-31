@@ -690,8 +690,17 @@ Built as ROADMAP §12 "Built" describes (`src/sim/wild.rs`,
 - The owner should check the "🐝 Wild colonies…" window (greyed buttons and
   their hints), the map markers (brown colonies, bait squares, 🐝 swarms,
   dotted job lines) and the swarm alert.
-- Robbing and the drone pool wait for §10 and genetics phase 2.
+- Robbing is deferred by the owner's choice (§10).
 - Every number in §12 "Built" is a first guess and needs the balance pass.
+
+### Drone pool and congregation areas — done, owner eye-check pending
+
+Built as ROADMAP §11 "Drone pool — built" describes. Still open:
+- Eye-check: DCA swirls over explored ground on spring/summer afternoons
+  (thickening before a swarm), the "Nd ago" labels under wild markers when
+  zoomed in, and the "Local drones" line in the hive panel.
+- Balance pass on `MATING_RANGE`, `BACKGROUND`, `FERAL`, `DCA_*`.
+- The rest of genetics phase 2: unlock, rearing jobs, mating losses, surplus.
 
 ### A lod-dependent relief strength — done, owner eye-check pending
 
