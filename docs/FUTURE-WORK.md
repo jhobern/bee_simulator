@@ -683,6 +683,16 @@ Built as overnight migration with vehicles: see ROADMAP §8 "Migration" and
 window and the map route, and the balance pass on vehicle prices and running
 costs.
 
+### Wild colonies — done, owner eye-check pending
+
+Built as ROADMAP §12 "Built" describes (`src/sim/wild.rs`,
+`src/app/wild_jobs.rs`). Still open:
+- The owner should check the "🐝 Wild colonies…" window (greyed buttons and
+  their hints), the map markers (brown colonies, bait squares, 🐝 swarms,
+  dotted job lines) and the swarm alert.
+- Robbing and the drone pool wait for §10 and genetics phase 2.
+- Every number in §12 "Built" is a first guess and needs the balance pass.
+
 ### A lod-dependent relief strength — done, owner eye-check pending
 
 `src/gui/world.rs` used a flat `Relief::new(1.45)` for every `lod > 1`. The
