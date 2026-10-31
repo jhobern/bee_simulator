@@ -6627,6 +6627,17 @@ pub(crate) mod tests {
         assert_eq!(shore_of(&world, at(30.0)), Shore::InSight);
     }
 
+    /// The test map's open water is out of the shallows with its coast in
+    /// sight, and its pond and showcase water are shallows.
+    #[test]
+    fn the_test_map_has_open_water_in_sight_of_land() {
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(4);
+        let world = World::test_map(4, &mut rng);
+        assert_eq!(shore_of(&world, World::TEST_OPEN_WATER), Shore::InSight);
+        assert_eq!(shore_of(&world, (3, 4)), Shore::Near);
+    }
+
     /// The other half of the owner's report: no forager should fly out to open
     /// water. Scouts never pick a water tile, and the water crew flies to the
     /// hive's `nearest_water` — so on the real island, from land tiles right

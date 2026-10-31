@@ -66,6 +66,23 @@ pub const HANG_DAYS: std::ops::RangeInclusive<u64> = 1..=3;
 /// A bait hive left full this long is abandoned to the wild: the colony is a
 /// wild one from then on, living in the player's box.
 pub const BAIT_GOES_WILD_DAYS: u64 = 6;
+/// What a [`Wild::fed`] colony's stores are topped up to each day: enough to
+/// swarm on.
+const FED_STORES: f32 = 4.0 * SWARM_FOOD_FLOOR as f32;
+const FED_POLLEN: f32 = 200.0;
+/// The test map's wild colonies: where, how many days since they were last
+/// seen, and whether they are dead. See [`Wild::test_fixture`].
+const TEST_COLONIES: [((i32, i32), u64, bool); 5] = [
+    ((16, 30), 0, false),
+    ((4, 24), 1, false),
+    ((30, 33), 3, false),
+    ((34, 22), 6, false),
+    ((6, 34), 5, true),
+];
+/// The test map's hanging swarm.
+const TEST_SWARM: (i32, i32) = (12, 26);
+/// The test map's bait hives, and whether each holds a swarm.
+const TEST_BAITS: [((i32, i32), bool); 2] = [((11, 30), true), ((24, 25), false)];
 /// Days from egg to adult (21 real days).
 const BROOD_DAYS: usize = 3;
 /// Summer and winter bees' mean lives, in real days, as in the hive.
@@ -221,6 +238,12 @@ pub struct Wild {
     pub swarms: Vec<Swarm>,
     pub baits: Vec<BaitHive>,
     pub next_id: u32,
+    /// Every colony's stores are topped up each day. Set only by
+    /// [`Wild::test_fixture`]: the test map's wild country has no flowers, and
+    /// a viewer whose colonies starve within the week is not a viewer. The
+    /// wild match for [`crate::sim::world::FlowerPatch::forced_bloom`].
+    #[serde(default)]
+    pub fed: bool,
     #[serde(skip)]
     rng: Option<StdRng>,
     /// Each region's weather, rolled from its climate. Re-rolled on load.
@@ -236,6 +259,7 @@ impl Clone for Wild {
             swarms: self.swarms.clone(),
             baits: self.baits.clone(),
             next_id: self.next_id,
+            fed: self.fed,
             rng: None,
             weathers: Vec::new(),
         }
@@ -299,6 +323,72 @@ impl Wild {
             let rng = wild.rng.as_mut().unwrap();
             let c = WildColony::established(id, p, clock, rng);
             wild.colonies.push(c);
+        }
+        wild
+    }
+
+    /// The test map's wild country (see `World::test_map`): something of
+    /// everything the map draws and the Wild colonies window lists, laid out
+    /// round the second yard at [`World::TEST_YARD2`].
+    ///
+    /// * A colony beside the yard, seen afresh every few minutes, so its label
+    ///   reads "today".
+    /// * Three beyond the yard's sight, last seen 1, 3 and 6 days ago, so
+    ///   their labels age and grey as the game runs.
+    /// * A dead colony, still on the map as it was 5 days ago.
+    /// * A swarm hanging by the yard that never moves on, so a catch can be
+    ///   booked at leisure. Nobody has seen it yet, so the first look raises
+    ///   the swarm alert.
+    /// * Two bait hives: one by the yard with a swarm in it, one empty.
+    ///
+    /// The colonies are fed (see [`Wild::fed`]), so they live, crowd and swarm
+    /// on a map with nothing in bloom where they are, and they sit beyond
+    /// [`FORAGE_RADIUS`] of the showcase so they never rob the home colony's
+    /// flowers. The clock has to be at least 6 days in.
+    pub fn test_fixture(clock: &Clock, seed: u64) -> Self {
+        let mut wild = Wild {
+            rng: Some(StdRng::seed_from_u64(seed ^ 0x57_11_D0)),
+            fed: true,
+            ..Wild::default()
+        };
+        let now = clock.tick;
+        let ago = |days: u64| now.saturating_sub(days * TICKS_PER_DAY);
+        for (pos, days, dead) in TEST_COLONIES {
+            let id = wild.fresh_id();
+            let rng = wild.rng.as_mut().unwrap();
+            let mut c = WildColony::established(id, pos, clock, rng);
+            c.stores = FED_STORES;
+            c.dead = dead;
+            c.seen = Some(Sighting {
+                at: ago(days),
+                bees: c.bees(),
+            });
+            if dead {
+                c.summer = 0.0;
+                c.winter = 0.0;
+            }
+            wild.colonies.push(c);
+        }
+        let rng = wild.rng.as_mut().unwrap();
+        let queen = Queen::feral(rng.random(), ago(20));
+        let caught = Queen::feral(rng.random(), ago(20));
+        let id = wild.hang(TEST_SWARM, 1800.0, queen, now, false);
+        if let Some(s) = wild.swarms.iter_mut().find(|s| s.id == id) {
+            s.leaves = u64::MAX;
+        }
+        for (pos, full) in TEST_BAITS {
+            let id = wild.fresh_id();
+            wild.baits.push(BaitHive {
+                id,
+                pos,
+                placed: ago(6),
+                caught: full.then_some(Caught {
+                    bees: 1500.0,
+                    queen: caught,
+                    at: ago(2),
+                }),
+                seen_full: false,
+            });
         }
         wild
     }
@@ -427,7 +517,12 @@ impl Wild {
         let summer_die = 1.0 / real_days_to_game_days(SUMMER_LIFE_REAL_DAYS);
         let winter_die = 1.0 / real_days_to_game_days(WINTER_LIFE_REAL_DAYS);
         let mut swarms = Vec::new();
+        let fed = self.fed;
         for c in self.colonies.iter_mut().filter(|c| !c.dead) {
+            if fed {
+                c.stores = c.stores.max(FED_STORES);
+                c.pollen = c.pollen.max(FED_POLLEN);
+            }
             // Brood: the oldest day's cells emerge as adults.
             let emerging = c.brood[BROOD_DAYS - 1];
             c.brood.rotate_right(1);
@@ -932,6 +1027,21 @@ mod tests {
             wild.colonies.is_empty(),
             "an unseen colony that starved is gone"
         );
+    }
+
+    #[test]
+    fn a_fed_colony_with_nothing_put_by_does_not_starve() {
+        let mut wild = Wild {
+            fed: true,
+            ..Wild::default()
+        };
+        let mut c = colony(1000.0);
+        c.stores = 0.0;
+        wild.colonies.push(c);
+        let mut clock = spring_noon();
+        clock.tick -= clock.tick % TICKS_PER_DAY;
+        wild.live_a_day(&clock);
+        assert!(wild.living().next().is_some_and(|c| c.stores > 0.0));
     }
 
     #[test]
