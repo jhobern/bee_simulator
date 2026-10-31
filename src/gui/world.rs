@@ -584,11 +584,15 @@ pub struct MapCaches<'a> {
     pub summary: &'a mut MapSummary,
 }
 
-/// Draw the overworld. `cam` is the world-space point shown at screen centre,
-/// `size` is the hex radius in pixels (the zoom level) and `sub_tick` is how far
-/// (0..1) the wall clock has advanced toward the next simulation tick, used to
-/// interpolate flying bees so they glide smoothly between ticks even at low
-/// speeds.
+/// How thick `dca`'s swirl is at `time_of_day`: a pinned one flies all day.
+fn dca_flight(dca: &crate::sim::drones::Congregation, time_of_day: f32) -> f32 {
+    if dca.always {
+        1.0
+    } else {
+        drone_flight(time_of_day)
+    }
+}
+
 /// How busy a congregation area is at `time_of_day` (0 = midnight), 0..=1:
 /// drones fly from late morning, most thickly from 13:00 to 16:00, and are
 /// home by 18:00.
@@ -623,6 +627,11 @@ fn seen_label(painter: &egui::Painter, at: egui::Pos2, seen: &Sighting, now: u64
     painter.text(at, egui::Align2::CENTER_TOP, text, font, col);
 }
 
+/// Draw the overworld. `cam` is the world-space point shown at screen centre,
+/// `size` is the hex radius in pixels (the zoom level) and `sub_tick` is how far
+/// (0..1) the wall clock has advanced toward the next simulation tick, used to
+/// interpolate flying bees so they glide smoothly between ticks even at low
+/// speeds.
 pub fn draw_overworld(
     ui: &mut egui::Ui,
     app: &App,
@@ -930,10 +939,14 @@ pub fn draw_overworld(
     // and summer afternoons, thickest where the colonies around are filling
     // toward swarming (ROADMAP §11). Cosmetic, and only over explored ground.
     {
-        let flight = drone_flight(app.clock.time_of_day());
-        if flight > 0.0 {
+        let tod = app.clock.time_of_day();
+        {
             let dot = (size * 0.07).max(1.0);
             for dca in &app.congregations {
+                let flight = dca_flight(dca, tod);
+                if flight <= 0.0 {
+                    continue;
+                }
                 let c = view.tile_center(dca.pos.0, dca.pos.1);
                 if !cull.contains(c) || !app.world.explored(dca.pos.0, dca.pos.1) {
                     continue;
@@ -1349,6 +1362,20 @@ fn tile_info(app: &App, x: i32, y: i32) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pinned_congregation_flies_at_midnight_and_others_do_not() {
+        use crate::sim::drones::Congregation;
+        let mut dca = Congregation {
+            pos: (0, 0),
+            drones: 1.0,
+            always: true,
+        };
+        assert_eq!(super::dca_flight(&dca, 0.0), 1.0);
+        dca.always = false;
+        assert_eq!(super::dca_flight(&dca, 0.0), 0.0);
+        assert_eq!(super::dca_flight(&dca, 14.5 / 24.0), 1.0);
+    }
+
     use super::*;
     use crate::sim::MapKind;
     use crate::sim::hex;

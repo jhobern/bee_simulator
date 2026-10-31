@@ -693,6 +693,30 @@ Built as ROADMAP §12 "Built" describes (`src/sim/wild.rs`,
 - Robbing is deferred by the owner's choice (§10).
 - Every number in §12 "Built" is a first guess and needs the balance pass.
 
+### The test map — what to look at where
+
+New game → "Test map" (or `BEE_MAP=test`). It is 56×36 hexes, one screen,
+starts 8 days into spring, and holds every pending eye-check that a map can:
+- **Showcase** (top left, 7×6): one patch of every species and one bare tile
+  of every terrain; the home yard at (3,5) for the yard's backdrop tree bees.
+  The bare water tile at (3,4) is the shallows (reeds, rocks, lily pads).
+- **Mountains** (x 9–37, rows 0–17): a 1.7 km cone and a plateau ending in a
+  kilometre-high cliff one row deep, for the relief shading at every zoom.
+- **Sea** (x ≥ 40): open water with a coast in sight at (48,18), no bank and
+  no perches. Open sea *out* of sight of land needs ~40 km of water, so that
+  one is still checked in mid Bass Strait on Tasmania.
+- **Wild country** (rows 18–35, forest): the second yard at (14,28) with a
+  pond, and a ute, for the "🚚 Move hives…" window and its route. Around it:
+  a wild colony labelled "today", three labelled 1, 3 and 6 days old at the
+  start (grey from 3), a dead ghost, a swarm that never moves on (the swarm
+  alert fires on the first look; book a catch at leisure), a full bait hive
+  by the yard (collect within 4 days) and an empty one, and a drone
+  congregation at (24,30) that swirls all day, all year. The wild colonies are
+  fed (`Wild::fed`), so they live and swarm without forage, and they sit out
+  of the showcase's reach.
+- Also: the "🐝 Wild colonies…" window, the "Local drones" line in either
+  yard's hive panel, and the greyed split button.
+
 ### Drone pool and congregation areas — done, owner eye-check pending
 
 Built as ROADMAP §11 "Drone pool — built" describes. Still open:

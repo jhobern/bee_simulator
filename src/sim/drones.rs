@@ -128,7 +128,13 @@ pub fn pool_at(pos: (i32, i32), sources: &[Source]) -> DronePool {
 pub struct Congregation {
     pub pos: (i32, i32),
     pub drones: f32,
+    /// Flies whatever the hour: the test map's [`World::pinned_dca`].
+    pub always: bool,
 }
+
+/// How thick the test map's pinned congregation is, in colonies' worth: a
+/// crowded spring afternoon's worth of drones.
+pub const PINNED_DRONES: f32 = 4.0;
 
 /// Block `b`'s congregation spot, if it has one: a fixed point over dry
 /// ground, the same every year. A few tries, so a block that is mostly water
@@ -177,9 +183,18 @@ pub fn congregations(world: &World, sources: &[Source], clock: &Clock) -> Vec<Co
             *at.entry(p).or_default() += share;
         }
     }
+    let pinned = world.pinned_dca;
+    if let Some(p) = pinned {
+        let d = at.entry(p).or_default();
+        *d = d.max(PINNED_DRONES);
+    }
     at.into_iter()
         .filter(|&(_, d)| d >= DCA_SHOWS)
-        .map(|(pos, drones)| Congregation { pos, drones })
+        .map(|(pos, drones)| Congregation {
+            pos,
+            drones,
+            always: Some(pos) == pinned,
+        })
         .collect()
 }
 

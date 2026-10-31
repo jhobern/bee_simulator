@@ -445,6 +445,12 @@ pub struct World {
     /// the world it was built from.
     #[serde(skip)]
     pub(crate) rows: RowEpochs,
+    /// A drone congregation area that swirls whatever the hour or season.
+    /// Set only by [`World::test_map`], for the same reason as
+    /// [`FlowerPatch::forced_bloom`]: a viewer should not make you wait for a
+    /// spring afternoon. Rebuilt with the world from its seed, never saved.
+    #[serde(skip)]
+    pub pinned_dca: Option<(i32, i32)>,
 }
 
 /// A stamp per world row saying when its *appearance* last changed, so the
@@ -1383,6 +1389,7 @@ impl World {
             flora_plan: Vec::new(),
             active: Vec::new(),
             rows: Default::default(),
+            pinned_dca: None,
         }
     }
 
@@ -1419,6 +1426,20 @@ impl World {
     /// of its subject behind the date is not a viewer. The cost is that a
     /// colony here lives in endless summer, so nothing about its population or
     /// its stores means anything — measure colonies on Tasmania.
+    ///
+    /// Around the showcase, small enough to sit on one screen
+    /// ([`World::TEST_SIZE`]):
+    ///
+    /// * **Mountains** east of the showcase: a steep cone and a sheer
+    ///   escarpment, for the relief shading.
+    /// * **A sea** down the east edge, wide enough that its middle
+    ///   ([`World::TEST_OPEN_WATER`]) is open water with a coast in sight. Open
+    ///   sea *out* of sight of land needs ~40 km of water, which no one-screen
+    ///   map holds; check that one in mid Bass Strait.
+    /// * **Wild country** to the south: forest for a second yard
+    ///   ([`World::TEST_YARD2`]), its pond, and the wild colonies, swarm and
+    ///   bait hives `Wild::test_fixture` puts there, and a drone congregation
+    ///   ([`World::pinned_dca`]) that swirls all day, all year.
     pub fn test_map(seed: u32, rng: &mut impl Rng) -> World {
         use super::flora::GrowthForm;
 
@@ -1430,8 +1451,10 @@ impl World {
         let bare_row = H - 2;
         let hive_row = H - 1;
 
-        let mut world = World::flat(W, H, Terrain::Grass, Self::TEST_ELEVATION[0]);
+        let (mw, mh) = Self::TEST_SIZE;
+        let mut world = World::flat(mw, mh, Terrain::Grass, Self::TEST_ELEVATION[0]);
         world.seed = seed;
+        world.lay_test_country();
 
         // Every species, on the terrain its growth form belongs to, so the
         // overworld reads sensibly and each scene is entered the way the game
@@ -1497,8 +1520,76 @@ impl World {
             })
             .collect();
 
+        world.pinned_dca = Some(Self::TEST_DCA);
         world.set_all_explored(true);
         world
+    }
+
+    /// The test map's size: one screen of hexes at a zoom that still shows the
+    /// map markers' labels.
+    pub const TEST_SIZE: (i32, i32) = (56, 36);
+    /// The test map's second yard, in the wild country.
+    pub const TEST_YARD2: (i32, i32) = (14, 28);
+    /// The second yard's pond.
+    const TEST_POND: (i32, i32) = (16, 26);
+    /// The test map's always-on drone congregation.
+    pub const TEST_DCA: (i32, i32) = (24, 30);
+    /// Open water on the test map, out of the shallows with a coast in sight.
+    pub const TEST_OPEN_WATER: (i32, i32) = (48, 18);
+    /// Where the test map's sea begins.
+    const TEST_SEA_X: i32 = 40;
+    /// Where the test map's wild country begins.
+    const TEST_WILD_Y: i32 = 18;
+
+    /// Everything on the test map outside the showcase: the mountains, the
+    /// sea and the wild country. See [`World::test_map`].
+    fn lay_test_country(&mut self) {
+        let (mw, mh) = Self::TEST_SIZE;
+        for y in 0..mh {
+            for x in 0..mw {
+                let (terrain, elevation) = if x >= Self::TEST_SEA_X {
+                    (Terrain::Water, 0.0)
+                } else if y >= Self::TEST_WILD_Y {
+                    (Terrain::Forest, 420.0)
+                } else if x >= 9 {
+                    Self::test_mountain(x, y)
+                } else {
+                    continue;
+                };
+                if let Some(t) = self.get_mut(x, y) {
+                    t.terrain = terrain;
+                    t.elevation = elevation;
+                }
+            }
+            self.touch_row(y);
+        }
+        let pond = Self::TEST_POND;
+        if let Some(t) = self.get_mut(pond.0, pond.1) {
+            t.terrain = Terrain::Water;
+            t.elevation = 380.0;
+        }
+        self.touch_row(pond.1);
+    }
+
+    /// The test map's mountains at `(x, y)`: a 1.7 km cone that rises from
+    /// the valley in eight hexes, and east of it a plateau that ends in a
+    /// kilometre-high cliff one row deep.
+    fn test_mountain(x: i32, y: i32) -> (Terrain, f32) {
+        let d = super::hex::distance((x, y), (20, 8)) as f32;
+        let cone = 150.0 + 1550.0 * (1.0 - d / 8.0).max(0.0);
+        let plateau = if (29..=37).contains(&x) {
+            if y < 9 { 1250.0 } else { 120.0 }
+        } else {
+            150.0
+        };
+        let e = cone.max(plateau);
+        let terrain = match e {
+            e if e >= 1100.0 => Terrain::Moor,
+            e if e >= 600.0 => Terrain::Hill,
+            e if e >= 300.0 => Terrain::Forest,
+            _ => Terrain::Grass,
+        };
+        (terrain, e)
     }
 
     /// Elevation per [`Terrain`] on the test map, in metres and in the same
@@ -1904,6 +1995,7 @@ impl World {
             flora_plan: Vec::new(),
             active: Vec::new(),
             rows: Default::default(),
+            pinned_dca: None,
         };
         world.place_hive(start);
         // No date yet, so no ceilings to compare against: queue everything and
@@ -2947,9 +3039,27 @@ mod tests {
         // A bare tile of each terrain, with no flowers on it, is the only way
         // to reach the no-flower scenes -- open water above all.
         assert!(
-            w.flowers(w.w / 2, w.h - 2).is_none(),
+            w.flowers(3, 4).is_none(),
             "the bare water tile must stay bare"
         );
+    }
+
+    /// The test map's mountains are there to test the relief shading, so
+    /// they must hold a real cliff: a kilometre between neighbouring tiles.
+    #[test]
+    fn the_test_map_has_a_cliff() {
+        let mut rng = StdRng::seed_from_u64(4);
+        let w = World::test_map(4, &mut rng);
+        let mut drop = 0.0f32;
+        for (x, y, t) in w.tiles_in(0, 0, w.w, w.h) {
+            if let Some(n) = w.get(x, y + 1)
+                && t.terrain != Terrain::Water
+                && n.terrain != Terrain::Water
+            {
+                drop = drop.max((t.elevation - n.elevation).abs());
+            }
+        }
+        assert!(drop >= 1000.0, "the steepest step is only {drop} m");
     }
 
     /// The test map is a viewer, so every species has to be showing its

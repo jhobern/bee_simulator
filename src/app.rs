@@ -233,6 +233,9 @@ impl SlotSummary {
     }
 }
 
+/// How many game-days into spring a test-map game starts.
+const TEST_MAP_DAYS_IN: u64 = 8;
+
 /// The sandbox starts the player with this much money to buy woodenware.
 const STARTING_WALLET: u64 = 1000;
 
@@ -1193,7 +1196,12 @@ impl App {
             MapKind::TestMap => World::test_map(seed, &mut rng),
         };
         let worldgen_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let clock = Clock::new();
+        let mut clock = Clock::new();
+        if map == MapKind::TestMap {
+            // Far enough in that the wild fixture's sightings can be days
+            // old, and still spring.
+            clock.tick += TEST_MAP_DAYS_IN * crate::sim::TICKS_PER_DAY;
+        }
         let mut hive = Hive::new(world.hive_pos, clock.tick, &mut rng);
         hive.water_source = world.nearest_water(world.hive_pos);
         let cursor = world.hive_pos;
@@ -1204,7 +1212,11 @@ impl App {
         // apiary gets its own.
         let mut home = Apiary::with_hive(hive);
         home.stores.extractor = true;
-        let wild = Wild::seeded(&world, world.hive_pos, &clock, seed as u64);
+        let wild = if map == MapKind::TestMap {
+            Wild::test_fixture(&clock, seed as u64)
+        } else {
+            Wild::seeded(&world, world.hive_pos, &clock, seed as u64)
+        };
         let mut app = App {
             world,
             seed,
@@ -1266,8 +1278,21 @@ impl App {
             rng,
             congregations: Vec::new(),
         };
+        if map == MapKind::TestMap {
+            app.dress_test_map();
+        }
         app.refresh_drones();
         app
+    }
+
+    /// The test map's second yard, out in the wild country, and a ute to move
+    /// hives between the two, so the Move hives window has something to do.
+    fn dress_test_map(&mut self) {
+        let pos = World::TEST_YARD2;
+        let mut hive = Hive::new(pos, self.clock.tick, &mut self.rng);
+        hive.water_source = self.world.nearest_water(pos);
+        self.apiaries.push(Apiary::with_hive(hive));
+        self.vehicles.push(Vehicle::Ute);
     }
 
     // --- save / load ------------------------------------------------------

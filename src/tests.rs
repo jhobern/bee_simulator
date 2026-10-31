@@ -5829,7 +5829,7 @@ fn lod_cost_report() {
 }
 
 /// The test map is a fixture, but it is also a map the player can actually
-/// play: a hand-laid grid of 35 tiles is small enough that a careless
+/// play: a hand-laid map of one screen is small enough that a careless
 /// assumption about map size (or about there being land in every direction)
 /// would show up as a panic rather than a wrong number. Run a month on it.
 #[test]
@@ -5850,12 +5850,82 @@ fn a_game_runs_on_the_test_map() {
         app.current_hive().population() > 0,
         "the colony died inside a month on the test map"
     );
+    // The wild country has no flowers, but its colonies are fed.
+    assert!(
+        app.wild.colonies.iter().filter(|c| !c.dead).count() >= 4,
+        "the test map's wild colonies starved"
+    );
     // Every tile is inside the foragers' reach on a map this small, so a month
     // of flying should have drawn something in from somewhere.
     assert!(
         app.world.flora_sites.len() == crate::sim::flora::Species::ALL.len(),
         "the test map should still hold exactly one patch per species"
     );
+}
+
+/// The test map's wild country is there to be looked at, so it has to hold
+/// still: a second yard and a ute, colonies whose labels read today, 2 and 7
+/// days ago a day in, a ghost, a swarm that waits, a full bait hive, and a
+/// drone congregation swirling on a winter night. None of it may sit where
+/// it could forage the showcase.
+#[test]
+fn the_test_map_shows_the_wild_country() {
+    use crate::sim::migration::Vehicle;
+    use crate::sim::wild::FORAGE_RADIUS;
+    use crate::sim::{MapKind, TICKS_PER_DAY, World, hex};
+
+    let mut app = App::with_seed_map(3, MapKind::TestMap);
+    assert_eq!(app.apiaries.len(), 2, "the second yard is missing");
+    assert_eq!(app.apiaries[1].pos, World::TEST_YARD2);
+    assert!(app.vehicles.contains(&Vehicle::Ute));
+    for c in &app.wild.colonies {
+        for &i in &app.world.flora_sites {
+            let site = ((i as i32) % app.world.w, (i as i32) / app.world.w);
+            assert!(
+                hex::distance(c.pos, site) > FORAGE_RADIUS,
+                "a wild colony at {:?} can forage the showcase",
+                c.pos
+            );
+        }
+    }
+
+    for _ in 0..TICKS_PER_DAY {
+        app.tick();
+    }
+    let now = app.clock.tick;
+    let at = |p: (i32, i32)| {
+        app.wild
+            .colonies
+            .iter()
+            .find(|c| c.pos == p)
+            .unwrap_or_else(|| panic!("no wild colony at {p:?}"))
+    };
+    let ago = |p| at(p).seen.map(|s| s.days_ago(now));
+    assert_eq!(
+        ago((16, 30)),
+        Some(0),
+        "the colony by the yard is seen daily"
+    );
+    assert_eq!(ago((4, 24)), Some(2));
+    assert_eq!(ago((34, 22)), Some(7));
+    assert!(!at((16, 30)).dead && !at((34, 22)).dead);
+    assert!(at((6, 34)).dead, "the ghost came back to life");
+    let swarm = app.wild.hanging().next().expect("the swarm moved on");
+    assert!(swarm.seen.is_some(), "nobody saw the swarm by the yard");
+    assert!(
+        app.wild.baits.iter().any(|b| b.seen_full),
+        "the full bait hive by the yard was not seen full"
+    );
+
+    // Winter, at midnight: the pinned congregation still flies.
+    app.clock.tick += 30 * TICKS_PER_DAY - app.clock.tick % TICKS_PER_DAY;
+    app.refresh_drones();
+    let dca = app
+        .congregations
+        .iter()
+        .find(|d| d.pos == World::TEST_DCA)
+        .expect("the pinned congregation is gone");
+    assert!(dca.always && dca.drones > 0.0);
 }
 
 /// The audit of the comb's render stamp: **one stamp never names two different
