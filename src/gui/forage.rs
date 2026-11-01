@@ -373,7 +373,8 @@ struct WildHere {
     drones: Option<usize>,
     /// A seen wild colony's hollow tree, and its bees (none once dead).
     hollow: Option<f32>,
-    /// The player's bait hive, and whether a swarm has moved in.
+    /// The player's bait hive, and whether it holds a swarm the player has
+    /// seen there and that is still there.
     bait: Option<bool>,
     /// How willing the bees here are to fly, 0..=1.
     flying: f32,
@@ -420,7 +421,7 @@ fn wild_here(app: &App, tile: (i32, i32)) -> WildHere {
         .baits
         .iter()
         .find(|b| b.pos == tile)
-        .map(|b| b.seen_full);
+        .map(|b| b.seen_full && b.caught.is_some());
     WildHere {
         drones,
         hollow,
@@ -6832,7 +6833,13 @@ mod scene_cache_tests {
         );
         let (with, title) = frame(&mut app);
         assert!(title.contains("a swarm is hanging here"), "{title}");
+        // Seen there, but since flown: not there any more.
         for s in &mut app.wild.swarms {
+            s.gone = true;
+        }
+        assert!(hanging_swarm(&app, TEST_SWARM).is_none(), "gone");
+        for s in &mut app.wild.swarms {
+            s.gone = false;
             s.seen = None;
         }
         assert!(hanging_swarm(&app, TEST_SWARM).is_none());
@@ -6900,6 +6907,29 @@ mod scene_cache_tests {
         assert_eq!(wild_here(&app, dead).hollow, Some(0.0));
         assert_eq!(wild_here(&app, full).bait, Some(true));
         assert_eq!(wild_here(&app, empty).bait, Some(false));
+        // Bees are only drawn where they were seen and still are: a swarm
+        // moved in unseen, or one seen and since gone, leaves the box empty.
+        {
+            let swarm = app
+                .wild
+                .baits
+                .iter()
+                .find(|b| b.pos == full)
+                .unwrap()
+                .caught;
+            let mut probe = |seen: bool, there: bool| {
+                let i = app.wild.baits.iter().position(|b| b.pos == empty).unwrap();
+                let was = (app.wild.baits[i].seen_full, app.wild.baits[i].caught);
+                app.wild.baits[i].seen_full = seen;
+                app.wild.baits[i].caught = if there { swarm } else { None };
+                let got = wild_here(&app, empty).bait;
+                (app.wild.baits[i].seen_full, app.wild.baits[i].caught) = was;
+                got
+            };
+            assert_eq!(probe(false, true), Some(false), "moved in unseen");
+            assert_eq!(probe(true, false), Some(false), "seen, since gone");
+            assert_eq!(probe(true, true), Some(true));
+        }
         assert_eq!(
             wild_here(&app, (0, 0)),
             WildHere {
