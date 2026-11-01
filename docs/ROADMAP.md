@@ -906,7 +906,9 @@ A colony counts as seen when:
   they fly (an empty hollow once it has died). A bait hive is a box on a post,
   with bees at its slot once a swarm has moved in. Over or beside a
   congregation area, a cloud of drones loops high overhead while they fly. The
-  title strip names each one.
+  title strip names each one. Bees are only drawn where the player has seen them
+  and they still are: a swarm that has flown, or one that moved into a bait
+  hive unseen, is not drawn (the map keeps its last sighting).
 - **Wild foragers on the map:** cosmetic, near-black bees fly out from each
   seen, living wild colony to what is in bloom within 4 hexes (or just nearby)
   and home again. There are more of them for bigger colonies in better flying
