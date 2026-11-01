@@ -901,7 +901,22 @@ A colony counts as seen when:
   any tile) opens a menu of that tile's trips. Unavailable trips are greyed out
   with the reason. Hovering the tile lists what is known there.
 - **Forage scene:** a swarm the player has seen hangs in its tile's scene as
-  a beard of bees on a bough, sized by the swarm.
+  a beard of bees on a bough, sized by the swarm. A seen wild colony is a
+  hollow in an old gum at the edge of the frame, with bees at the hole while
+  they fly (an empty hollow once it has died). A bait hive is a box on a post,
+  with bees at its slot once a swarm has moved in. Over or beside a
+  congregation area, a cloud of drones loops high overhead while they fly. The
+  title strip names each one.
+- **Wild foragers on the map:** cosmetic, near-black bees fly out from each
+  seen, living wild colony to what is in bloom within 4 hexes (or just nearby)
+  and home again. There are more of them for bigger colonies in better flying
+  weather, up to 12 a colony. The sim still forages for them in bulk.
+- **Map bees by zoom:** far out, a bee is a dot. At mid zoom (hex 9–24 px) it
+  is a pointed dart facing where it flies, with a fading trail in flight. Close
+  in (hex ≥ 24 px) it is a sprite from the bee sheet, wings beating in flight.
+  Wild bees are dark in every style. Sprites are capped below the full vector
+  bee's size, so close-in zoom costs ~0.5 ms per 5,000 bees, down from ~14 ms
+  for the old large circles.
 - **Congregation areas:** hovering one explains what it is and how busy it is.
 - **Alerts:** a newly seen hanging swarm is a time-limited, actionable
   notification.

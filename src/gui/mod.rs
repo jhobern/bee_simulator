@@ -14,6 +14,7 @@ mod flora_art;
 mod flower;
 mod forage;
 mod hex;
+mod map_bees;
 mod menu;
 mod operation;
 mod overlay;
