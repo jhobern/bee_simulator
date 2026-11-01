@@ -485,6 +485,11 @@ impl Wild {
         w.sky.forage_factor() * daylight * warmth
     }
 
+    /// How willing the bees at `pos` are to fly right now, 0..=1.
+    pub fn flying_at(&self, clock: &Clock, pos: (i32, i32)) -> f32 {
+        self.flying(clock, region_of(pos.0, pos.1))
+    }
+
     /// Each living colony's foragers strip a share of what is in bloom around
     /// it, in proportion to how much each patch holds.
     fn forage(&mut self, clock: &Clock, world: &mut World) {

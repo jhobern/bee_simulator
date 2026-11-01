@@ -718,6 +718,12 @@ starts 8 days into spring, and holds every pending eye-check that a map can:
   explanation. Click the full bait at (11,30) for its menu (Collect, Explore,
   Set a bait). Right-click any tile for one. Use "🔍 Look here" on the swarm
   at (12,26) to see it hanging in the forage scene.
+- **Wild things in the forage scene:** "🔍 Look here" at (24,30) for the drone
+  cloud, (16,30) for the hollow tree, (6,34) for the dead colony's empty
+  hollow, and the baits at (11,30) (taken) and (24,25) (empty).
+- **Map bees:** zoom through hex 9 and 24 px for the dot, dart and sprite
+  styles. Near-black wild foragers fly round (16,30) and the other colonies in
+  flying weather.
 - Also: the "🐝 Wild colonies…" window, the "Local drones" line in either
   yard's hive panel, and the greyed split button.
 
@@ -731,6 +737,13 @@ Built as ROADMAP §11 "Drone pool — built" describes. Still open:
   swarm in the forage scene. The swarm was checked once in an offscreen
   render at 13:00. Still to check: dusk, night, and how much it sways and
   shimmers in motion.
+- Eye-check (added since): the forage scene's drone cloud, hollow tree and
+  bait box, each checked once in an offscreen render at 14:00. Also the map
+  bees' dot/dart/sprite tiers, checked in an offscreen sheet, and the wild
+  foragers, which have not been looked at in motion. The tier thresholds
+  (`DART_FROM` 9, `SPRITE_FROM` 24 in `gui/map_bees.rs`) are guesses to tune.
+  Darts cost ~5 ms per 5,000 bees against ~1 ms for dots; they are
+  hand-built, with no anti-aliasing.
 - Balance pass on `MATING_RANGE`, `BACKGROUND`, `FERAL`, `DCA_*`.
 - The rest of genetics phase 2: unlock, rearing jobs, mating losses, surplus.
 

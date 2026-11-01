@@ -43,6 +43,7 @@
 
 mod pollinators;
 mod swarm;
+mod wild;
 
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
@@ -248,6 +249,10 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
         );
         ui.data_mut(|d| d.insert_temp(scene_cache_id(), cache));
         painter.extend(scene.back.iter().cloned());
+        let near = wild_here(app, (tx, ty));
+        if let Some(n) = near.drones {
+            wild::draw_congregation(&painter, rect, &air, time, seed, n);
+        }
         let anchors = scene.anchors.clone();
 
         // Bees only work a tile that is actually blooming; when it is, seat the
@@ -292,6 +297,13 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
         // drawn *over* the bees, which is why the cached scene comes in two
         // halves rather than one.
         painter.extend(scene.front.iter().cloned());
+        // A wild colony's hollow tree and the player's bait hive, close by.
+        if let Some(bees) = near.hollow {
+            wild::draw_hollow(&painter, rect, &air, time, seed, bees, near.flying);
+        }
+        if let Some(full) = near.bait {
+            wild::draw_bait(&painter, rect, horizon, &air, time, seed, full, near.flying);
+        }
         // A swarm the player knows is hanging here, on a bough in the
         // foreground.
         if let Some(s) = hanging_swarm(app, (tx, ty)) {
@@ -323,6 +335,14 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
         Some(_) if explored => format!("{title} · a swarm is hanging here"),
         _ => title,
     };
+    let title = if explored {
+        wild_here(app, (tx, ty))
+            .notes()
+            .iter()
+            .fold(title, |t, n| format!("{t} · {n}"))
+    } else {
+        title
+    };
     // Labels sit over a painted scene now, so they carry their own shadow.
     shadowed_text(
         &painter,
@@ -343,6 +363,70 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
 
     // Weather drawn in front, matching the map.
     overlay::precip(&painter, rect, app.weather().sky, time as f64);
+}
+
+/// The wild things the player knows of on `tile`, as the forage scene shows
+/// them.
+#[derive(Debug, Default, PartialEq)]
+struct WildHere {
+    /// Drones to draw overhead, if a congregation area is over or beside it.
+    drones: Option<usize>,
+    /// A seen wild colony's hollow tree, and its bees (none once dead).
+    hollow: Option<f32>,
+    /// The player's bait hive, and whether a swarm has moved in.
+    bait: Option<bool>,
+    /// How willing the bees here are to fly, 0..=1.
+    flying: f32,
+}
+
+impl WildHere {
+    /// The title strip's notes for these.
+    fn notes(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        match self.drones {
+            Some(0) => out.push("a drone congregation area (quiet now)"),
+            Some(_) => out.push("drones congregating overhead"),
+            None => {}
+        }
+        match self.hollow {
+            Some(b) if b > 0.0 => out.push("a wild colony in a hollow tree"),
+            Some(_) => out.push("an empty hollow where a wild colony was"),
+            None => {}
+        }
+        match self.bait {
+            Some(true) => out.push("your bait hive, taken by a swarm"),
+            Some(false) => out.push("your bait hive, empty"),
+            None => {}
+        }
+        out
+    }
+}
+
+fn wild_here(app: &App, tile: (i32, i32)) -> WildHere {
+    let drones = super::world::dca_near(app, tile).map(|d| {
+        wild::drone_count(
+            d.drones,
+            super::world::dca_flight(d, app.clock.time_of_day()),
+        )
+    });
+    let hollow = app
+        .wild
+        .colonies
+        .iter()
+        .find(|c| c.pos == tile && c.seen.is_some())
+        .map(|c| if c.dead { 0.0 } else { c.bees() });
+    let bait = app
+        .wild
+        .baits
+        .iter()
+        .find(|b| b.pos == tile)
+        .map(|b| b.seen_full);
+    WildHere {
+        drones,
+        hollow,
+        bait,
+        flying: app.wild.flying_at(&app.clock, tile),
+    }
 }
 
 /// The swarm hanging on `tile` that the player has seen there, if any.
@@ -6741,43 +6825,18 @@ mod scene_cache_tests {
         for _ in 0..crate::sim::time::TICKS_PER_DAY {
             app.tick();
         }
-        app.resource_tile = Some(TEST_SWARM);
-        app.cursor = TEST_SWARM;
-        let frame = |app: &crate::App| -> (usize, String) {
-            let ctx = egui::Context::default();
-            let input = egui::RawInput {
-                screen_rect: Some(RECT),
-                time: Some(1.0),
-                ..Default::default()
-            };
-            let out = ctx.run_ui(input, |ui| {
-                ui.scope(|ui| {
-                    ui.set_min_size(RECT.size());
-                    draw_forage(ui, app, 0.0);
-                });
-            });
-            let mut verts = 0;
-            let mut text = String::new();
-            for c in &out.shapes {
-                match &c.shape {
-                    Shape::Mesh(m) => verts += m.vertices.len(),
-                    Shape::Text(t) => text += t.galley.text(),
-                    _ => {}
-                }
-            }
-            (verts, text)
-        };
+        let frame = |app: &mut crate::App| forage_frame(app, TEST_SWARM);
         assert!(
             hanging_swarm(&app, TEST_SWARM).is_some(),
             "the swarm was not seen"
         );
-        let (with, title) = frame(&app);
+        let (with, title) = frame(&mut app);
         assert!(title.contains("a swarm is hanging here"), "{title}");
         for s in &mut app.wild.swarms {
             s.seen = None;
         }
         assert!(hanging_swarm(&app, TEST_SWARM).is_none());
-        let (without, title) = frame(&app);
+        let (without, title) = frame(&mut app);
         assert!(!title.contains("swarm"), "{title}");
         // Hundreds of bees at four vertices each, and the core.
         assert!(
@@ -6785,6 +6844,108 @@ mod scene_cache_tests {
             "the swarm added {} vertices",
             with as i64 - without as i64
         );
+    }
+
+    /// One headless frame of `tile`'s forage scene: its mesh vertices plus
+    /// one for every other shape, and all of its text.
+    fn forage_frame(app: &mut crate::App, tile: (i32, i32)) -> (usize, String) {
+        app.resource_tile = Some(tile);
+        app.cursor = tile;
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(RECT),
+            time: Some(1.0),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| {
+            ui.scope(|ui| {
+                ui.set_min_size(RECT.size());
+                draw_forage(ui, app, 0.0);
+            });
+        });
+        let mut verts = 0;
+        let mut text = String::new();
+        for c in &out.shapes {
+            match &c.shape {
+                Shape::Mesh(m) => verts += m.vertices.len(),
+                Shape::Text(t) => text += t.galley.text(),
+                _ => verts += 1,
+            }
+        }
+        (verts, text)
+    }
+
+    /// The test map's congregation area, wild colonies and bait hives each
+    /// show in their tile's forage scene and name themselves in its title,
+    /// and leave it once gone.
+    #[test]
+    fn wild_things_show_in_their_forage_scenes() {
+        use crate::sim::wild::{TEST_BAITS, TEST_COLONIES};
+        let mut app = crate::App::with_seed_map(3, MapKind::TestMap);
+        for _ in 0..crate::sim::time::TICKS_PER_DAY {
+            app.tick();
+        }
+        let dca = crate::sim::world::World::TEST_DCA;
+        let (live, dead) = (TEST_COLONIES[0].0, TEST_COLONIES[4].0);
+        let (full, empty) = (TEST_BAITS[0].0, TEST_BAITS[1].0);
+
+        assert!(wild_here(&app, dca).drones.is_some());
+        let beside = hex::neighbors(dca.0, dca.1)[0];
+        assert!(wild_here(&app, beside).drones.is_some(), "beside the area");
+        // A dead colony's hollow stands empty, whatever it is booked with.
+        for c in app.wild.colonies.iter_mut().filter(|c| c.dead) {
+            c.summer = 5000.0;
+        }
+        assert!(wild_here(&app, live).hollow.is_some_and(|b| b > 0.0));
+        assert_eq!(wild_here(&app, dead).hollow, Some(0.0));
+        assert_eq!(wild_here(&app, full).bait, Some(true));
+        assert_eq!(wild_here(&app, empty).bait, Some(false));
+        assert_eq!(
+            wild_here(&app, (0, 0)),
+            WildHere {
+                flying: wild_here(&app, (0, 0)).flying,
+                ..Default::default()
+            }
+        );
+
+        let before: Vec<_> = [dca, live, dead, full, empty]
+            .iter()
+            .map(|&t| forage_frame(&mut app, t))
+            .collect();
+        for (want, (_, title)) in [
+            "drone",
+            "a wild colony in a hollow tree",
+            "an empty hollow",
+            "your bait hive, taken by a swarm",
+            "your bait hive, empty",
+        ]
+        .iter()
+        .zip(&before)
+        {
+            assert!(title.contains(want), "{want:?} not in {title}");
+        }
+
+        app.congregations.clear();
+        app.wild.colonies.iter_mut().for_each(|c| c.seen = None);
+        app.wild.baits.clear();
+        for (&t, (with, _)) in [dca, live, dead, full, empty].iter().zip(&before) {
+            assert_eq!(
+                wild_here(&app, t),
+                WildHere {
+                    flying: wild_here(&app, t).flying,
+                    ..Default::default()
+                }
+            );
+            let (without, title) = forage_frame(&mut app, t);
+            assert!(
+                !title.contains("hollow") && !title.contains("bait") && !title.contains("drone"),
+                "{title}"
+            );
+            // The cloud may be empty off-hours, but the trunk and box are not.
+            if t != dca {
+                assert!(*with > without, "{t:?}: {with} vs {without}");
+            }
+        }
     }
 
     /// Draw one headless frame of the forage scene into `ctx` at wall-clock
