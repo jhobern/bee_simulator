@@ -165,6 +165,19 @@ no probe caught, and forage 1.8 µs cheaper. That is the price of the features,
 not a slip, and far inside the 256× budget. The ~27 ms day-turn tick is
 unchanged and is still the single largest stall in the sim.
 
+**How many hives fit 256×** (2 November 2026, `lod_cost_report` with
+`LOD_HIVES`, fast tier, same set-up). The budget is ~780 µs per tick:
+
+| Hives | Bees | fast µs/tick | fast max speed |
+|---|---|---|---|
+| 16 | 20,291 | ~329 | ~608× |
+| 24 | 46,784 | ~516 | ~388× |
+| 32 | 73,687 | ~975 | ~205× |
+
+The crossover is about 28 hives. Cost follows bees, not hives, so a strong
+summer apiary reaches it sooner. These are sim-only figures: they leave out
+render cost, and hives spread over several apiaries were not measured.
+
 Where the time goes (per tick, measured with temporary timers, now removed):
 - **Forage dominates.** Before the tuning: detailed ~1200 (bee loop ~1010,
   dispatch ~130), fast ~360 (bee loop ~270, dispatch ~90).

@@ -12,7 +12,7 @@ A rule that governs this file as much as the code: **nobody working on this
 project can see the screen.** "It looks better" is never evidence. Where a number
 appears below it was measured, and where something is a guess it says so.
 
-Current as of **20 October 2026**.
+Current as of **3 November 2026**.
 
 ---
 
@@ -761,27 +761,63 @@ Built as ROADMAP §11 "Drone pool — built" describes. Still open:
   shimmers in motion.
 - Eye-check (added since): the forage scene's drone cloud, hollow tree and
   bait box, each checked once in an offscreen render at 14:00. Also the map
-  bees' dot/dart/sprite tiers, checked in an offscreen sheet, and the wild
-  foragers, which have not been looked at in motion. The tier thresholds
-  (`DART_FROM` 6, `SPRITE_FROM` 16 in `gui/map_bees.rs`) now cross-fade over
-  `DART_BLEND`/`SPRITE_BLEND`; still to eye-check in motion. Also unchecked
-  in motion: foragers working their tile's blossoms (`map_bees::Patch`, on
-  the forage scene's `work_route`), bowed flights from each box's entrance,
-  the Langstroth yard glyph (`world::Yard`, up to `YARD_MAX` boxes), and the
-  status panel's scroll area
-  Also unchecked in motion: wild nests' fliers leaving the forage scene's
-  frame (`forage::wild::flight`), and the painted swarm glyph on the map
-  (`world::draw_swarm`).
-  The map draws one agent in `MAP_BEE_EVERY` (4) of the player's bees out of
-  the hive; wild and bait-hive foragers fly only to blossoms the map shows,
-  and set out from the nest only on trips begun in flying weather
-  (`WildTrip::launched`). Both untuned by eye.
+  bees' dot/dart/sprite tiers, checked in an offscreen sheet. The map's
+  later work is listed under "Overworld map and wild-nest polish" below.
   Darts are hand-built, with no anti-aliasing. Re-measured with
   `map_bee_cost_report` (release, 5,000 bees, CPU: build plus egui
   tessellation): dots ~0.57 ms, darts ~0.43 ms, sprites ~0.40 ms. The ~5 ms
   for darts recorded earlier does not reproduce, so they need no speed-up.
 - Balance pass on `MATING_RANGE`, `BACKGROUND`, `FERAL`, `DCA_*`.
 - The rest of genetics phase 2: unlock, rearing jobs, mating losses, surplus.
+
+### Overworld map and wild-nest polish — done, owner eye-check pending
+
+Built 2 November 2026 (`94c717e`, `fe9f5d8`, `ae0d532`) after owner
+screenshots. Each was checked only in still offscreen renders, or not at all.
+None has been seen in motion. Still open:
+
+- **Bee style switches** (`gui/map_bees.rs`): `DART_FROM` 6 and
+  `SPRITE_FROM` 16, cross-fading over `DART_BLEND` 1.5 and `SPRITE_BLEND` 4.
+  The owner found the old 9/24 hard switches jarring. Tune by eye while
+  zooming.
+- **Foragers on their flowers**: `map_bees::Patch` reuses the forage scene's
+  `forage::work_route`. Flights are bowed (`map_bees::bowed`) and run from
+  each box's entrance to the bee's perch on the flower.
+- **Drawn density**:
+  - The map draws one agent in `MAP_BEE_EVERY` (4) of the player's bees that
+    are out of the hive, i.e. one dot per 40 real bees, chosen per bee for
+    life by `on_map`.
+  - Wild nests draw one per ~300 bees (`wild_forager_count`, capped at
+    `WILD_FORAGERS_MAX` 12), so a wild colony looks thinner than a hive of
+    the same size. Decide whether to put both on one scale.
+  - In a 12-hive render the fliers all but buried the yard. Check a big
+    operation in April.
+- **Wild and bait-hive map foragers** (`world::wild_trips`):
+  - They fly only to explored tiles in bloom, the tiles the map draws
+    blossoms on. With none in reach, none are drawn.
+  - Each sets out from the nest only on a trip begun in flying weather
+    (`WildTrip::launched`), looked up on the game clock no more than
+    `WILD_LOOKBACK_TICKS` (60) back. Check the dawn ramp and dusk return at
+    1× and 256×.
+- **Apiary glyph** (`world::Yard`): painted Langstroth boxes, one per hive up
+  to `YARD_ROW` (4), then more rows up to `YARD_MAX` (12). It is painted after
+  the bees.
+- **Swarm glyph** (`world::draw_swarm`): it replaces the 🐝 emoji. It was
+  rendered by a rasterizer that ignored textures, so its small discs showed
+  as squares. Check it at real zooms.
+- **Forage scene, wild nests** (`forage::wild::flight`): fliers at a hollow or
+  bait hive leave the frame and come back from another direction. Bees at a
+  hollow leave on the clearing side.
+- **Drone hours**: the test map's pinned congregation area now flies only
+  11:00–18:00 like any other (the `always` flag is gone), though it keeps its
+  drones in every season.
+- **Status panel**: now in a `ScrollArea`. Check that it scrolls to the foot
+  of a long hive panel.
+- **Offscreen renders**: the scratch renderers used for these checks were
+  deleted, not committed. To recreate one, run an `egui::Context` with
+  `run_ui`, then `tessellate`, then rasterize the triangles to PPM. Call
+  `bee::set_sprites(&ctx, true)` and sample the font texture, or sprites and
+  small discs come out wrong.
 
 ### A lod-dependent relief strength — done, owner eye-check pending
 
