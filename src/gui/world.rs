@@ -1222,6 +1222,9 @@ pub fn draw_overworld(
                 // `from.lerp(to, progress)` each tick), advanced by `sub_tick`
                 // so it glides between ticks.
                 bee_id = bee_id.wrapping_add(1);
+                if !on_map(forager_key(bee)) {
+                    continue;
+                }
                 let (bc, heading, flying) = match bee.state {
                     // Bees at home are inside the box, out of sight; skipping them
                     // keeps a big operation from painting tens of thousands of dots
@@ -1304,7 +1307,8 @@ pub fn draw_overworld(
             }
         }
     }
-    // Wild colonies' foragers, out to what is in bloom nearby and home again
+    // Wild colonies' and taken bait hives' foragers, out to what is in bloom
+    // nearby and home again
     // (ROADMAP §12). Cosmetic: the sim forages for them in bulk.
     let reach = cull.expand(size * WILD_TRIP_REACH as f32 * 2.0);
     for t in wild_trips(app, |p| reach.contains(view.tile_center(p.0, p.1))) {
@@ -1313,6 +1317,9 @@ pub fn draw_overworld(
             view.tile_center(t.to.0, t.to.1),
         );
         let trip = time as f32 * t.speed + t.phase;
+        if !t.launched(app, trip) {
+            continue;
+        }
         let (at, flying, toward) = t.leg(trip.fract());
         let (at, heading, flying) = if bees.wanders() && cull.contains(b) {
             // At the far end she works the patch like any other forager, and
@@ -1326,17 +1333,18 @@ pub fn draw_overworld(
                 let start = (trip.floor() + 0.4 - t.phase) / t.speed;
                 let end = (trip.floor() + 0.6 - t.phase) / t.speed;
                 let perch = patch.place(t.id, if toward { start } else { end }).0;
-                let p = a.lerp(perch, at);
                 if toward {
-                    (p, super::map_bees::heading(a, perch), true)
+                    super::map_bees::bowed(a, perch, at, t.id)
                 } else {
-                    (p, super::map_bees::heading(perch, a), true)
+                    super::map_bees::bowed(perch, a, 1.0 - at, t.id ^ 1)
                 }
             }
+        } else if !flying {
+            (b, super::map_bees::heading(a, b), false)
         } else if toward {
-            (a.lerp(b, at), super::map_bees::heading(a, b), flying)
+            super::map_bees::bowed(a, b, at, t.id)
         } else {
-            (a.lerp(b, at), super::map_bees::heading(b, a), flying)
+            super::map_bees::bowed(b, a, 1.0 - at, t.id ^ 1)
         };
         if !cull.contains(at) {
             continue;
@@ -1588,6 +1596,17 @@ impl Yard {
     }
 }
 
+/// One agent in this many is drawn on the map. Each already stands for
+/// [`crate::sim::scale::REAL_BEES_PER_AGENT`] bees; drawn one for one, a big
+/// colony's foragers smother its flowers in a solid crust of bees.
+const MAP_BEE_EVERY: u32 = 4;
+
+/// Whether the bee with [`forager_key`] `key` is one of those drawn: the same
+/// ones for life, so none blink in and out.
+fn on_map(key: u32) -> bool {
+    (key.wrapping_mul(0x85EB_CA6B) >> 16).is_multiple_of(MAP_BEE_EVERY)
+}
+
 /// A key that stays with one bee for life, to keep her map wandering her own.
 /// Her place in the hive's list will not do: it shifts whenever a bee ahead of
 /// her is born or dies, and would send a whole field hopping at once.
@@ -1768,6 +1787,9 @@ fn menu_for(
 
 /// How far, in hexes, a wild forager is drawn flying from its colony.
 const WILD_TRIP_REACH: i32 = 4;
+/// How far back on the game clock a wild trip's start is looked up: at the
+/// fast speeds a trip of a few wall seconds would otherwise reach back days.
+const WILD_LOOKBACK_TICKS: f32 = 60.0;
 /// Wild foragers drawn per colony at most.
 const WILD_FORAGERS_MAX: usize = 12;
 
@@ -1780,9 +1802,30 @@ struct WildTrip {
     speed: f32,
     phase: f32,
     id: u32,
+    /// Her place in her colony's line: the `rank`th forager only flies when
+    /// the weather calls out more than `rank` of a colony of `bees`.
+    rank: usize,
+    bees: f32,
 }
 
 impl WildTrip {
+    /// Whether she set out on the trip she is `trip` trips into: she flies the
+    /// whole of one if the weather called her out when it began, so at first
+    /// light the foragers leave the nest a few at a time, and at dusk come
+    /// home rather than vanish. When it began is looked up on the game clock
+    /// at the current speed, but no more than [`WILD_LOOKBACK_TICKS`] back.
+    fn launched(&self, app: &App, trip: f32) -> bool {
+        let ago_secs = trip.fract() / self.speed;
+        let per_sec = app
+            .speed
+            .tick_interval()
+            .map_or(0.0, |d| 1.0 / d.as_secs_f32());
+        let ago = (ago_secs * per_sec).min(WILD_LOOKBACK_TICKS);
+        let mut then = app.clock;
+        then.tick = then.tick.saturating_sub(ago as u64);
+        self.rank < wild_forager_count(self.bees, app.wild.flying_at(&then, self.from))
+    }
+
     /// Where a forager is `t` (0..1) of the way through its trip: how far from
     /// home toward the flower (0..1), whether it is in the air, and whether it
     /// is heading out.
@@ -1804,44 +1847,59 @@ fn wild_forager_count(bees: f32, flying: f32) -> usize {
 }
 
 /// Every wild forager to draw: out of each wild colony the player has seen
-/// alive on explored ground and that `near` keeps, toward what is in bloom
-/// within [`WILD_TRIP_REACH`], or just out and about if nothing is.
+/// alive, and each bait hive they have seen taken, on explored ground that
+/// `near` keeps, to the blossoms the map shows within [`WILD_TRIP_REACH`].
+/// With none in reach to draw them to, none are drawn: they are off foraging
+/// somewhere out of sight.
 fn wild_trips(app: &App, near: impl Fn((i32, i32)) -> bool) -> Vec<WildTrip> {
     let month = app.clock.month();
+    let colonies = app
+        .wild
+        .colonies
+        .iter()
+        .filter(|c| !c.dead && c.seen.is_some())
+        .map(|c| (c.pos, c.bees(), c.id));
+    // A bait hive's ids are kept clear of the colonies'.
+    let baits = app
+        .wild
+        .baits
+        .iter()
+        .filter(|b| b.seen_full)
+        .filter_map(|b| b.caught.map(|c| (b.pos, c.bees, b.id | 0x8000_0000)));
     let mut out = Vec::new();
-    for c in &app.wild.colonies {
-        if c.dead || c.seen.is_none() || !app.world.explored(c.pos.0, c.pos.1) || !near(c.pos) {
+    for (pos, bees, id) in colonies.chain(baits) {
+        if !app.world.explored(pos.0, pos.1) || !near(pos) {
             continue;
         }
-        let n = wild_forager_count(c.bees(), app.wild.flying_at(&app.clock, c.pos));
+        // Every forager she has, flying or not: whether one is out is down to
+        // the weather when her trip began (`WildTrip::launched`).
+        let n = wild_forager_count(bees, 1.0);
         if n == 0 {
             continue;
         }
-        let around = hex::disc(c.pos.0, c.pos.1, WILD_TRIP_REACH);
-        let mut targets: Vec<(i32, i32)> = around
-            .iter()
-            .copied()
-            .filter(|&(x, y)| app.world.flowers(x, y).is_some_and(|f| f.in_bloom(month)))
+        // Exactly the tiles `sample_patch` draws a blossom on.
+        let targets: Vec<(i32, i32)> = hex::disc(pos.0, pos.1, WILD_TRIP_REACH)
+            .into_iter()
+            .filter(|&(x, y)| {
+                app.world.explored(x, y)
+                    && app.world.flowers(x, y).is_some_and(|f| f.in_bloom(month))
+            })
             .collect();
-        if targets.is_empty() {
-            targets = hex::disc(c.pos.0, c.pos.1, 2)
-                .into_iter()
-                .filter(|&p| p != c.pos && app.world.get(p.0, p.1).is_some())
-                .collect();
-        }
         if targets.is_empty() {
             continue;
         }
         for k in 0..n {
-            let mut st = ((c.id as u64) << 16) ^ k as u64;
+            let mut st = ((id as u64) << 16) ^ k as u64;
             let mut u = || crate::sim::flora::splitmix(&mut st);
             let pick = u() as usize % targets.len();
             out.push(WildTrip {
-                from: c.pos,
+                from: pos,
                 to: targets[pick],
                 speed: 0.05 + 0.05 * (u() % 1000) as f32 / 1000.0,
                 phase: (u() % 1000) as f32 / 1000.0,
-                id: c.id.wrapping_mul(31).wrapping_add(k as u32),
+                id: id.wrapping_mul(31).wrapping_add(k as u32),
+                rank: k,
+                bees,
             });
         }
     }
@@ -1923,9 +1981,9 @@ mod tests {
         );
     }
 
-    /// Seen, living wild colonies send foragers out on the map, toward what
-    /// is in bloom near them if anything is; dead or unseen ones, and any in
-    /// weather too poor to fly, send none.
+    /// Seen, living wild colonies and taken bait hives send foragers out on
+    /// the map, only to blossoms it shows near them; dead or unseen ones, any
+    /// with no blossom in reach, and any in weather too poor to fly, send none.
     #[test]
     fn wild_colonies_send_foragers_out_in_flying_weather() {
         assert_eq!(wild_forager_count(3000.0, 0.0), 0);
@@ -1941,24 +1999,15 @@ mod tests {
                 .colonies
                 .iter()
                 .filter(|c| !c.dead && c.seen.is_some())
-                .any(|c| app.wild.flying_at(&app.clock, c.pos) > 0.0)
+                .any(|c| app.wild.flying_at(&app.clock, c.pos) > 0.5)
         };
-        // Find a flying hour.
+        // Find a good flying hour.
         let mut n = 0;
         while !flies(&app) && n < 10 * crate::sim::time::TICKS_PER_DAY {
             app.tick();
             n += 1;
         }
         assert!(flies(&app), "no flying weather in ten days");
-        let trips = wild_trips(&app, |_| true);
-        assert!(!trips.is_empty());
-        for t in &trips {
-            let c = app.wild.colonies.iter().find(|c| c.pos == t.from).unwrap();
-            assert!(!c.dead && c.seen.is_some());
-            assert!(hex::distance(t.from, t.to) <= WILD_TRIP_REACH);
-        }
-        assert!(wild_trips(&app, |_| false).is_empty(), "off screen");
-
         // Something blooming within reach draws every forager there.
         let home = crate::sim::wild::TEST_COLONIES[0].0;
         let flower = hex::ring(home.0, home.1, 3)[0];
@@ -1975,6 +2024,36 @@ mod tests {
             forced_bloom: true,
         };
         app.world.set_flowers(flower.0, flower.1, patch);
+        // Unexplored, so the map draws no blossom there and nor do they go.
+        let hidden = hex::ring(home.0, home.1, 2)[0];
+        app.world.set_flowers(hidden.0, hidden.1, patch);
+        app.world.set_explored(hidden.0, hidden.1, false);
+        app.world.set_explored(flower.0, flower.1, true);
+        let trips = wild_trips(&app, |_| true);
+        assert!(!trips.is_empty());
+        for t in &trips {
+            let colony = app.wild.colonies.iter().find(|c| c.pos == t.from);
+            let bait = app.wild.baits.iter().find(|b| b.pos == t.from);
+            assert!(
+                colony.is_some_and(|c| !c.dead && c.seen.is_some())
+                    || bait.is_some_and(|b| b.seen_full && b.caught.is_some())
+            );
+            assert!(hex::distance(t.from, t.to) <= WILD_TRIP_REACH);
+            assert!(t.to != hidden, "to a blossom the map does not show");
+        }
+        assert!(wild_trips(&app, |_| false).is_empty(), "off screen");
+        // In flying weather some are out; at midnight a trip begun within the
+        // look-back was begun in the dark, so nobody set out on it.
+        app.speed = crate::app::Speed::Paused;
+        let out = |app: &App| trips.iter().filter(|t| t.launched(app, 0.5)).count();
+        assert!(out(&app) > 0, "none out in flying weather");
+        let mut night = App::with_seed_map(3, MapKind::TestMap);
+        night.wild = app.wild.clone();
+        night.clock = app.clock;
+        let day = crate::sim::time::TICKS_PER_DAY;
+        night.clock.tick += day - night.clock.tick % day;
+        assert_eq!(out(&night), 0, "out in the dark");
+
         // Out of reach, so ignored.
         for far in hex::ring(home.0, home.1, WILD_TRIP_REACH + 1) {
             if app.world.get(far.0, far.1).is_some() {
@@ -1992,6 +2071,34 @@ mod tests {
         assert!(
             !mine.is_empty() && mine.iter().all(|t| t.to == flower),
             "{mine:?}"
+        );
+        // A bait hive the player has seen taken sends hers out too.
+        let bait = app
+            .wild
+            .baits
+            .iter()
+            .find(|b| b.seen_full && b.caught.is_some());
+        if let Some(b) = bait {
+            let near_bloom = hex::disc(b.pos.0, b.pos.1, WILD_TRIP_REACH)
+                .into_iter()
+                .any(|(x, y)| {
+                    app.world.explored(x, y)
+                        && app
+                            .world
+                            .flowers(x, y)
+                            .is_some_and(|f| f.in_bloom(app.clock.month()))
+                });
+            if near_bloom && app.wild.flying_at(&app.clock, b.pos) > 0.0 {
+                assert!(wild_trips(&app, |_| true).iter().any(|t| t.from == b.pos));
+            }
+        }
+        // With nothing in bloom in reach, a colony sends nobody anywhere.
+        app.world.clear_flowers(flower.0, flower.1);
+        assert!(
+            wild_trips(&app, |_| true)
+                .iter()
+                .all(|t| t.from != home || t.to == flower),
+            "a forager flew to a bare tile"
         );
         // A dead colony sends none, whatever bees it is booked with.
         for c in app.wild.colonies.iter_mut().filter(|c| c.dead) {
@@ -2013,6 +2120,9 @@ mod tests {
         for c in &mut app.wild.colonies {
             c.seen = None;
         }
+        for b in &mut app.wild.baits {
+            b.seen_full = false;
+        }
         assert!(wild_trips(&app, |_| true).is_empty(), "unseen");
     }
 
@@ -2025,6 +2135,8 @@ mod tests {
             speed: 1.0,
             phase: 0.0,
             id: 0,
+            rank: 0,
+            bees: 3000.0,
         };
         assert_eq!(t.leg(0.0), (0.0, true, true));
         assert_eq!(t.leg(0.5), (1.0, false, true));

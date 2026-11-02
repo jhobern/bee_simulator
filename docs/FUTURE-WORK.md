@@ -772,6 +772,10 @@ Built as ROADMAP §11 "Drone pool — built" describes. Still open:
   Also unchecked in motion: wild nests' fliers leaving the forage scene's
   frame (`forage::wild::flight`), and the painted swarm glyph on the map
   (`world::draw_swarm`).
+  The map draws one agent in `MAP_BEE_EVERY` (4) of the player's bees out of
+  the hive; wild and bait-hive foragers fly only to blossoms the map shows,
+  and set out from the nest only on trips begun in flying weather
+  (`WildTrip::launched`). Both untuned by eye.
   Darts are hand-built, with no anti-aliasing. Re-measured with
   `map_bee_cost_report` (release, 5,000 bees, CPU: build plus egui
   tessellation): dots ~0.57 ms, darts ~0.43 ms, sprites ~0.40 ms. The ~5 ms
