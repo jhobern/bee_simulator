@@ -3598,54 +3598,7 @@ impl Stage {
     /// faces where it is going, and nothing else here knows that.
     fn wander_at(&self, seed: u64, gait: &Gait, time: f32) -> Spot {
         let route = &self.routes[(seed % self.perches.len() as u64) as usize];
-        let legs = route.len();
-        let mut dur = [(0.0f32, 0.0f32); 3];
-        let mut cycle = 0.0;
-        for (k, d) in dur.iter_mut().enumerate().take(legs) {
-            let a = self.perches[route[k]].pos;
-            let b = self.perches[route[(k + 1) % legs]].pos;
-            let dwell = gait.dwell.0 + (gait.dwell.1 - gait.dwell.0) * h(seed, 40 + k as u64);
-            let hop = if legs > 1 {
-                ((a - b).length() / gait.speed).clamp(0.6, 2.5)
-            } else {
-                0.0
-            };
-            *d = (dwell, hop);
-            cycle += dwell + hop;
-        }
-        let mut t = (time + h(seed, 7) * cycle).rem_euclid(cycle);
-        let (mut perch, mut flying) = (self.perches[route[0]], 0.0);
-        for (k, &(dwell, hop)) in dur.iter().enumerate().take(legs) {
-            let cur = self.perches[route[k]];
-            if t < dwell {
-                perch = cur;
-                break;
-            }
-            if t < dwell + hop {
-                let nxt = self.perches[route[(k + 1) % legs]];
-                let u = (t - dwell) / hop;
-                let e = smoothstep(u);
-                flying = (std::f32::consts::PI * u).sin();
-                perch = Perch {
-                    pos: cur.pos + (nxt.pos - cur.pos) * e - vec2(0.0, 12.0 * cur.scale * flying),
-                    scale: cur.scale + (nxt.scale - cur.scale) * e,
-                };
-                break;
-            }
-            t -= dwell + hop;
-        }
-        // A settled bee only shuffles about its flower; in the air it buzzes.
-        let amp = (gait.sit_buzz + (gait.fly_buzz - gait.sit_buzz) * flying) * perch.scale;
-        let ph = h(seed, 9) * 100.0;
-        let buzz = vec2(
-            (time * 3.1 + ph).sin() * amp,
-            (time * 2.4 + ph * 1.7).cos() * amp * 0.66,
-        );
-        Spot {
-            pos: perch.pos + buzz,
-            scale: perch.scale,
-            flying,
-        }
+        work_route(&self.perches, route, seed, gait, time)
     }
 
     /// Where a visitor is on a flight between `sky` and the spot it works,
@@ -3697,22 +3650,90 @@ impl Stage {
 
 /// Where a visitor working the patch is drawn this frame, and how airborne it
 /// is (0 sitting on a flower, up to 1 mid-hop between flowers).
+/// Where a visitor working `route` (indices into `perches`) is at `time`: it
+/// sits on each perch for its own while (`gait` sets the range, and every bee
+/// and every perch gets a different stay) and then hops to the next in a little
+/// arc, round and round. A pure function of `seed` and `time`, so nothing is
+/// kept between frames. Shared by the forage scene and the overworld map, whose
+/// foragers work the blossoms of their tile the same way (see
+/// [`super::map_bees::Patch`]).
+pub(super) fn work_route(
+    perches: &[Perch],
+    route: &[usize],
+    seed: u64,
+    gait: &Gait,
+    time: f32,
+) -> Spot {
+    let legs = route.len().min(3);
+    let mut dur = [(0.0f32, 0.0f32); 3];
+    let mut cycle = 0.0;
+    for (k, d) in dur.iter_mut().enumerate().take(legs) {
+        let a = perches[route[k]].pos;
+        let b = perches[route[(k + 1) % legs]].pos;
+        let dwell = gait.dwell.0 + (gait.dwell.1 - gait.dwell.0) * h(seed, 40 + k as u64);
+        let hop = if legs > 1 {
+            ((a - b).length() / gait.speed).clamp(0.6, 2.5)
+        } else {
+            0.0
+        };
+        *d = (dwell, hop);
+        cycle += dwell + hop;
+    }
+    let mut t = (time + h(seed, 7) * cycle).rem_euclid(cycle);
+    let (mut perch, mut flying) = (perches[route[0]], 0.0);
+    for (k, &(dwell, hop)) in dur.iter().enumerate().take(legs) {
+        let cur = perches[route[k]];
+        if t < dwell {
+            perch = cur;
+            break;
+        }
+        if t < dwell + hop {
+            let nxt = perches[route[(k + 1) % legs]];
+            let u = (t - dwell) / hop;
+            let e = smoothstep(u);
+            flying = (std::f32::consts::PI * u).sin();
+            perch = Perch {
+                pos: cur.pos + (nxt.pos - cur.pos) * e - vec2(0.0, gait.lift * cur.scale * flying),
+                scale: cur.scale + (nxt.scale - cur.scale) * e,
+            };
+            break;
+        }
+        t -= dwell + hop;
+    }
+    // A settled bee only shuffles about its flower; in the air it buzzes.
+    let amp = (gait.sit_buzz + (gait.fly_buzz - gait.sit_buzz) * flying) * perch.scale;
+    let ph = h(seed, 9) * 100.0;
+    let buzz = vec2(
+        (time * 3.1 + ph).sin() * amp,
+        (time * 2.4 + ph * 1.7).cos() * amp * 0.66,
+    );
+    Spot {
+        pos: perch.pos + buzz,
+        scale: perch.scale,
+        flying,
+    }
+}
+
 #[derive(Clone, Copy)]
-struct Spot {
-    pos: Pos2,
-    scale: f32,
-    flying: f32,
+pub(super) struct Spot {
+    pub pos: Pos2,
+    pub scale: f32,
+    pub flying: f32,
 }
 
 /// How a kind of visitor works a patch.
-struct Gait {
+pub(super) struct Gait {
     /// Range of seconds it sits on one flower.
-    dwell: (f32, f32),
+    pub dwell: (f32, f32),
     /// How fast it hops between flowers, in px/s.
-    speed: f32,
+    pub speed: f32,
     /// Jitter while sitting and while hopping, in px.
-    sit_buzz: f32,
-    fly_buzz: f32,
+    pub sit_buzz: f32,
+    pub fly_buzz: f32,
+    /// How far up the screen a hop arcs at its height, in px: the scene is
+    /// side-on, so a bee rises off one flower and drops onto the next. Zero
+    /// looking straight down, as the map does.
+    pub lift: f32,
 }
 
 const HONEYBEE_GAIT: Gait = Gait {
@@ -3726,6 +3747,7 @@ const HONEYBEE_GAIT: Gait = Gait {
     speed: 60.0,
     sit_buzz: 1.2,
     fly_buzz: 3.0,
+    lift: 12.0,
 };
 
 /// Game ticks one honeybee takes to fly into or out of the scene.
@@ -4212,7 +4234,7 @@ struct Load {
 /// A visitor's little foraging round: its home perch plus the two nearest
 /// others, so it wanders a tight cluster rather than zipping across the scene.
 /// Falls back to just the home perch when the patch is too sparse.
-fn nearby_blossoms(perches: &[Perch], home: usize) -> Vec<usize> {
+pub(super) fn nearby_blossoms(perches: &[Perch], home: usize) -> Vec<usize> {
     let mut route = vec![home];
     if perches.len() <= 1 {
         return route;

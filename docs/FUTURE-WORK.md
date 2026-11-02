@@ -763,7 +763,12 @@ Built as ROADMAP §11 "Drone pool — built" describes. Still open:
   bait box, each checked once in an offscreen render at 14:00. Also the map
   bees' dot/dart/sprite tiers, checked in an offscreen sheet, and the wild
   foragers, which have not been looked at in motion. The tier thresholds
-  (`DART_FROM` 9, `SPRITE_FROM` 24 in `gui/map_bees.rs`) are guesses to tune.
+  (`DART_FROM` 6, `SPRITE_FROM` 16 in `gui/map_bees.rs`) now cross-fade over
+  `DART_BLEND`/`SPRITE_BLEND`; still to eye-check in motion. Also unchecked
+  in motion: foragers working their tile's blossoms (`map_bees::Patch`, on
+  the forage scene's `work_route`), bowed flights from each box's entrance,
+  the Langstroth yard glyph (`world::Yard`, up to `YARD_MAX` boxes), and the
+  status panel's scroll area.
   Darts are hand-built, with no anti-aliasing. Re-measured with
   `map_bee_cost_report` (release, 5,000 bees, CPU: build plus egui
   tessellation): dots ~0.57 ms, darts ~0.43 ms, sprites ~0.40 ms. The ~5 ms

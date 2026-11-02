@@ -4123,7 +4123,12 @@ impl GuiApp {
                     {
                         self.status_open = false;
                     }
-                    self.status_panel(ui);
+                    // A hive's panel runs well past a laptop screen's height,
+                    // and the controls at the foot of it were out of reach.
+                    egui::ScrollArea::vertical()
+                        .id_salt("status_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.status_panel(ui));
                 });
         } else {
             egui::Panel::right("status_tab")
