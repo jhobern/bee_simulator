@@ -445,7 +445,8 @@ pub struct World {
     /// the world it was built from.
     #[serde(skip)]
     pub(crate) rows: RowEpochs,
-    /// A drone congregation area that swirls whatever the hour or season.
+    /// A drone congregation area that holds its drones whatever the season,
+    /// though like any other it only flies in the afternoon.
     /// Set only by [`World::test_map`], for the same reason as
     /// [`FlowerPatch::forced_bloom`]: a viewer should not make you wait for a
     /// spring afternoon. Rebuilt with the world from its seed, never saved.
@@ -1439,7 +1440,8 @@ impl World {
     /// * **Wild country** to the south: forest for a second yard
     ///   ([`World::TEST_YARD2`]), its pond, and the wild colonies, swarm and
     ///   bait hives `Wild::test_fixture` puts there, and a drone congregation
-    ///   ([`World::pinned_dca`]) that swirls all day, all year.
+    ///   ([`World::pinned_dca`]) that
+    ///   flies every afternoon, all year.
     pub fn test_map(seed: u32, rng: &mut impl Rng) -> World {
         use super::flora::GrowthForm;
 

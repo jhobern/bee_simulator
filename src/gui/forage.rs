@@ -407,7 +407,7 @@ fn wild_here(app: &App, tile: (i32, i32)) -> WildHere {
     let drones = super::world::dca_near(app, tile).map(|d| {
         wild::drone_count(
             d.drones,
-            super::world::dca_flight(d, app.clock.time_of_day()),
+            super::world::drone_flight(app.clock.time_of_day()),
         )
     });
     let hollow = app

@@ -733,7 +733,7 @@ starts 8 days into spring, and holds every pending eye-check that a map can:
   start (grey from 3), a dead ghost, a swarm that never moves on (the swarm
   alert fires on the first look; book a catch at leisure), a full bait hive
   by the yard (collect within 4 days) and an empty one, and a drone
-  congregation at (24,30) that swirls all day, all year. The wild colonies are
+  congregation at (24,30) that flies every afternoon, all year. The wild colonies are
   fed (`Wild::fed`), so they live and swarm without forage, and they sit out
   of the showcase's reach.
 - **Tile actions and hovers:** hover (24,30) for the congregation's
@@ -768,7 +768,10 @@ Built as ROADMAP §11 "Drone pool — built" describes. Still open:
   in motion: foragers working their tile's blossoms (`map_bees::Patch`, on
   the forage scene's `work_route`), bowed flights from each box's entrance,
   the Langstroth yard glyph (`world::Yard`, up to `YARD_MAX` boxes), and the
-  status panel's scroll area.
+  status panel's scroll area
+  Also unchecked in motion: wild nests' fliers leaving the forage scene's
+  frame (`forage::wild::flight`), and the painted swarm glyph on the map
+  (`world::draw_swarm`).
   Darts are hand-built, with no anti-aliasing. Re-measured with
   `map_bee_cost_report` (release, 5,000 bees, CPU: build plus egui
   tessellation): dots ~0.57 ms, darts ~0.43 ms, sprites ~0.40 ms. The ~5 ms
