@@ -626,23 +626,95 @@ pub struct MapCaches<'a> {
     pub summary: &'a mut MapSummary,
 }
 
-/// How thick `dca`'s swirl is at `time_of_day`: a pinned one flies all day.
-pub(super) fn dca_flight(dca: &crate::sim::drones::Congregation, time_of_day: f32) -> f32 {
-    if dca.always {
-        1.0
-    } else {
-        drone_flight(time_of_day)
-    }
-}
-
 /// How busy a congregation area is at `time_of_day` (0 = midnight), 0..=1:
 /// drones fly from late morning, most thickly from 13:00 to 16:00, and are
-/// home by 18:00.
-fn drone_flight(time_of_day: f32) -> f32 {
+/// home by 18:00 — the test map's pinned area too.
+pub(super) fn drone_flight(time_of_day: f32) -> f32 {
     let h = time_of_day * 24.0;
     let rise = ((h - 11.0) / 2.0).clamp(0.0, 1.0);
     let fall = ((18.0 - h) / 2.0).clamp(0.0, 1.0);
     rise.min(fall)
+}
+
+/// A swarm hanging on the map: a teardrop cluster of bees under a bough at
+/// `p`, `r` across at its widest, with a few scouts circling it.
+fn draw_swarm(painter: &egui::Painter, p: egui::Pos2, r: f32, time: f32) {
+    let dark = Color32::from_rgb(60, 40, 12);
+    let bark = Color32::from_rgb(96, 70, 44);
+    let top = p + egui::vec2(0.0, -r * 0.85);
+    painter.line_segment(
+        [
+            top + egui::vec2(-r * 1.2, -r * 0.12),
+            top + egui::vec2(r * 1.2, r * 0.1),
+        ],
+        Stroke::new((r * 0.24).max(1.5), bark),
+    );
+    painter.line_segment(
+        [
+            top + egui::vec2(r * 0.55, r * 0.05),
+            top + egui::vec2(r * 0.95, -r * 0.35),
+        ],
+        Stroke::new((r * 0.12).max(1.0), bark),
+    );
+    // Pointed where it grips the bough, full and round below.
+    let c = p + egui::vec2(0.0, r * 0.25);
+    let hh = r * 1.1;
+    let outline: Vec<egui::Pos2> = (0..20)
+        .map(|i| {
+            let a = i as f32 / 20.0 * std::f32::consts::TAU;
+            let down = (1.0 - a.cos()) * 0.5;
+            egui::pos2(
+                c.x + r * 0.78 * a.sin() * (0.35 + 0.65 * down.sqrt()),
+                c.y - hh * a.cos(),
+            )
+        })
+        .collect();
+    painter.add(Shape::convex_polygon(
+        outline,
+        Color32::from_rgb(200, 146, 52),
+        Stroke::new((r * 0.1).max(1.0), dark),
+    ));
+    // Close in, the cluster is bees: staggered rows of striped bodies,
+    // the outer ones breaking its outline into lumps.
+    if r >= 5.0 {
+        let br = r * 0.2;
+        let rows = 6;
+        for row in 0..rows {
+            let v = (row as f32 + 0.5) / rows as f32;
+            let y = c.y - hh * 0.6 + v * hh * 1.5;
+            let a = ((c.y - y) / hh).clamp(-1.0, 1.0).acos();
+            let half = r * 0.78 * a.sin() * (0.35 + 0.65 * ((1.0 - a.cos()) * 0.5).sqrt());
+            let n = ((half * 2.0 / (br * 1.7)).round() as usize).max(1);
+            for k in 0..n {
+                let u = if n == 1 {
+                    0.5
+                } else {
+                    k as f32 / (n - 1) as f32
+                };
+                let x = c.x - half + 2.0 * half * u + if row % 2 == 1 { br * 0.4 } else { 0.0 };
+                let tone = if (row + k) % 3 == 0 { 0.8 } else { 1.0 };
+                let body = Color32::from_rgb(
+                    (214.0 * tone) as u8,
+                    (156.0 * tone) as u8,
+                    (56.0 * tone) as u8,
+                );
+                let at = egui::pos2(x, y);
+                painter.circle_filled(at, br, body);
+                painter.line_segment(
+                    [
+                        at + egui::vec2(-br * 0.7, 0.0),
+                        at + egui::vec2(br * 0.7, 0.0),
+                    ],
+                    Stroke::new(br * 0.45, dark),
+                );
+            }
+        }
+    }
+    for i in 0..3 {
+        let a = time * (1.3 + 0.4 * i as f32) + i as f32 * 2.1;
+        let at = c + egui::vec2(a.cos() * r * 1.35, a.sin() * r * 0.8);
+        painter.circle_filled(at, (r * 0.08).max(0.8), Color32::from_rgb(230, 180, 60));
+    }
 }
 
 /// How long ago a wild colony or swarm was seen, under its marker: "today",
@@ -988,7 +1060,7 @@ pub fn draw_overworld(
         {
             let dot = (size * 0.07).max(1.0);
             for dca in &app.congregations {
-                let flight = dca_flight(dca, tod);
+                let flight = drone_flight(tod);
                 if flight <= 0.0 {
                     continue;
                 }
@@ -1019,7 +1091,6 @@ pub fn draw_overworld(
     // until somebody looks again.
     {
         let r = (size * 0.38).max(2.5);
-        let font = egui::FontId::proportional((size * 1.1).max(11.0));
         for j in &app.jobs {
             let Some(base) = app.apiaries.get(j.base) else {
                 continue;
@@ -1078,13 +1149,7 @@ pub fn draw_overworld(
             if s.seen.is_none() || !cull.contains(p) {
                 continue;
             }
-            painter.text(
-                p,
-                egui::Align2::CENTER_CENTER,
-                "🐝",
-                font.clone(),
-                Color32::WHITE,
-            );
+            draw_swarm(&painter, p, r, time as f32);
             if let Some(seen) = s.seen {
                 seen_label(
                     &painter,
@@ -1797,7 +1862,7 @@ fn dca_lines(app: &App, tile: (i32, i32)) -> Vec<String> {
     let Some(dca) = dca_near(app, tile) else {
         return Vec::new();
     };
-    let busy = if dca_flight(dca, app.clock.time_of_day()) <= 0.0 {
+    let busy = if drone_flight(app.clock.time_of_day()) <= 0.0 {
         "Quiet now: drones fly on warm afternoons"
     } else if dca.drones >= 3.0 {
         "Thick with drones: colonies nearby are crowded and may soon swarm"
@@ -1817,17 +1882,10 @@ fn dca_lines(app: &App, tile: (i32, i32)) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_pinned_congregation_flies_at_midnight_and_others_do_not() {
-        use crate::sim::drones::Congregation;
-        let mut dca = Congregation {
-            pos: (0, 0),
-            drones: 1.0,
-            always: true,
-        };
-        assert_eq!(super::dca_flight(&dca, 0.0), 1.0);
-        dca.always = false;
-        assert_eq!(super::dca_flight(&dca, 0.0), 0.0);
-        assert_eq!(super::dca_flight(&dca, 14.5 / 24.0), 1.0);
+    fn drones_fly_in_the_afternoon_and_not_at_night() {
+        assert_eq!(super::drone_flight(0.0), 0.0);
+        assert_eq!(super::drone_flight(22.0 / 24.0), 0.0);
+        assert_eq!(super::drone_flight(14.5 / 24.0), 1.0);
     }
 
     use super::*;
@@ -1849,10 +1907,19 @@ mod tests {
         assert!(has(TEST_DCA));
         assert!(has((TEST_DCA.0 + 1, TEST_DCA.1)));
         assert!(!has((TEST_DCA.0 + 3, TEST_DCA.1)));
+        // At the night start, even the pinned area is quiet; mid-afternoon
+        // it is thick.
+        let lines = tile_info(&app, TEST_DCA.0, TEST_DCA.1);
+        assert!(
+            lines.iter().any(|l| l.starts_with("Quiet now")),
+            "the pinned area flies at night: {lines:?}"
+        );
+        let day = crate::sim::time::TICKS_PER_DAY;
+        app.clock.tick += day - app.clock.tick % day + day * 145 / 240;
         let lines = tile_info(&app, TEST_DCA.0, TEST_DCA.1);
         assert!(
             lines.iter().any(|l| l.starts_with("Thick with drones")),
-            "the pinned area flies thick at any hour: {lines:?}"
+            "the pinned area is quiet on an afternoon: {lines:?}"
         );
     }
 

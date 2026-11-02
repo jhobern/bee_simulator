@@ -168,7 +168,9 @@ pub(super) fn draw_bait(
     if full && flying > 0.0 {
         door_traffic(
             painter,
+            rect,
             door.center(),
+            None,
             w,
             air,
             time,
@@ -256,9 +258,13 @@ pub(super) fn draw_hollow(
         return;
     }
     let n = ((bees / 150.0).round() as usize).clamp(6, HOLLOW_BEES);
+    // Out into the clearing, away from the trunk at the frame's edge.
+    let open = if x > rect.center().x { -1.0 } else { 1.0 };
     door_traffic(
         painter,
+        rect,
         hole + vec2(0.0, hh * 0.8),
+        Some(open),
         w * 0.7,
         air,
         time,
@@ -268,13 +274,16 @@ pub(super) fn draw_hollow(
     );
 }
 
-/// Bees at a nest's door at `door`: a few walking the lip and the rest out
-/// along arcs and back, on their own beats. `w` sets the scale; `flying` thins
-/// the traffic in poor weather.
+/// Bees at a nest's door at `door`: a few walking the lip and the rest away
+/// out of `rect` and back, each trip off a different way, on their own beats.
+/// `open` is the side (-1 left, 1 right) they leave by, or either if `None`.
+/// `w` sets the scale; `flying` thins the traffic in poor weather.
 #[allow(clippy::too_many_arguments)]
 fn door_traffic(
     painter: &Painter,
+    rect: Rect,
     door: Pos2,
+    open: Option<f32>,
     w: f32,
     air: &Air,
     time: f32,
@@ -296,17 +305,10 @@ fn door_traffic(
                 if h(id, 3) < 0.5 { 1.0 } else { -1.0 },
             )
         } else {
-            let t = (time * (0.25 + 0.2 * h(id, 1)) + h(id, 2)).fract();
-            let out = if t < 0.5 { t * 2.0 } else { (1.0 - t) * 2.0 };
-            let side = if h(id, 3) < 0.5 { -1.0 } else { 1.0 };
-            let reach = w * (1.2 + 1.6 * h(id, 4));
-            let p = door
-                + vec2(
-                    side * out * reach,
-                    -out * w * (0.4 + 0.8 * h(id, 5)) + (out * 6.0).sin() * w * 0.05,
-                );
-            let going = t < 0.5;
-            (p, if going == (side > 0.0) { 1.0 } else { -1.0 })
+            match flight(rect, door, open, w, time, id) {
+                Some(f) => f,
+                None => continue,
+            }
         };
         bee::add(
             &mut crowd,
@@ -332,6 +334,47 @@ fn door_traffic(
     painter.add(Shape::mesh(crowd));
 }
 
+/// Where a bee on her trips from `door` is at `time`, and which way she
+/// faces: out of `rect` past its edge on the `open` side (or either), a spell
+/// away, then home from somewhere else. `None` while she is away.
+fn flight(
+    rect: Rect,
+    door: Pos2,
+    open: Option<f32>,
+    w: f32,
+    time: f32,
+    id: u64,
+) -> Option<(Pos2, f32)> {
+    // Out takes the first 40% of a trip, away the next 20%, home the rest.
+    let rate = 0.07 + 0.06 * h(id, 1);
+    let trip = time * rate + h(id, 2);
+    let k = trip.floor();
+    let t = trip - k;
+    let going = t < 0.4;
+    if !going && t < 0.6 {
+        return None;
+    }
+    let leg =
+        (id ^ (k as i64 as u64).wrapping_mul(0xA24B_AED4_963E_E407)).wrapping_add(going as u64);
+    let side = open.unwrap_or(if h(leg, 3) < 0.5 { -1.0 } else { 1.0 });
+    let margin = w * 0.5;
+    let away = pos2(
+        if side > 0.0 {
+            rect.right() + margin
+        } else {
+            rect.left() - margin
+        },
+        egui::lerp(rect.top() - margin..=door.y, h(leg, 4)),
+    );
+    let f = if going { t / 0.4 } else { (1.0 - t) / 0.4 };
+    // Slow at the door, quick across the open.
+    let e = f * f * (3.0 - 2.0 * f);
+    let rise = (std::f32::consts::PI * f).sin() * w * (0.4 + 1.2 * h(leg, 5));
+    let weave = (f * 9.0 + h(leg, 6) * 6.0).sin() * w * 0.06 * f;
+    let p = door.lerp(away, e) + vec2(0.0, -rise + weave);
+    Some((p, if going { side } else { -side }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,6 +384,28 @@ mod tests {
         assert_eq!(drone_count(4.0, 0.0), 0);
         assert!(drone_count(1.0, 1.0) < drone_count(3.0, 1.0));
         assert_eq!(drone_count(100.0, 1.0), MAX_DRONES);
+    }
+
+    #[test]
+    fn fliers_leave_the_frame_and_come_home_to_the_door() {
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 700.0));
+        let door = pos2(300.0, 400.0);
+        for id in 0..20u64 {
+            let mut out = false;
+            let mut home = false;
+            for step in 0..4000 {
+                let time = step as f32 * 0.01;
+                match flight(rect, door, Some(1.0), 60.0, time, id) {
+                    Some((p, _)) => home |= p.distance(door) < 5.0,
+                    None => out = true,
+                }
+                if let Some((p, _)) = flight(rect, door, Some(1.0), 60.0, time, id) {
+                    assert!(p.x >= door.x - 1.0, "bee {id} went the closed way");
+                    out |= !rect.contains(p);
+                }
+            }
+            assert!(out && home, "bee {id}: left {out}, home {home}");
+        }
     }
 
     #[test]

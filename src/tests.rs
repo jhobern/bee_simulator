@@ -5917,7 +5917,8 @@ fn the_test_map_shows_the_wild_country() {
         "the full bait hive by the yard was not seen full"
     );
 
-    // Winter, at midnight: the pinned congregation still flies.
+    // Winter, at midnight: the pinned congregation keeps its drones (they
+    // fly only in the afternoon, like any area's).
     app.clock.tick += 30 * TICKS_PER_DAY - app.clock.tick % TICKS_PER_DAY;
     app.refresh_drones();
     let dca = app
@@ -5925,7 +5926,7 @@ fn the_test_map_shows_the_wild_country() {
         .iter()
         .find(|d| d.pos == World::TEST_DCA)
         .expect("the pinned congregation is gone");
-    assert!(dca.always && dca.drones > 0.0);
+    assert!(dca.drones > 0.0);
 }
 
 /// The audit of the comb's render stamp: **one stamp never names two different

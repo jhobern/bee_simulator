@@ -128,8 +128,6 @@ pub fn pool_at(pos: (i32, i32), sources: &[Source]) -> DronePool {
 pub struct Congregation {
     pub pos: (i32, i32),
     pub drones: f32,
-    /// Flies whatever the hour: the test map's [`World::pinned_dca`].
-    pub always: bool,
 }
 
 /// How thick the test map's pinned congregation is, in colonies' worth: a
@@ -190,11 +188,7 @@ pub fn congregations(world: &World, sources: &[Source], clock: &Clock) -> Vec<Co
     }
     at.into_iter()
         .filter(|&(_, d)| d >= DCA_SHOWS)
-        .map(|(pos, drones)| Congregation {
-            pos,
-            drones,
-            always: Some(pos) == pinned,
-        })
+        .map(|(pos, drones)| Congregation { pos, drones })
         .collect()
 }
 
