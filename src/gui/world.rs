@@ -13,11 +13,13 @@
 //! * picking resolves a screen point to the hex containing it, exactly as the
 //!   simulation does when deciding what a bee is over.
 
+use std::collections::HashMap;
+
 use egui::epaint::Mesh;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2, pos2, vec2};
 
 use crate::App;
-use crate::sim::hive::BeeState;
+use crate::sim::hive::{BeeState, Purpose, Resource};
 use crate::sim::time::Month;
 use crate::sim::wild::Sighting;
 use crate::sim::world::{Terrain, World};
@@ -502,6 +504,42 @@ fn lattice_cache_id() -> egui::Id {
 /// gradient across it, and the stand (if any) standing on it.
 type LatticeCell = (Pos2, Color32, Vec2, Option<(flower::Stand, Color32)>);
 
+/// The radius tile `(x, y)`'s blossom glyph is drawn at, in a hex `cell`
+/// points across: a little different tile to tile, so a field is not a decal
+/// sheet of identical stamps.
+fn flower_radius(x: i32, y: i32, cell: f32) -> f32 {
+    cell * (0.33 + 0.12 * super::terrain::jitter(x, y, 0x01EA_F1E5))
+}
+
+/// Where the foragers working `tile` sit on screen: over the blossoms its
+/// glyph draws when it draws them (`flowers`), and otherwise — water, or a
+/// glyph too small to draw — about the middle of the tile.
+#[allow(clippy::too_many_arguments)]
+fn forage_patch(
+    world: &World,
+    summary: &MapSummary,
+    style: GroundStyle,
+    view: &HexView,
+    size: f32,
+    month: Month,
+    tile: (i32, i32),
+    flowers: bool,
+) -> super::map_bees::Patch {
+    let c = view.tile_center(tile.0, tile.1);
+    let bloom = flowers
+        .then(|| sample_patch(world, summary, style, tile.0, tile.1, 1, month))
+        .flatten()
+        .and_then(|p| p.bloom);
+    match bloom {
+        Some((stand, _)) => {
+            let r = flower_radius(tile.0, tile.1, size);
+            let heads = flower::heads(c, r, stand, flower::tile_rot(tile.0, tile.1));
+            super::map_bees::Patch::new(heads.iter().map(|h| (h.at, h.r)), size)
+        }
+        None => super::map_bees::Patch::new([(c, size * 0.35)], size),
+    }
+}
+
 /// One cell of the drawn lattice, or `None` for a cell that is off the map or
 /// off the screen. See [`LatticeCell`].
 ///
@@ -875,8 +913,7 @@ pub fn draw_overworld(
                             // mark that has slipped. The variety now comes from
                             // size and from `tile_rot`, neither of which can look
                             // like a mistake.
-                            let jr = super::terrain::jitter(cx, cy, 0x01EA_F1E5);
-                            let r = cell * (0.33 + 0.12 * jr);
+                            let r = flower_radius(cx, cy, cell);
                             flower::add(&mut blossoms, c, r, stand, flower::tile_rot(cx, cy), fill);
                         } else {
                             // Too small for petals, but the dot can still carry how
@@ -1067,31 +1104,49 @@ pub fn draw_overworld(
     let mut watched = Vec::new();
     let mut bees = super::map_bees::MapBees::new(ui.ctx(), size, time as f32);
     let mut bee_id = 0u32;
+    let mut patches = Patches {
+        world,
+        summary,
+        style: settings.ground_style,
+        view: &view,
+        size,
+        month: app.clock.month(),
+        flowers: detail.flower,
+        made: HashMap::new(),
+    };
+    let now = time as f32;
+    // Painted after the bees: the boxes are what the player looks for and
+    // clicks, and a bee at the entrance goes in rather than over the lid.
+    let mut yards: Vec<(Yard, bool)> = Vec::new();
     for (i, ap) in app.apiaries.iter().enumerate() {
         let c = view.tile_center(ap.pos.0, ap.pos.1);
         if lod == 1 && watch.contains(c) {
             watched.push(i);
         }
+        let selected = i == app.sel_apiary;
+        let yard = Yard::new(c, size, ap.hives.iter().filter(|h| h.pos == ap.pos).count());
         if cull.contains(c) {
-            let col = if i == app.sel_apiary {
-                Color32::from_rgb(255, 214, 64)
-            } else {
-                Color32::from_rgb(210, 170, 60)
-            };
-            painter.circle_filled(c, (size * 0.42).max(2.0), col);
-            painter.circle_filled(c, (size * 0.2).max(1.0), Color32::from_rgb(60, 40, 12));
+            yards.push((yard, selected));
         }
 
+        let mut in_yard = 0;
         for hive in &ap.hives {
             // A hive that ends up on a tile of its own (rather than sharing the
-            // apiary's) gets a little woodenware glyph so it reads as a hive and
-            // not a stray cluster of bees.
-            if hive.pos != ap.pos {
+            // apiary's) is drawn as a box of its own there; the rest stand in
+            // the apiary's row, and each hive's bees come and go by its own
+            // entrance.
+            let door = if hive.pos != ap.pos {
                 let hc = view.tile_center(hive.pos.0, hive.pos.1);
+                let own = Yard::new(hc, size, 1);
+                let door = own.entrance(0);
                 if cull.contains(hc) {
-                    draw_hive_marker(&painter, hc, size, i == app.sel_apiary);
+                    yards.push((own, selected));
                 }
-            }
+                door
+            } else {
+                in_yard += 1;
+                yard.entrance(in_yard - 1)
+            };
 
             for bee in &hive.bees {
                 // A bee is simply drawn where the simulation has it: world space
@@ -1116,20 +1171,54 @@ pub fn draw_overworld(
                         to,
                         depart,
                         arrive,
-                        ..
+                        purpose,
                     } => {
                         let denom = (arrive.saturating_sub(depart)).max(1) as f64;
                         let elapsed =
                             app.clock.tick.saturating_sub(depart) as f64 + sub_tick as f64;
                         let f = (elapsed / denom).clamp(0.0, 1.0) as f32;
-                        let p = from.lerp(to, f);
-                        let a = view.to_screen(vec2(from.x, from.y));
-                        let b = view.to_screen(vec2(to.x, to.y));
-                        (
-                            view.to_screen(vec2(p.x, p.y)),
-                            super::map_bees::heading(a, b),
-                            true,
-                        )
+                        let mut a = view.to_screen(vec2(from.x, from.y));
+                        let mut b = view.to_screen(vec2(to.x, to.y));
+                        let me = forager_key(bee);
+                        // The sim flies tile centre to tile centre. Drawn, a
+                        // flight leaves from and lands at the very spot she is
+                        // drawn at either end — her own hive's entrance, her
+                        // own perch on the flower — so she neither snaps
+                        // across a tile on landing nor joins a crowd ruled
+                        // along one line between two centres.
+                        let home = |p: Vec2| {
+                            let t = hex::hex_at(crate::geometry::Vec2::new(p.x, p.y));
+                            let c = hex::center(t.0, t.1);
+                            ((c.x - p.x).abs() + (c.y - p.y).abs() < 1e-4).then_some(t)
+                        };
+                        let (fa, fb) = (vec2(from.x, from.y), vec2(to.x, to.y));
+                        let ends = [(fa, &mut a, None), (fb, &mut b, Some(purpose))];
+                        for (w, end, purpose) in ends {
+                            let Some(t) = home(w) else { continue };
+                            if t == hive.pos {
+                                *end = door;
+                            } else if bees.wanders() && cull.contains(*end) {
+                                let water = matches!(
+                                    purpose,
+                                    Some(Purpose::ToWater { .. })
+                                        | Some(Purpose::ToFlower {
+                                            kind: Resource::Water,
+                                            ..
+                                        })
+                                );
+                                *end = patches.get(t, water).place(me, now).0;
+                            }
+                        }
+                        super::map_bees::bowed(a, b, f, me)
+                    }
+                    // Working a patch: about its blossoms, sitting on one and
+                    // hopping to the next.
+                    BeeState::Gathering { tile, kind, .. }
+                        if bees.wanders() && cull.contains(view.tile_center(tile.0, tile.1)) =>
+                    {
+                        patches
+                            .get(tile, kind == Resource::Water)
+                            .place(forager_key(bee), now)
                     }
                     // Settled on a flower or the yard, facing wherever.
                     _ => (
@@ -1158,16 +1247,35 @@ pub fn draw_overworld(
             view.tile_center(t.from.0, t.from.1),
             view.tile_center(t.to.0, t.to.1),
         );
-        let (at, flying, toward) = t.leg((time as f32 * t.speed + t.phase).fract());
-        let at = a.lerp(b, at);
+        let trip = time as f32 * t.speed + t.phase;
+        let (at, flying, toward) = t.leg(trip.fract());
+        let (at, heading, flying) = if bees.wanders() && cull.contains(b) {
+            // At the far end she works the patch like any other forager, and
+            // her flights there and back end and start on the very flower she
+            // sits on rather than the middle of the tile.
+            let patch = patches.get(t.to, false);
+            if !flying {
+                patch.place(t.id, time as f32)
+            } else {
+                // The wall time she landed (or will land) and took off.
+                let start = (trip.floor() + 0.4 - t.phase) / t.speed;
+                let end = (trip.floor() + 0.6 - t.phase) / t.speed;
+                let perch = patch.place(t.id, if toward { start } else { end }).0;
+                let p = a.lerp(perch, at);
+                if toward {
+                    (p, super::map_bees::heading(a, perch), true)
+                } else {
+                    (p, super::map_bees::heading(perch, a), true)
+                }
+            }
+        } else if toward {
+            (a.lerp(b, at), super::map_bees::heading(a, b), flying)
+        } else {
+            (a.lerp(b, at), super::map_bees::heading(b, a), flying)
+        };
         if !cull.contains(at) {
             continue;
         }
-        let heading = if toward {
-            super::map_bees::heading(a, b)
-        } else {
-            super::map_bees::heading(b, a)
-        };
         bees.add(super::map_bees::MapBee {
             at,
             heading,
@@ -1177,6 +1285,9 @@ pub fn draw_overworld(
         });
     }
     bees.paint(&painter);
+    for (yard, selected) in &yards {
+        yard.paint(&painter, *selected);
+    }
 
     // The player's cursor.
     let cur = view.tile_center(app.cursor.0, app.cursor.1);
@@ -1229,7 +1340,7 @@ pub fn draw_overworld(
     let click_pos = (resp.clicked() && resp.drag_delta() == Vec2::ZERO)
         .then(|| resp.interact_pointer_pos())
         .flatten();
-    let hit = (size * 0.5).max(8.0);
+    let hit = (size * 0.6).max(8.0);
     let clicked_apiary = click_pos.and_then(|p| {
         app.apiaries
             .iter()
@@ -1260,50 +1371,195 @@ pub fn draw_overworld(
     }
 }
 
-/// Draws a small side-on hive glyph (a stacked box with a lid and an entrance)
-/// centred on `c`, sized to the current hex `size`. Used to mark a hive that
-/// sits on its own overworld tile so it reads as woodenware rather than a loose
-/// cluster of bees. `selected` brightens the timber when it belongs to the
-/// currently selected apiary.
-fn draw_hive_marker(painter: &egui::Painter, c: Pos2, size: f32, selected: bool) {
-    let w = (size * 0.7).max(5.0);
-    let h = (size * 0.6).max(4.0);
-    let (body, lid) = if selected {
-        (
-            Color32::from_rgb(196, 146, 82),
-            Color32::from_rgb(150, 108, 58),
-        )
+/// An apiary on the map: its hives standing in rows on the apiary's tile,
+/// painted boxes under tin lids seen side-on, the way a yard reads from the
+/// road. A small yard shows every hive; a big one shows more boxes in more
+/// rows, but fewer than it has (see [`yard_boxes`]) — a sense of how dense
+/// the yard is, not a count. A hive on a tile of its own is a yard of one.
+#[derive(Clone, Copy)]
+struct Yard {
+    c: Pos2,
+    w: f32,
+    h: f32,
+    /// Boxes drawn, and how many to a row.
+    n: usize,
+    per_row: usize,
+}
+
+/// The colours hive boxes are painted: white and the pale shades a beekeeper
+/// buys whatever is cheap in.
+const HIVE_PAINT: [Color32; 4] = [
+    Color32::from_rgb(238, 234, 222),
+    Color32::from_rgb(234, 214, 150),
+    Color32::from_rgb(184, 206, 168),
+    Color32::from_rgb(176, 198, 214),
+];
+
+/// Most boxes in one row of a yard, and most drawn in all.
+const YARD_ROW: usize = 4;
+const YARD_MAX: usize = 12;
+
+/// How many boxes a yard of `hives` is drawn with: every hive up to a full
+/// row, then more slowly, so a yard of forty still fits its tile while
+/// reading as busier than a yard of ten.
+fn yard_boxes(hives: usize) -> usize {
+    if hives <= YARD_ROW {
+        hives.max(1)
     } else {
-        (
-            Color32::from_rgb(158, 118, 68),
-            Color32::from_rgb(120, 88, 48),
-        )
-    };
-    let edge = Stroke::new((size * 0.05).max(0.8), Color32::from_rgb(72, 50, 26));
+        let more = 2.0 * ((hives - YARD_ROW) as f32).sqrt();
+        (YARD_ROW + more.round() as usize).min(YARD_MAX)
+    }
+}
 
-    // The box body sits a touch below centre so the lid can cap it.
-    let body_top = c.y - h * 0.28;
-    let box_rect = Rect::from_min_max(
-        pos2(c.x - w * 0.5, body_top),
-        pos2(c.x + w * 0.5, c.y + h * 0.5),
-    );
-    painter.rect_filled(box_rect, 1.0, body);
-    painter.rect_stroke(box_rect, 1.0, edge, egui::StrokeKind::Middle);
+impl Yard {
+    fn new(c: Pos2, size: f32, hives: usize) -> Self {
+        let n = yard_boxes(hives);
+        let rows = n.div_ceil(YARD_ROW);
+        let per_row = n.div_ceil(rows);
+        // A deeper yard packs its boxes a little smaller to stay on its tile.
+        let w = (size * if rows > 2 { 0.26 } else { 0.3 }).max(4.0);
+        Yard {
+            c,
+            w,
+            h: w * 1.1,
+            n,
+            per_row,
+        }
+    }
 
-    // A slightly overhanging lid.
-    let lid_rect = Rect::from_min_max(
-        pos2(c.x - w * 0.58, c.y - h * 0.5),
-        pos2(c.x + w * 0.58, body_top),
-    );
-    painter.rect_filled(lid_rect, 1.0, lid);
-    painter.rect_stroke(lid_rect, 1.0, edge, egui::StrokeKind::Middle);
+    fn rows(&self) -> usize {
+        self.n.div_ceil(self.per_row)
+    }
 
-    // The entrance slot along the bottom.
-    let ent = Rect::from_min_max(
-        pos2(c.x - w * 0.22, c.y + h * 0.5 - (h * 0.14).max(1.0)),
-        pos2(c.x + w * 0.22, c.y + h * 0.5),
-    );
-    painter.rect_filled(ent, 0.0, Color32::from_rgb(40, 28, 16));
+    /// Where box `k` stands: the middle of its base. Row 0 is at the front;
+    /// each row behind stands higher up the screen and half a box over, so
+    /// the boxes behind show between the ones in front.
+    fn base(&self, k: usize) -> Pos2 {
+        let k = k % self.n;
+        let (row, col) = (k / self.per_row, k % self.per_row);
+        let in_row = (self.n - row * self.per_row).min(self.per_row);
+        let gap = self.w * 0.3;
+        let span = in_row as f32 * self.w + (in_row - 1) as f32 * gap;
+        let shift = if row % 2 == 1 {
+            (self.w + gap) * 0.5
+        } else {
+            0.0
+        };
+        let x = self.c.x - span * 0.5 + self.w * 0.5 + col as f32 * (self.w + gap) + shift
+            - if self.rows() > 1 {
+                (self.w + gap) * 0.25
+            } else {
+                0.0
+            };
+        // The yard is centred on its tile, front to back.
+        let depth = self.h * 0.6;
+        let y =
+            self.c.y + self.h * 0.45 + depth * (self.rows() - 1) as f32 * 0.5 - depth * row as f32;
+        pos2(x, y)
+    }
+
+    /// The entrance of the `k`th hive, which its bees use. Hives past the
+    /// boxes drawn share the boxes there are.
+    fn entrance(&self, k: usize) -> Pos2 {
+        self.base(k) - vec2(0.0, self.h * 0.16)
+    }
+
+    fn paint(&self, painter: &egui::Painter, selected: bool) {
+        let (w, h) = (self.w, self.h);
+        let ink = Color32::from_rgb(40, 32, 24);
+        let edge = Stroke::new((w * 0.06).max(0.6), ink);
+        if selected {
+            // A soft ring, not a fill: the yard is what is selected, and it
+            // should still look like a yard.
+            let r = (0..self.n)
+                .map(|k| {
+                    let b = self.base(k);
+                    (b - self.c)
+                        .length()
+                        .max((b - vec2(0.0, h) - self.c).length())
+                })
+                .fold(0.0, f32::max)
+                + w * 0.7;
+            painter.circle_filled(self.c, r, Color32::from_rgba_unmultiplied(255, 214, 64, 46));
+            painter.circle_stroke(
+                self.c,
+                r,
+                Stroke::new((w * 0.14).max(1.2), Color32::from_rgb(255, 214, 64)),
+            );
+        }
+        // Back row first, so the rows in front overlap the ones behind.
+        for k in (0..self.n).rev() {
+            let b = self.base(k);
+            let paint = HIVE_PAINT[(k * 7 + k / self.per_row) % HIVE_PAINT.len()];
+            painter.add(Shape::ellipse_filled(
+                b + vec2(w * 0.15, 0.0),
+                vec2(w * 0.75, h * 0.12),
+                Color32::from_black_alpha(60),
+            ));
+            // Stand, brood box and super, and a tin lid overhanging them.
+            let stand = Rect::from_min_max(b + vec2(-w * 0.45, -h * 0.1), b + vec2(w * 0.45, 0.0));
+            painter.rect_filled(stand, 0.0, Color32::from_rgb(70, 54, 36));
+            let body =
+                Rect::from_min_max(b + vec2(-w * 0.5, -h * 0.86), b + vec2(w * 0.5, -h * 0.1));
+            painter.rect_filled(body, 0.0, paint);
+            // Shade the side away from the light, so the box has a depth.
+            let side = Rect::from_min_max(pos2(body.right() - w * 0.22, body.top()), body.max);
+            painter.rect_filled(side, 0.0, Color32::from_black_alpha(34));
+            let seam = body.top() + body.height() * 0.42;
+            painter.line_segment(
+                [pos2(body.left(), seam), pos2(body.right(), seam)],
+                Stroke::new((w * 0.05).max(0.5), Color32::from_black_alpha(90)),
+            );
+            painter.rect_stroke(body, 0.0, edge, egui::StrokeKind::Middle);
+            let lid = Rect::from_min_max(
+                pos2(body.left() - w * 0.08, body.top() - h * 0.14),
+                pos2(body.right() + w * 0.08, body.top() + h * 0.02),
+            );
+            painter.rect_filled(lid, 0.0, Color32::from_rgb(178, 184, 188));
+            painter.rect_stroke(lid, 0.0, edge, egui::StrokeKind::Middle);
+            let slot = Rect::from_center_size(self.entrance(k), vec2(w * 0.5, (h * 0.08).max(1.0)));
+            painter.rect_filled(slot, 0.0, ink);
+        }
+    }
+}
+
+/// A key that stays with one bee for life, to keep her map wandering her own.
+/// Her place in the hive's list will not do: it shifts whenever a bee ahead of
+/// her is born or dies, and would send a whole field hopping at once.
+fn forager_key(bee: &crate::sim::hive::Bee) -> u32 {
+    let k = bee.born.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ bee.dies;
+    (k ^ (k >> 32)) as u32
+}
+
+/// Each tile being worked this frame, laid out once however many bees are on
+/// it.
+struct Patches<'a> {
+    world: &'a World,
+    summary: &'a MapSummary,
+    style: GroundStyle,
+    view: &'a HexView,
+    size: f32,
+    month: Month,
+    /// Whether the map is drawing flower glyphs at this zoom.
+    flowers: bool,
+    made: HashMap<(i32, i32), super::map_bees::Patch>,
+}
+
+impl Patches<'_> {
+    fn get(&mut self, tile: (i32, i32), water: bool) -> &super::map_bees::Patch {
+        self.made.entry(tile).or_insert_with(|| {
+            forage_patch(
+                self.world,
+                self.summary,
+                self.style,
+                self.view,
+                self.size,
+                self.month,
+                tile,
+                self.flowers && !water,
+            )
+        })
+    }
 }
 
 /// How the band whose top is `HYPSOMETRIC[i]` is named in the key.

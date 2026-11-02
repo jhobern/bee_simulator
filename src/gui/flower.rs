@@ -153,18 +153,60 @@ fn plants(vigour: f32, min: usize, r: f32) -> usize {
 /// everything is blended a little way toward it so the glyph settles into the
 /// map rather than sitting on top of it.
 pub fn add(mesh: &mut Mesh, c: Pos2, r: f32, stand: Stand, rot: f32, ground: Color32) {
-    let Stand {
-        species: sp,
-        vigour,
-        standing,
-    } = stand;
-    let (vigour, standing) = (vigour.clamp(0.0, 1.0), standing.clamp(0.0, 1.0));
+    let sp = stand.species;
+    let standing = stand.standing.clamp(0.0, 1.0);
     // A patch the bees have worked bare keeps its shape and loses its colour:
     // the plants are still standing, they simply have nothing left to give. So
     // a spent tile settles toward the ground it grows on instead of vanishing,
     // and the player can tell "nothing here" from "nothing here *yet*".
     let soften = SOFTEN + (1.0 - SOFTEN) * 0.5 * (1.0 - standing);
-    match sp.form() {
+    for h in heads(c, r, stand, rot).iter() {
+        blossom(mesh, h.at, h.r, sp, h.rot, ground, soften);
+    }
+}
+
+/// One blossom in a stand's map symbol: where it is, how big, and how it is
+/// turned.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Head {
+    pub at: Pos2,
+    pub r: f32,
+    pub rot: f32,
+}
+
+/// The blossoms a stand's symbol is made of — at most five (a garden in full
+/// flow), so they come back in a fixed array rather than an allocation per
+/// tile.
+#[derive(Clone, Copy, Debug)]
+pub struct Heads {
+    list: [Head; 5],
+    n: usize,
+}
+
+impl Heads {
+    pub fn iter(&self) -> impl Iterator<Item = &Head> {
+        self.list[..self.n].iter()
+    }
+
+    fn push(&mut self, at: Pos2, r: f32, rot: f32) {
+        self.list[self.n] = Head { at, r, rot };
+        self.n += 1;
+    }
+}
+
+/// Where [`add`] puts the blossoms of `stand`, so that something else — the
+/// map's foragers — can land on the same flowers the player sees.
+pub fn heads(c: Pos2, r: f32, stand: Stand, rot: f32) -> Heads {
+    let vigour = stand.vigour.clamp(0.0, 1.0);
+    let mut out = Heads {
+        list: [Head {
+            at: c,
+            r: 0.0,
+            rot: 0.0,
+        }; 5],
+        n: 0,
+    };
+    match stand.species.form() {
         // A flowering tree: blossom gathered into a crown rather than scattered
         // across the ground. There is no canopy silhouette under it — the tile
         // itself is the stand, and the overworld colours the land for the
@@ -175,12 +217,11 @@ pub fn add(mesh: &mut Mesh, c: Pos2, r: f32, stand: Stand, rot: f32, ground: Col
         GrowthForm::Tree => {
             let n = plants(vigour, 1, r);
             if n == 1 {
-                blossom(mesh, c, r * 0.58, sp, rot, ground, soften);
+                out.push(c, r * 0.58, rot);
             } else {
                 for i in 0..n {
                     let a = rot + i as f32 * std::f32::consts::TAU / n as f32;
-                    let at = c + vec2(a.cos(), a.sin()) * r * 0.38;
-                    blossom(mesh, at, r * 0.46, sp, rot + a, ground, soften);
+                    out.push(c + vec2(a.cos(), a.sin()) * r * 0.38, r * 0.46, rot + a);
                 }
             }
         }
@@ -190,8 +231,11 @@ pub fn add(mesh: &mut Mesh, c: Pos2, r: f32, stand: Stand, rot: f32, ground: Col
             let n = plants(vigour, 2, r);
             for i in 0..n {
                 let a = rot + i as f32 * std::f32::consts::TAU / n as f32;
-                let at = c + vec2(a.cos() * 0.52, a.sin() * 0.34) * r;
-                blossom(mesh, at, r * 0.34, sp, rot + a, ground, soften);
+                out.push(
+                    c + vec2(a.cos() * 0.52, a.sin() * 0.34) * r,
+                    r * 0.34,
+                    rot + a,
+                );
             }
         }
         // A cultivated crop: plants spaced evenly along a furrow. The furrow
@@ -204,15 +248,7 @@ pub fn add(mesh: &mut Mesh, c: Pos2, r: f32, stand: Stand, rot: f32, ground: Col
             let n = plants(vigour, 2, r);
             for i in 0..n {
                 let t = i as f32 / (n - 1) as f32 - 0.5;
-                blossom(
-                    mesh,
-                    c + dir * (t * r * 1.5),
-                    r * 0.44,
-                    sp,
-                    rot,
-                    ground,
-                    soften,
-                );
+                out.push(c + dir * (t * r * 1.5), r * 0.44, rot);
             }
         }
         // Open meadow: low flowers sown across the grass, no structure to them.
@@ -220,8 +256,7 @@ pub fn add(mesh: &mut Mesh, c: Pos2, r: f32, stand: Stand, rot: f32, ground: Col
             let n = plants(vigour, 2, r);
             for i in 0..n {
                 let a = rot + i as f32 * std::f32::consts::TAU / n as f32;
-                let at = c + vec2(a.cos(), a.sin()) * r * 0.48;
-                blossom(mesh, at, r * 0.46, sp, a, ground, soften);
+                out.push(c + vec2(a.cos(), a.sin()) * r * 0.48, r * 0.46, a);
             }
         }
         // A cottage garden: beds in a ring about the house, which is the one
@@ -232,11 +267,11 @@ pub fn add(mesh: &mut Mesh, c: Pos2, r: f32, stand: Stand, rot: f32, ground: Col
             let n = plants(vigour, 3, r);
             for i in 0..n {
                 let a = rot + i as f32 * std::f32::consts::TAU / n as f32;
-                let at = c + vec2(a.cos(), a.sin()) * r * 0.62;
-                blossom(mesh, at, r * 0.34, sp, a, ground, soften);
+                out.push(c + vec2(a.cos(), a.sin()) * r * 0.62, r * 0.34, a);
             }
         }
     }
+    out
 }
 
 /// The direction cultivated rows run, in radians. Shared by every tile so

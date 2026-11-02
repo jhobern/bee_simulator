@@ -3,6 +3,14 @@
 //! - further out, a little pointed body with a fading trail behind a flier;
 //! - far out, a plain dot, where trails would only tangle.
 //!
+//! One style cross-fades into the next over a band of zoom rather than
+//! swapping at a single hex size, so zooming never makes the whole crowd
+//! change shape in one frame.
+//!
+//! A forager working a patch is not parked on the tile's middle: she works
+//! the blossoms the map draws there (see [`Patch`]), sitting on one and
+//! hopping to the next, as the bees in the forage scene do.
+//!
 //! Every bee goes into one of two meshes, so a crowd is two draw calls
 //! whatever its size. The player's bees are amber; wild bees run near-black.
 
@@ -10,14 +18,24 @@ use egui::epaint::Mesh;
 use egui::{Color32, Painter, Pos2, Shape, Vec2, vec2};
 
 use super::bee;
+use super::flora_art::Perch;
+use super::forage::Gait;
 
-/// Hexes at least this many points across draw sprites.
-pub const SPRITE_FROM: f32 = 24.0;
+/// Hexes at least this many points across draw only sprites.
+///
+/// Was 24, with darts below it; that gave up the sprite while it was still
+/// easily big enough to read, and the swap was the jarring part.
+pub const SPRITE_FROM: f32 = 16.0;
+/// Below [`SPRITE_FROM`] sprites fade out into darts over this many points.
+const SPRITE_BLEND: f32 = 4.0;
 /// Hexes at least this many points across, and smaller than [`SPRITE_FROM`],
-/// draw shapes with trails; any smaller draw dots.
-pub const DART_FROM: f32 = 9.0;
+/// draw shapes with trails; any smaller draw dots. Was 9.
+pub const DART_FROM: f32 = 6.0;
+/// Below [`DART_FROM`] darts fade out into dots over this many points.
+const DART_BLEND: f32 = 1.5;
 
 /// How a bee is drawn at hex size `size`.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Style {
     Dot,
@@ -25,10 +43,25 @@ pub enum Style {
     Sprite,
 }
 
-pub fn style_for(size: f32) -> Style {
-    if size >= SPRITE_FROM {
+/// How much of each style is drawn at hex size `size`: `[dot, dart, sprite]`,
+/// summing to one, and never more than two of them at once.
+pub fn mix(size: f32) -> [f32; 3] {
+    let ease = |x: f32| {
+        let x = x.clamp(0.0, 1.0);
+        x * x * (3.0 - 2.0 * x)
+    };
+    let sprite = ease((size - (SPRITE_FROM - SPRITE_BLEND)) / SPRITE_BLEND);
+    let shaped = ease((size - (DART_FROM - DART_BLEND)) / DART_BLEND);
+    [1.0 - shaped, shaped * (1.0 - sprite), sprite]
+}
+
+/// The style mostly drawn at hex size `size`.
+#[cfg(test)]
+fn style_for(size: f32) -> Style {
+    let [dot, dart, sprite] = mix(size);
+    if sprite >= dart.max(dot) {
         Style::Sprite
-    } else if size >= DART_FROM {
+    } else if dart >= dot {
         Style::Dart
     } else {
         Style::Dot
@@ -68,11 +101,26 @@ pub fn heading(a: Pos2, b: Pos2) -> f32 {
     }
 }
 
+/// Where a bee is `f` (0..1) of the way along a flight from `a` to `b`, and
+/// her heading there: bowed a little to one side or the other, by how much
+/// depending on `id`. The sim flies a straight line; drawn as one, every bee
+/// on a busy run is ruled along the same line like beads on a wire.
+pub fn bowed(a: Pos2, b: Pos2, f: f32, id: u32) -> (Pos2, f32, bool) {
+    let d = b - a;
+    let bow = ((id.wrapping_mul(0x85EB_CA6B) >> 8) as f32 / (1 << 24) as f32 - 0.5) * 0.3;
+    let n = vec2(-d.y, d.x) * bow;
+    let pi = std::f32::consts::PI;
+    let at = a + d * f + n * (pi * f).sin();
+    let along = d + n * pi * (pi * f).cos();
+    (at, heading(Pos2::ZERO, Pos2::ZERO + along), true)
+}
+
 /// A frame's bees, gathered and then painted in one go.
 pub struct MapBees {
     size: f32,
     time: f32,
-    style: Style,
+    /// `[dot, dart, sprite]` weights, from [`mix`].
+    mix: [f32; 3],
     flat: Mesh,
     crowd: Mesh,
     dots: Vec<(Pos2, bool)>,
@@ -80,13 +128,13 @@ pub struct MapBees {
 
 impl MapBees {
     pub fn new(ctx: &egui::Context, size: f32, time: f32) -> Self {
-        let style = style_for(size);
+        let mix = mix(size);
         MapBees {
             size,
             time,
-            style,
+            mix,
             flat: Mesh::default(),
-            crowd: if style == Style::Sprite {
+            crowd: if mix[2] > 0.0 {
                 bee::crowd(ctx)
             } else {
                 Mesh::default()
@@ -96,11 +144,21 @@ impl MapBees {
     }
 
     pub fn add(&mut self, b: MapBee) {
-        match self.style {
-            Style::Dot => self.dots.push((b.at, b.wild)),
-            Style::Dart => dart(&mut self.flat, b, length(self.size)),
-            Style::Sprite => self.sprite(b),
+        let [dot, shape, sprite] = self.mix;
+        if dot > 0.0 {
+            self.dots.push((b.at, b.wild));
         }
+        if shape > 0.0 {
+            dart(&mut self.flat, b, length(self.size));
+        }
+        if sprite > 0.0 {
+            self.sprite(b);
+        }
+    }
+
+    /// Whether bees are big enough here for a forager's wandering to show.
+    pub fn wanders(&self) -> bool {
+        self.mix[0] < 1.0
     }
 
     fn sprite(&mut self, b: MapBee) {
@@ -139,16 +197,24 @@ impl MapBees {
         }
     }
 
-    pub fn paint(self, painter: &Painter) {
+    pub fn paint(mut self, painter: &Painter) {
+        let [dot, shape, sprite] = self.mix;
         let r = (self.size * 0.16).max(2.0);
         for (p, wild) in self.dots {
-            painter.circle_filled(p, r, OUTLINE);
+            painter.circle_filled(p, r, OUTLINE.gamma_multiply(dot));
             let inner = if wild {
                 Color32::from_rgb(70, 62, 52)
             } else {
                 Color32::from_rgb(250, 226, 90)
             };
-            painter.circle_filled(p, (self.size * 0.1).max(1.2), inner);
+            painter.circle_filled(p, (self.size * 0.1).max(1.2), inner.gamma_multiply(dot));
+        }
+        for (mesh, w) in [(&mut self.flat, shape), (&mut self.crowd, sprite)] {
+            if w < 1.0 {
+                for v in &mut mesh.vertices {
+                    v.color = v.color.gamma_multiply(w);
+                }
+            }
         }
         if !self.flat.is_empty() {
             painter.add(Shape::mesh(self.flat));
@@ -254,16 +320,156 @@ fn dart(mesh: &mut Mesh, b: MapBee, l: f32) {
     );
 }
 
+/// A tile's flowers as somewhere for its foragers to work: each blossom the
+/// map draws there, ringed with a few perches, and every perch's round of its
+/// nearest neighbours. The bees then work those rounds exactly as visitors do
+/// in the forage scene ([`super::forage::work_route`]): a while on one perch,
+/// a short hop to the next.
+pub struct Patch {
+    heads: Vec<(Pos2, f32)>,
+    perches: Vec<Perch>,
+    routes: Vec<Vec<usize>>,
+    gait: Gait,
+}
+
+/// Perches ringed round each blossom, so a crowd on one flower spreads over
+/// its petals rather than stacking on its middle.
+const PERCHES_A_HEAD: usize = 4;
+
+impl Patch {
+    /// The patch made of `heads` (centre and radius on screen) at hex size
+    /// `size`.
+    pub fn new(heads: impl IntoIterator<Item = (Pos2, f32)>, size: f32) -> Self {
+        let heads: Vec<(Pos2, f32)> = heads.into_iter().collect();
+        let mut perches = Vec::with_capacity(heads.len() * PERCHES_A_HEAD);
+        for (i, &(c, r)) in heads.iter().enumerate() {
+            for k in 0..PERCHES_A_HEAD {
+                let a =
+                    (k as f32 + 0.37 * i as f32) * std::f32::consts::TAU / PERCHES_A_HEAD as f32;
+                perches.push(Perch {
+                    pos: c + vec2(a.cos(), a.sin()) * r * 0.45,
+                    scale: 1.0,
+                });
+            }
+        }
+        let routes = (0..perches.len())
+            .map(|h| super::forage::nearby_blossoms(&perches, h))
+            .collect();
+        Patch {
+            heads,
+            perches,
+            routes,
+            // Brisker than the scene's: from up here a bee is a few points
+            // long, and a long sit reads as one parked.
+            gait: Gait {
+                dwell: (1.5, 4.0),
+                speed: size * 1.5,
+                sit_buzz: size * 0.02,
+                fly_buzz: size * 0.05,
+                lift: 0.0,
+            },
+        }
+    }
+
+    /// Where forager `id` is at `time` (seconds): her position, heading, and
+    /// whether she is in the air.
+    pub fn place(&self, id: u32, time: f32) -> (Pos2, f32, bool) {
+        if self.perches.is_empty() {
+            return (Pos2::ZERO, 0.0, false);
+        }
+        let seed = id as u64;
+        let route = &self.routes[id as usize % self.perches.len()];
+        let at = |t| super::forage::work_route(&self.perches, route, seed, &self.gait, t);
+        let now = at(time);
+        if now.flying > 0.0 {
+            // In the air she faces where she is going.
+            return (now.pos, heading(now.pos, at(time + 0.05).pos), true);
+        }
+        // Settled, she faces in toward the middle of her flower, give or take,
+        // and her shuffling only turns her a little.
+        let (c, _) = self
+            .heads
+            .iter()
+            .copied()
+            .min_by(|a, b| {
+                (a.0 - now.pos)
+                    .length_sq()
+                    .total_cmp(&(b.0 - now.pos).length_sq())
+            })
+            .unwrap_or((now.pos, 0.0));
+        let skew = ((id.wrapping_mul(0x9E37_79B9) >> 8) as f32 / (1 << 24) as f32 - 0.5) * 1.6;
+        (now.pos, heading(now.pos, c) + skew, false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Zooming steps from dots through darts to sprites, but each step is a
+    /// cross-fade across a band of sizes with no jump anywhere along it.
     #[test]
-    fn the_style_steps_from_dots_through_darts_to_sprites() {
-        assert_eq!(style_for(DART_FROM - 0.1), Style::Dot);
-        assert_eq!(style_for(DART_FROM), Style::Dart);
-        assert_eq!(style_for(SPRITE_FROM - 0.1), Style::Dart);
-        assert_eq!(style_for(SPRITE_FROM), Style::Sprite);
+    fn the_style_fades_from_dots_through_darts_to_sprites() {
+        assert_eq!(mix(DART_FROM - DART_BLEND), [1.0, 0.0, 0.0]);
+        assert_eq!(mix(DART_FROM), [0.0, 1.0, 0.0]);
+        assert_eq!(mix(SPRITE_FROM - SPRITE_BLEND), [0.0, 1.0, 0.0]);
+        assert_eq!(mix(SPRITE_FROM), [0.0, 0.0, 1.0]);
+        let mut last = mix(1.0);
+        let mut size = 1.0;
+        while size < 30.0 {
+            size += 0.05;
+            let m = mix(size);
+            assert!((m.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+            assert!(
+                m.iter().filter(|&&w| w > 0.0).count() <= 2,
+                "{m:?} at {size}"
+            );
+            for k in 0..3 {
+                assert!(
+                    (m[k] - last[k]).abs() < 0.05,
+                    "a jump at {size}: {last:?} -> {m:?}"
+                );
+            }
+            last = m;
+        }
+    }
+
+    /// A forager on a patch keeps to its blossoms, moves without jumping,
+    /// spends most of her time on the flowers rather than in the air, and a
+    /// crowd of them spreads over more than one flower.
+    #[test]
+    fn foragers_work_the_blossoms_of_their_patch() {
+        let heads = [
+            (Pos2::new(0.0, 0.0), 6.0),
+            (Pos2::new(20.0, 0.0), 6.0),
+            (Pos2::new(10.0, 15.0), 6.0),
+        ];
+        let patch = Patch::new(heads, 30.0);
+        let mut visited = [false; 3];
+        for id in 0..20 {
+            let (mut last, _, _) = patch.place(id, 0.0);
+            let (mut flying, steps) = (0, 3000);
+            for i in 1..=steps {
+                let (p, _, fly) = patch.place(id, i as f32 / 60.0);
+                assert!(
+                    (p - last).length() < 3.0,
+                    "bee {id} jumped {last:?} -> {p:?}"
+                );
+                if fly {
+                    flying += 1;
+                } else {
+                    let near = heads.iter().position(|&(c, r)| (p - c).length() <= r);
+                    assert!(near.is_some(), "bee {id} sitting off the flowers at {p:?}");
+                    visited[near.unwrap()] = true;
+                }
+                last = p;
+            }
+            assert!(
+                flying * 3 < steps,
+                "bee {id} airborne {flying} of {steps} frames"
+            );
+        }
+        assert_eq!(visited, [true; 3], "the crowd kept off a flower");
     }
 
     /// At the map's closest zoom a sprite stays on the sheet: a handful of

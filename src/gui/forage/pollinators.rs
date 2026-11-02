@@ -64,24 +64,28 @@ const SOLITARY: Gait = Gait {
     speed: 90.0,
     sit_buzz: 1.0,
     fly_buzz: 3.5,
+    lift: 12.0,
 };
 const BUMBLE: Gait = Gait {
     dwell: (0.8, 2.5),
     speed: 80.0,
     sit_buzz: 1.5,
     fly_buzz: 4.5,
+    lift: 12.0,
 };
 const HOVER: Gait = Gait {
     dwell: (1.5, 4.0),
     speed: 260.0,
     sit_buzz: 0.8,
     fly_buzz: 2.0,
+    lift: 12.0,
 };
 const FLUTTER: Gait = Gait {
     dwell: (3.0, 8.0),
     speed: 45.0,
     sit_buzz: 0.3,
     fly_buzz: 6.0,
+    lift: 12.0,
 };
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
