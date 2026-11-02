@@ -21,8 +21,9 @@
 //! [`World::row_epoch`]), and a refresh re-derives only the rows whose stamp
 //! has moved since it last looked. On a quiet frame that is nothing at all; on
 //! a busy one it is the handful of rows the bees are flying over. Only a new
-//! map or a new month — which repaints every blossom at once — costs a sweep
-//! of the whole island.
+//! map, a new month — which repaints every blossom at once — or a new ground
+//! style costs a sweep of the whole island, and the last two are spread over
+//! frames behind the pyramid already on screen (see [`SWEEP_ROWS`]).
 
 use egui::Color32;
 use rayon::prelude::*;
@@ -47,6 +48,17 @@ use crate::sim::world::{ELEV_FULL_SCALE_M, World};
 /// Rows are taken in rotation from wherever the last refresh stopped, so a
 /// corner of the map under constant change cannot starve the rest.
 const BAND_ROWS: usize = 16;
+
+/// Rows of the finest level a full re-derive takes per frame when it can be
+/// spread: a month turn, a ground-style switch, or building ahead while the
+/// map is zoomed in. A sweep of all of Tasmania in one frame was about 63 ms,
+/// a visible hitch. In bands of 32 rows it is about 2.3 ms a frame over 43
+/// frames; the first frame of a sweep also allocates the second pyramid, about
+/// 7 ms. 64 rows halved the frames at about 4 ms each.
+///
+/// A multiple of `2^(LEVELS - 1)`, so that every coarser cell a band touches
+/// has all its children inside bands already swept and folds up correctly.
+const SWEEP_ROWS: i32 = 32;
 
 /// How many levels to keep, the finest holding 2×2 tiles per cell. Four levels
 /// reach 16 tiles to a cell, which is as coarse as any level of detail the map
@@ -163,6 +175,26 @@ pub struct MapSummary {
     /// counted per summary, so that two summaries can never offer the same
     /// stamp for different pyramids. Zero means nothing has been derived yet.
     version: u64,
+    /// A full re-derive in progress, built a band of rows per frame beside the
+    /// pyramid on screen and swapped in whole once finished, so the map never
+    /// shows half of one month and half of the next.
+    sweep: Option<Sweep>,
+    /// The levels swapped out by the last finished sweep, kept so the next one
+    /// need not allocate the whole pyramid again.
+    spare: Vec<Level>,
+}
+
+/// A full re-derive of the pyramid for `month` and `style`, part done.
+struct Sweep {
+    levels: Vec<Level>,
+    month: Month,
+    style: GroundStyle,
+    /// The next row of the finest level to derive.
+    next: i32,
+    /// Every world row's stamp when the sweep began. Rows that change during
+    /// the sweep look stale against it afterwards, so the row-by-row path
+    /// re-derives them, whether their band was swept before or after the change.
+    seen: Vec<u64>,
 }
 
 impl Default for MapSummary {
@@ -181,6 +213,8 @@ impl MapSummary {
             built_style: None,
             cursor: 0,
             version: 0,
+            sweep: None,
+            spare: Vec::new(),
         }
     }
 
@@ -191,34 +225,96 @@ impl MapSummary {
 
     /// Bring the pyramid up to date, to be called once before sampling a frame.
     ///
-    /// A new map (or a new month, which repaints every blossom) is summarised
-    /// in full there and then, because a half-built pyramid would draw a map
-    /// with a seam across it. Everything else — fog of war creeping outward as
-    /// the bees fly, a patch worked below the level at which it still reads as
-    /// being in flower — moves one row of the world at a time, and only those
-    /// rows are re-derived.
+    /// The very first build is done there and then, because there is nothing
+    /// else to draw. A new month (which repaints every blossom) or a new ground
+    /// style is swept a band at a time beside the pyramid on screen, which
+    /// keeps showing until the new one is whole: a half-built pyramid would
+    /// draw a map with a seam across it. Everything else — fog of war creeping
+    /// outward as the bees fly, a patch worked below the level at which it
+    /// still reads as being in flower — moves one row of the world at a time,
+    /// and only those rows are re-derived.
     pub fn refresh(&mut self, world: &World, style: GroundStyle, month: Month) {
-        if self.dims != (world.w, world.h) {
-            self.allocate(world);
-            self.dims = (world.w, world.h);
-            self.built_month = None;
+        if !self.fit(world) {
+            return;
         }
-        if self.levels.is_empty() {
+        if self.built_month.is_none() || self.built_style.is_none() {
+            self.sweep(world, style, month, i32::MAX);
             return;
         }
         if self.built_month != Some(month) || self.built_style != Some(style) {
-            let rows: Vec<i32> = (0..self.levels[0].h).collect();
-            self.resummarise(world, style, month, &rows);
-            self.seen.clear();
-            self.seen.extend((0..world.h).map(|y| world.row_epoch(y)));
-            self.built_month = Some(month);
-            self.built_style = Some(style);
+            self.sweep(world, style, month, SWEEP_ROWS);
             return;
         }
         let dirty = self.dirty_rows(world);
         if !dirty.is_empty() {
             self.resummarise(world, style, month, &dirty);
         }
+    }
+
+    /// Build ahead while the map is drawn tile by tile and the pyramid is not
+    /// on screen, a band per call, so the first zoom-out (or the first after a
+    /// month turn) finds it ready instead of building it all in one frame.
+    ///
+    /// Only whole sweeps are done here. Rows changing under the bees are left
+    /// for [`Self::refresh`], which catches them up a band at a time.
+    pub fn prewarm(&mut self, world: &World, style: GroundStyle, month: Month) {
+        if !self.fit(world) {
+            return;
+        }
+        if self.built_month != Some(month) || self.built_style != Some(style) {
+            self.sweep(world, style, month, SWEEP_ROWS);
+        }
+    }
+
+    /// Size the pyramid for `world`, starting afresh if its dimensions have
+    /// changed. False if there is nothing to build.
+    fn fit(&mut self, world: &World) -> bool {
+        if self.dims != (world.w, world.h) {
+            self.allocate(world);
+            self.built_month = None;
+            self.built_style = None;
+            self.sweep = None;
+        }
+        self.dims.0 > 0 && self.dims.1 > 0
+    }
+
+    /// Carry a full re-derive for `month` and `style` on by up to `rows` rows
+    /// of the finest level, starting one if none is under way for them, and
+    /// swap it in once it is finished.
+    fn sweep(&mut self, world: &World, style: GroundStyle, month: Month, rows: i32) {
+        if self
+            .sweep
+            .as_ref()
+            .is_none_or(|s| s.month != month || s.style != style)
+        {
+            let levels = match self.sweep.take() {
+                Some(old) => old.levels,
+                None if !self.spare.is_empty() => std::mem::take(&mut self.spare),
+                None => self.blank_levels(),
+            };
+            self.sweep = Some(Sweep {
+                levels,
+                month,
+                style,
+                next: 0,
+                seen: (0..world.h).map(|y| world.row_epoch(y)).collect(),
+            });
+        }
+        let s = self.sweep.as_mut().expect("a sweep was just started");
+        let h = s.levels[0].h;
+        let end = s.next.saturating_add(rows).min(h);
+        let band: Vec<i32> = (s.next..end).collect();
+        derive(&mut s.levels, world, style, month, &band);
+        s.next = end;
+        if end < h {
+            return;
+        }
+        let done = self.sweep.take().expect("the sweep being finished");
+        self.spare = std::mem::replace(&mut self.levels, done.levels);
+        self.seen = done.seen;
+        self.built_month = Some(month);
+        self.built_style = Some(style);
+        self.version = next_version();
     }
 
     /// Up to [`BAND_ROWS`] rows of the finest level holding a world row that
@@ -366,17 +462,25 @@ impl MapSummary {
         )
     }
 
-    /// Size the levels for a world, discarding whatever was there before.
+    /// Size the levels for a world, discarding whatever was there before. The
+    /// blank levels wait in `spare` for the first sweep to fill.
     fn allocate(&mut self, world: &World) {
         self.version = next_version();
         self.levels.clear();
         self.seen = vec![0; world.h.max(0) as usize];
-        let (mut w, mut h) = (div_up(world.w, 2), div_up(world.h, 2));
+        self.dims = (world.w, world.h);
+        self.spare = self.blank_levels();
+    }
+
+    /// An empty pyramid sized for the map in `dims`.
+    fn blank_levels(&self) -> Vec<Level> {
+        let mut levels = Vec::new();
+        let (mut w, mut h) = (div_up(self.dims.0, 2), div_up(self.dims.1, 2));
         for l in 0..LEVELS {
             if w < 1 || h < 1 {
                 break;
             }
-            self.levels.push(Level {
+            levels.push(Level {
                 w,
                 h,
                 cell: 1 << (l + 1),
@@ -385,58 +489,67 @@ impl MapSummary {
             w = div_up(w, 2);
             h = div_up(h, 2);
         }
+        levels
     }
 
-    /// Re-summarise the given rows of the finest level from the world itself,
-    /// then fold them up through the coarser levels. `rows` must be ascending.
-    ///
-    /// A coarse cell is rebuilt from all four of its children, clean ones
-    /// included, so re-deriving a single row leaves every level exactly as a
-    /// sweep of the whole map would have — no seam where a rebuilt row meets
-    /// its neighbour.
+    /// Re-derive the given rows of the pyramid on screen. `rows` must be
+    /// ascending.
     fn resummarise(&mut self, world: &World, style: GroundStyle, month: Month, rows: &[i32]) {
         self.version = next_version();
-        let (w, h) = (self.levels[0].w, self.levels[0].h);
-        let mut wanted = vec![false; h.max(0) as usize];
-        for &ry in rows {
-            if (0..h).contains(&ry) {
-                wanted[ry as usize] = true;
+        derive(&mut self.levels, world, style, month, rows);
+    }
+}
+
+/// Re-summarise the given rows of the finest level from the world itself, then
+/// fold them up through the coarser levels. `rows` must be ascending.
+///
+/// A coarse cell is rebuilt from all four of its children, clean ones included,
+/// so re-deriving a single row leaves every level exactly as a sweep of the
+/// whole map would have — no seam where a rebuilt row meets its neighbour.
+fn derive(levels: &mut [Level], world: &World, style: GroundStyle, month: Month, rows: &[i32]) {
+    if levels.is_empty() || rows.is_empty() {
+        return;
+    }
+    let (w, h) = (levels[0].w, levels[0].h);
+    let mut wanted = vec![false; h.max(0) as usize];
+    for &ry in rows {
+        if (0..h).contains(&ry) {
+            wanted[ry as usize] = true;
+        }
+    }
+    // Rows of the finest level are independent, and a full sweep of the
+    // island is half a second on one core, so they are fanned out.
+    levels[0]
+        .cells
+        .par_chunks_mut(w as usize)
+        .enumerate()
+        .filter(|(ry, _)| wanted[*ry])
+        .for_each(|(ry, row)| {
+            for (rx, cell) in row.iter_mut().enumerate() {
+                *cell = summarise_tiles(world, style, month, rx as i32 * 2, ry as i32 * 2);
+            }
+        });
+    let mut rows = rows.to_vec();
+    let mut parents = Vec::with_capacity(rows.len());
+    for l in 1..levels.len() {
+        parents.clear();
+        for &r in &rows {
+            let p = r / 2;
+            if parents.last() != Some(&p) {
+                parents.push(p);
             }
         }
-        // Rows of the finest level are independent, and a full sweep of the
-        // island is half a second on one core, so they are fanned out.
-        self.levels[0]
-            .cells
-            .par_chunks_mut(w as usize)
-            .enumerate()
-            .filter(|(ry, _)| wanted[*ry])
-            .for_each(|(ry, row)| {
-                for (rx, cell) in row.iter_mut().enumerate() {
-                    *cell = summarise_tiles(world, style, month, rx as i32 * 2, ry as i32 * 2);
-                }
-            });
-        let mut rows = rows.to_vec();
-        let mut parents = Vec::with_capacity(rows.len());
-        for l in 1..self.levels.len() {
-            parents.clear();
-            for &r in &rows {
-                let p = r / 2;
-                if parents.last() != Some(&p) {
-                    parents.push(p);
-                }
+        std::mem::swap(&mut rows, &mut parents);
+        let (lower, upper) = levels.split_at_mut(l);
+        let src = &lower[l - 1];
+        let dst = &mut upper[0];
+        for &ry in &rows {
+            if ry < 0 || ry >= dst.h {
+                continue;
             }
-            std::mem::swap(&mut rows, &mut parents);
-            let (lower, upper) = self.levels.split_at_mut(l);
-            let src = &lower[l - 1];
-            let dst = &mut upper[0];
-            for &ry in &rows {
-                if ry < 0 || ry >= dst.h {
-                    continue;
-                }
-                for rx in 0..dst.w {
-                    let cell = fold(src, rx * 2, ry * 2);
-                    dst.cells[(ry as usize) * (dst.w as usize) + rx as usize] = cell;
-                }
+            for rx in 0..dst.w {
+                let cell = fold(src, rx * 2, ry * 2);
+                dst.cells[(ry as usize) * (dst.w as usize) + rx as usize] = cell;
             }
         }
     }
@@ -599,30 +712,52 @@ mod tests {
     use crate::sim::world::Terrain;
 
     /// What the cold build, a month turn and a style switch each cost on the
-    /// real island, every one of them a full re-derive inside one frame.
+    /// real island. A cold build with nothing to show is one frame; the others
+    /// (and building ahead) are swept a band a frame, so what counts is the
+    /// worst frame and how many frames the sweep takes.
     #[test]
     #[ignore = "pyramid timing diagnostic; run with --release --ignored --nocapture"]
     fn pyramid_full_rebuild_timings() {
         use rand::{SeedableRng, rngs::StdRng};
-        use std::time::Instant;
+        use std::time::{Duration, Instant};
         let mut rng = StdRng::seed_from_u64(42);
         let w = World::tasmania(42, &mut rng);
         println!("  world {}x{} sites {}", w.w, w.h, w.flora_at.len());
+        // Frames until `s` has swapped in a whole pyramid, the worst of them
+        // and their mean.
+        let sweep = |s: &mut MapSummary, f: &dyn Fn(&mut MapSummary)| {
+            let (mut frames, mut worst, mut total) = (0u32, Duration::ZERO, Duration::ZERO);
+            while frames == 0 || s.sweep.is_some() {
+                let t = Instant::now();
+                f(s);
+                worst = worst.max(t.elapsed());
+                total += t.elapsed();
+                frames += 1;
+            }
+            (frames, worst, total / frames)
+        };
         for _ in 0..3 {
             let mut s = MapSummary::new();
             let t = Instant::now();
             s.refresh(&w, GroundStyle::Natural, Month::January);
             let cold = t.elapsed();
-            let t = Instant::now();
-            s.refresh(&w, GroundStyle::Natural, Month::February);
-            let month = t.elapsed();
-            let t = Instant::now();
-            s.refresh(&w, GroundStyle::Hypsometric, Month::February);
-            let style = t.elapsed();
+            let ahead = sweep(&mut MapSummary::new(), &|s| {
+                s.prewarm(&w, GroundStyle::Natural, Month::January)
+            });
+            let month = sweep(&mut s, &|s| {
+                s.refresh(&w, GroundStyle::Natural, Month::February)
+            });
+            let style = sweep(&mut s, &|s| {
+                s.refresh(&w, GroundStyle::Hypsometric, Month::February)
+            });
             let t = Instant::now();
             s.refresh(&w, GroundStyle::Hypsometric, Month::February);
             let quiet = t.elapsed();
-            println!("  cold {cold:?}  month {month:?}  style {style:?}  quiet {quiet:?}");
+            println!(
+                "  cold {cold:?}  ahead {} frames worst {:?} mean {:?}  month {} worst {:?} \
+                 mean {:?}  style {} worst {:?} mean {:?}  quiet {quiet:?}",
+                ahead.0, ahead.1, ahead.2, month.0, month.1, month.2, style.0, style.1, style.2
+            );
         }
     }
 
@@ -1093,6 +1228,70 @@ mod tests {
                 "level {l} was not repainted for the new month"
             );
         }
+    }
+
+    /// A month turn on a map too big for one band keeps the old pyramid on
+    /// screen until the new one is whole, then swaps it in, and a row that
+    /// changes part-way through is still caught afterwards.
+    #[test]
+    fn a_month_turn_is_swept_a_band_a_frame_behind_the_old_pyramid() {
+        let mut w = world_in_bloom(8, 640, 8 * 640);
+        let mut s = MapSummary::new();
+        s.refresh(&w, GroundStyle::Natural, Month::September);
+        let september: Vec<_> = s.levels.iter().map(|l| l.cells.clone()).collect();
+        let version = s.version();
+
+        let bands = (s.levels[0].h as usize).div_ceil(SWEEP_ROWS as usize);
+        assert!(bands >= 4, "the map must take several bands to sweep");
+        for band in 1..bands {
+            s.refresh(&w, GroundStyle::Natural, Month::February);
+            assert_eq!(
+                s.version(),
+                version,
+                "band {band}: the half-built pyramid was put on screen"
+            );
+            for (l, before) in september.iter().enumerate() {
+                assert_eq!(s.levels[l].cells, *before, "band {band}: level {l} moved");
+            }
+            if band == 1 {
+                // Already swept: only the row-by-row path can catch this.
+                w.set_explored(3, 5, false);
+            }
+        }
+        s.refresh(&w, GroundStyle::Natural, Month::February);
+        assert_ne!(
+            s.version(),
+            version,
+            "the finished sweep was not swapped in"
+        );
+        settle(&mut s, &w, Month::February);
+        assert_matches_a_full_rebuild(&s, &w, Month::February, "after the sweep");
+    }
+
+    /// Building ahead while zoomed in leaves the first zoom-out nothing to do
+    /// but draw, and a zoom-out before it is done finishes it there and then.
+    #[test]
+    fn a_pyramid_built_ahead_is_ready_for_the_first_zoom_out() {
+        let w = world_in_bloom(8, 640, 8 * 640);
+        let mut part = MapSummary::new();
+        part.prewarm(&w, GroundStyle::Natural, Month::September);
+        assert!(part.sweep.is_some() && part.built_month.is_none());
+        part.refresh(&w, GroundStyle::Natural, Month::September);
+        assert!(
+            part.sweep.is_none(),
+            "the zoom-out left the build unfinished"
+        );
+        assert_matches_a_full_rebuild(&part, &w, Month::September, "finished on zoom-out");
+
+        let mut ahead = MapSummary::new();
+        for _ in 0..(640 / 2usize).div_ceil(SWEEP_ROWS as usize) {
+            ahead.prewarm(&w, GroundStyle::Natural, Month::September);
+        }
+        assert_eq!(ahead.built_month, Some(Month::September));
+        let version = ahead.version();
+        ahead.refresh(&w, GroundStyle::Natural, Month::September);
+        assert_eq!(ahead.version(), version, "the zoom-out re-derived the map");
+        assert_matches_a_full_rebuild(&ahead, &w, Month::September, "built ahead");
     }
 
     /// A patch of apple blossom covering `blooms` of the tiles in a `w × h`

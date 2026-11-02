@@ -143,6 +143,28 @@ build on a quiet machine. `LOD_HIVES`/`LOD_WARM` change the set-up.)
 256× needs at most ~780 µs per tick for the sim alone, so a fast apiary of
 this size has headroom; a watched one does not. Expect ±30% between runs.
 
+**Re-timed 2 November 2026** (quiet machine, after wild colonies, the drone
+pool and migration). Each old figure was re-run on the same machine at
+`27a4570` to compare like with like:
+
+| | `27a4570` | `b33e77f` |
+|---|---|---|
+| `lod_cost_report` bees | 28,376 | 20,291 |
+| detailed µs/tick | ~895 | ~745 |
+| fast µs/tick | ~327 | ~309 |
+| one-hive game (Tasmania, seed 42), mean µs/tick | ~50.6 | ~61.6 |
+| … overnight µs/tick | ~3.4 | ~8 |
+| day-turn tick | ~27 ms | ~27 ms |
+
+The big apiary costs less per tick in total. Its bees are fewer because of
+the new competition, so per-bee comparisons don't hold up. The one-hive game
+is ~22% dearer, split by timers in `App::tick` (since removed): the wild
+colonies' own step ~3.8 µs, extra flower regrowth ~4.2 µs (wild colonies
+drain patches the player's bees used to have to themselves), about 4 µs that
+no probe caught, and forage 1.8 µs cheaper. That is the price of the features,
+not a slip, and far inside the 256× budget. The ~27 ms day-turn tick is
+unchanged and is still the single largest stall in the sim.
+
 Where the time goes (per tick, measured with temporary timers, now removed):
 - **Forage dominates.** Before the tuning: detailed ~1200 (bee loop ~1010,
   dispatch ~130), fast ~360 (bee loop ~270, dispatch ~90).

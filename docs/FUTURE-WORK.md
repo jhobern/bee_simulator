@@ -593,7 +593,7 @@ those trees. The beds needed no thinning: both trees stand behind the first bed.
 Pinned by `a_town_orchard_stands_its_trees_in_the_garden`. Whether it *reads*
 as an orchard garden is the owner's eye question.
 
-### Pyramid cold-build spike — fixed with rayon (about 8× faster)
+### Pyramid cold-build spike — fixed with rayon, then spread over frames
 
 Diagnosed from an owner report of a lag spike on the first zoom-out past the
 merge threshold, absent on later zooms. `MapSummary::refresh` is called only when
@@ -621,9 +621,31 @@ SipHash to ahash (done for the forage work, see ROADMAP §3) saved about 3%
 serially (~500 → ~485 ms) and nothing measurable under rayon. Hashing was not
 the bottleneck, so a dense per-tile index isn't worth its memory.
 
-**Still open:** about 63 ms is still a hitch of about 4 frames at a month turn
-or style switch. If that shows, spread the full re-derive over frames like the
-dirty-row path, and keep showing the old pyramid until the new one is done.
+**Spread over frames (2 November 2026).** About 63 ms was still a hitch of
+about 4 frames. A month turn or style switch now builds a second pyramid
+`SWEEP_ROWS = 32` finest rows a frame and swaps it in whole, so the old one
+stays on screen meanwhile and no seam shows. While the map is drawn tile by
+tile (`lod == 1`), `MapSummary::prewarm` builds ahead the same way, so the
+first zoom-out finds the pyramid ready. Only a zoom-out before that finishes,
+or a new map, still builds in one frame.
+
+Re-measured, quiet machine, same island:
+
+| | frames | mean per frame | worst frame |
+|---|---|---|---|
+| cold build (nothing to show yet) | 1 | ~64 ms | — |
+| building ahead / month turn / style switch | 43 | ~2.3 ms | ~7 ms |
+
+The worst frame is a sweep's first, which allocates the second pyramid. 64-row
+bands took 22 frames at ~4 ms; 128 took 11 at ~7 ms. A quiet refresh is still
+about 8 µs. `a_month_turn_is_swept_a_band_a_frame_behind_the_old_pyramid` and
+`a_pyramid_built_ahead_is_ready_for_the_first_zoom_out` pin the behaviour,
+including a row changed mid-sweep being caught afterwards.
+
+The far-out overview raster (`gui/overview.rs`) still rebuilds in one frame on
+a month or style change. Only a viewport far larger than any real screen
+reaches it, so it was left alone.
+
 `only_the_rows_that_changed_are_re_derived` and
 `a_change_sweeping_the_whole_map_is_caught_up_over_several_frames` cover the
 row filter (both fail with the filter removed).
@@ -742,8 +764,10 @@ Built as ROADMAP §11 "Drone pool — built" describes. Still open:
   bees' dot/dart/sprite tiers, checked in an offscreen sheet, and the wild
   foragers, which have not been looked at in motion. The tier thresholds
   (`DART_FROM` 9, `SPRITE_FROM` 24 in `gui/map_bees.rs`) are guesses to tune.
-  Darts cost ~5 ms per 5,000 bees against ~1 ms for dots; they are
-  hand-built, with no anti-aliasing.
+  Darts are hand-built, with no anti-aliasing. Re-measured with
+  `map_bee_cost_report` (release, 5,000 bees, CPU: build plus egui
+  tessellation): dots ~0.57 ms, darts ~0.43 ms, sprites ~0.40 ms. The ~5 ms
+  for darts recorded earlier does not reproduce, so they need no speed-up.
 - Balance pass on `MATING_RANGE`, `BACKGROUND`, `FERAL`, `DCA_*`.
 - The rest of genetics phase 2: unlock, rearing jobs, mating losses, surplus.
 

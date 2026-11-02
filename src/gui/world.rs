@@ -753,6 +753,10 @@ pub fn draw_overworld(
             // Coarse cells read the cached pyramid rather than the tiles under
             // them, so bring it up to date first — a band at a time, on a timer.
             summary.refresh(world, settings.ground_style, month);
+        } else {
+            // Close in the pyramid isn't drawn, so build it ahead a band a
+            // frame for the next zoom-out, rather than all in that frame.
+            summary.prewarm(world, settings.ground_style, month);
         }
         // Outlined hexes are inset slightly so the dark edges read as separate
         // cells. Without outlines that inset would instead open hairline seams
