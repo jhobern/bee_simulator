@@ -340,6 +340,61 @@ mod tests {
         assert!(light(&wild) < light(&still));
     }
 
+    /// CPU cost of 5,000 map bees at each style: gathering them into shapes,
+    /// then egui's tessellation of those shapes, which is what a frame pays
+    /// before anything reaches the GPU. Half fly, a fifth are wild.
+    #[test]
+    #[ignore = "map-bee cost report; run with --release --ignored --nocapture"]
+    fn map_bee_cost_report() {
+        use std::time::{Duration, Instant};
+        const BEES: u32 = 5_000;
+        const RUNS: u32 = 40;
+        let ctx = egui::Context::default();
+        for size in [6.0, 14.0, 20.0, 40.0] {
+            let (mut build, mut tess, mut verts) = (Duration::ZERO, Duration::ZERO, 0);
+            for run in 0..RUNS + 5 {
+                let mut built = Duration::ZERO;
+                let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let t = Instant::now();
+                    let mut bees = MapBees::new(ui.ctx(), size, 0.3);
+                    for i in 0..BEES {
+                        let f = i as f32;
+                        bees.add(MapBee {
+                            at: Pos2::new((f * 7.3) % 1200.0, (f * 3.1) % 800.0),
+                            heading: f * 0.37,
+                            flying: i % 2 == 0,
+                            wild: i % 5 == 0,
+                            id: i,
+                        });
+                    }
+                    bees.paint(ui.painter());
+                    built = t.elapsed();
+                });
+                let t = Instant::now();
+                let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+                let tessellated = t.elapsed();
+                if run >= 5 {
+                    build += built;
+                    tess += tessellated;
+                    verts = prims
+                        .iter()
+                        .map(|p| match &p.primitive {
+                            egui::epaint::Primitive::Mesh(m) => m.vertices.len(),
+                            _ => 0,
+                        })
+                        .sum::<usize>();
+                }
+            }
+            println!(
+                "  size {size:>4} {:?}: build {:?}  tessellate {:?}  {} vertices / bee",
+                style_for(size),
+                build / RUNS,
+                tess / RUNS,
+                verts as u32 / BEES
+            );
+        }
+    }
+
     #[test]
     fn a_bee_heads_the_way_it_flies() {
         let a = Pos2::new(0.0, 0.0);
