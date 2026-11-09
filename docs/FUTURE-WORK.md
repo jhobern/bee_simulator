@@ -12,7 +12,29 @@ A rule that governs this file as much as the code: **nobody working on this
 project can see the screen.** "It looks better" is never evidence. Where a number
 appears below it was measured, and where something is a guess it says so.
 
-Current as of **3 November 2026**.
+Current as of **9 November 2026**.
+
+### Business systems follow-up
+
+The core keeper, instruments/records, staff/orders and contracts/milestones
+systems are now described at the top of `ROADMAP.md`. Still outstanding:
+
+- Balance wages, job durations, contract rewards/deadlines, reputation and
+  the thresholds used by standing orders. Include the reported exploit:
+  buy a $250 apiary, immediately cut out/sell its supplied hive's comb for
+  a net profit; investigate and fix in the balance pass, not incidentally.
+- Temperature/humidity probes and acoustic monitors; advanced projections
+  and seasonal forecasts; conditional queued follow-ups.
+- Hazard-linked staff mistakes, alongside the deferred queen-failure and
+  robbing work, rather than introducing those hazards incidentally here.
+- Human visual judgement of keeper markers and management windows. Headless
+  egui interaction/layout checks cover 360×360 through 1600×900, 32 keepers
+  with 20 jobs each, expanded management sections and scrolling to job results.
+  Nearby map markers now group around the selected keeper rather than pushing
+  later staff offscreen. These checks are not a human visual review.
+- Browser build configuration: `getrandom` 0.3 (transitive) needs its
+  `wasm_js` feature as well as the backend configuration. The existing direct
+  dependency configures 0.4, not 0.3.
 
 ---
 
@@ -398,10 +420,6 @@ pile of hidden lobes, and ridges behind that band are not drawn at all.
 
 **Still open after this work:**
 
-* The yard carries its own copies of `gain`, the sky gradient and the light
-  model because sharing forage's would mean editing `src/gui/forage.rs`. This
-  is the `src/gui/air.rs` extraction below, and it is now wanted by two
-  scenes rather than one.
 * Whether 2x is the right size, and whether the hives want more foreground in
   front of them, are taste calls that need eyes.
 * A wet eucalypt yard draws a treeline 69% of the height of the sky, held off
@@ -412,11 +430,10 @@ pile of hidden lobes, and ridges behind that band are not drawn at all.
   swing reaches 213 px, so a hive's bees cross a neighbour's column. That is
   what a real yard looks like; it is still an eyes call.
 
-**Carried over from G17 Phase B**, which was approved and then lost between
-sessions: extract `Air` into `src/gui/air.rs`, with acceptance being
-*byte-identical forage geometry*. The owner judged Phase A "much worse" and
-deferred verdict until B lands; the hive-base fix (`FLOOR_M`) has landed since
-and should be mentioned when B is reviewed, as it may move that verdict.
+**G17 Phase B landed in `1ee6a73`.** The shared light model is in
+`src/gui/air.rs`, used by both forage and yard scenes; extraction is no longer
+pending. The owner's visual verdict remains separate. The hive-base fix
+(`FLOOR_M`) also landed and should be mentioned when the scenes are reviewed.
 
 ### Town forage scene — landed
 
@@ -581,8 +598,8 @@ that setting rather than instead of it. Points to settle while doing it:
   the dispatch should be written for growth form in general, not special-cased
   to apples.
 
-**Sequencing.** This touches `draw_scene` and `draw_garden`, which is the same
-blast radius as the in-flight `Air` extraction. It must wait for that to land.
+**Sequencing resolved.** The shared `Air` extraction has landed; it no longer
+blocks changes to `draw_scene` and `draw_garden`.
 
 **Landed.** `draw_garden` is now the setting and dispatches the tile's own plant
 by growth form: a tree stands as two garden trees (`GARDEN_TREES` — one over the

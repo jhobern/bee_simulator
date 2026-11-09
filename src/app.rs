@@ -29,6 +29,11 @@ use crate::storage;
 
 mod wild_jobs;
 pub use wild_jobs::JobQuote;
+pub mod business;
+pub mod keepers;
+pub mod records;
+pub mod staff;
+use keepers::Workforce;
 
 /// Where a saved game is written to / read from. Binary format (see
 /// [`App::encode_save`]), no longer the old human-readable JSON.
@@ -617,6 +622,10 @@ pub struct App {
     /// Working time spent on inspections and travel so far, in ticks. The
     /// running cost of knowing things.
     pub work_ticks: u64,
+    /// Frontend policy, not save data: the terminal retains its original economy.
+    pub business_systems_enabled: bool,
+    pub workforce: Workforce,
+    pub business: business::Business,
     /// The trip the beekeeper has set off on but not yet finished, if any.
     ///
     /// [`App::begin_inspection`] charges the time and records the job here;
@@ -776,6 +785,10 @@ pub struct SaveGame {
     #[serde(default)]
     forage: Vec<u8>,
     apiaries: Vec<Apiary>,
+    #[serde(default)]
+    workforce: Workforce,
+    #[serde(default)]
+    business: business::Business,
     #[serde(default)]
     sel_apiary: usize,
     #[serde(default)]
@@ -1248,6 +1261,9 @@ impl App {
             truck_at: None,
             op_sel: 0,
             work_ticks: 0,
+            business_systems_enabled: false,
+            workforce: Workforce::new(cursor, clock.tick),
+            business: business::Business::default(),
             pending_inspect: None,
             arrears: 0,
             last_billed_season: clock.season(),
@@ -1403,6 +1419,8 @@ impl App {
                 day_coord(self.world.flora_day.unwrap_or(self.clock.total_days())),
             ),
             apiaries: self.apiaries.clone(),
+            workforce: self.workforce.clone(),
+            business: self.business.clone(),
             sel_apiary: self.sel_apiary,
             sel_hive: self.sel_hive,
             wallet: self.wallet,
@@ -1457,6 +1475,14 @@ impl App {
         // normally stamp a row, so the whole map is news to any view cache.
         self.world.touch_all_rows();
         self.apiaries = save.apiaries;
+        self.workforce = save.workforce;
+        self.business = save.business;
+        if self.workforce.keepers.is_empty() {
+            self.workforce = Workforce::new(
+                self.apiaries.first().map_or(self.world.hive_pos, |a| a.pos),
+                save.clock.tick,
+            );
+        }
         self.sel_apiary = save.sel_apiary.min(self.apiaries.len().saturating_sub(1));
         let hive_count = self
             .apiaries
@@ -1514,6 +1540,12 @@ impl App {
             .iter_mut()
             .flat_map(|ap| ap.hives.iter_mut())
             .chain(cargo)
+            .chain(
+                self.workforce
+                    .keepers
+                    .iter_mut()
+                    .filter_map(|k| k.delivery.as_mut().map(|d| &mut d.hive)),
+            )
         {
             debug_assert!(
                 hive.frames_are_the_right_shape(),
@@ -1803,8 +1835,10 @@ impl App {
         // Keep the things that describe this *session* rather than the game:
         // the window's running flag and how fast the player likes time to run.
         let running = self.running;
+        let business_systems_enabled = self.business_systems_enabled;
         *self = fresh;
         self.running = running;
+        self.business_systems_enabled = business_systems_enabled;
         self.set_toast(format!("New game \u{2014} seed {seed}"));
     }
 
@@ -2302,6 +2336,12 @@ impl App {
         self.step_moves();
         self.step_wild();
         self.collect_deadouts();
+        if self.business_systems_enabled {
+            self.step_keepers();
+            self.step_instruments();
+            self.step_staff();
+            self.step_business();
+        }
         if self.clock.tick.is_multiple_of(TICKS_PER_DAY) {
             self.roll_hive_days();
         }
@@ -2336,6 +2376,12 @@ impl App {
                 .iter()
                 .flat_map(|ap| &ap.hives)
                 .chain(self.moves.iter().flat_map(|m| m.cargo()))
+                .chain(
+                    self.workforce
+                        .keepers
+                        .iter()
+                        .filter_map(|k| k.delivery.as_ref().map(|d| &d.hive)),
+                )
                 .filter(|h| !h.is_dead())
                 .count() as u32;
             self.winter = Some(Winter {
@@ -2417,6 +2463,12 @@ impl App {
     pub fn hive_count(&self) -> usize {
         self.apiaries.iter().map(|a| a.hives.len()).sum::<usize>()
             + self.moves.iter().map(|m| m.cargo().len()).sum::<usize>()
+            + self
+                .workforce
+                .keepers
+                .iter()
+                .filter(|k| k.delivery.is_some())
+                .count()
     }
 
     /// What a move would cost and when it would leave and arrive, or why it
@@ -3674,30 +3726,36 @@ impl App {
 
     /// Pack as many jars as the apiary's bulk honey and empty jars allow.
     pub fn pack_jars(&mut self) {
-        let s = self.current_apiary().stores.clone();
-        let possible = Self::packable(&s);
+        self.pack_jars_up_to(u32::MAX);
+    }
+
+    fn pack_jars_up_to(&mut self, limit: u32) -> u32 {
+        let possible = Self::packable(&self.current_apiary().stores).min(limit);
         if possible == 0 {
             self.set_toast(format!(
                 "Need {} of honey + an empty jar per jar packed",
                 crate::units::honey_mass(HONEY_PER_JAR as f32)
             ));
-            return;
+            return 0;
         }
         let s = &mut self.current_apiary_mut().stores;
         // The dearest honey goes into the jars first: they are the dearest way
         // to sell it.
         let mut packed = Vec::new();
+        let mut remaining = possible;
         for kind in Honey::ALL {
-            let n = (s.honey_of(kind) / HONEY_PER_JAR).min(s.jars);
+            let n = (s.honey_of(kind) / HONEY_PER_JAR).min(remaining);
             if n == 0 {
                 continue;
             }
             s.take_honey(kind, n * HONEY_PER_JAR);
             s.jars -= n;
+            remaining -= n;
             s.add_jars(kind, n);
             packed.push(format!("{n} {}", kind.name()));
         }
         self.set_toast(format!("Packed jars: {}", packed.join(", ")));
+        possible - remaining
     }
 
     /// How many jars `s` could pack, each variety filling jars of its own.
@@ -3764,7 +3822,11 @@ impl App {
     /// retail round will take ([`App::retail_demand`]), trickling the premium
     /// jar income into the wallet.
     fn sell_packed_jars(&mut self) {
-        let price = self.market.jar;
+        let price = if self.business_systems_enabled {
+            self.market.jar * (1.0 + self.business.reputation.min(100) as f32 * 0.002)
+        } else {
+            self.market.jar
+        };
         // One round of customers for the whole business, drawn on wherever the
         // jars happen to be packed.
         let mut demand = (RETAIL_BASE + self.retail).floor() as u32;
@@ -3780,6 +3842,9 @@ impl App {
                 let n = ap.stores.take_jars(kind, demand);
                 demand -= n;
                 sold += n;
+                if self.business_systems_enabled && n > 0 && kind != Honey::Blend {
+                    self.business.varietal_sold = true;
+                }
                 earned += (n as f32 * price * kind.price_mul()).round() as u64;
             }
         }
@@ -3788,6 +3853,9 @@ impl App {
         self.retail += sold as f32 * RETAIL_GAIN * (1.0 - self.retail / RETAIL_CAP).max(0.0);
         self.retail = (self.retail * RETAIL_DECAY).clamp(0.0, RETAIL_CAP);
         if sold > 0 {
+            if self.business_systems_enabled {
+                self.business.jars_sold += sold as u64;
+            }
             self.wallet += earned;
             self.set_toast(format!("Sold {sold} jar(s) of honey for ${earned}"));
         }

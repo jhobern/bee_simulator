@@ -4,6 +4,39 @@ Plans for growing the simulator into an incremental beekeeping-business game.
 This is a working document. It records the decisions already made, fleshes out
 how each feature could work, and lists the questions that are still open.
 
+**5 November 2026 — core business systems implemented in the GUI.** Open
+**Keepers** (`J`) for queues, payment options, instruments, records, staff,
+standing orders and contracts. Comma/period selects a keeper; `I/F/P` queues
+inspection/syrup/pollen in the dashboard or a yard/hive view; `R` repeats the
+last manual job. The terminal UI retains its existing behaviour.
+
+- Work and travel persist in saves. On-site work pauses overnight; **driving
+  continues after dark**. Existing overnight hive migration remains separate.
+- New jobs default to **pay up front and reserve supplies**, with a pay-later
+  option. Unused reservations return on cancellation or failure. Completed
+  travel and work time are not refunded. Prepayment protects resources, not a
+  colony that dies, a swarm that leaves, or a yard that fills before arrival.
+- Scales, counters and apiary gateways are purchasable installation jobs.
+  Quick/full inspections, history, store trends, notebooks, queen marking and
+  broad trait grades are available through record keeping.
+- Staff bring work vehicles included in wages. Skills affect duration and
+  reading accuracy; promotion raises wages. Morning standing orders use each
+  keeper's own inspection history; manual queued work takes precedence.
+- Contracts cover bulk honey deliveries and orchard pollination. Milestones
+  award reputation; it unlocks staff grades and improves retail prices.
+  Selling varietal jars unlocks remote leatherwood contracts, **not a new
+  restriction on where apiaries can stand**.
+
+**9 November finalisation:** headless egui checks exercise all three management
+sections at 360×360, 480×360, 800×600 and 1600×900 with 32 keepers and 640 queued
+jobs. Map markers group nearby keepers, showing the selected keeper's progress
+and a count; hovering lists the group. This fixes later staff disappearing due
+to a global vertical offset. No human visual review is claimed.
+
+The sections below retain the broader design. Remaining extensions include
+probe/acoustic sensor tiers, curvature-based forecasts, conditional job
+follow-ups, and hazard-related staff mistakes. Numbers need a balance pass.
+
 ---
 
 ## 1. Guiding principles
@@ -26,10 +59,9 @@ how each feature could work, and lists the questions that are still open.
 - **No prestige reset.** The operation grows continuously. Long-term goals
   come from contracts, milestones and harder country.
 - **No offline progress.** The world only moves while the game is running.
-- **TUI/GUI parity.** Every feature ships in both front-ends (`src/ui/` and
-  `src/gui/`). Interactions may differ, but neither front-end should lack a
-  capability the other has. Both need fast keyboard paths for queueing (see
-  §4), because input speed is part of the game.
+- **GUI development only.** The later ruling in `FUTURE-WORK.md` supersedes
+  the original parity plan. Keep the terminal compiling and its existing
+  tests passing, but do not extend it.
 - **Bees stay real where they're watched.** Full agent simulation is kept for
   hives being viewed. Everything else can use a cheaper model, as long as its
   results stay statistically faithful (§3).
@@ -45,8 +77,8 @@ The incremental-game foundations came in with 0b3f8ca (simulation) and e34c9b8
 | Area | Today | Where |
 |---|---|---|
 | Fog of information | An inspection gives an exact snapshot, which then goes stale. Estimates widen (`STALE_TAU` 5 days) and drift along a trend from the last two visits. Concerns: Queenless, LowStores, Crowded, Unseen, Stale. | `src/sim/observation.rs` |
-| Instruments | `Observation::scale` and `::counter` flags exist and affect estimates, but can only be set in tests. | `src/sim/observation.rs` |
-| Inspection cost | `INSPECT_TICKS` is ⅓ day, plus a drive of 9 ticks per tile from `truck_at`. The world **fast-forwards** by the total cost. | `src/app.rs` (~1125–1215) |
+| Instruments | GUI keeper jobs install scales, counters and gateways; collected readings, histories and notebooks persist. | `src/app/records.rs`, `src/gui/records.rs` |
+| Inspection cost | GUI queued quick/full inspections take ⅓/½ day before skill modifiers, plus travel from the keeper's position. Work advances with the clock, not a blocking fast-forward. Terminal inspection behaviour is unchanged. | `src/app/keepers.rs`, `src/app/staff.rs` |
 | Economy | Hiveware tiers, queen ($120), nuc ($260), apiary ($250), per-hive levy, site fee, arrears, ledger, extractor, syrup and pollen patties, jars and a retail market. | `src/sim/apiary.rs` |
 | Colony death | Starvation and queenlessness; syrup feeding as the fix for low stores. | `src/sim/hive/economy.rs` |
 | Swarming | Half the bees leave and simply disappear. | `src/sim/hive/economy.rs` (~430) |
@@ -361,7 +393,7 @@ The goal is that a more attentive, faster player sees real gains.
   - Multi-select ("inspect all hives in this apiary"; "feed every hive flagged
     LowStores here").
   - Repeat-last-action.
-  - A command bar in the TUI.
+  - GUI keyboard queueing; no terminal command-bar extension.
   These should make an expert player much faster than menu-clicking.
 - **No auto-pause by default.** Optional "pause on alert" settings exist as an
   accessibility and comfort option. Using them costs nothing; they just stop
@@ -413,8 +445,8 @@ enum Job {
 - **Selling is instant** and takes no keeper time.
 
 ### Open question
-- Should a keeper's day have travel limits (e.g. no driving after dark), or
-  is driving allowed at any time?
+- **Resolved 5 November:** driving is allowed overnight; on-site work pauses
+  at dusk and resumes in daylight.
 
 ---
 
@@ -995,14 +1027,15 @@ milestones or permits.
 ## 14. Suggested build order
 
 1. **LOD + 64×/256× speeds** (§3, built and timed: fast tier ~2.5×).
-2. **Keepers, job queues and attention** (§4). Changes how actions cost time.
-3. **Instruments shop** (§5) and **record keeping** (§6).
+2. **Keepers, job queues and attention** (§4, core built).
+3. **Instruments shop** (§5, scales/counters/gateways built) and **record
+   keeping** (§6, core built; advanced forecasting remains).
 4. **Queen failure + robbing** (§10).
-5. **Wild colonies** (§12, built, with timed jobs in place of keepers).
-6. **Staff + standing orders** (§9).
+5. **Wild colonies** (§12, built; new GUI trips now use keeper queues).
+6. **Staff + standing orders** (§9, core built; hazard-related mistakes remain).
 7. **Genetics phase 1** (§11, built), then **varietal honey** (§7, built),
    then the **flow calendar + migration** (§8, built).
-8. **Contracts / milestones** (§13).
+8. **Contracts / milestones** (§13, core built).
 9. **Genetics phase 2**, then **varroa via mainland queens**.
 
 ### Smaller deferred items
@@ -1036,5 +1069,5 @@ milestones or permits.
 | Genetics | Buy graded queens first, breed your own later. |
 | Prestige | No prestige reset. |
 | Offline progress | No. |
-| Front-ends | Full TUI/GUI parity, including fast keyboard queueing. |
+| Front-ends | GUI-only development, including fast keyboard queueing. Keep the terminal compiling and its existing behaviour/tests intact; no parity work. |
 | Wild colonies (built) | Light simulation that competes for forage. Your own swarms become wild too. Capture by catching swarms, bait hives or cut-outs. Shown only once their tile is explored and they've been seen, by scouts, nearby keepers or an Explore job. |

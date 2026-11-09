@@ -180,19 +180,21 @@ pub fn draw(ui: &mut egui::Ui, app: &App) -> Option<OpAction> {
         .color(DIM),
     );
     if let Some(&(ai, hi)) = colonies.get(app.op_sel) {
-        let travel = app.travel_ticks(ai);
+        let keeper = &app.workforce.keepers[app.workforce.selected];
+        let travel = App::keeper_drive_ticks(keeper.at, app.apiaries[ai].pos);
         let mut s = format!(
             "Inspecting {} #{} costs {:.1}h",
             app.apiary_name(ai),
             hi + 1,
-            hours(app.inspect_cost(ai))
+            hours(TICKS_PER_DAY / 2)
         );
         if travel > 0 {
             s.push_str(&format!(" (+{:.1}h drive)", hours(travel)));
         }
         s.push_str(&format!(
-            " · {:.1} working days spent looking so far",
-            app.work_ticks as f32 / TICKS_PER_DAY as f32
+            " · queue for {} · {:.0}% utilisation",
+            keeper.name,
+            keeper.utilisation() * 100.0
         ));
         ui.label(RichText::new(s).color(DIM));
     }

@@ -342,27 +342,34 @@ impl App {
     }
 
     /// Set a colony a job brought home down in its yard, in the job's hive.
-    fn home_colony(&mut self, job: &Job, mut hive: Hive) {
+    fn home_colony(&mut self, job: &Job, mut hive: Hive, carry: bool) -> Option<Hive> {
         let ap = &mut self.apiaries[job.base];
-        ap.inbound = ap.inbound.saturating_sub(1);
         hive.water_source = self.world.nearest_water(ap.pos);
         if let Some((bt, lt, ft)) = job.kit {
             hive.set_box_material(0, Material::from_tier(bt));
             hive.lid = Material::from_tier(lt);
             hive.floor = Material::from_tier(ft);
         }
-        ap.hives.push(hive);
+        if carry {
+            Some(hive)
+        } else {
+            ap.inbound = ap.inbound.saturating_sub(1);
+            ap.hives.push(hive);
+            None
+        }
     }
 
     fn step_jobs(&mut self) {
         while self.jobs.first().is_some_and(|j| j.ends <= self.clock.tick) {
             let job = self.jobs.remove(0);
-            self.finish_job(job);
+            let (_, msg) = self.finish_wild_job(job, false);
+            self.set_toast(msg);
         }
     }
 
-    fn finish_job(&mut self, job: Job) {
+    pub(super) fn finish_wild_job(&mut self, job: Job, carry: bool) -> (Option<Hive>, String) {
         let tick = self.clock.tick;
+        let mut cargo = None;
         let yard = self.apiary_name(job.base);
         let home = self.apiaries[job.base].pos;
         let msg = match job.kind {
@@ -373,7 +380,7 @@ impl App {
                         let s = self.wild.swarms.remove(i);
                         let n = s.bees.round() as usize;
                         let hive = Hive::from_swarm(home, tick, n, s.queen, &mut self.rng);
-                        self.home_colony(&job, hive);
+                        cargo = self.home_colony(&job, hive, carry);
                         format!("Caught the swarm and hived it at {yard}")
                     }
                     None => {
@@ -403,7 +410,7 @@ impl App {
                     }) => {
                         let n = bees.round() as usize;
                         let hive = Hive::from_swarm(home, tick, n, queen, &mut self.rng);
-                        self.home_colony(&job, hive);
+                        cargo = self.home_colony(&job, hive, carry);
                         format!("The bait hive had a swarm in it \u{2014} hived at {yard}")
                     }
                     Some(_) => {
@@ -443,7 +450,7 @@ impl App {
                         self.apiaries[job.base]
                             .stores
                             .add_honey(Honey::Blend, honey);
-                        self.home_colony(&job, hive);
+                        cargo = self.home_colony(&job, hive, carry);
                         let queen = if survived {
                             "with their queen"
                         } else {
@@ -489,6 +496,6 @@ impl App {
                 }
             }
         };
-        self.set_toast(msg);
+        (cargo, msg)
     }
 }

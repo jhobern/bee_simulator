@@ -8,20 +8,24 @@
 mod air;
 mod backdrop;
 mod bee;
+mod business;
 mod cache;
 mod comb;
 mod flora_art;
 mod flower;
 mod forage;
 mod hex;
+mod keepers;
 mod map_bees;
 mod menu;
 mod operation;
 mod overlay;
 mod overview;
 mod palette;
+mod records;
 mod sprite;
 mod stack;
+mod staff;
 mod summary;
 mod terrain;
 mod tile_menu;
@@ -417,36 +421,6 @@ fn cam_on(x: i32, y: i32) -> Vec2 {
     vec2(c.x, c.y)
 }
 
-/// A job the beekeeper has set off on that costs game time: the ticks still to
-/// run, what the whole job cost, what to tell the player while it runs, and
-/// what to do on arrival.
-///
-/// The point of it is that those ticks are run a few milliseconds at a time by
-/// [`GuiApp::drive`] instead of in one blocking block, so the window keeps
-/// drawing (and, in the browser, keeps responding at all) while a day of game
-/// time goes by.
-///
-/// Pausing does not hold a job: the hours were charged to `work_ticks` the
-/// moment the beekeeper set off, so the world has to be run forward to pay for
-/// them whatever the clock control says. Speed and pause still answer, they
-/// just apply to the game that is waiting on the other side of the trip.
-struct Busy {
-    /// Ticks still to run before [`Busy::then`] happens.
-    remaining: u64,
-    /// Ticks the job started with, for the progress bar.
-    total: u64,
-    /// What the player is told is going on, e.g. "Driving to Midlands and
-    /// opening hive 2".
-    label: String,
-    then: BusyThen,
-}
-
-/// What a [`Busy`] does when its clock runs out.
-enum BusyThen {
-    /// Arrive and go through the hive: [`App::finish_inspection`].
-    Inspect { ai: usize, hi: usize },
-}
-
 /// The eframe application: the simulation plus GUI-only view state.
 /// What the player has chosen about how the game is *drawn*.
 ///
@@ -570,10 +544,9 @@ struct GuiApp {
     /// bar with a `«` on it, which at the 900 px minimum window width is the
     /// difference between a cramped view and a usable one. GUI-only.
     status_open: bool,
-    /// The job the beekeeper is away doing, if any: see [`Busy`]. While it is
-    /// set the game is running that job's ticks off a per-frame budget and
-    /// everything but pause, speed and quitting is held.
-    busy: Option<Busy>,
+    keepers_open: bool,
+    /// Completion counter at the start of an explicit, interruptible skip.
+    skipping: Option<u64>,
     /// The save/load/new-game menu (Esc on the overworld, or F10).
     menu: menu::GameMenu,
     /// Whether the save-before-quitting prompt is up. Set when the window
@@ -617,6 +590,7 @@ impl GuiApp {
     fn with_app(mut app: App) -> Self {
         app.running = true;
         app.speed = Speed::X1;
+        app.business_systems_enabled = true;
         // Start the camera centred on the first apiary (fall back to the hive).
         let (fx, fy) = app
             .apiaries
@@ -650,7 +624,8 @@ impl GuiApp {
             help_open: false,
             about_open: false,
             status_open: true,
-            busy: None,
+            keepers_open: false,
+            skipping: None,
             quit_prompt: false,
             quitting: false,
             split_slots: [None; FRAMES_PER_BOX],
@@ -738,12 +713,8 @@ impl GuiApp {
             }
         }
 
-        // A job that costs game time takes the frame over until it is done.
-        // The backlog is dropped with it: the hours the trip took are the
-        // trip's, not time the clock still owes the player at their chosen
-        // speed.
-        if self.busy.is_some() {
-            self.run_busy();
+        if self.skipping.is_some() && self.app.speed != Speed::Paused {
+            self.run_skip();
             self.acc = Duration::ZERO;
             return;
         }
@@ -765,6 +736,10 @@ impl GuiApp {
             self.app.tick();
             self.acc -= per;
             steps += 1;
+            if self.app.speed == Speed::Paused {
+                self.acc = Duration::ZERO;
+                break;
+            }
         }
         // Drop any backlog beyond the per-frame budget.
         if self.acc > per {
@@ -778,71 +753,35 @@ impl GuiApp {
         }
     }
 
-    /// Run off a slice of the job in [`Self::busy`], then hand over when it is
-    /// finished.
-    ///
-    /// The whole point of splitting an inspection up is that a frame stays a
-    /// frame: the loop stops as soon as it has spent its budget, so the window
-    /// redraws, the progress bar moves, and the browser build — which has only
-    /// the one thread — keeps answering the mouse. A day of game time is 2000
-    /// ticks, so a long trip takes a second or two of real time rather than
-    /// locking the screen up for it.
-    fn run_busy(&mut self) {
-        /// Most real time one frame may spend running a job's ticks. Short
-        /// enough to leave a 60 Hz frame (16.7 ms) room to draw in.
+    fn run_skip(&mut self) {
         const BUDGET: Duration = Duration::from_millis(8);
 
         let started = Instant::now();
-        let Some(busy) = self.busy.as_mut() else {
-            return;
-        };
-        while busy.remaining > 0 {
+        while self.skipping == Some(self.app.workforce.completed)
+            && self.app.workforce.all_busy()
+            && self.app.speed != Speed::Paused
+        {
             self.app.tick();
-            busy.remaining -= 1;
             // Checked after the tick, so one tick always happens however slow
             // it is: a budget that could run nothing would never finish.
             if started.elapsed() >= BUDGET {
                 break;
             }
         }
-        if busy.remaining > 0 {
-            return;
+        if self.skipping != Some(self.app.workforce.completed)
+            || !self.app.workforce.all_busy()
+            || self.app.speed == Speed::Paused
+        {
+            self.skipping = None;
         }
-        let Some(job) = self.busy.take() else {
-            return;
-        };
-        match job.then {
-            BusyThen::Inspect { ai, hi } => self.app.finish_inspection(ai, hi),
+        if self.app.should_autosave() {
+            self.app.autosave();
         }
     }
 
-    /// Set off to inspect a colony, as a [`Busy`] job rather than a blocking
-    /// fast-forward. The time is charged up front by
-    /// [`App::begin_inspection`]; the hive is not opened until the world has
-    /// been run forward by it.
     fn start_inspection(&mut self, ai: usize, hi: usize) {
-        if self.busy.is_some() {
-            return;
-        }
-        // Read the drive before starting: beginning the job parks the truck in
-        // the destination yard, after which the trip looks free.
-        let travel = self.app.travel_ticks(ai);
-        let ticks = self.app.begin_inspection(ai, hi);
-        if ticks == 0 {
-            return;
-        }
-        let name = self.app.apiary_name(ai);
-        let label = if travel > 0 {
-            format!("Driving to {name} and opening hive {}", hi + 1)
-        } else {
-            format!("Opening {name} hive {}", hi + 1)
-        };
-        self.busy = Some(Busy {
-            remaining: ticks,
-            total: ticks,
-            label,
-            then: BusyThen::Inspect { ai, hi },
-        });
+        self.app
+            .queue_work(ai, hi, crate::app::keepers::Work::Inspect);
     }
 
     /// Inspect whichever colony the dashboard cursor is on. The graphical
@@ -853,24 +792,15 @@ impl GuiApp {
         }
     }
 
-    /// The progress window for a [`Busy`] job: what the beekeeper is away
-    /// doing and how much of the working day is left of it.
-    fn busy_window(&mut self, ctx: &egui::Context) {
-        let Some(busy) = self.busy.as_ref() else {
-            return;
-        };
-        let hours = busy.remaining as f32 / TICKS_PER_DAY as f32 * 24.0;
-        let done = (busy.total - busy.remaining) as f32 / busy.total.max(1) as f32;
-        let text = format!("{}\u{2026} {hours:.1} h left", busy.label);
-        egui::Window::new("At work")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.label(text);
-                ui.add(egui::ProgressBar::new(done).desired_width(260.0));
-                ui.label(RichText::new("The hives you are not at carry on without you").weak());
-            });
+    fn queue_selected(&mut self, work: crate::app::keepers::Work) {
+        self.app
+            .queue_work(self.app.sel_apiary, self.app.sel_hive, work);
+    }
+
+    fn queue_dashboard(&mut self, work: crate::app::keepers::Work) {
+        if let Some(&(ai, hi)) = self.app.colonies().get(self.app.op_sel) {
+            self.app.queue_work(ai, hi, work);
+        }
     }
 
     /// Ask for the next frame, but only when something can actually change.
@@ -891,7 +821,7 @@ impl GuiApp {
 
         // A job in progress needs every frame it can get: the ticks are run on
         // them, so stopping asking for frames would stop the trip dead.
-        if self.busy.is_some() {
+        if self.skipping.is_some() && self.app.speed != Speed::Paused {
             ctx.request_repaint();
             return;
         }
@@ -923,7 +853,12 @@ impl GuiApp {
     /// a load can leave you staring at empty sea or at a hive that isn't the one
     /// the save selected.
     fn load_game(&mut self) {
-        self.app.load_game();
+        self.load_game_in(std::path::Path::new("."));
+    }
+
+    fn load_game_in(&mut self, dir: &std::path::Path) {
+        self.app.load_from_slot_in(crate::app::SaveSlot::Quick, dir);
+        self.skipping = None;
         self.view = GuiView::Overworld;
         self.shop_open = false;
         self.settings_open = false;
@@ -994,6 +929,9 @@ impl GuiApp {
         let mut op_feed = false;
         let mut op_patty = false;
         let mut toggle_help = false;
+        let mut toggle_keepers = false;
+        let mut repeat_work = false;
+        let mut keeper_delta = 0;
 
         ctx.input(|i| {
             // Every key a focused egui widget can legitimately take is the
@@ -1073,6 +1011,10 @@ impl GuiApp {
                 if i.key_pressed(Key::P) {
                     op_patty = true;
                 }
+                toggle_keepers = i.key_pressed(Key::J);
+                repeat_work = i.key_pressed(Key::R);
+                keeper_delta =
+                    i32::from(i.key_pressed(Key::Period)) - i32::from(i.key_pressed(Key::Comma));
                 if i.key_pressed(Key::Num1) {
                     speed_pick = Some(Speed::X1);
                 }
@@ -1127,19 +1069,6 @@ impl GuiApp {
 
         // The quit prompt owns the keyboard until it is answered.
         if self.quit_prompt {
-            return;
-        }
-
-        // A job that costs game time holds everything but the time controls and
-        // the way out: the player can let it run faster or stop the clock, but
-        // cannot drive somewhere else while already on the road.
-        if self.busy.is_some() {
-            if toggle_pause {
-                self.app.toggle_pause();
-            }
-            if let Some(s) = speed_pick {
-                self.app.speed = s;
-            }
             return;
         }
 
@@ -1227,6 +1156,17 @@ impl GuiApp {
 
         // `b` swings the yard's hives onto the frame bench and back again. It
         // needs a yard to work in, so it is ignored out on the map.
+        if toggle_keepers {
+            self.keepers_open = !self.keepers_open;
+        }
+        if repeat_work {
+            self.app.repeat_work();
+        }
+        if keeper_delta != 0 {
+            let n = self.app.workforce.keepers.len() as i32;
+            self.app.workforce.selected =
+                (self.app.workforce.selected as i32 + keeper_delta).rem_euclid(n) as usize;
+        }
         if toggle_bench {
             self.view = match self.view {
                 GuiView::Bench => GuiView::Yard,
@@ -1248,10 +1188,20 @@ impl GuiApp {
                 self.inspect_selected();
             }
             if op_feed {
-                self.app.feed_selected();
+                self.queue_dashboard(crate::app::keepers::Work::Feed);
             }
             if op_patty {
-                self.app.patty_selected();
+                self.queue_dashboard(crate::app::keepers::Work::Patty);
+            }
+        } else if matches!(self.view, GuiView::Yard | GuiView::Comb | GuiView::Bench) {
+            if op_inspect {
+                self.queue_selected(crate::app::keepers::Work::Inspect);
+            }
+            if op_feed {
+                self.queue_selected(crate::app::keepers::Work::Feed);
+            }
+            if op_patty {
+                self.queue_selected(crate::app::keepers::Work::Patty);
             }
         }
         if switch_view {
@@ -1488,6 +1438,25 @@ impl GuiApp {
                 }
             }
             ui.separator();
+            if ui.button("Keepers").clicked() {
+                self.keepers_open = !self.keepers_open;
+            }
+            if self.skipping.is_some() {
+                if ui.button("Stop skip").clicked() {
+                    self.skipping = None;
+                }
+            } else if ui
+                .add_enabled(
+                    self.app.workforce.all_busy(),
+                    egui::Button::new("Next completion"),
+                )
+                .clicked()
+            {
+                self.skipping = Some(self.app.workforce.completed);
+                if self.app.speed == Speed::Paused {
+                    self.app.toggle_pause();
+                }
+            }
             if ui
                 .button("?")
                 .on_hover_text("Keys and what this view does (F1)")
@@ -1644,7 +1613,9 @@ impl GuiApp {
             }
             GuiView::Operation => {
                 ui.label("Up / Down · click — pick a colony");
-                ui.label("i — drive out and inspect (costs hours)");
+                ui.label("i / f / p — queue inspection / syrup / pollen for the selected keeper");
+                ui.label("Keepers — edit queues, payment mode, results and follow-ups");
+                ui.label("J — keepers; comma/period — select keeper; R — repeat last job");
                 ui.label("f — feed the colony syrup");
                 ui.label("p — give it a pollen patty");
                 ui.label("s / Enter — open the hive");
@@ -2257,7 +2228,10 @@ impl GuiApp {
                 }
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(has_extractor && capped > 0, egui::Button::new("🍯 Extract"))
+                        .add_enabled(
+                            has_extractor && capped > 0,
+                            egui::Button::new("🍯 Queue harvest"),
+                        )
                         .on_hover_text(
                             "Spin this frame's honey into the bulk store, keeping the comb",
                         )
@@ -2361,21 +2335,50 @@ impl GuiApp {
         }
         if let Some(act) = action {
             match act {
-                PanelAction::Extract => self.app.extract_honey(),
+                PanelAction::Extract => self.queue_selected(crate::app::keepers::Work::Harvest {
+                    frames: vec![self.app.current_hive().selected_frame],
+                    max_jars: None,
+                }),
                 PanelAction::SellComb => self.app.sell_comb(),
-                PanelAction::AddBox => self.app.build_box(true),
-                PanelAction::AddHalfBox => self.app.build_box(false),
-                PanelAction::RemoveBox => self.app.remove_top_box(),
+                PanelAction::AddBox => self.queue_selected(crate::app::keepers::Work::AddBox {
+                    deep: true,
+                    tier: self.app.build_material().tier(),
+                }),
+                PanelAction::AddHalfBox => self.queue_selected(crate::app::keepers::Work::AddBox {
+                    deep: false,
+                    tier: self.app.build_material().tier(),
+                }),
+                PanelAction::RemoveBox => self.queue_selected(crate::app::keepers::Work::RemoveBox),
                 PanelAction::CycleTier => self.app.cycle_build_tier(),
-                PanelAction::Upgrade => self.app.upgrade_woodenware(),
-                PanelAction::SwapFrame => self.app.toggle_frame_swap(),
+                PanelAction::Upgrade => self.queue_selected(crate::app::keepers::Work::Upgrade),
+                PanelAction::SwapFrame => {
+                    let frame = self.app.current_hive().selected_frame;
+                    if let Some(from) = self.app.frame_swap.take() {
+                        match self.app.work_target(self.app.sel_apiary, self.app.sel_hive) {
+                            Ok(other) => {
+                                self.queue_selected(crate::app::keepers::Work::SwapFrame {
+                                    from,
+                                    other,
+                                    to: frame,
+                                })
+                            }
+                            Err(why) => self.app.set_toast(why),
+                        }
+                    } else {
+                        self.app.frame_swap = Some(frame);
+                    }
+                }
                 PanelAction::OpenSettings => self.settings_open = true,
                 PanelAction::OpenLog => self.log_open = true,
                 PanelAction::OpenLegend => self.legend_open = true,
                 PanelAction::OpenCalendar => self.calendar_open = true,
                 PanelAction::OpenMoves => self.moves_open = true,
                 PanelAction::OpenWild => self.wild_open = true,
-                PanelAction::ToggleExcluder => self.app.current_hive_mut().toggle_excluder(),
+                PanelAction::ToggleExcluder => {
+                    self.queue_selected(crate::app::keepers::Work::Excluder {
+                        frame: self.app.current_hive().selected_frame,
+                    })
+                }
                 PanelAction::BuyApiary => self.app.buy_apiary(),
                 PanelAction::Save => self.app.save_game(),
                 PanelAction::Load => self.load_game(),
@@ -2386,21 +2389,14 @@ impl GuiApp {
                     self.view = GuiView::Operation;
                 }
                 PanelAction::Feed => {
-                    let (ai, hi) = (self.app.sel_apiary, self.app.sel_hive);
-                    self.app.feed_hive(ai, hi);
+                    self.queue_selected(crate::app::keepers::Work::Feed);
                 }
                 PanelAction::Patty => {
-                    let (ai, hi) = (self.app.sel_apiary, self.app.sel_hive);
-                    self.app.feed_patty(ai, hi);
+                    self.queue_selected(crate::app::keepers::Work::Patty);
                 }
-                PanelAction::BuyQueen(grade) => match self.app.buy_queen(grade) {
-                    Ok(()) => self.app.set_toast(format!(
-                        "Introduced a {} queen (${})",
-                        grade.name(),
-                        grade.cost()
-                    )),
-                    Err(why) => self.app.set_toast(why),
-                },
+                PanelAction::BuyQueen(grade) => {
+                    self.queue_selected(crate::app::keepers::Work::Requeen(grade))
+                }
             }
         }
     }
@@ -2668,7 +2664,11 @@ impl GuiApp {
         self.shop_qty = qty;
         if let Some(row) = action {
             let n = qty.count(row.unit_cost(), wallet).max(1);
-            self.app.shop_do_n(row, n);
+            if matches!(row, ShopRow::PackJars) {
+                self.queue_selected(crate::app::keepers::Work::Pack);
+            } else {
+                self.app.shop_do_n(row, n);
+            }
         }
         self.shop_open = open;
     }
@@ -3084,15 +3084,10 @@ impl GuiApp {
         if do_split {
             let slots = std::mem::replace(&mut self.split_slots, [None; FRAMES_PER_BOX]);
             let buy = self.split_buy_queen.then_some(self.split_queen_grade);
-            match self.app.perform_split_slots(&slots, buy) {
-                Ok(true) => self
-                    .app
-                    .set_toast("Split off a new hive with a bought laying queen"),
-                Ok(false) => self
-                    .app
-                    .set_toast("Split off a queenless nucleus — a queen comes in ~half a season"),
-                Err(e) => self.app.set_toast(e),
-            }
+            self.queue_selected(crate::app::keepers::Work::Split {
+                slots: slots.to_vec(),
+                queen: buy,
+            });
             self.split_buy_queen = false;
             self.view = GuiView::Yard;
         }
@@ -3169,19 +3164,34 @@ impl GuiApp {
                     }
                 }
             }
-            Some(stack::StackEvent::Swap { src, dst }) => match self.app.move_frame(src, dst) {
-                Ok(msg) if !msg.is_empty() => self.app.set_toast(msg),
-                Ok(_) => {}
-                Err(why) => self.app.set_toast(why),
-            },
-            Some(stack::StackEvent::MoveBox { src, dst }) => match self.app.move_box(src, dst) {
-                Ok(msg) if !msg.is_empty() => {
-                    self.select_hive(dst.hive);
-                    self.app.set_toast(msg);
+            Some(stack::StackEvent::Swap { src, dst }) => {
+                match self.app.work_target(self.app.sel_apiary, dst.hive) {
+                    Ok(other) => self.app.queue_work(
+                        self.app.sel_apiary,
+                        src.hive,
+                        crate::app::keepers::Work::SwapFrame {
+                            from: src.frame,
+                            other,
+                            to: dst.frame,
+                        },
+                    ),
+                    Err(why) => self.app.set_toast(why),
                 }
-                Ok(_) => {}
-                Err(why) => self.app.set_toast(why),
-            },
+            }
+            Some(stack::StackEvent::MoveBox { src, dst }) => {
+                match self.app.work_target(self.app.sel_apiary, dst.hive) {
+                    Ok(other) => self.app.queue_work(
+                        self.app.sel_apiary,
+                        src.hive,
+                        crate::app::keepers::Work::MoveBox {
+                            from: src.box_i,
+                            other,
+                            to: dst.box_i,
+                        },
+                    ),
+                    Err(why) => self.app.set_toast(why),
+                }
+            }
             None => {}
         }
     }
@@ -3295,6 +3305,7 @@ impl GuiApp {
     /// longer exists and the open view may be looking at a hive that is gone, so
     /// both go back to the map over the player's first apiary.
     fn on_game_changed(&mut self) {
+        self.skipping = None;
         self.view = GuiView::Overworld;
         self.split_slots = [None; FRAMES_PER_BOX];
         self.split_buy_queen = false;
@@ -3903,6 +3914,7 @@ impl GuiApp {
                         });
                         ui.separator();
                         ui.label(RichText::new("Booked").strong());
+                        ui.label("New trips are listed in Keepers, alongside your other work.");
                         if app.jobs.is_empty() {
                             ui.label(RichText::new("Nothing booked").weak());
                         }
@@ -3929,7 +3941,7 @@ impl GuiApp {
             });
         self.wild_open = open;
         if let Some(kind) = book {
-            self.app.book_job(kind);
+            self.app.queue_wild_work(kind);
         }
         if let Some(id) = cancel {
             self.app.cancel_job(id);
@@ -3961,7 +3973,7 @@ impl GuiApp {
                 ..menu
             }),
             Some(tile_menu::MenuAction::Book(kind)) => {
-                self.app.book_job(kind);
+                self.app.queue_wild_work(kind);
                 None
             }
             Some(tile_menu::MenuAction::Look) => {
@@ -4113,9 +4125,6 @@ impl GuiApp {
                 .min_size(200.0)
                 .max_size(420.0)
                 .show(ui, |ui| {
-                    if self.busy.is_some() {
-                        ui.disable();
-                    }
                     if ui
                         .button("\u{bb}")
                         .on_hover_text("Fold the status panel away")
@@ -4146,12 +4155,6 @@ impl GuiApp {
         }
 
         let central = egui::CentralPanel::default().show(ui, |ui| {
-            // While the beekeeper is away on a job, the view is a picture of
-            // what is happening rather than something to act on: the buttons
-            // in it (and in the status panel) are held until they are back.
-            if self.busy.is_some() {
-                ui.disable();
-            }
             match self.view {
                 GuiView::Overworld => {
                     // The zoom-out floor frames the whole island in the current
@@ -4175,6 +4178,7 @@ impl GuiApp {
                         sub,
                     );
                     let view = hex::HexView::new(out.center, self.cam, self.world_size);
+                    self.keeper_markers(ui, &view);
                     self.app.watched = Some(out.watched);
 
                     // Drag to pan: shift the camera so the grabbed point follows.
@@ -4252,11 +4256,11 @@ impl GuiApp {
                     }
                     Some(operation::OpAction::Feed(i)) => {
                         self.app.op_sel = i;
-                        self.app.feed_selected();
+                        self.queue_dashboard(crate::app::keepers::Work::Feed);
                     }
                     Some(operation::OpAction::Patty(i)) => {
                         self.app.op_sel = i;
-                        self.app.patty_selected();
+                        self.queue_dashboard(crate::app::keepers::Work::Patty);
                     }
                     Some(operation::OpAction::Open(i)) => self.open_colony(i),
                     None => {}
@@ -4280,7 +4284,7 @@ impl GuiApp {
         self.tile_menu_window(&ctx);
         self.help_window(&ctx);
         self.about_window(&ctx);
-        self.busy_window(&ctx);
+        self.keepers_window(&ctx);
         match self.menu.show(&ctx, &mut self.app) {
             menu::MenuAction::Quit => self.quit_prompt = true,
             menu::MenuAction::GameChanged => self.on_game_changed(),
@@ -5124,7 +5128,8 @@ mod tests {
         let kind = JobKind::Explore(menu.tile);
         gui.on_tile_menu(menu, Some(tile_menu::MenuAction::Book(kind)));
         assert!(
-            gui.app.jobs.iter().any(|j| j.kind == kind),
+            gui.app.workforce.keepers[0].queue.iter().any(|j|
+                matches!(j.work, crate::app::keepers::Work::Wild { kind: queued, .. } if queued == kind)),
             "nothing booked"
         );
         assert!(gui.tile_menu.is_none());
@@ -5474,6 +5479,70 @@ mod tests {
         laid_out_text(&out.shapes)
     }
 
+    #[test]
+    fn records_show_real_bee_counts_and_only_observed_queen_changes() {
+        use crate::sim::observation::{InspectionRecord, QuickReading};
+        use crate::sim::{Queen, QueenGrade};
+
+        let mut gui = test_gui();
+        gui.app.workforce.record_keeping = true;
+        gui.app.clock.tick = 3 * TICKS_PER_DAY;
+        let h = &mut gui.app.apiaries[0].hives[0];
+        h.obs.marked_queen = Some(h.queen.id);
+        h.obs.history = (0..3)
+            .map(|day| InspectionRecord {
+                reading: QuickReading {
+                    tick: day * TICKS_PER_DAY,
+                    population: 800.0,
+                    food: 100.0,
+                },
+                brood: Some(50.0),
+                queen: Some(h.queen),
+            })
+            .collect();
+        let before = drawn_text(&mut gui, |g, ui| g.records_ui(ui));
+        assert!(before.iter().any(|s| s.contains("8,000 bees")));
+        assert!(
+            before
+                .iter()
+                .any(|s| s == "Last seen queen: marked; observed 1.0 days ago")
+        );
+        assert!(
+            before
+                .iter()
+                .any(|s| s.starts_with("Recorded queen: gentleness"))
+        );
+        let replacement = Queen::bought(QueenGrade::Select, 77, gui.app.clock.tick);
+        gui.app.apiaries[0].hives[0].requeen(replacement);
+        assert_eq!(drawn_text(&mut gui, |g, ui| g.records_ui(ui)), before);
+        gui.app.apiaries[0].hives[0]
+            .obs
+            .observe_queen(gui.app.clock.tick, replacement);
+        let after = drawn_text(&mut gui, |g, ui| g.records_ui(ui));
+        assert!(
+            after
+                .iter()
+                .any(|s| s == "Last seen queen: unmarked; observed 0.0 days ago")
+        );
+        assert!(
+            !after
+                .iter()
+                .any(|s| s.starts_with("Recorded queen: gentleness"))
+        );
+    }
+
+    #[test]
+    fn gui_business_policy_survives_new_games_and_loads() {
+        let mut gui = test_gui();
+        let bytes = gui.app.encode_save().unwrap();
+        assert!(gui.app.business_systems_enabled);
+        gui.app
+            .start_new_game(2, crate::sim::MapKind::Procedural { w: 32, h: 32 });
+        assert!(gui.app.business_systems_enabled);
+        gui.app.apply_snapshot(App::decode_save(&bytes).unwrap());
+        assert!(gui.app.business_systems_enabled);
+    }
+
     /// G4: nothing the player reads may be in the simulation's abstract store
     /// units. The old readouts said "1480 u", which told a beekeeper nothing
     /// and hid whether the simulation was realistic; they now say "1.2 kg".
@@ -5713,7 +5782,7 @@ mod tests {
             "the help does not say how it is raised"
         );
         assert!(
-            text.contains("drive out and inspect"),
+            text.contains("queue inspection"),
             "the dashboard's keys are missing from the help: {text}"
         );
     }
@@ -5795,118 +5864,243 @@ mod tests {
         );
     }
 
-    /// An inspection is run off a per-frame budget rather than in one blocking
-    /// block: the job is chunked across frames, no frame takes anything like
-    /// as long as the whole fast-forward, and the hive is opened at the end of
-    /// it — on exactly the tick the blocking route would have opened it.
     #[test]
-    fn an_inspection_runs_off_a_frame_budget() {
-        let mut gui = gui_with_two_hives();
-        // A second yard a long way off, so the job is a drive plus the
-        // inspection: enough ticks that it cannot fit in one frame's budget.
-        let (x, y) = gui.app.apiaries[0].pos;
-        let mut far = gui.app.apiaries[0].clone();
-        far.pos = ((x + 25).min(gui.app.world.w - 1), y);
-        gui.app.apiaries.push(far);
-        gui.app.truck_at = Some(0);
-        gui.view = GuiView::Operation;
-        // The dashboard lists the far yard's colonies after the home yard's.
-        gui.app.op_sel = gui
-            .app
-            .colonies()
-            .iter()
-            .position(|&(ai, _)| ai == 1)
-            .unwrap();
-        let cost = gui.app.inspect_cost(1);
-        let before = gui.app.clock.tick;
-
-        gui.inspect_selected();
-        let busy = gui.busy.as_ref().expect("the trip did not start");
-        assert_eq!(busy.remaining, cost);
-        assert!(
-            busy.label.contains("Driving"),
-            "the player is not told where they are going: {}",
-            busy.label
-        );
-        // Nothing has been learned yet: the lid comes off on arrival.
-        assert!(!gui.app.apiaries[1].hives[0].obs.seen());
-
-        let mut frames = 0;
-        let mut worst = Duration::ZERO;
-        let mut spent = Duration::ZERO;
-        while gui.busy.is_some() {
-            let t = Instant::now();
-            gui.drive();
-            let took = t.elapsed();
-            worst = worst.max(took);
-            spent += took;
-            frames += 1;
-            assert!(frames < 100_000, "the trip never arrived");
-        }
-
-        assert_eq!(
-            gui.app.clock.tick - before,
-            cost,
-            "the trip ran the wrong number of ticks"
-        );
-        assert!(
-            gui.app.apiaries[1].hives[0].obs.seen(),
-            "the hive was never opened at the end of the drive"
-        );
-        assert!(gui.app.toast_message().is_some(), "arriving said nothing");
-        if spent > Duration::from_millis(8) {
-            assert!(
-                frames > 1,
-                "a job longer than one frame's budget still ran in one frame"
-            );
-        }
-        // "About 50 ms" is the acceptance bar, and only a release build is
-        // held to it: a debug tick is an order of magnitude slower.
-        if !cfg!(debug_assertions) {
-            assert!(
-                worst < Duration::from_millis(50),
-                "one frame of the fast-forward took {worst:?}"
-            );
-        }
-    }
-
-    /// While the beekeeper is away, the keyboard does nothing but hold or hurry
-    /// the clock: the game must not wander off to another view mid-trip.
-    #[test]
-    fn a_trip_in_progress_holds_the_keyboard() {
-        let ctx = egui::Context::default();
-        let mut gui = gui_with_two_hives();
-        gui.view = GuiView::Operation;
-        gui.inspect_selected();
-        assert!(gui.busy.is_some());
-
-        frame(&mut gui, &ctx, key_press(Key::V), false);
-        assert_eq!(gui.view, GuiView::Operation, "V switched view mid-trip");
-        frame(&mut gui, &ctx, key_press(Key::F1), false);
-        assert!(!gui.help_open, "F1 opened the help mid-trip");
-        frame(&mut gui, &ctx, key_press(Key::I), false);
-        assert_eq!(
-            gui.busy.as_ref().map(|b| b.total),
-            Some(App::INSPECT_TICKS),
-            "a second inspection was started on top of the first"
-        );
-
-        // Pause and speed stay live, so the player can still hurry it along.
-        frame(&mut gui, &ctx, key_press(Key::Space), false);
-        assert_eq!(gui.app.speed, Speed::Paused);
-        frame(&mut gui, &ctx, key_press(Key::Num5), false);
-        assert_eq!(gui.app.speed, Speed::X16);
-    }
-
-    /// Even paused, a trip has to keep being given frames: its ticks are run on
-    /// them, so a frame that is never asked for is a trip that never ends.
-    #[test]
-    fn a_trip_keeps_asking_for_frames_while_paused() {
+    fn keeper_work_does_not_lock_navigation_or_advance_a_paused_game() {
         let ctx = egui::Context::default();
         let mut gui = gui_with_two_hives();
         gui.app.speed = Speed::Paused;
         gui.view = GuiView::Operation;
+        let before = gui.app.clock.tick;
         gui.inspect_selected();
-        assert_eq!(repaint_delay(&gui, &ctx), Duration::ZERO);
+        gui.inspect_selected();
+        assert_eq!(gui.app.workforce.keepers[0].queue.len(), 2);
+        gui.drive();
+        assert_eq!(gui.app.clock.tick, before);
+        assert!(!gui.app.apiaries[0].hives[0].obs.seen());
+        frame(&mut gui, &ctx, key_press(Key::V), false);
+        assert_eq!(gui.view, GuiView::Overworld);
+    }
+
+    #[test]
+    fn explicit_skip_stops_at_the_first_keeper_completion() {
+        let mut gui = gui_with_two_hives();
+        gui.inspect_selected();
+        gui.inspect_selected();
+        gui.skipping = Some(gui.app.workforce.completed);
+        for _ in 0..100_000 {
+            gui.run_skip();
+            if gui.skipping.is_none() {
+                break;
+            }
+        }
+        assert!(gui.skipping.is_none());
+        assert_eq!(gui.app.workforce.completed, 1);
+        assert_eq!(gui.app.workforce.keepers[0].queue.len(), 1);
+        assert!(gui.app.apiaries[0].hives[0].obs.seen());
+    }
+
+    #[test]
+    fn quick_load_clears_skip_even_with_the_same_pending_completion() {
+        let mut gui = gui_with_two_hives();
+        gui.inspect_selected();
+        let saved_tick = gui.app.clock.tick;
+        let saved_speed = gui.app.speed;
+        let dir = std::env::temp_dir().join(format!("bee_quick_skip_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        assert!(gui.app.save_to_slot_in(crate::app::SaveSlot::Quick, &dir));
+        gui.app.clock.advance();
+        gui.skipping = Some(gui.app.workforce.completed);
+        gui.acc = Duration::from_secs(1);
+        gui.load_game_in(&dir);
+        std::fs::remove_file(crate::app::SaveSlot::Quick.path_in(&dir)).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(gui.app.clock.tick, saved_tick);
+        assert_eq!(gui.app.speed, saved_speed);
+        assert!(gui.app.workforce.all_busy());
+        assert_eq!(gui.app.workforce.completed, 0);
+        assert!(gui.skipping.is_none());
+        assert_eq!(gui.acc, Duration::ZERO);
+    }
+
+    #[test]
+    fn keeper_management_windows_handle_staff_and_empty_yards() {
+        let mut gui = gui_with_two_hives();
+        gui.app.wallet = 10_000;
+        let candidate = gui.app.staff_candidates().remove(0);
+        gui.app.hire_keeper(candidate.id);
+        gui.keepers_open = true;
+        let ctx = egui::Context::default();
+        for empty in [false, true] {
+            if empty {
+                gui.app.apiaries[0].hives.clear();
+            }
+            let _ = ctx.run_ui(screen(1600.0, 1000.0), |ui| {
+                gui.records_ui(ui);
+                gui.staff_ui(ui);
+                gui.business_ui(ui);
+                gui.keepers_window(ui.ctx());
+            });
+        }
+        assert_eq!(gui.app.workforce.keepers.len(), 2);
+    }
+
+    #[test]
+    fn keeper_markers_stay_near_their_location_with_large_staff() {
+        let mut gui = gui_with_two_hives();
+        let template = gui.app.workforce.keepers[0].clone();
+        gui.app.workforce.keepers = (0..32)
+            .map(|i| {
+                let mut k = template.clone();
+                k.name = format!("Keeper {i}");
+                k.at = (1000, 1000);
+                k
+            })
+            .collect();
+        gui.app.workforce.keepers[31].at = (0, 0);
+        gui.app.workforce.selected = 31;
+        let ctx = egui::Context::default();
+        let draw = |gui: &GuiApp| {
+            ctx.run_ui(screen(480.0, 360.0), |ui| {
+                let view = hex::HexView::new(ui.max_rect().center(), vec2(0.0, 0.0), 20.0);
+                gui.keeper_markers(ui, &view);
+            })
+        };
+        let _ = draw(&gui);
+        let out = draw(&gui);
+        let p = text_at(&out.shapes, "Keeper 31: IDLE [0]")
+            .expect("a visible keeper must not disappear because of their staff index");
+        assert!((p.y - 180.0).abs() < 60.0);
+        gui.app.workforce.keepers[31].journey = Some(crate::app::keepers::Journey {
+            from: (-20, 0),
+            to: (20, 0),
+            remaining: 50,
+            total: 100,
+        });
+        let out = draw(&gui);
+        let p = text_at(&out.shapes, "Keeper 31: working [0]")
+            .expect("a keeper driving through the viewport must remain visible");
+        assert!(p.distance(egui::pos2(240.0, 180.0)) < 60.0);
+        gui.app.workforce.keepers[31].journey = None;
+        for k in &mut gui.app.workforce.keepers {
+            k.at = (0, 0);
+        }
+        let out = draw(&gui);
+        let text = laid_out_text(&out.shapes);
+        assert!(text.iter().any(|s| s.contains("Keeper 31")));
+        assert!(text.iter().any(|s| s.contains("+31")));
+    }
+
+    #[test]
+    fn keeper_management_fits_small_windows_and_scrolls_large_operations() {
+        use crate::app::keepers::Work;
+        use crate::app::staff::{Rule, StandingOrder};
+
+        let mut gui = gui_with_two_hives();
+        for _ in 0..20 {
+            gui.app.queue_work(0, 0, Work::Inspect);
+        }
+        let template = gui.app.workforce.keepers[0].clone();
+        gui.app.workforce.keepers = (0..32)
+            .map(|i| {
+                let mut k = template.clone();
+                k.name = format!("Keeper {i}");
+                k
+            })
+            .collect();
+        gui.app.workforce.keepers[0].orders = Rule::ALL
+            .into_iter()
+            .map(|rule| StandingOrder {
+                enabled: true,
+                rule,
+                threshold: 3.0,
+                priority: 10,
+                cost_cap: 100,
+            })
+            .collect();
+        gui.keepers_open = true;
+        for (w, h) in [
+            (360.0, 360.0),
+            (480.0, 360.0),
+            (800.0, 600.0),
+            (1600.0, 900.0),
+        ] {
+            for section in [
+                "Instruments and records",
+                "Staff and standing orders",
+                "Contracts and milestones",
+            ] {
+                let ctx = egui::Context::default();
+                ctx.all_styles_mut(|s| s.animation_time = 0.0);
+                let mut out = ctx.run_ui(screen(w, h), |ui| gui.keepers_window(ui.ctx()));
+                for _ in 0..3 {
+                    out = ctx.run_ui(screen(w, h), |ui| gui.keepers_window(ui.ctx()));
+                }
+                let pos = text_at(&out.shapes, section).expect("management section exists");
+                assert!(
+                    pos.x < w && pos.y < h,
+                    "{section} is offscreen at {w}x{h}: {pos:?}"
+                );
+                let mut input = screen(w, h);
+                input.events = vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                ];
+                let _ = ctx.run_ui(input, |ui| gui.keepers_window(ui.ctx()));
+                let mut seen = Vec::new();
+                // Sweep the expanded management pane, then jump to the last keeper.
+                for delta in [0.0, -120.0, -120.0, -120.0, -120.0, -120.0, -100_000.0, 0.0] {
+                    let mut input = screen(w, h);
+                    input.events = vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: vec2(0.0, delta),
+                            phase: egui::TouchPhase::Move,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ];
+                    out = ctx.run_ui(input, |ui| gui.keepers_window(ui.ctx()));
+                    for cs in &out.shapes {
+                        if let egui::Shape::Text(t) = &cs.shape {
+                            let rect = egui::Rect::from_min_size(t.pos, t.galley.size());
+                            if rect.intersects(cs.clip_rect) {
+                                assert!(
+                                    rect.left() >= cs.clip_rect.left() - 1.0
+                                        && rect.right() <= cs.clip_rect.right() + 1.0,
+                                    "{section} clips {:?} horizontally at {w}x{h}: {rect:?}, clip {:?}",
+                                    t.galley.job.text,
+                                    cs.clip_rect
+                                );
+                                seen.push(t.galley.job.text.clone());
+                            }
+                        }
+                    }
+                }
+                assert!(
+                    seen.iter().any(|s| s == "Job results"),
+                    "cannot scroll to the end at {w}x{h}"
+                );
+                let expected = match section {
+                    "Instruments and records" => "Colony notebook",
+                    "Staff and standing orders" => "Add: ",
+                    _ => "Accept",
+                };
+                assert!(
+                    seen.iter().any(|s| s.starts_with(expected)),
+                    "{section} was not exercised at {w}x{h}: {seen:?}"
+                );
+            }
+        }
     }
 }
