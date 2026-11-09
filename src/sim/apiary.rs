@@ -244,6 +244,8 @@ impl Market {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Stores {
     #[serde(default)]
+    pub gateway: bool,
+    #[serde(default)]
     pub boxes: [u16; N_TIERS],
     #[serde(default)]
     pub half_boxes: [u16; N_TIERS],

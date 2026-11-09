@@ -1,0 +1,829 @@
+use super::*;
+
+fn game() -> App {
+    let mut app = App::with_seed_map(42, MapKind::Procedural { w: 32, h: 32 });
+    app.clock.tick = TICKS_PER_DAY / 2;
+    app.workforce.keepers[0].idle_since = app.clock.tick;
+    app
+}
+
+fn step(app: &mut App, ticks: u64) {
+    for _ in 0..ticks {
+        app.clock.advance();
+        app.step_keepers();
+    }
+}
+
+fn finish(app: &mut App) {
+    let before = app.workforce.completed;
+    for _ in 0..TICKS_PER_DAY * 5 {
+        step(app, 1);
+        if app.workforce.completed > before {
+            return;
+        }
+    }
+    panic!("work never completed");
+}
+
+fn harvest_game() -> App {
+    use crate::sim::interior::{CELL_UNITS, Cell};
+
+    let mut app = game();
+    let second = app.current_hive().clone();
+    app.apiaries[0].hives.push(second);
+    for hi in 0..2 {
+        let hive = &mut app.apiaries[0].hives[hi];
+        let fi = hive.frames.len();
+        assert!(hive.add_box_of(true, Material::Pine));
+        hive.frames[fi].cells.fill(Cell::CappedHoney(CELL_UNITS));
+        hive.recount();
+        app.queue_work(0, hi, Work::Inspect);
+        finish(&mut app);
+    }
+    app
+}
+
+#[test]
+fn prepaid_cash_survives_spending_and_is_charged_only_once() {
+    let mut app = game();
+    let wallet = app.wallet;
+    app.queue_work(0, 0, Work::Requeen(QueenGrade::Select));
+    assert_eq!(app.wallet, wallet - QueenGrade::Select.cost());
+    assert_eq!(app.workforce.keepers[0].queue.len(), 1);
+    app.wallet = 0;
+    finish(&mut app);
+    assert_eq!(app.wallet, 0);
+    assert_eq!(
+        app.current_hive().queen.source,
+        crate::sim::QueenSource::Bought(QueenGrade::Select)
+    );
+    assert!(!app.workforce.notices.back().unwrap().failed);
+}
+
+#[test]
+fn pay_later_failure_does_not_mutate_the_colony() {
+    let mut app = game();
+    app.workforce.payment = Payment::OnCompletion;
+    app.queue_work(0, 0, Work::Requeen(QueenGrade::Select));
+    let queen = app.current_hive().queen;
+    app.wallet = 0;
+    finish(&mut app);
+    assert_eq!(app.current_hive().queen, queen);
+    assert!(app.workforce.notices.back().unwrap().failed);
+}
+
+#[test]
+fn removing_or_cancelling_prepaid_work_refunds_once() {
+    let mut app = game();
+    let wallet = app.wallet;
+    app.queue_work(0, 0, Work::Requeen(QueenGrade::Standard));
+    app.edit_work_queue(0, 0, None);
+    app.edit_work_queue(0, 0, None);
+    assert_eq!(app.wallet, wallet);
+    app.queue_work(0, 0, Work::Requeen(QueenGrade::Select));
+    step(&mut app, 10);
+    assert!(app.workforce.keepers[0].current.is_some());
+    let spent = app.workforce.keepers[0].worked;
+    app.cancel_work(0);
+    app.cancel_work(0);
+    assert_eq!(app.wallet, wallet);
+    assert_eq!(app.workforce.keepers[0].worked, spent);
+}
+
+#[test]
+fn reservations_are_atomic_and_woodenware_cannot_be_double_booked() {
+    let mut app = game();
+    app.current_apiary_mut().stores.boxes[0] = 1;
+    app.queue_work(
+        0,
+        0,
+        Work::AddBox {
+            deep: true,
+            tier: 0,
+        },
+    );
+    assert_eq!(app.current_apiary().stores.boxes[0], 0);
+    app.queue_work(
+        0,
+        0,
+        Work::AddBox {
+            deep: true,
+            tier: 0,
+        },
+    );
+    assert_eq!(app.workforce.keepers[0].queue.len(), 1);
+    app.edit_work_queue(0, 0, None);
+    assert_eq!(app.current_apiary().stores.boxes[0], 1);
+    app.current_apiary_mut().stores.lids[0] = 1;
+    app.current_apiary_mut().stores.floors[0] = 1;
+    app.wallet = 0;
+    app.queue_work(
+        0,
+        0,
+        Work::Split {
+            slots: vec![Some(0)],
+            queen: Some(QueenGrade::Select),
+        },
+    );
+    assert_eq!(app.current_apiary().stores.boxes[0], 1);
+    assert_eq!(app.current_apiary().stores.lids[0], 1);
+    assert_eq!(app.current_apiary().stores.floors[0], 1);
+}
+
+#[test]
+fn stale_targets_do_not_hit_the_next_colony_and_refund_their_reservation() {
+    let mut app = game();
+    let wallet = app.wallet;
+    app.queue_work(0, 0, Work::Requeen(QueenGrade::Select));
+    let pos = app.current_apiary().pos;
+    let replacement = Hive::new_split(pos, app.clock.tick);
+    app.apiaries[0].hives[0] = replacement;
+    finish(&mut app);
+    assert_eq!(app.wallet, wallet);
+    assert!(app.workforce.notices.back().unwrap().failed);
+    assert_ne!(
+        app.current_hive().queen.source,
+        crate::sim::QueenSource::Bought(QueenGrade::Select)
+    );
+}
+
+#[test]
+fn changed_split_frames_fail_atomically_and_refund_the_kit_and_queen() {
+    use crate::sim::interior::Cell;
+
+    for restack in [false, true] {
+        let mut app = game();
+        let fi = app.current_hive().frames.len();
+        assert!(app.current_hive_mut().add_box_of(true, Material::Pine));
+        assert!(app.current_hive_mut().add_box_of(false, Material::Pine));
+        app.current_hive_mut().frames[fi].cells.fill(Cell::Comb);
+        app.current_apiary_mut().stores.boxes[0] = 1;
+        app.current_apiary_mut().stores.lids[0] = 1;
+        app.current_apiary_mut().stores.floors[0] = 1;
+        let wallet = app.wallet;
+        let population = app.current_hive().population();
+        let queen = app.current_hive().queen;
+        let valid = app.current_hive().splittable_frames()[0];
+        app.queue_work(
+            0,
+            0,
+            Work::Split {
+                slots: vec![Some(valid), Some(fi)],
+                queen: Some(QueenGrade::Select),
+            },
+        );
+        assert_eq!(app.workforce.keepers[0].queue.len(), 1);
+        assert_eq!(app.current_apiary().stores.boxes[0], 0);
+        if restack {
+            app.move_box(
+                BoxRef {
+                    hive: 0,
+                    box_i: fi / FRAMES_PER_BOX,
+                },
+                BoxRef {
+                    hive: 0,
+                    box_i: app.current_hive().boxes(),
+                },
+            )
+            .unwrap();
+        } else {
+            app.current_hive_mut().frames[fi].cells.fill(Cell::Bare);
+        }
+        let cells = app.current_hive().frames[valid].cells.clone();
+        finish(&mut app);
+        assert!(app.workforce.notices.back().unwrap().failed);
+        assert_eq!(app.apiaries[0].hives.len(), 1);
+        assert_eq!(app.current_hive().population(), population);
+        assert_eq!(app.current_hive().queen, queen);
+        assert_eq!(app.current_hive().frames[valid].cells, cells);
+        assert_eq!(app.wallet, wallet);
+        assert_eq!(app.current_apiary().stores.boxes[0], 1);
+        assert_eq!(app.current_apiary().stores.lids[0], 1);
+        assert_eq!(app.current_apiary().stores.floors[0], 1);
+    }
+}
+
+#[test]
+fn eligible_queued_split_transfers_comb_and_charges_once() {
+    let mut app = game();
+    let fi = app.current_hive().splittable_frames()[0];
+    let cells = app.current_hive().frames[fi].cells.clone();
+    let population = app.current_hive().population();
+    let wallet = app.wallet;
+    app.current_apiary_mut().stores.boxes[0] = 1;
+    app.current_apiary_mut().stores.lids[0] = 1;
+    app.current_apiary_mut().stores.floors[0] = 1;
+    app.queue_work(
+        0,
+        0,
+        Work::Split {
+            slots: vec![Some(fi)],
+            queen: Some(QueenGrade::Select),
+        },
+    );
+    finish(&mut app);
+    assert!(!app.workforce.notices.back().unwrap().failed);
+    assert_eq!(app.apiaries[0].hives.len(), 2);
+    assert_eq!(app.apiaries[0].hives[1].frames[0].cells, cells);
+    assert_eq!(
+        app.apiaries[0]
+            .hives
+            .iter()
+            .map(Hive::population)
+            .sum::<usize>(),
+        population
+    );
+    assert_eq!(app.wallet, wallet - QueenGrade::Select.cost());
+    assert_eq!(app.current_apiary().stores.boxes[0], 0);
+}
+
+#[test]
+fn on_site_work_pauses_at_dusk_but_a_drive_continues() {
+    let mut app = game();
+    app.queue_work(0, 0, Work::Inspect);
+    step(&mut app, 1);
+    let remaining = app.workforce.keepers[0].current.as_ref().unwrap().remaining;
+    app.clock.tick = app.clock.next_dusk();
+    step(&mut app, 30);
+    assert_eq!(
+        app.workforce.keepers[0].current.as_ref().unwrap().remaining,
+        remaining
+    );
+    app.cancel_work(0);
+    let mut far = app.apiaries[0].clone();
+    far.pos.0 += 10;
+    far.hives[0].work_id = 0;
+    app.apiaries.push(far);
+    app.queue_work(1, 0, Work::Inspect);
+    step(&mut app, 1);
+    let left = app.workforce.keepers[0].journey.as_ref().unwrap().remaining;
+    app.edit_work_queue(0, 0, None);
+    step(&mut app, 5);
+    assert_eq!(
+        app.workforce.keepers[0].journey.as_ref().unwrap().remaining,
+        left - 5
+    );
+    step(&mut app, left);
+    assert_eq!(app.workforce.keepers[0].at, app.apiaries[1].pos);
+}
+
+#[test]
+fn active_job_and_reservations_survive_save_load() {
+    let mut app = game();
+    app.queue_work(0, 0, Work::Requeen(QueenGrade::Select));
+    step(&mut app, 9);
+    let remaining = app.workforce.keepers[0].current.as_ref().unwrap().remaining;
+    let wallet = app.wallet;
+    let bytes = app.encode_save().unwrap();
+    let mut restored = game();
+    restored.apply_snapshot(App::decode_save(&bytes).unwrap());
+    assert_eq!(
+        restored.workforce.keepers[0]
+            .current
+            .as_ref()
+            .unwrap()
+            .remaining,
+        remaining
+    );
+    assert_eq!(restored.wallet, wallet);
+    finish(&mut restored);
+    assert_eq!(restored.wallet, wallet);
+    assert_eq!(restored.workforce.completed, 1);
+}
+
+#[test]
+fn inspection_records_completion_time_without_changing_the_players_selection() {
+    let mut app = game();
+    let original = app.sel_hive;
+    app.queue_work(0, 0, Work::Inspect);
+    assert!(!app.current_hive().obs.seen());
+    finish(&mut app);
+    assert_eq!(app.current_hive().obs.last.unwrap().tick, app.clock.tick);
+    assert_eq!(app.sel_hive, original);
+}
+
+#[test]
+fn wild_capture_reserves_kit_and_brings_the_colony_home_after_the_return_drive() {
+    let mut app = game();
+    let home = app.apiaries[0].pos;
+    let site = hex::neighbors(home.0, home.1)
+        .into_iter()
+        .find(|&(x, y)| app.world.get(x, y).is_some())
+        .unwrap();
+    app.apiaries[0].stores.boxes[0] = 1;
+    app.apiaries[0].stores.lids[0] = 1;
+    app.apiaries[0].stores.floors[0] = 1;
+    let id = app
+        .wild
+        .hang(site, 800.0, Queen::default(), app.clock.tick, true);
+    app.wild.look(app.clock.tick, |_| true);
+    app.queue_wild_work(JobKind::Catch(id));
+    assert_eq!(app.apiaries[0].stores.boxes[0], 0);
+    app.queue_wild_work(JobKind::Catch(id));
+    assert_eq!(app.workforce.keepers[0].queue.len(), 1);
+    let before = app.apiaries[0].hives.len();
+    for _ in 0..TICKS_PER_DAY * 3 {
+        step(&mut app, 1);
+        if app.workforce.keepers[0].delivery.is_some() {
+            break;
+        }
+    }
+    assert!(app.workforce.keepers[0].delivery.is_some());
+    assert_eq!(app.apiaries[0].hives.len(), before);
+    assert_eq!(app.apiaries[0].inbound, 1);
+    let bytes = app.encode_save().unwrap();
+    let mut restored = game();
+    restored.apply_snapshot(App::decode_save(&bytes).unwrap());
+    finish(&mut restored);
+    assert_eq!(restored.apiaries[0].hives.len(), before + 1);
+    assert_eq!(restored.apiaries[0].inbound, 0);
+    assert_eq!(restored.workforce.keepers[0].at, home);
+    assert_eq!(
+        restored.apiaries[0]
+            .hives
+            .last()
+            .unwrap()
+            .forage_gap(restored.clock.tick + 1),
+        1
+    );
+}
+
+#[test]
+fn instruments_without_a_gateway_do_not_leak_remote_truth() {
+    let mut app = game();
+    app.queue_work(0, 0, Work::Install(Instrument::Scale));
+    finish(&mut app);
+    let h = &app.apiaries[0].hives[0];
+    let before = h.obs.sensor.unwrap().food;
+    assert_eq!(
+        h.obs.food_measured(app.clock.tick, before * 2.0).value(),
+        Some(before)
+    );
+    app.queue_work(0, 0, Work::Install(Instrument::Gateway));
+    finish(&mut app);
+    assert_eq!(
+        app.current_hive()
+            .obs
+            .food_measured(app.clock.tick, before * 2.0)
+            .value(),
+        Some(before * 2.0)
+    );
+}
+
+#[test]
+fn quick_records_do_not_reveal_brood_or_queen() {
+    let mut app = game();
+    app.buy_record_keeping();
+    app.queue_work(0, 0, Work::QuickInspect);
+    finish(&mut app);
+    let obs = &app.current_hive().obs;
+    assert!(obs.population(app.clock.tick).value().is_some());
+    assert_eq!(obs.brood(app.clock.tick).value(), None);
+    assert!(obs.last.is_none());
+    assert_eq!(obs.history.len(), 1);
+    assert!(obs.history[0].queen.is_none());
+    assert!(obs.history[0].brood.is_none());
+    app.queue_work(0, 0, Work::Inspect);
+    finish(&mut app);
+    assert!(app.current_hive().obs.history[1].brood.is_some());
+}
+
+#[test]
+fn queen_marking_is_observed_without_record_keeping_and_survives_saves() {
+    let mut app = game();
+    app.queue_work(0, 0, Work::MarkQueen);
+    finish(&mut app);
+    let seen = app.current_hive().obs.last_queen_sighting().unwrap();
+    assert!(seen.marked);
+    assert_eq!(seen.tick, app.clock.tick);
+    assert!(app.current_hive().obs.history.is_empty());
+    app.current_hive_mut()
+        .requeen(Queen::bought(QueenGrade::Select, 77, seen.tick));
+    app.queue_work(0, 0, Work::QuickInspect);
+    finish(&mut app);
+    assert_eq!(app.current_hive().obs.last_queen_sighting(), Some(seen));
+    let bytes = app.encode_save().unwrap();
+    let mut restored = game();
+    restored.apply_snapshot(App::decode_save(&bytes).unwrap());
+    assert_eq!(
+        restored.current_hive().obs.last_queen_sighting(),
+        Some(seen)
+    );
+    for _ in 0..100 {
+        restored.clock.advance();
+        restored.record_inspection(0, 0, false, 0);
+        if restored
+            .current_hive()
+            .obs
+            .last_queen_sighting()
+            .unwrap()
+            .queen
+            .id
+            != seen.queen.id
+        {
+            break;
+        }
+    }
+    let latest = restored.current_hive().obs.last_queen_sighting().unwrap();
+    assert_eq!(latest.queen, restored.current_hive().queen);
+    assert!(!latest.marked);
+}
+
+#[test]
+fn instruments_warn_from_quick_readings_without_a_full_inspection() {
+    use crate::sim::observation::QuickReading;
+
+    let mut app = game();
+    app.clock.tick = (TICKS_PER_DAY / 24) * 12;
+    app.workforce.keepers[0].at.0 += 10;
+    let tick = app.clock.tick;
+    let h = app.current_hive_mut();
+    h.obs.quick = Some(QuickReading {
+        tick,
+        population: 800.0,
+        food: 1.0,
+    });
+    h.obs.scale = true;
+    h.obs.managed_instruments = true;
+    let mut sensor = h.snapshot(tick);
+    sensor.food = 1.0;
+    h.obs.sensor = Some(sensor);
+    assert!(h.obs.last.is_none());
+    app.step_instruments();
+    let warning = app.workforce.notices.back().unwrap();
+    assert!(warning.message.starts_with("Scale warning:"));
+    assert!(matches!(
+        warning.follow_up.as_ref().unwrap().work,
+        Work::Feed
+    ));
+    let count = app.workforce.notices.len();
+    app.step_instruments();
+    assert_eq!(app.workforce.notices.len(), count);
+}
+
+#[test]
+fn manual_work_precedes_unstarted_standing_orders() {
+    let mut app = game();
+    let hive = app.work_target(0, 0).unwrap();
+    app.enqueue(Assignment {
+        apiary: 0,
+        hive,
+        work: Work::Inspect,
+        reserved: None,
+        automatic: true,
+    })
+    .unwrap();
+    app.queue_work(0, 0, Work::Feed);
+    assert!(matches!(app.workforce.keepers[0].queue[0].work, Work::Feed));
+    assert!(app.workforce.keepers[0].queue[1].automatic);
+}
+
+#[test]
+fn staff_use_their_own_beliefs_and_wages_become_debt_when_unpaid() {
+    let mut app = game();
+    let candidate = app.staff_candidates().remove(0);
+    app.hire_keeper(candidate.id);
+    assert_eq!(app.workforce.keepers.len(), 2);
+    app.queue_work(0, 0, Work::Inspect);
+    finish(&mut app);
+    assert_eq!(app.workforce.keepers[0].beliefs.len(), 1);
+    assert!(app.workforce.keepers[1].beliefs.is_empty());
+    app.wallet = 0;
+    app.clock.tick = TICKS_PER_DAY;
+    app.step_staff();
+    assert_eq!(app.arrears, app.workforce.keepers[1].wage);
+    app.workforce.keepers[0].orders.push(StandingOrder {
+        enabled: true,
+        rule: super::super::staff::Rule::InspectStale,
+        threshold: 0.0,
+        priority: 0,
+        cost_cap: 0,
+    });
+    app.workforce.keepers[1].orders = app.workforce.keepers[0].orders.clone();
+    app.clock.tick = app.clock.next_sunrise();
+    app.step_staff();
+    assert_eq!(app.workforce.keepers[0].queue.len(), 1);
+    assert!(app.workforce.keepers[1].queue.is_empty());
+}
+
+#[test]
+fn standing_orders_skip_dead_or_migrated_colonies() {
+    use crate::sim::interior::Cell;
+
+    for migrate in [false, true] {
+        let mut app = game();
+        let second = app.current_hive().clone();
+        app.apiaries[0].hives.push(second);
+        for hi in 0..2 {
+            app.queue_work(0, hi, Work::Inspect);
+            finish(&mut app);
+        }
+        let surviving_id = app.apiaries[0].hives[1].work_id;
+        if migrate {
+            let mut yard = app.apiaries[0].clone();
+            yard.pos.0 += 10;
+            yard.hives = vec![app.apiaries[0].hives.remove(0)];
+            app.apiaries.push(yard);
+        } else {
+            let h = &mut app.apiaries[0].hives[0];
+            h.bees.clear();
+            for frame in &mut h.frames {
+                frame.cells.fill(Cell::Bare);
+            }
+            h.recount();
+            assert!(h.is_dead());
+        }
+        app.workforce.keepers[0].orders.push(StandingOrder {
+            enabled: true,
+            rule: super::super::staff::Rule::InspectStale,
+            threshold: 0.0,
+            priority: 0,
+            cost_cap: 0,
+        });
+        app.clock.tick = app.clock.next_sunrise();
+        app.step_staff();
+        let queue = &app.workforce.keepers[0].queue;
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].hive, surviving_id);
+        assert!(queue[0].automatic);
+        assert_eq!(app.workforce.keepers[0].beliefs.len(), 2);
+    }
+}
+
+#[test]
+fn harvest_orders_retire_consumed_or_stale_plans_and_reach_other_work() {
+    use super::super::staff::Rule;
+
+    for changed in 0..3 {
+        let mut app = harvest_game();
+        let first_id = app.apiaries[0].hives[0].work_id;
+        let second_id = app.apiaries[0].hives[1].work_id;
+        let fi = app.workforce.keepers[0].beliefs[0].harvest_frames[0];
+        match changed {
+            1 => {
+                app.apiaries[0].hives[0].extract_frame(fi);
+            }
+            2 => {
+                app.apiaries[0].hives[0]
+                    .lift_box(fi / FRAMES_PER_BOX)
+                    .unwrap();
+            }
+            _ => {}
+        }
+        let mut other_keeper = app.workforce.keepers[0].clone();
+        other_keeper.name = "Other keeper".into();
+        app.workforce.keepers.push(other_keeper);
+        app.workforce.keepers[0].orders = vec![
+            StandingOrder {
+                enabled: true,
+                rule: Rule::Harvest,
+                threshold: 0.0,
+                priority: 0,
+                cost_cap: 0,
+            },
+            StandingOrder {
+                enabled: true,
+                rule: Rule::InspectStale,
+                threshold: 0.0,
+                priority: 1,
+                cost_cap: 0,
+            },
+        ];
+        app.clock.tick = app.clock.next_sunrise();
+        app.step_staff();
+        assert_eq!(app.workforce.keepers[0].queue[0].hive, first_id);
+        finish(&mut app);
+        assert_eq!(app.workforce.notices.back().unwrap().failed, changed != 0);
+        assert!(
+            app.workforce.keepers[0].beliefs[0]
+                .harvest_frames
+                .is_empty()
+        );
+        assert_eq!(app.workforce.keepers[1].beliefs[0].harvest_frames, vec![fi]);
+        app.clock.tick = app.clock.next_sunrise();
+        app.step_staff();
+        assert_eq!(app.workforce.keepers[0].queue[0].hive, second_id);
+        assert!(matches!(
+            app.workforce.keepers[0].queue[0].work,
+            Work::Harvest { .. }
+        ));
+        finish(&mut app);
+        assert!(!app.workforce.notices.back().unwrap().failed);
+        app.clock.tick = app.clock.next_sunrise();
+        app.step_staff();
+        assert!(matches!(
+            app.workforce.keepers[0].queue[0].work,
+            Work::Inspect
+        ));
+    }
+}
+
+#[test]
+fn harvest_budgets_limit_reserved_and_consumed_jars_across_saves() {
+    use super::super::staff::Rule;
+
+    for payment in [Payment::UpFront, Payment::OnCompletion] {
+        for (cap, limit) in [(0, 0), (1, 0), (3, 2), (4, 2)] {
+            let mut app = harvest_game();
+            app.workforce.payment = payment;
+            app.apiaries[0].stores.jars = 100;
+            app.apiaries[0]
+                .stores
+                .add_honey(Honey::Leatherwood, HONEY_PER_JAR);
+            app.apiaries[0]
+                .stores
+                .add_honey(Honey::Clover, HONEY_PER_JAR * 20);
+            app.workforce.keepers[0].orders.push(StandingOrder {
+                enabled: true,
+                rule: Rule::Harvest,
+                threshold: 0.0,
+                priority: 0,
+                cost_cap: cap,
+            });
+            app.clock.tick = app.clock.next_sunrise();
+            app.step_staff();
+            let reserved = if payment == Payment::UpFront {
+                limit
+            } else {
+                0
+            };
+            assert_eq!(app.apiaries[0].stores.jars, 100 - reserved);
+            app.workforce.keepers[0].orders[0].cost_cap = 10_000;
+            let bytes = app.encode_save().unwrap();
+            let mut restored = game();
+            restored.apply_snapshot(App::decode_save(&bytes).unwrap());
+            let wallet = restored.wallet;
+            finish(&mut restored);
+            assert!(!restored.workforce.notices.back().unwrap().failed);
+            assert_eq!(restored.apiaries[0].stores.jars, 100 - limit);
+            assert_eq!(restored.apiaries[0].stores.packed_jars, limit);
+            assert!(restored.apiaries[0].stores.honey > 0);
+            assert_eq!(restored.wallet, wallet);
+        }
+    }
+}
+
+#[test]
+fn legacy_harvest_jobs_keep_manual_packing_but_do_not_invent_automatic_budgets() {
+    for automatic in [false, true] {
+        let mut app = harvest_game();
+        app.apiaries[0].stores.jars = 3;
+        app.apiaries[0]
+            .stores
+            .add_honey(Honey::Clover, HONEY_PER_JAR * 10);
+        let job = serde_json::from_value(serde_json::json!({
+            "apiary": 0,
+            "hive": app.apiaries[0].hives[0].work_id,
+            "work": { "Harvest": { "frames": app.workforce.keepers[0].beliefs[0].harvest_frames } },
+            "automatic": automatic
+        }))
+        .unwrap();
+        app.enqueue(job).unwrap();
+        finish(&mut app);
+        assert!(!app.workforce.notices.back().unwrap().failed);
+        assert_eq!(
+            app.apiaries[0].stores.packed_jars,
+            if automatic { 0 } else { 3 }
+        );
+        assert_eq!(app.apiaries[0].stores.jars, if automatic { 3 } else { 0 });
+    }
+}
+
+#[test]
+fn business_tick_effects_require_frontend_opt_in() {
+    for enabled in [false, true] {
+        let mut app = game();
+        app.business_systems_enabled = enabled;
+        app.clock.tick = TICKS_PER_DAY - 1;
+        app.apiaries[0].stores.add_honey(Honey::Blend, 1);
+        app.apiaries[0].stores.gateway = true;
+        app.workforce.keepers[0].wage = 7;
+        app.workforce.keepers[0].at.0 += 1;
+        app.queue_work(0, 0, Work::Inspect);
+        let wallet = app.wallet;
+        app.tick();
+        assert_eq!(app.wallet, wallet - if enabled { 8 } else { 0 });
+        assert_eq!(app.workforce.keepers[0].journey.is_some(), enabled);
+        assert_eq!(!app.business.contracts.is_empty(), enabled);
+        assert_eq!(app.business.reputation, if enabled { 5 } else { 0 });
+    }
+}
+
+#[test]
+fn terminal_sales_ignore_reputation_even_when_loading_a_gui_save() {
+    let mut gui = game();
+    gui.business_systems_enabled = true;
+    gui.business.reputation = 100;
+    gui.apiaries[0].stores.add_jars(Honey::Clover, 1);
+    let bytes = gui.encode_save().unwrap();
+    let mut terminal = game();
+    terminal.apply_snapshot(App::decode_save(&bytes).unwrap());
+    assert!(!terminal.business_systems_enabled);
+    let wallet = terminal.wallet;
+    let price = terminal.market.jar * Honey::Clover.price_mul();
+    terminal.sell_packed_jars();
+    gui.sell_packed_jars();
+    assert_eq!(terminal.wallet, wallet + price.round() as u64);
+    assert_eq!(gui.wallet, wallet + (price * 1.2).round() as u64);
+    assert_eq!(terminal.business.jars_sold, 0);
+    assert!(!terminal.business.varietal_sold);
+    assert_eq!(gui.business.jars_sold, 1);
+    assert!(gui.business.varietal_sold);
+}
+
+#[test]
+fn contracts_consume_unreserved_honey_once_and_do_not_pay_twice() {
+    use super::super::business::{Contract, ContractKind, ContractState};
+    let mut app = game();
+    let units = HONEY_PER_JAR * 2;
+    app.apiaries[0].stores.add_honey(Honey::Clover, units);
+    app.apiaries[0].stores.jars = 2;
+    app.queue_work(0, 0, Work::Pack);
+    app.business.contracts.push(Contract {
+        id: 1,
+        kind: ContractKind::Honey {
+            variety: Honey::Clover,
+            units,
+        },
+        deadline: app.clock.tick + TICKS_PER_DAY,
+        reward: 500,
+        reputation: 3,
+        state: ContractState::Offered,
+    });
+    app.accept_contract(1);
+    let wallet = app.wallet;
+    app.deliver_contract(1);
+    assert_eq!(app.business.contracts[0].state, ContractState::Active);
+    assert_eq!(app.wallet, wallet);
+    app.edit_work_queue(0, 0, None);
+    app.deliver_contract(1);
+    app.deliver_contract(1);
+    assert_eq!(app.wallet, wallet + 500);
+    assert_eq!(app.apiaries[0].stores.honey_of(Honey::Clover), 0);
+    assert_eq!(app.business.reputation, 3);
+}
+
+#[test]
+fn missing_an_accepted_deadline_costs_reputation_only_once() {
+    use super::super::business::{Contract, ContractKind, ContractState};
+    let mut app = game();
+    app.business.reputation = 10;
+    app.business.next_id = 1;
+    app.business.contracts.push(Contract {
+        id: 1,
+        kind: ContractKind::Honey {
+            variety: Honey::Blend,
+            units: 100,
+        },
+        deadline: app.clock.tick,
+        reward: 500,
+        reputation: 3,
+        state: ContractState::Active,
+    });
+    app.step_business();
+    app.step_business();
+    assert_eq!(app.business.reputation, 7);
+    assert_eq!(app.business.contracts[0].state, ContractState::Failed);
+    let bytes = app.encode_save().unwrap();
+    let mut restored = game();
+    restored.apply_snapshot(App::decode_save(&bytes).unwrap());
+    restored.step_business();
+    assert_eq!(restored.business.reputation, 7);
+}
+
+#[test]
+fn pollination_requires_real_bloom_and_pays_only_after_the_required_service() {
+    use super::super::business::{Contract, ContractKind, ContractState};
+    let mut app = game();
+    let home = app.apiaries[0].pos;
+    let nearby = app.world.flora_near(home, 32)[0];
+    let mut patch = *app.world.flowers(nearby.0, nearby.1).unwrap();
+    patch.species = Species::AppleBlossom;
+    app.world.set_flowers(home.0, home.1, patch);
+    let bee = app.apiaries[0].hives[0].bees[0].clone();
+    app.apiaries[0].hives[0].bees.resize(800, bee);
+    app.business.next_id = 1;
+    app.business.contracts.push(Contract {
+        id: 1,
+        kind: ContractKind::Pollination {
+            at: home,
+            strong_hives: 1,
+            worked: TICKS_PER_DAY / 2 - 1,
+        },
+        deadline: app.clock.tick + 10 * TICKS_PER_DAY,
+        reward: 300,
+        reputation: 3,
+        state: ContractState::Active,
+    });
+    let wallet = app.wallet;
+    app.clock.tick = app.clock.next_dusk();
+    app.step_business();
+    assert_eq!(app.wallet, wallet);
+    assert_eq!(app.business.contracts[0].state, ContractState::Active);
+    app.clock.tick = app.clock.next_sunrise();
+    app.step_business();
+    assert_eq!(app.business.contracts[0].state, ContractState::Completed);
+    assert_eq!(app.wallet, wallet + 300);
+    app.step_business();
+    assert_eq!(app.wallet, wallet + 300);
+}

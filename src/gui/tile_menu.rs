@@ -73,7 +73,7 @@ pub fn tile_jobs(app: &App, tile: (i32, i32)) -> Vec<(&'static str, JobKind)> {
 /// A job button: enabled with its price and when it would be done, or greyed
 /// with the reason it can't be booked. True when clicked.
 pub fn job_button(ui: &mut egui::Ui, app: &App, label: &str, kind: JobKind) -> bool {
-    match app.job_precheck(kind) {
+    match app.keeper_job_precheck(kind) {
         Ok(q) => ui
             .small_button(format!("{label} (${})", q.cost))
             .on_hover_text(format!("Done {}", app.when(q.ends)))

@@ -211,9 +211,69 @@ pub struct Observation {
     pub scale: bool,
     /// An entrance counter: narrows the population band, sees nothing else.
     pub counter: bool,
+    #[serde(default)]
+    pub managed_instruments: bool,
+    #[serde(default)]
+    pub gateway: bool,
+    #[serde(default)]
+    pub sensor: Option<Snapshot>,
+    #[serde(default)]
+    pub quick: Option<QuickReading>,
+    #[serde(default)]
+    pub history: Vec<InspectionRecord>,
+    #[serde(default)]
+    pub notebook: String,
+    #[serde(default)]
+    pub marked_queen: Option<u64>,
+    #[serde(default)]
+    pub sensor_low_stores: bool,
+    #[serde(default)]
+    pub queen_sighting: Option<QueenSighting>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QueenSighting {
+    pub tick: u64,
+    pub queen: super::Queen,
+    pub marked: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct QuickReading {
+    pub tick: u64,
+    pub population: f32,
+    pub food: f32,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct InspectionRecord {
+    pub reading: QuickReading,
+    pub brood: Option<f32>,
+    pub queen: Option<super::Queen>,
 }
 
 impl Observation {
+    pub fn observe_queen(&mut self, tick: u64, queen: super::Queen) {
+        self.queen_sighting = Some(QueenSighting {
+            tick,
+            queen,
+            marked: self.marked_queen == Some(queen.id),
+        });
+    }
+
+    pub fn last_queen_sighting(&self) -> Option<QueenSighting> {
+        self.queen_sighting.or_else(|| {
+            // Older saves kept sightings only in inspection history.
+            self.history.iter().rev().find_map(|r| {
+                r.queen.map(|queen| QueenSighting {
+                    tick: r.reading.tick,
+                    queen,
+                    marked: self.marked_queen == Some(queen.id),
+                })
+            })
+        })
+    }
+
     /// Record a hands-on reading, pushing the previous one back to form a trend.
     pub fn inspect(&mut self, snap: Snapshot) {
         self.prev = self.last;
@@ -278,6 +338,12 @@ impl Observation {
     /// [`Observation::population_measured`] for the reading a fitted counter
     /// gives.
     pub fn population(&self, now: u64) -> Estimate {
+        if let Some(q) = self
+            .quick
+            .filter(|q| self.last.is_none_or(|s| q.tick > s.tick))
+        {
+            return Self::cached(now, q.tick, q.population, POP_DRIFT_PER_DAY, 0.0);
+        }
         self.project(now, |s| s.population, POP_DRIFT_PER_DAY)
     }
 
@@ -291,7 +357,22 @@ impl Observation {
     /// cannot see — brood, and whether there is still a queen.
     pub fn population_measured(&self, now: u64, true_pop: f32) -> Estimate {
         if self.counter {
-            Estimate::instrument(true_pop, COUNTER_PRECISION)
+            if self.managed_instruments && !self.gateway {
+                self.sensor.map_or_else(
+                    || self.population(now),
+                    |s| {
+                        Self::cached(
+                            now,
+                            s.tick,
+                            s.population,
+                            POP_DRIFT_PER_DAY,
+                            COUNTER_PRECISION,
+                        )
+                    },
+                )
+            } else {
+                Estimate::instrument(true_pop, COUNTER_PRECISION)
+            }
         } else {
             self.population(now)
         }
@@ -300,6 +381,12 @@ impl Observation {
     /// Projected food stores, in units. A fitted scale replaces this with a
     /// direct reading — see [`Observation::food_measured`].
     pub fn food(&self, now: u64) -> Estimate {
+        if let Some(q) = self
+            .quick
+            .filter(|q| self.last.is_none_or(|s| q.tick > s.tick))
+        {
+            return Self::cached(now, q.tick, q.food, FOOD_DRIFT_PER_DAY, 0.0);
+        }
         self.project(now, |s| s.food, FOOD_DRIFT_PER_DAY)
     }
 
@@ -308,7 +395,14 @@ impl Observation {
     /// the current weight, and it is the only measure that works this way.
     pub fn food_measured(&self, now: u64, true_food: f32) -> Estimate {
         if self.scale {
-            Estimate::measured(true_food)
+            if self.managed_instruments && !self.gateway {
+                self.sensor.map_or_else(
+                    || self.food(now),
+                    |s| Self::cached(now, s.tick, s.food, FOOD_DRIFT_PER_DAY, 0.0),
+                )
+            } else {
+                Estimate::measured(true_food)
+            }
         } else {
             self.food(now)
         }
@@ -317,6 +411,15 @@ impl Observation {
     /// Projected brood in cells.
     pub fn brood(&self, now: u64) -> Estimate {
         self.project(now, |s| s.brood, BROOD_DRIFT_PER_DAY)
+    }
+
+    fn cached(now: u64, tick: u64, value: f32, drift: f32, precision: f32) -> Estimate {
+        let days = now.saturating_sub(tick) as f32 / TICKS_PER_DAY as f32;
+        Estimate::new(
+            value,
+            value * (precision + drift * days),
+            1.0 / (1.0 + days / STALE_TAU),
+        )
     }
 
     /// Projected empty drawn cells — how much room the queen has left.
@@ -417,7 +520,7 @@ impl Observation {
     pub fn concerns(&self, now: u64, true_food: f32, true_pop: f32) -> Vec<Concern> {
         let mut out = Vec::new();
         if !self.seen() {
-            return vec![Concern::Unseen];
+            out.push(Concern::Unseen);
         }
         if let Some((false, _)) = self.queenright(now) {
             out.push(Concern::Queenless);
@@ -468,6 +571,39 @@ mod tests {
         assert_eq!(obs.population(0), Estimate::Unknown);
         assert_eq!(obs.food(0), Estimate::Unknown);
         assert_eq!(obs.concerns(0, 999.0, 2000.0), vec![Concern::Unseen]);
+    }
+
+    #[test]
+    fn partial_observations_warn_about_food_without_inventing_brood_or_queen_knowledge() {
+        let quick = Observation {
+            quick: Some(QuickReading {
+                tick: 0,
+                population: 800.0,
+                food: 1.0,
+            }),
+            ..Observation::default()
+        };
+        let instruments = Observation {
+            scale: true,
+            counter: true,
+            managed_instruments: true,
+            sensor: Some(snap(0, 800.0, 1.0)),
+            ..Observation::default()
+        };
+        for obs in [quick, instruments] {
+            assert_eq!(
+                obs.concerns(0, 50_000.0, 0.0),
+                vec![Concern::LowStores, Concern::Unseen]
+            );
+            assert_eq!(obs.brood(0), Estimate::Unknown);
+            assert_eq!(obs.queenright(0), None);
+            assert_eq!(obs.concerns(30 * DAY, 1.0, 800.0), vec![Concern::Unseen]);
+        }
+        let scale_only = Observation {
+            scale: true,
+            ..Observation::default()
+        };
+        assert_eq!(scale_only.concerns(0, 1.0, 800.0), vec![Concern::Unseen]);
     }
 
     #[test]

@@ -791,6 +791,10 @@ pub type PollenLoad = (u64, f32, Option<(i32, i32)>);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Hive {
+    /// Stable identity for queued work; unlike its yard index or queen, this
+    /// stays with the colony through a move or requeening.
+    #[serde(default)]
+    pub work_id: u64,
     pub pos: (i32, i32),
     pub frames: Vec<Frame>,
     pub counts: CombCounts,
@@ -1797,6 +1801,7 @@ impl Hive {
     /// bare and queenless for a freshly split nucleus).
     fn empty(pos: (i32, i32), now: u64) -> Self {
         Hive {
+            work_id: 0,
             pos,
             frames: (0..NUM_FRAMES).map(|_| Frame::new()).collect(),
             counts: CombCounts::default(),
