@@ -12,7 +12,7 @@ A rule that governs this file as much as the code: **nobody working on this
 project can see the screen.** "It looks better" is never evidence. Where a number
 appears below it was measured, and where something is a guess it says so.
 
-Current as of **9 November 2026**.
+Current as of **10 November 2026**.
 
 ### Business systems follow-up
 
@@ -32,9 +32,11 @@ systems are now described at the top of `ROADMAP.md`. Still outstanding:
   with 20 jobs each, expanded management sections and scrolling to job results.
   Nearby map markers now group around the selected keeper rather than pushing
   later staff offscreen. These checks are not a human visual review.
-- Browser build configuration: `getrandom` 0.3 (transitive) needs its
-  `wasm_js` feature as well as the backend configuration. The existing direct
-  dependency configures 0.4, not 0.3.
+- Browser follow-up: Firefox/Safari/WebKit, touch devices and storage-denial/
+  quota-error runtime coverage. Production Chromium canvas, business controls
+  and IndexedDB reload/load persistence are verified; see
+  [browser build and validation instructions](BROWSER.md). Human visual
+  review and low-end device performance testing remain outstanding.
 
 ---
 
