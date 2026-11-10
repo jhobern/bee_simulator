@@ -33,9 +33,11 @@ jobs. Map markers group nearby keepers, showing the selected keeper's progress
 and a count; hovering lists the group. This fixes later staff disappearing due
 to a global vertical offset. No human visual review is claimed.
 
-The sections below retain the broader design. Remaining extensions include
-probe/acoustic sensor tiers, curvature-based forecasts, conditional job
-follow-ups, and hazard-related staff mistakes. Numbers need a balance pass.
+**10 November extensions:** per-box temperature/humidity probes, acoustic
+monitors, three-reading projections, paid seasonal outlooks and conditional
+inspection follow-ups are implemented in the GUI and saved state. Their
+measurement limits and queue/payment semantics are documented below.
+Hazard-related staff mistakes remain deferred. Numbers still need a balance pass.
 
 ---
 
@@ -360,12 +362,31 @@ capture and contracts all build on it.
 - **Editing:** jobs that haven't started can be reordered, removed or have
   others inserted before them. Cancelling the running job loses the progress
   made on it; the drive, if any, still counts.
-- **Conditional follow-ups (later upgrade):** a job can queue a follow-up that
+- **Conditional follow-ups (implemented):** a job can queue a follow-up that
   depends on its own result. Examples:
   - "Inspect hive 2; if it's Crowded, add a super."
   - "If it's Queenless, give it a frame of eggs."
   These make a long queue smarter, but they act only on what the keeper sees,
   and can only be set up by the player.
+  In **Instruments and records → Conditional follow-ups**, queue a full
+  inspection followed by syrup, pollen, a selected-material deep super, or a
+  standard queen. **Condition** on a pending feeding/super/requeen/frame-swap
+  job adds or removes an inspection prerequisite without changing its
+  reservation. Conditions are LowStores, Crowded, Queenless or PollenShort,
+  using the existing concern thresholds. A frame swap tests the source
+  colony; choose the recipient as the source when exchanging for a donor
+  frame. Existing frame/queen movement rules still apply; this adds no new
+  queen-rearing mechanics.
+  The condition is evaluated **once, against that keeper's just-completed
+  full inspection**, never the enqueue-time belief, a remote sensor, or
+  another keeper's later inspection. If true, the action is inserted next
+  for the same keeper and stable colony target. If false, it is skipped with
+  a result notice. Queued and running stages survive saves.
+  Up-front payment reserves the action's cash/supplies for the whole chain;
+  activation transfers the reservation without refunding or charging again.
+  Skipping, cancellation or failure returns unused resources exactly once.
+  Pay-later actions can fail for lack of resources when performed. Inspection
+  and travel time are never returned; ETAs include the possible action.
 - **Queue length:** unlimited, but every job is planned against the hive as
   it was last seen. A long queue built from stale information can waste time,
   for example feeding a hive that has already died.
@@ -459,8 +480,8 @@ purchasable. Installing an instrument is a keeper job on site.
 |---|---|---|
 | **Hive scale** | Reports stores (weight) exactly and never goes stale. | Fitted per hive. |
 | **Entrance counter** | Narrows the population band and shows forager traffic. | Per hive. A sudden drop flags queen failure or robbing. |
-| **Temperature/humidity probe** (new) | Shows whether brood is present (the brood nest sits at about 35 °C) and gives a rough brood-area band. | Per box. Brood is something no instrument shows today. |
-| **Acoustic monitor** (new, later tier) | Picks up the queenless "roar" and pre-swarm piping, raising Queenless or SwarmRisk concerns early. | Pricier; can give false positives. |
+| **Temperature/humidity probe** | Approximate temperature, a coarse moisture-load indicator and a rough brood-area band for the fitted box. | $40 per box; see measurement limits below. |
+| **Acoustic monitor** | Flags possible queenless roar or swarm piping, with an actionable inspection notice. | $200 per hive; false positives are possible, not a confirmed queen diagnosis. |
 | **Apiary gateway** (new) | Without one, readings are only collected when a keeper visits. With one, every instrument at the apiary reports live. | One per apiary, plus a small daily running cost. |
 
 - **Rough costs:** scale ≈ $150, counter ≈ $80, probe ≈ $40, acoustic ≈ $200,
@@ -471,6 +492,25 @@ purchasable. Installing an instrument is a keeper job on site.
   visibly narrow.
 - **Alerts:** instrument alerts feed the same actionable notifications as
   §4, so instruments turn attention into faster reactions.
+
+**Implemented measurement limits:** probes and acoustic monitors sample about
+hourly while a keeper or gateway is present, and immediately on installation
+or an on-site job's completion. Without either, the persisted readings age;
+opening a panel never refreshes them. Each probe shows its own collection age.
+Temperature uses the existing brood/box-air model, rounded to degrees with a
+displayed ±2 °C approximation. There is **no relative-humidity simulation**:
+the humidity channel is explicitly a low/high uncapped-nectar moisture proxy
+(high above one-quarter of the box's cells), not a fabricated %RH reading.
+Brood is quantised into broad bands that widen with age; partial box coverage
+does not claim a whole-colony total. Probes move with lifted/restacked boxes;
+returning an empty box to stores retires its probe, as stated in the GUI.
+An install targets the planned box slot, like other queued box work.
+
+Acoustic warnings use existing queen status and crowding signals with
+deterministic daily ambiguity (roughly 5% false roar / 4% false piping).
+They expire after one day without a reading, do not set confirmed queen
+status and offer an **inspection**, not an automatic intervention.
+No new swarm, queen-failure, humidity or hazard physics is introduced here.
 
 ---
 
@@ -493,8 +533,20 @@ These are attention multipliers that aren't hardware.
 - **Queen marking:** a marked queen is spotted much more reliably, so "queen
   seen" can be trusted.
 - **Apiary notebook:** free-text or tag notes per hive, shown on the dashboard.
-- **Seasonal forecast:** a paid preview of next month's flows by region
-  (ties into §8).
+- **Advanced projections (implemented):** record keeping includes a one-day
+  population/stores/brood outlook. Three recorded visits at least half a game
+  day apart fit curvature; brood needs three full readings. The band includes
+  curvature uncertainty and ordinary age drift. Extrapolation beyond two
+  days from the last reading, or an excessively wide band, displays `?`.
+  Forecasting reads inspection history only, never live colony/sensor truth.
+- **Seasonal forecast (implemented):** $50 buys one all-region bulletin for
+  next month, with leading flowers, climate normals and broad nectar/pollen
+  opportunity ranges per flowering site. Rebuying in the same purchase month
+  does not charge again. The saved bulletin shows purchase age and expiry;
+  buying the next bulletin replaces it. This is a planning summary of the
+  public flow calendar and normal climate, **not** a peek at future weather,
+  depleted patches or hidden colony yield. Actual harvest may fall outside
+  the ranges; the existing free flow calendar remains available.
 
 ---
 
@@ -1029,7 +1081,7 @@ milestones or permits.
 1. **LOD + 64×/256× speeds** (§3, built and timed: fast tier ~2.5×).
 2. **Keepers, job queues and attention** (§4, core built).
 3. **Instruments shop** (§5, scales/counters/gateways built) and **record
-   keeping** (§6, core built; advanced forecasting remains).
+   keeping** (§6, including the bounded projections and seasonal outlook).
 4. **Queen failure + robbing** (§10).
 5. **Wild colonies** (§12, built; new GUI trips now use keeper queues).
 6. **Staff + standing orders** (§9, core built; hazard-related mistakes remain).

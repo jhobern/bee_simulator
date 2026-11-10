@@ -5945,6 +5945,60 @@ mod tests {
     }
 
     #[test]
+    fn extension_controls_purchase_forecasts_and_queue_sensors_and_conditions() {
+        use crate::app::keepers::{FollowCondition, Work};
+        use crate::app::records::Instrument;
+        let mut gui = gui_with_two_hives();
+        gui.app.wallet = 2000;
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        for label in [
+            "Seasonal forecast",
+            "Buy next month's regional outlook ($50)",
+            "Queue install ($40)",
+            "Queue install ($200)",
+            "Conditional follow-ups",
+            "If queenless: standard queen",
+        ] {
+            let _ = ctx.run_ui(screen(1200.0, 2000.0), |ui| gui.records_ui(ui));
+            let out = ctx.run_ui(screen(1200.0, 2000.0), |ui| gui.records_ui(ui));
+            let pos = text_at(&out.shapes, label).unwrap_or_else(|| panic!("missing {label}"));
+            let mut input = screen(1200.0, 2000.0);
+            input.events = vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ];
+            let _ = ctx.run_ui(input, |ui| gui.records_ui(ui));
+        }
+        assert!(gui.app.workforce.forecast.is_some());
+        let jobs = &gui.app.workforce.keepers[0].queue;
+        assert_eq!(jobs.len(), 3);
+        assert!(matches!(
+            jobs[0].work,
+            Work::Install(Instrument::Probe { .. })
+        ));
+        assert_eq!(jobs[1].work, Work::Install(Instrument::Acoustic));
+        assert!(matches!(
+            jobs[2].work,
+            Work::InspectThen {
+                condition: FollowCondition::Queenless,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn keeper_markers_stay_near_their_location_with_large_staff() {
         let mut gui = gui_with_two_hives();
         let template = gui.app.workforce.keepers[0].clone();

@@ -2,6 +2,12 @@ use super::*;
 
 impl App {
     pub(super) fn reserve_work(&mut self, job: &Assignment) -> Result<Reservation, String> {
+        if let Work::InspectThen { work, .. } = &job.work {
+            return self.reserve_work(&Assignment {
+                work: *work.clone(),
+                ..job.clone()
+            });
+        }
         let hi = self.work_hive(job)?;
         let ap = &self.apiaries[job.apiary];
         let mut r = Reservation::default();

@@ -44,6 +44,332 @@ fn harvest_game() -> App {
 }
 
 #[test]
+fn conditional_inspections_use_the_completion_result_and_carry_payment_across_saves() {
+    let mut app = game();
+    let wallet = app.wallet;
+    app.queue_work(
+        0,
+        0,
+        Work::InspectThen {
+            condition: FollowCondition::Queenless,
+            work: Box::new(Work::Requeen(QueenGrade::Standard)),
+        },
+    );
+    app.queue_work(0, 0, Work::Visit);
+    assert_eq!(app.wallet, wallet - QueenGrade::Standard.cost());
+    // Healthy when queued, queenless by completion; stale belief says healthy.
+    app.current_hive_mut().queenless_until = Some(u64::MAX);
+    step(&mut app, 5);
+    let bytes = app.encode_save().unwrap();
+    let mut restored = game();
+    restored.apply_snapshot(App::decode_save(&bytes).unwrap());
+    restored.wallet = 0;
+    finish(&mut restored);
+    let queued = &restored.workforce.keepers[0].queue;
+    assert_eq!(queued[0].work, Work::Requeen(QueenGrade::Standard));
+    assert_eq!(
+        queued[0].reserved.as_ref().unwrap().cash,
+        QueenGrade::Standard.cost()
+    );
+    assert_eq!(queued[1].work, Work::Visit);
+    assert_eq!(restored.wallet, 0, "funds stay reserved between stages");
+    // The activated action, including its reservation, survives another save.
+    let bytes = restored.encode_save().unwrap();
+    app.apply_snapshot(App::decode_save(&bytes).unwrap());
+    finish(&mut app);
+    assert!(!app.current_hive().is_queenless());
+    assert_eq!(app.wallet, 0);
+    assert_eq!(app.workforce.keepers[0].queue[0].work, Work::Visit);
+}
+
+#[test]
+fn false_conditions_refund_without_acting_on_stale_or_acoustic_beliefs() {
+    let mut app = game();
+    let wallet = app.wallet;
+    let queen = app.current_hive().queen;
+    let mut stale = app.current_hive().snapshot(0);
+    stale.queenright = false;
+    app.current_hive_mut().obs.inspect(stale);
+    app.current_hive_mut().obs.acoustic = true;
+    app.current_hive_mut().obs.acoustic_reading = Some(crate::sim::observation::AcousticReading {
+        tick: app.clock.tick,
+        queenless: true,
+        swarm_risk: true,
+    });
+    app.queue_work(
+        0,
+        0,
+        Work::InspectThen {
+            condition: FollowCondition::Queenless,
+            work: Box::new(Work::Requeen(QueenGrade::Standard)),
+        },
+    );
+    finish(&mut app);
+    assert_eq!(app.wallet, wallet);
+    assert_eq!(app.current_hive().queen, queen);
+    assert!(!app.workforce.keepers[0].busy());
+    assert!(
+        app.workforce
+            .notices
+            .back()
+            .unwrap()
+            .message
+            .contains("skipped")
+    );
+    step(&mut app, 10);
+    assert_eq!(app.wallet, wallet, "no repeat refund");
+}
+
+#[test]
+fn conditional_cancellation_and_dead_targets_refund_once_at_either_stage() {
+    for stage in 0..5 {
+        let mut app = game();
+        let wallet = app.wallet;
+        app.current_hive_mut().queenless_until = Some(u64::MAX);
+        app.queue_work(
+            0,
+            0,
+            Work::InspectThen {
+                condition: FollowCondition::Queenless,
+                work: Box::new(Work::Requeen(QueenGrade::Standard)),
+            },
+        );
+        match stage {
+            0 => app.edit_work_queue(0, 0, None),
+            1 => {
+                step(&mut app, 2);
+                app.cancel_work(0);
+            }
+            2 => {
+                finish(&mut app);
+                app.edit_work_queue(0, 0, None);
+            }
+            3 => {
+                finish(&mut app);
+                step(&mut app, 2);
+                app.cancel_work(0);
+            }
+            _ => {
+                app.apiaries[0].hives.clear();
+                finish(&mut app);
+                assert!(app.workforce.notices.back().unwrap().failed);
+            }
+        }
+        app.cancel_work(0);
+        app.edit_work_queue(0, 0, None);
+        assert_eq!(app.wallet, wallet, "stage {stage}");
+    }
+}
+
+#[test]
+fn conditional_pay_later_failure_and_woodenware_reservations_are_atomic() {
+    let mut app = game();
+    app.workforce.payment = Payment::OnCompletion;
+    app.current_hive_mut().queenless_until = Some(u64::MAX);
+    let queen = app.current_hive().queen;
+    app.queue_work(
+        0,
+        0,
+        Work::InspectThen {
+            condition: FollowCondition::Queenless,
+            work: Box::new(Work::Requeen(QueenGrade::Select)),
+        },
+    );
+    finish(&mut app);
+    app.wallet = 0;
+    finish(&mut app);
+    assert_eq!(app.current_hive().queen, queen);
+    assert!(app.workforce.notices.back().unwrap().failed);
+    app.workforce.payment = Payment::UpFront;
+    app.current_apiary_mut().stores.boxes[0] = 1;
+    for _ in 0..2 {
+        app.queue_work(
+            0,
+            0,
+            Work::InspectThen {
+                condition: FollowCondition::Crowded,
+                work: Box::new(Work::AddBox {
+                    deep: true,
+                    tier: 0,
+                }),
+            },
+        );
+    }
+    assert_eq!(app.workforce.keepers[0].queue.len(), 1);
+    assert_eq!(app.current_apiary().stores.boxes[0], 0);
+    app.condition_queued_work(0, 0, None);
+    assert!(matches!(
+        app.workforce.keepers[0].queue[0].work,
+        Work::AddBox { .. }
+    ));
+    app.condition_queued_work(0, 0, Some(FollowCondition::Crowded));
+    app.edit_work_queue(0, 0, None);
+    assert_eq!(app.current_apiary().stores.boxes[0], 1);
+}
+
+#[test]
+fn probe_and_acoustic_readings_are_collected_locally_or_by_gateway_not_by_forecasts() {
+    let mut app = game();
+    app.wallet = 2000;
+    let id = app.work_target(0, 0).unwrap();
+    app.install_instrument(0, 0, Instrument::Probe { box_index: 0 })
+        .unwrap();
+    app.install_instrument(0, 0, Instrument::Acoustic).unwrap();
+    let before = app.current_hive().obs.probes[0]
+        .as_ref()
+        .unwrap()
+        .reading
+        .unwrap();
+    let sound = app.current_hive().obs.acoustic_reading.unwrap();
+    app.workforce.keepers[0].at = (999, 999);
+    app.current_hive_mut().queenless_until = Some(u64::MAX);
+    app.current_hive_mut().brood_temp = 10.0;
+    app.clock.tick += TICKS_PER_DAY;
+    app.step_instruments();
+    let h = app.current_hive();
+    assert_eq!(
+        h.obs.probes[0].as_ref().unwrap().reading.unwrap().tick,
+        before.tick
+    );
+    assert_eq!(h.obs.acoustic_reading.unwrap().tick, sound.tick);
+    assert!(
+        !h.obs
+            .concerns(app.clock.tick, 0.0, 0.0)
+            .contains(&Concern::SuspectedQueenless)
+    );
+    assert_eq!(
+        h.obs.forecast(app.clock.tick).brood,
+        crate::sim::observation::Estimate::Unknown
+    );
+    app.install_instrument(0, 0, Instrument::Gateway).unwrap();
+    app.clock.tick = app.clock.tick.div_ceil(TICKS_PER_DAY / 24) * (TICKS_PER_DAY / 24);
+    app.step_instruments();
+    let h = app.current_hive();
+    let reading = h.obs.probes[0].as_ref().unwrap().reading.unwrap();
+    assert_eq!(reading.tick, app.clock.tick);
+    assert_ne!(reading.temperature, before.temperature);
+    assert!(h.obs.acoustic_reading.unwrap().queenless);
+    assert_eq!(h.work_id, id);
+    assert!(
+        app.workforce
+            .notices
+            .iter()
+            .any(|n| n.message.starts_with("Acoustic warning"))
+    );
+    let bytes = app.encode_save().unwrap();
+    let mut restored = game();
+    restored.apply_snapshot(App::decode_save(&bytes).unwrap());
+    assert_eq!(
+        restored.current_hive().obs.probes[0]
+            .as_ref()
+            .unwrap()
+            .reading
+            .unwrap()
+            .tick,
+        reading.tick
+    );
+    assert!(
+        restored
+            .current_hive()
+            .obs
+            .acoustic_reading
+            .unwrap()
+            .queenless
+    );
+}
+
+#[test]
+fn probes_follow_boxes_and_partial_coverage_does_not_claim_a_colony_total() {
+    let mut app = game();
+    app.wallet = 2000;
+    app.current_hive_mut().add_box();
+    app.current_hive_mut().add_box();
+    app.install_instrument(0, 0, Instrument::Probe { box_index: 1 })
+        .unwrap();
+    assert_eq!(
+        app.current_hive().obs.brood(app.clock.tick),
+        crate::sim::observation::Estimate::Unknown
+    );
+    let lifted = app.current_hive_mut().lift_box(1).unwrap();
+    assert!(!app.current_hive().obs.has_instruments());
+    assert!(app.current_hive_mut().set_box_down(2, lifted));
+    assert!(app.current_hive().obs.probes[1].is_none());
+    assert!(app.current_hive().obs.probes[2].is_some());
+    assert!(app.current_hive_mut().remove_box());
+    assert!(!app.current_hive().obs.has_instruments());
+    app.current_hive_mut().add_box();
+    assert!(app.current_hive().obs.probes[2].is_none());
+}
+
+#[test]
+fn duplicate_or_missing_probe_installs_fail_and_return_the_reservation() {
+    let mut app = game();
+    app.wallet = 2000;
+    let wallet = app.wallet;
+    app.queue_work(0, 0, Work::Install(Instrument::Probe { box_index: 0 }));
+    app.queue_work(0, 0, Work::Install(Instrument::Probe { box_index: 0 }));
+    finish(&mut app);
+    finish(&mut app);
+    assert_eq!(app.wallet, wallet - 40);
+    assert!(app.workforce.notices.back().unwrap().failed);
+    app.current_hive_mut().add_box();
+    app.queue_work(0, 0, Work::Install(Instrument::Probe { box_index: 1 }));
+    app.current_hive_mut().remove_box();
+    finish(&mut app);
+    assert_eq!(app.wallet, wallet - 40);
+    assert!(app.workforce.notices.back().unwrap().failed);
+}
+
+#[test]
+fn seasonal_forecasts_are_monthly_persisted_public_information_not_colony_predictions() {
+    use crate::app::records::SEASONAL_FORECAST_COST;
+    use crate::sim::{calendar::FlowCalendar, time::DAYS_PER_MONTH};
+    let mut app = game();
+    let calendar = FlowCalendar::build(&app.world);
+    let wallet = app.wallet;
+    app.buy_seasonal_forecast(&calendar);
+    let forecast = serde_json::to_value(&app.workforce.forecast).unwrap();
+    assert_eq!(app.wallet, wallet - SEASONAL_FORECAST_COST);
+    app.current_hive_mut().queenless_until = Some(u64::MAX);
+    app.current_hive_mut().bees.clear();
+    app.buy_seasonal_forecast(&calendar);
+    assert_eq!(app.wallet, wallet - SEASONAL_FORECAST_COST);
+    assert_eq!(
+        serde_json::to_value(&app.workforce.forecast).unwrap(),
+        forecast
+    );
+    let bytes = app.encode_save().unwrap();
+    let mut restored = game();
+    restored.apply_snapshot(App::decode_save(&bytes).unwrap());
+    assert_eq!(
+        serde_json::to_value(&restored.workforce.forecast).unwrap(),
+        forecast
+    );
+    restored.clock.tick += DAYS_PER_MONTH * TICKS_PER_DAY;
+    restored.wallet = 0;
+    restored.buy_seasonal_forecast(&calendar);
+    assert_eq!(
+        serde_json::to_value(&restored.workforce.forecast).unwrap(),
+        forecast
+    );
+    restored.wallet = SEASONAL_FORECAST_COST;
+    restored.buy_seasonal_forecast(&calendar);
+    assert_eq!(restored.wallet, 0);
+    assert!(
+        restored.workforce.forecast.as_ref().unwrap().starts
+            > app.workforce.forecast.as_ref().unwrap().starts
+    );
+    // The same calendar/time gives the same report regardless of hidden colony changes.
+    app.workforce.forecast = None;
+    app.wallet = SEASONAL_FORECAST_COST;
+    app.buy_seasonal_forecast(&calendar);
+    assert_eq!(
+        serde_json::to_value(&app.workforce.forecast).unwrap(),
+        forecast
+    );
+}
+
+#[test]
 fn prepaid_cash_survives_spending_and_is_charged_only_once() {
     let mut app = game();
     let wallet = app.wallet;

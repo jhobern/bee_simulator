@@ -1,5 +1,5 @@
 use super::*;
-use crate::app::keepers::{Payment, Work};
+use crate::app::keepers::{FollowCondition, Payment, Work};
 use crate::sim::Concern;
 
 impl GuiApp {
@@ -114,6 +114,7 @@ impl GuiApp {
         let mut cancel = None;
         let mut follow = None;
         let mut batch = None;
+        let mut condition_edit = None;
         egui::Window::new("Keepers and jobs")
             .open(&mut open)
             .default_width(590.0)
@@ -177,6 +178,20 @@ impl GuiApp {
                                 edit = Some((ki, i, Some(i + 1)));
                             }
                             if ui.small_button("Remove").clicked() { edit = Some((ki, i, None)); }
+                            if j.work.can_follow_inspection() || matches!(j.work, Work::InspectThen { .. }) {
+                                ui.menu_button("Condition", |ui| {
+                                    for condition in [FollowCondition::LowStores, FollowCondition::Crowded, FollowCondition::Queenless, FollowCondition::PollenShort] {
+                                        if ui.button(format!("Inspect first; if {}", condition.label())).clicked() {
+                                            condition_edit = Some((ki, i, Some(condition)));
+                                            ui.close();
+                                        }
+                                    }
+                                    if matches!(j.work, Work::InspectThen { .. }) && ui.button("Remove inspection condition").clicked() {
+                                        condition_edit = Some((ki, i, None));
+                                        ui.close();
+                                    }
+                                });
+                            }
                         });
                     }
                     ui.collapsing(format!("Itinerary and estimated arrival times##{ki}"), |ui| {
@@ -198,6 +213,9 @@ impl GuiApp {
                 }
             });
         self.keepers_open = open;
+        if let Some((ki, i, condition)) = condition_edit {
+            self.app.condition_queued_work(ki, i, condition);
+        }
         if let Some((ki, i, to)) = edit {
             self.app.edit_work_queue(ki, i, to);
         }

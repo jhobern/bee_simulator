@@ -53,11 +53,61 @@ pub enum Work {
     Excluder {
         frame: usize,
     },
+    InspectThen {
+        condition: FollowCondition,
+        work: Box<Work>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FollowCondition {
+    LowStores,
+    Crowded,
+    Queenless,
+    PollenShort,
+}
+
+impl FollowCondition {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LowStores => "stores low",
+            Self::Crowded => "crowded",
+            Self::Queenless => "queenless",
+            Self::PollenShort => "pollen short",
+        }
+    }
+
+    fn matches(self, snapshot: crate::sim::observation::Snapshot) -> bool {
+        // Only this inspection's result, not live instruments or another keeper's beliefs.
+        let obs = crate::sim::Observation {
+            last: Some(snapshot),
+            ..Default::default()
+        };
+        let concern = match self {
+            Self::LowStores => Concern::LowStores,
+            Self::Crowded => Concern::Crowded,
+            Self::Queenless => Concern::Queenless,
+            Self::PollenShort => Concern::PollenShort,
+        };
+        obs.concerns(snapshot.tick, 0.0, 0.0).contains(&concern)
+    }
 }
 
 impl Work {
+    pub fn can_follow_inspection(&self) -> bool {
+        matches!(
+            self,
+            Self::Feed
+                | Self::Patty
+                | Self::AddBox { .. }
+                | Self::Requeen(_)
+                | Self::SwapFrame { .. }
+        )
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
+            Self::InspectThen { .. } => "Inspect with follow-up",
             Self::Visit => "Visit yard",
             Self::QuickInspect => "Quick check",
             Self::Install(_) => "Install instrument",
@@ -81,6 +131,7 @@ impl Work {
 
     fn ticks(&self) -> u64 {
         match self {
+            Self::InspectThen { .. } => TICKS_PER_DAY / 2,
             Self::Visit => 1,
             Self::QuickInspect => App::INSPECT_TICKS,
             Self::Pack => TICKS_PER_DAY / 12,
@@ -217,6 +268,8 @@ pub struct Workforce {
     #[serde(default)]
     pub record_keeping: bool,
     #[serde(default)]
+    pub forecast: Option<super::records::SeasonalForecast>,
+    #[serde(default)]
     pub hired_candidates: Vec<u64>,
 }
 
@@ -314,6 +367,13 @@ impl App {
 
     pub fn enqueue(&mut self, mut job: Assignment) -> Result<(), String> {
         self.work_hive(&job)?;
+        if let Work::InspectThen { work, .. } = &job.work
+            && !work.can_follow_inspection()
+        {
+            return Err(
+                "Choose feeding, a super, requeening or a frame transfer as the follow-up".into(),
+            );
+        }
         if self.workforce.selected >= self.workforce.keepers.len() {
             return Err("No keeper selected".into());
         }
@@ -364,6 +424,7 @@ impl App {
             self.set_toast("That queued job no longer exists");
             return;
         }
+
         if let Some(to) = move_to {
             let job = k.queue.remove(index).expect("checked index");
             k.queue.insert(to, job);
@@ -371,6 +432,35 @@ impl App {
             let job = k.queue.remove(index).expect("checked index");
             self.refund_work(&job);
         }
+        self.mark_work_changed();
+    }
+
+    pub fn condition_queued_work(
+        &mut self,
+        keeper: usize,
+        index: usize,
+        condition: Option<FollowCondition>,
+    ) {
+        let Some(job) = self
+            .workforce
+            .keepers
+            .get_mut(keeper)
+            .and_then(|k| k.queue.get_mut(index))
+        else {
+            return;
+        };
+        let work = match &job.work {
+            Work::InspectThen { work, .. } => *work.clone(),
+            work if work.can_follow_inspection() => work.clone(),
+            _ => return,
+        };
+        job.work = condition.map_or_else(
+            || work.clone(),
+            |condition| Work::InspectThen {
+                condition,
+                work: Box::new(work.clone()),
+            },
+        );
         self.mark_work_changed();
     }
 
@@ -390,6 +480,17 @@ impl App {
     }
 
     pub fn work_label(&self, job: &Assignment) -> String {
+        if let Work::InspectThen { condition, work } = &job.work {
+            let action = Assignment {
+                work: *work.clone(),
+                ..job.clone()
+            };
+            return format!(
+                "Inspect; if {}, {}",
+                condition.label(),
+                self.work_label(&action)
+            );
+        }
         let yard = self
             .apiaries
             .get(job.apiary)
@@ -407,7 +508,14 @@ impl App {
         let hive = self
             .work_hive(job)
             .map_or_else(|_| "departed colony".into(), |h| format!("hive {}", h + 1));
-        format!("{}: {yard}, {hive}", job.work.name())
+        let action = match job.work {
+            Work::Install(Instrument::Probe { box_index }) => {
+                format!("Install probe in box {}", box_index + 1)
+            }
+            Work::Install(instrument) => format!("Install {}", instrument.name()),
+            _ => job.work.name().into(),
+        };
+        format!("{action}: {yard}, {hive}")
     }
 
     pub fn keeper_drive_ticks(from: (i32, i32), to: (i32, i32)) -> u64 {
@@ -449,6 +557,14 @@ impl App {
             }
             tick = wild::daylight_span(tick, self.work_duration(job, keeper)).1;
             out.push((self.work_label(job), tick));
+            if let Work::InspectThen { work, .. } = &job.work {
+                let action = Assignment {
+                    work: *work.clone(),
+                    ..job.clone()
+                };
+                tick = wild::daylight_span(tick, self.work_duration(&action, keeper)).1;
+                out.push(("Conditional follow-up (if triggered)".into(), tick));
+            }
             if matches!(job.work, Work::Wild { kind, .. } if kind.needs_hive()) {
                 tick += Self::keeper_drive_ticks(at, ap.pos);
                 at = ap.pos;
@@ -555,8 +671,10 @@ impl App {
             }
             let job = k.current.take().expect("completed work").assignment;
             k.idle_since = self.clock.tick;
-            self.refund_work(&job);
-            let result = if let Work::Wild { kind, at } = job.work {
+            if !matches!(job.work, Work::InspectThen { .. }) {
+                self.refund_work(&job);
+            }
+            let mut result = if let Work::Wild { kind, at } = job.work {
                 match self.perform_wild_work(&job, kind, at) {
                     Ok((Some(hive), message)) => {
                         let home = self.apiaries[job.apiary].pos;
@@ -586,6 +704,34 @@ impl App {
             };
             if result.is_ok() {
                 self.remember_work(ki, &job);
+            }
+            if let Work::InspectThen { condition, work } = &job.work {
+                let triggered = result.is_ok()
+                    && self.work_hive(&job).ok().is_some_and(|hi| {
+                        self.apiaries[job.apiary].hives[hi]
+                            .obs
+                            .last
+                            .is_some_and(|s| s.tick == self.clock.tick && condition.matches(s))
+                    });
+                if triggered {
+                    self.workforce.keepers[ki].queue.push_front(Assignment {
+                        work: *work.clone(),
+                        ..job.clone()
+                    });
+                    result = Ok(format!(
+                        "Inspection: {}; {} activated",
+                        condition.label(),
+                        work.name()
+                    ));
+                } else {
+                    self.refund_work(&job);
+                    if result.is_ok() {
+                        result = Ok(format!(
+                            "Inspection: condition '{}' not met; follow-up skipped, reservation refunded",
+                            condition.label()
+                        ));
+                    }
+                }
             }
             self.work_notice(ki, &job, result);
         }
@@ -704,7 +850,7 @@ impl App {
                 self.pack_jars();
             }
             Work::Wild { .. } => unreachable!("wild work is performed at its field site"),
-            Work::Inspect => {
+            Work::Inspect | Work::InspectThen { .. } => {
                 self.record_inspection(ai, hi, false, keeper);
                 let hive = &self.apiaries[ai].hives[hi];
                 let concerns = hive.obs.concerns(

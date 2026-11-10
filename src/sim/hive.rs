@@ -17,6 +17,7 @@ use super::time::{Clock, REF_LAT, Season, TICKS_PER_DAY, day_length_hours};
 
 mod economy;
 mod forage;
+mod instruments;
 // Crate-visible so the geometry diagnostic can read its search counters and
 // so the types its public methods hand back can be named.
 pub(crate) mod interior_anim;
@@ -1788,6 +1789,7 @@ fn photoperiod_bounds() -> &'static (f32, f32, f32) {
 pub struct LiftedBox {
     pub frames: Vec<Frame>,
     pub material: Material,
+    pub probe: Option<crate::sim::observation::Probe>,
     /// Which frame of the box (0-based) the queen was on, if any. Only ever
     /// set when a box is restacked on its own hive; she never travels to
     /// another colony this way.
@@ -3331,6 +3333,9 @@ impl Hive {
     /// slots default to pine; this repairs any mismatch after a load.
     fn sync_box_material(&mut self) {
         let n = self.boxes();
+        if !self.obs.probes.is_empty() {
+            self.obs.probes.resize_with(n, || None);
+        }
         if self.box_material.len() != n {
             self.box_material.resize(n, Material::Pine);
         }
@@ -3375,6 +3380,9 @@ impl Hive {
             self.frames.push(Frame::with_rows(kind.rows()));
         }
         self.box_material.push(mat);
+        if !self.obs.probes.is_empty() {
+            self.obs.probes.push(None);
+        }
         self.recount();
         let depth = if kind == BoxKind::Shallow {
             "shallow"
@@ -3407,6 +3415,11 @@ impl Hive {
             .contains(&self.queen_frame)
             .then(|| self.queen_frame - start);
         let frames: Vec<Frame> = self.frames.drain(start..end).collect();
+        let probe = if bi < self.obs.probes.len() {
+            self.obs.probes.remove(bi)
+        } else {
+            None
+        };
         let material = if bi < self.box_material.len() {
             self.box_material.remove(bi)
         } else {
@@ -3423,6 +3436,7 @@ impl Hive {
         Some(LiftedBox {
             frames,
             material,
+            probe,
             queen_slot,
         })
     }
@@ -3438,6 +3452,10 @@ impl Hive {
             return false;
         }
         let at = at.clamp(1, self.boxes());
+        if box_.probe.is_some() || !self.obs.probes.is_empty() {
+            self.obs.probes.resize_with(self.boxes(), || None);
+            self.obs.probes.insert(at, box_.probe);
+        }
         let start = (at * FRAMES_PER_BOX).min(self.frames.len());
         let n = box_.frames.len();
         let tail: Vec<Frame> = self.frames.drain(start..).collect();
@@ -3499,6 +3517,7 @@ impl Hive {
         }
         self.frames.truncate(start);
         self.box_material.pop();
+        self.obs.probes.pop();
         let last = self.frames.len() - 1;
         // Fix up everything that could still be pointing at a frame in the box
         // we just removed, or the panic below strikes the next time an interior
