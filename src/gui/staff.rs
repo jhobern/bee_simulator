@@ -59,7 +59,11 @@ impl GuiApp {
                         .add(egui::DragValue::new(&mut order.cost_cap).range(0..=10000))
                         .changed();
                     if matches!(order.rule, Rule::FeedLow | Rule::InspectStale) {
-                        ui.label("Days");
+                        ui.label(if order.rule == Rule::FeedLow {
+                            "Food game-days"
+                        } else {
+                            "Game-days since visit"
+                        });
                         changed |= ui
                             .add(egui::DragValue::new(&mut order.threshold).range(0.0..=30.0))
                             .changed();
@@ -76,13 +80,9 @@ impl GuiApp {
         }
         for rule in Rule::ALL {
             if ui.small_button(format!("Add: {}", rule.name())).clicked() {
-                self.app.workforce.keepers[ki].orders.push(StandingOrder {
-                    enabled: true,
-                    rule,
-                    threshold: 3.0,
-                    priority: 10,
-                    cost_cap: 100,
-                });
+                self.app.workforce.keepers[ki]
+                    .orders
+                    .push(StandingOrder::new(rule));
                 changed = true;
             }
         }

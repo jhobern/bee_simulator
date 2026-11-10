@@ -1050,7 +1050,10 @@ fn terminal_sales_ignore_reputation_even_when_loading_a_gui_save() {
     terminal.sell_packed_jars();
     gui.sell_packed_jars();
     assert_eq!(terminal.wallet, wallet + price.round() as u64);
-    assert_eq!(gui.wallet, wallet + (price * 1.2).round() as u64);
+    assert_eq!(
+        gui.wallet,
+        wallet + (price * crate::app::business::RETAIL_PRICE_FACTOR * 1.2).round() as u64
+    );
     assert_eq!(terminal.business.jars_sold, 0);
     assert!(!terminal.business.varietal_sold);
     assert_eq!(gui.business.jars_sold, 1);

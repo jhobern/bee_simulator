@@ -29,6 +29,8 @@ use crate::storage;
 
 mod wild_jobs;
 pub use wild_jobs::JobQuote;
+#[cfg(test)]
+mod balance_tests;
 pub mod business;
 pub mod keepers;
 pub mod records;
@@ -2812,7 +2814,7 @@ impl App {
     /// Buy and place a fresh apiary on the cursor's map tile. Validates the
     /// wallet, that the tile is dry ground (see [`apiary_can_stand_on`]), and
     /// that it sits clear of every existing apiary, then deducts the cost,
-    /// spawns a starter hive there and selects the new yard.
+    /// houses a nursery-fed nucleus in a pine kit and selects the new yard.
     pub fn buy_apiary(&mut self) {
         let pos = self.cursor;
         if self.apiary_at(pos).is_some() {
@@ -2845,7 +2847,7 @@ impl App {
             return;
         }
         self.wallet -= APIARY_COST;
-        let mut hive = Hive::new(pos, self.clock.tick, &mut self.rng);
+        let mut hive = Hive::new_nucleus(pos, self.clock.tick, &mut self.rng);
         hive.water_source = self.world.nearest_water(pos);
         self.apiaries.push(Apiary::with_hive(hive));
         // Clear the fog around the new home so its bees have somewhere to forage.
@@ -2855,7 +2857,7 @@ impl App {
         self.sel_apiary = self.apiaries.len() - 1;
         self.sel_hive = 0;
         self.set_toast(format!(
-            "Apiary placed for ${APIARY_COST} \u{2014} press Enter to open the yard"
+            "Apiary placed for ${APIARY_COST}: site, pine kit and nursery-fed nucleus"
         ));
     }
     /// Handle a key while looking at the zoomed-in apiary yard: select among the
@@ -3283,7 +3285,7 @@ impl App {
         let n = self.apiaries[a].hives.len();
         self.set_toast(format!(
             "Hived a nucleus colony \u{2014} {NUC_FRAMES} frames and a laying queen \u{2014} \
-             for ${NUC_COST} (hive {n})"
+             with nursery syrup/pollen for ${NUC_COST} (hive {n})"
         ));
     }
 
@@ -3818,15 +3820,22 @@ impl App {
         ));
     }
 
+    /// Effective blend retail price, including GUI business pricing and reputation.
+    pub fn jar_sale_price(&self) -> f32 {
+        if self.business_systems_enabled {
+            self.market.jar
+                * business::RETAIL_PRICE_FACTOR
+                * (1.0 + self.business.reputation.min(100) as f32 * 0.002)
+        } else {
+            self.market.jar
+        }
+    }
+
     /// Sell packed jars at the day's jar price, up to what the operation's
     /// retail round will take ([`App::retail_demand`]), trickling the premium
     /// jar income into the wallet.
     fn sell_packed_jars(&mut self) {
-        let price = if self.business_systems_enabled {
-            self.market.jar * (1.0 + self.business.reputation.min(100) as f32 * 0.002)
-        } else {
-            self.market.jar
-        };
+        let price = self.jar_sale_price();
         // One round of customers for the whole business, drawn on wherever the
         // jars happen to be packed.
         let mut demand = (RETAIL_BASE + self.retail).floor() as u32;

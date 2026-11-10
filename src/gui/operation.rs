@@ -183,10 +183,10 @@ pub fn draw(ui: &mut egui::Ui, app: &App) -> Option<OpAction> {
         let keeper = &app.workforce.keepers[app.workforce.selected];
         let travel = App::keeper_drive_ticks(keeper.at, app.apiaries[ai].pos);
         let mut s = format!(
-            "Inspecting {} #{} costs {:.1}h",
+            "Inspecting {} #{}: {:.1}h base (skill/temper modify)",
             app.apiary_name(ai),
             hi + 1,
-            hours(TICKS_PER_DAY / 2)
+            hours(crate::app::keepers::Work::Inspect.ticks())
         );
         if travel > 0 {
             s.push_str(&format!(" (+{:.1}h drive)", hours(travel)));

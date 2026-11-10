@@ -1,5 +1,9 @@
 use super::*;
 
+/// GUI retail starts at $28 per 200 g jar: $26.50 after glass, versus $24
+/// for the same crop cut as comb. Reputation can add a further 20%.
+pub const RETAIL_PRICE_FACTOR: f32 = 1.4;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContractState {
     Offered,

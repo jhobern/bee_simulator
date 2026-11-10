@@ -19,17 +19,18 @@ Current as of **10 November 2026**.
 The core keeper, instruments/records, staff/orders and contracts/milestones
 systems are now described at the top of `ROADMAP.md`. Still outstanding:
 
-- Balance wages, job durations, contract rewards/deadlines, reputation and
-  the thresholds used by standing orders. Include the reported exploit:
-  buy a $250 apiary, immediately cut out/sell its supplied hive's comb for
-  a net profit; investigate and fix in the balance pass, not incidentally.
-- Include extension tuning in the balance pass: $40/box probes, $200/hive
-  acoustic monitors, $50 monthly regional outlook; default one-hour
-  installations, half-day conditional inspections plus normal action time.
-  Reuse concern thresholds (12 food-days, 300 laying-room cells), review
-  daily acoustic false-positive rates (~5%/~4%), probe brood-band ageing
-  and the two-day projection horizon. Humidity is explicitly a moisture
-  proxy, not %RH; a calibrated humidity model would be separate scope.
+- Multi-season player testing of the measured baseline in `ROADMAP.md` §16:
+  actual crop yields, route quality, staff utilisation/promotion pacing,
+  retail supply interruptions and pollination/contract availability.
+  The purchase/liquidation exploit is fixed, including standalone nuclei;
+  deterministic accounting is not evidence that every landscape is profitable.
+- Extension value and alert-fatigue testing at scale. Prices and uncertainty
+  limits were reviewed, not calibrated against human decisions: $40/box
+  probes, $200/hive acoustic monitors, $50 monthly outlook, one-hour installs,
+  four-hour conditional inspections plus action time. Review whether the
+  ~5%/~4% daily acoustic ambiguity earns its inspection burden, and whether
+  probe brood-band ageing/two-day projection horizons are useful to players.
+  Humidity remains a moisture proxy, not %RH; calibrated humidity is separate.
 - Hazard-linked staff mistakes, alongside the deferred queen-failure and
   robbing work, rather than introducing those hazards incidentally here.
 - Human visual judgement of keeper markers and management windows. Headless
@@ -83,7 +84,7 @@ These are settled. Re-opening one costs more than honouring it.
 | An apiary may stand anywhere that is not open water | See §3 |
 | Hives will become movable between apiaries | Not yet scoped, but already load-bearing for §3 |
 | The finer coastline **is** worth pursuing | See §5 |
-| Balance is deferred | Keep per-class forage defensible, assert the flowering-tile band, and move on. A balancing round happens later as its own exercise |
+| Keep landscape calibration separate from business balance | The measured business baseline is in `ROADMAP.md` §16; do not retune per-class forage to make a financial scenario pass |
 
 ### 2.1 Why apiary placement is a denylist
 

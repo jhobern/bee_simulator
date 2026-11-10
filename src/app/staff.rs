@@ -83,6 +83,22 @@ pub struct StandingOrder {
     pub cost_cap: u64,
 }
 
+impl StandingOrder {
+    pub fn new(rule: Rule) -> Self {
+        Self {
+            enabled: true,
+            rule,
+            threshold: if rule == Rule::FeedLow {
+                crate::sim::observation::LOW_STORES_DAYS
+            } else {
+                3.0
+            },
+            priority: 10,
+            cost_cap: 100,
+        }
+    }
+}
+
 pub struct Candidate {
     pub id: u64,
     pub name: String,

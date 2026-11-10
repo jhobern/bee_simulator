@@ -1873,7 +1873,7 @@ impl Hive {
 
     /// A bought nucleus colony: [`NUC_FRAMES`] fully drawn frames hung in the
     /// middle of an otherwise bare deep box — two of brood ringed with pollen
-    /// and arched over with honey, flanked by a food frame either side — with
+    /// and nursery syrup, flanked by a food frame either side — with
     /// [`NUC_BEES`] workers and a mated laying queen on the brood. Smaller than
     /// a starter colony, but queenright and laying from the day it is hived.
     pub fn new_nucleus(pos: (i32, i32), now: u64, rng: &mut impl Rng) -> Self {
@@ -1891,8 +1891,22 @@ impl Hive {
         hive.queen_frame = BROOD_FRAMES[0];
         hive.selected_frame = BROOD_FRAMES[0];
         hive.queen = Queen::bought(QueenGrade::Standard, rng.random(), now);
-        hive.recount();
+        hive.provision_nursery_feed();
         hive
+    }
+
+    fn provision_nursery_feed(&mut self) {
+        // Purchased stores are nursery feed, not a subsidised harvest. Retain
+        // every unit of carbohydrate and all brood/pollen/drawn comb; syrup
+        // already feeds bees without ripening or being sold as honey.
+        for frame in &mut self.frames {
+            for cell in &mut frame.cells {
+                if cell.is_honey() || cell.is_nectar() {
+                    *cell = Cell::Syrup(cell.amount());
+                }
+            }
+        }
+        self.recount();
     }
 
     /// Add `n` adult workers to a colony that is being *created* rather than

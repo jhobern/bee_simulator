@@ -17,6 +17,74 @@ fn draw_all_comb(hive: &mut Hive) {
 }
 
 #[test]
+fn nursery_provisioning_preserves_food_brood_and_comb_without_saleable_stores() {
+    for seed in [1, 7, 42, 100] {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut hive = Hive::new((10, 10), 0, &mut rng);
+        let old = hive.clone();
+        hive.provision_nursery_feed();
+        assert_eq!(hive.counts.food(), old.counts.food());
+        assert_eq!(hive.counts.drawn(), old.counts.drawn());
+        assert_eq!(hive.counts.crop(), 0);
+        for (frame, before) in hive.frames.iter().zip(&old.frames) {
+            assert!(frame.honey_mix.is_empty());
+            for (&cell, &was) in frame.cells.iter().zip(&before.cells) {
+                if was.is_honey() || was.is_nectar() {
+                    assert_eq!(cell, Cell::Syrup(was.amount()));
+                } else {
+                    assert_eq!(cell, was, "pollen and brood are not sacrificed");
+                }
+            }
+        }
+        let before = hive.counts.food();
+        let mut clock = Clock { tick: 0 };
+        for _ in 0..TICKS_PER_DAY {
+            clock.advance();
+            hive.economy_step(&clock, 20.0, &mut rng);
+        }
+        assert!(hive.counts.food() < before, "the nursery feed is eaten");
+        assert_eq!(hive.counts.crop(), 0, "nursery syrup cannot ripen to honey");
+        assert!(hive.population() > 0);
+        assert!(hive.counts_exact());
+    }
+}
+
+#[test]
+fn nursery_fed_nuclei_ripen_and_sell_new_foraged_nectar_without_selling_feed() {
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut hive = Hive::new_nucleus((10, 10), 0, &mut rng);
+    let feed = hive.counts.syrup;
+    let source = Some(pollen::Source::Flower(Honey::Clover.species().unwrap()));
+    let delivered = (CELL_UNITS * 20.0) as u32;
+    assert_eq!(hive.store(Resource::Nectar, delivered, source), delivered);
+    assert_eq!(hive.counts.syrup, feed);
+    assert_eq!(hive.counts.honey, 0);
+
+    hive.ripen(delivered as f32);
+    hive.cap_honey(delivered as f32);
+    assert_eq!(hive.counts.honey, delivered);
+    assert_eq!(hive.counts.syrup, feed);
+    for extract in [false, true] {
+        let mut harvested = hive.clone();
+        let mut crop = 0;
+        for fi in 0..harvested.frames.len() {
+            if harvested.frame_honey(fi) > 0 {
+                assert_eq!(harvested.frame_variety(fi), Honey::Clover);
+            }
+            crop += if extract {
+                harvested.extract_frame(fi)
+            } else {
+                harvested.sell_comb_frame(fi)
+            };
+        }
+        assert_eq!(crop, delivered);
+        assert_eq!(harvested.counts.crop(), 0);
+        assert_eq!(harvested.counts.syrup, feed);
+        assert!(harvested.counts_exact());
+    }
+}
+
+#[test]
 fn nectar_overflows_into_spare_comb_when_honey_frames_are_full() {
     let mut rng = StdRng::seed_from_u64(1);
     let mut hive = Hive::new((10, 10), 0, &mut rng);
