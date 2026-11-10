@@ -189,7 +189,10 @@ impl App {
     }
 
     pub(super) fn remember_work(&mut self, index: usize, job: &Assignment) {
-        if !matches!(job.work, Work::Inspect | Work::QuickInspect) {
+        if !matches!(
+            job.work,
+            Work::Inspect | Work::QuickInspect | Work::InspectThen { .. }
+        ) {
             return;
         }
         let Some(h) = self.apiaries[job.apiary]
@@ -211,7 +214,7 @@ impl App {
         }
         obs.scale = false;
         obs.counter = false;
-        let harvest_frames = if matches!(job.work, Work::Inspect) {
+        let harvest_frames = if matches!(job.work, Work::Inspect | Work::InspectThen { .. }) {
             h.frames
                 .iter()
                 .enumerate()

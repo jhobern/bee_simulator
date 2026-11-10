@@ -52,6 +52,14 @@ continue using their native randomness.
 ## Saves and controls
 
 - **Keepers** (`J`) opens jobs, instruments/records, staff/orders and contracts.
+- Under **Instruments and records**, queue per-box probes and acoustic
+  monitors, buy the **Seasonal forecast**, or expand **Conditional
+  follow-ups**. **Condition** on eligible pending jobs adds/removes an
+  inspection prerequisite. Up-front reservations cover the whole chain;
+  skipped actions refund their resources. Readings/outlooks show age and
+  uncertainty; the humidity channel is a moisture proxy, not %RH. See
+  [ROADMAP §§4–6](ROADMAP.md#4-keepers-job-queues-and-the-players-attention)
+  for the measurement and payment rules.
 - **Ctrl+S** quick-saves; **Ctrl+O** restores that save. The sidebar also has
   Save/Load buttons. **F5 reloads the browser page**, not the save.
 - **Saves & new game…** offers numbered slots and new-game settings.
@@ -76,6 +84,10 @@ cargo clippy --locked --target wasm32-unknown-unknown \
   --no-default-features --features gui --lib --bin gui -- -D warnings
 cargo test --locked --features gui --lib gui::
 cargo test --locked --features gui --lib app::keepers::tests
+cargo test --locked --features gui --lib sim::observation::tests
+cargo test --locked --features gui --lib box
+cargo test --locked --lib terminal
+cargo test --locked --lib packing_bulk_selling_and_jar_trickle
 cargo build --locked --features gui --bins
 cargo clippy --locked --features gui --lib --bins -- -D warnings
 cargo fmt --all -- --check
@@ -94,6 +106,12 @@ Browser smoke checklist (use a separate browser profile, not a player's saves):
    selection, queue, staff, rule, contract and wallet are restored. Queue
    another inspection to confirm business controls still work after loading.
 7. Resize to a narrow viewport and check the canvas still renders.
+8. Queue a box probe, acoustic monitor and gateway; buy a regional outlook
+   and queue "If queenless: standard queen". Save/reload/load and check the
+   bulletin, condition, reserved cash and sensor-install jobs survive.
+   Advance with Next completion: readings should appear after installation;
+   a queenright inspection should skip the queen action and return its
+   reservation. Save/reload again to check the installed sensor readings.
 
 On 10 November 2026 this passed in headless Chromium 156 with software WebGL:
 1600×900 interaction, decoded IndexedDB save assertions, reload/quick-load and
@@ -103,3 +121,22 @@ Native GUI tests: 308 passed, 5 ignored; keeper tests:
 26 passed. This is not human visual approval or a performance benchmark.
 Firefox, Safari/WebKit, touch devices and storage-denial/quota failure paths
 have not been runtime-tested in this pass.
+
+The business-extension pass on the same date additionally verified purchases
+and queued probe/acoustic/gateway installs, a paid regional bulletin and a
+prepaid conditional inspection. Decoded IndexedDB data matched workforce,
+bulletin, reservations, wallet and clock across paused reload/load/save.
+After advancing four jobs, the saved state contained installed sensor readings,
+inspection history and a skipped/refunded queenless action (four completions,
+$120 returned, $1 gateway upkeep). The final production bundle loaded those
+readings after a browser restart and accepted another inspection. Its keeper
+window also rendered at 480×360. Captured runs reported no JavaScript exceptions.
+
+Latest targeted checks: **309 GUI tests passed, 5 ignored; 34 keeper,
+17 observation, 17 box-related, 3 terminal and the original honey-packing
+regression passed**. Native
+builds, native/wasm production Clippy and formatting passed. One later repeat
+in the long-lived test browser stalled at CDP `Runtime.enable`; restarting only
+the isolated test browser recovered automation and preserved the test saves.
+That cause was not isolated: these checks are not a long-session stability
+guarantee, human visual review, or Firefox/WebKit/touch validation.

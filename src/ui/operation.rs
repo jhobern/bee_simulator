@@ -33,10 +33,10 @@ fn confidence_style(confidence: f32) -> Style {
 
 fn concern_style(c: Concern) -> Style {
     let color = match c {
-        Concern::Queenless => Color::Rgb(240, 90, 70),
+        Concern::Queenless | Concern::SuspectedQueenless => Color::Rgb(240, 90, 70),
         Concern::LowStores => Color::Rgb(240, 150, 60),
         Concern::PollenShort => Color::Rgb(232, 146, 40),
-        Concern::Crowded => Color::Rgb(235, 190, 90),
+        Concern::Crowded | Concern::SwarmRisk => Color::Rgb(235, 190, 90),
         Concern::Unseen => Color::Rgb(130, 160, 220),
         Concern::Stale => Color::Rgb(140, 140, 150),
     };

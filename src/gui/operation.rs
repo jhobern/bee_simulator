@@ -45,10 +45,10 @@ const GOOD: Color32 = Color32::from_rgb(150, 220, 170);
 
 fn concern_color(c: Concern) -> Color32 {
     match c {
-        Concern::Queenless => BAD,
+        Concern::Queenless | Concern::SuspectedQueenless => BAD,
         Concern::LowStores => WARN,
         Concern::PollenShort => Color32::from_rgb(232, 146, 40),
-        Concern::Crowded => Color32::from_rgb(235, 190, 90),
+        Concern::Crowded | Concern::SwarmRisk => Color32::from_rgb(235, 190, 90),
         Concern::Unseen => Color32::from_rgb(130, 160, 220),
         Concern::Stale => Color32::from_rgb(140, 140, 150),
     }
@@ -231,7 +231,18 @@ pub fn draw(ui: &mut egui::Ui, app: &App) -> Option<OpAction> {
                     let true_food = hive.counts.food() as f32;
                     let true_pop = hive.population() as f32;
 
-                    let name = format!("{} #{}", app.apiary_name(ai), hi + 1);
+                    let name = format!(
+                        "{} #{}{}{}{}",
+                        app.apiary_name(ai),
+                        hi + 1,
+                        if obs.probes.iter().any(Option::is_some) {
+                            " [T/H]"
+                        } else {
+                            ""
+                        },
+                        if obs.acoustic { " [A]" } else { "" },
+                        if obs.gateway { " [G]" } else { "" }
+                    );
                     if ui
                         .selectable_label(i == app.op_sel, RichText::new(name).color(faded))
                         .clicked()

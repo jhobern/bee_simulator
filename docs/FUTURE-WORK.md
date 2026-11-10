@@ -23,8 +23,13 @@ systems are now described at the top of `ROADMAP.md`. Still outstanding:
   the thresholds used by standing orders. Include the reported exploit:
   buy a $250 apiary, immediately cut out/sell its supplied hive's comb for
   a net profit; investigate and fix in the balance pass, not incidentally.
-- Temperature/humidity probes and acoustic monitors; advanced projections
-  and seasonal forecasts; conditional queued follow-ups.
+- Include extension tuning in the balance pass: $40/box probes, $200/hive
+  acoustic monitors, $50 monthly regional outlook; default one-hour
+  installations, half-day conditional inspections plus normal action time.
+  Reuse concern thresholds (12 food-days, 300 laying-room cells), review
+  daily acoustic false-positive rates (~5%/~4%), probe brood-band ageing
+  and the two-day projection horizon. Humidity is explicitly a moisture
+  proxy, not %RH; a calibrated humidity model would be separate scope.
 - Hazard-linked staff mistakes, alongside the deferred queen-failure and
   robbing work, rather than introducing those hazards incidentally here.
 - Human visual judgement of keeper markers and management windows. Headless
@@ -36,7 +41,10 @@ systems are now described at the top of `ROADMAP.md`. Still outstanding:
   quota-error runtime coverage. Production Chromium canvas, business controls
   and IndexedDB reload/load persistence are verified; see
   [browser build and validation instructions](BROWSER.md). Human visual
-  review and low-end device performance testing remain outstanding.
+  review and low-end device performance testing remain outstanding. A later
+  long-lived Chromium test session stopped responding to CDP; isolated
+  restart/load recovered. Investigate with a longer stability run before
+  claiming long-session reliability (cause not isolated).
 
 ---
 
