@@ -129,14 +129,14 @@ impl Work {
         }
     }
 
-    fn ticks(&self) -> u64 {
+    pub(crate) fn ticks(&self) -> u64 {
         match self {
-            Self::InspectThen { .. } => TICKS_PER_DAY / 2,
+            Self::InspectThen { .. } => TICKS_PER_DAY / 6,
             Self::Visit => 1,
-            Self::QuickInspect => App::INSPECT_TICKS,
+            Self::QuickInspect => TICKS_PER_DAY / 12,
             Self::Pack => TICKS_PER_DAY / 12,
             Self::Wild { kind, .. } => (kind.hours() * TICKS_PER_DAY as f32 / 24.0).ceil() as u64,
-            Self::Inspect => TICKS_PER_DAY / 2,
+            Self::Inspect => TICKS_PER_DAY / 6,
             Self::Split { .. } => TICKS_PER_DAY / 3,
             Self::Harvest { frames, .. } => (frames.len() as u64 * TICKS_PER_DAY / 48).max(1),
             Self::Upgrade | Self::Requeen(_) => TICKS_PER_DAY / 12,

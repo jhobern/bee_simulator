@@ -170,7 +170,11 @@ fn buying_an_apiary_places_a_second_yard_and_charges_the_wallet() {
     app.on_key(key(KeyCode::Char('a')));
     assert_eq!(app.apiaries.len(), 2, "a new apiary is placed");
     assert_eq!(app.apiaries[1].pos, target);
-    assert_eq!(app.apiaries[1].hives.len(), 1, "comes with a starter hive");
+    assert_eq!(
+        app.apiaries[1].hives.len(),
+        1,
+        "comes with a housed nucleus"
+    );
     assert_eq!(
         app.apiaries[1].hives[0].pos, target,
         "hive sits on the base"

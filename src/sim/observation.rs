@@ -636,7 +636,7 @@ impl Concern {
 /// production hive — a big colony eats through a big store fast. Compared
 /// against the low end of the confidence band, so a vague reading raises the
 /// flag early: not knowing is itself a reason to go and look.
-const LOW_STORES_DAYS: f32 = 12.0;
+pub(crate) const LOW_STORES_DAYS: f32 = 12.0;
 /// What one bee eats a day, in honey units. Shared with the colony model rather
 /// than repeated, so retuning the burn rate can't leave the dashboard reckoning
 /// days of food on a stale figure.

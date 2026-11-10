@@ -46,18 +46,19 @@ pub const QUEEN_COST: u64 = 120;
 /// [`crate::sim::queen`]).
 pub const SELECT_QUEEN_COST: u64 = 250;
 
-/// Cost of a nucleus colony: four frames of comb, brood and stores, covered in
-/// bees, with a mated laying queen. It arrives in a travelling box, so the
+/// Cost of a nucleus colony: four frames of comb, brood and nursery syrup/pollen
+/// stores, covered in bees, with a mated laying queen. It arrives in a travelling box, so the
 /// apiary must supply the woodenware it is hived into — a box, lid and floor,
 /// as for a split. Dearer than a queen alone, since it brings its own
 /// workforce and a running start on brood, but it takes nothing from the
 /// colonies already in the yard.
 pub const NUC_COST: u64 = 260;
 
-/// Up-front cost of buying and placing a fresh apiary onto a map tile. It comes
-/// stocked with nothing but its first starter hive; woodenware and gear are
-/// bought separately into its stores.
-pub const APIARY_COST: u64 = 250;
+/// Establishing a site, excluding its colony and woodenware.
+pub const APIARY_SITE_COST: u64 = 250;
+/// A stocked new yard: site establishment, the same nursery-fed nucleus sold
+/// separately, and a pine hive kit. No free crop or surplus equipment.
+pub const APIARY_COST: u64 = APIARY_SITE_COST + NUC_COST + KIT_COST[0];
 
 /// Registration and biosecurity levy on every hive, charged each season.
 ///
@@ -170,7 +171,7 @@ pub const RETAIL_DECAY: f32 = 0.99;
 /// value for nothing. [`per_store_unit`] is that conversion.
 pub const COMB_BASE: f32 = per_store_unit(0.60 / crate::sim::interior::CELL_UNITS); // $ per honey unit as cut comb
 pub const BULK_BASE: f32 = per_store_unit(0.25 / crate::sim::interior::CELL_UNITS); // $ per honey unit as liquid bulk
-pub const JAR_BASE: f32 = 20.0; // $ per packed jar sold
+pub const JAR_BASE: f32 = 20.0; // terminal $/jar; GUI applies its business retail factor
 
 /// How far each price may drift from its base, and the size of one day's step.
 pub(crate) const MARKET_SPREAD: f32 = 0.25;

@@ -37,7 +37,13 @@ to a global vertical offset. No human visual review is claimed.
 monitors, three-reading projections, paid seasonal outlooks and conditional
 inspection follow-ups are implemented in the GUI and saved state. Their
 measurement limits and queue/payment semantics are documented below.
-Hazard-related staff mistakes remain deferred. Numbers still need a balance pass.
+Hazard-related staff mistakes remain deferred.
+
+**10 November balance pass:** stocked yards now itemise site/nucleus/kit costs;
+purchased colony stores are nursery syrup, not a resellable crop. GUI inspection
+times, retail margins and new feeding-order defaults were tuned against
+deterministic budgets. See [§16](#16-measured-business-balance--10-november-2026)
+for before/after accounting and the remaining playtest uncertainties.
 
 ---
 
@@ -80,8 +86,8 @@ The incremental-game foundations came in with 0b3f8ca (simulation) and e34c9b8
 |---|---|---|
 | Fog of information | An inspection gives an exact snapshot, which then goes stale. Estimates widen (`STALE_TAU` 5 days) and drift along a trend from the last two visits. Concerns: Queenless, LowStores, Crowded, Unseen, Stale. | `src/sim/observation.rs` |
 | Instruments | GUI keeper jobs install scales, counters and gateways; collected readings, histories and notebooks persist. | `src/app/records.rs`, `src/gui/records.rs` |
-| Inspection cost | GUI queued quick/full inspections take ⅓/½ day before skill modifiers, plus travel from the keeper's position. Work advances with the clock, not a blocking fast-forward. Terminal inspection behaviour is unchanged. | `src/app/keepers.rs`, `src/app/staff.rs` |
-| Economy | Hiveware tiers, queen ($120), nuc ($260), apiary ($250), per-hive levy, site fee, arrears, ledger, extractor, syrup and pollen patties, jars and a retail market. | `src/sim/apiary.rs` |
+| Inspection cost | GUI queued quick/full inspections take 2/4 game-hours before skill/temper modifiers, plus travel from the keeper's position. Work advances with the clock, not a blocking fast-forward. Terminal inspection behaviour is unchanged. | `src/app/keepers.rs`, `src/app/staff.rs` |
+| Economy | Hiveware tiers, queen ($120), nursery-fed nuc ($260), stocked apiary ($582 = $250 site + $260 nuc + $72 pine kit), per-hive levy, site fee, arrears, ledger, extractor, syrup and pollen patties, jars and a retail market. | `src/sim/apiary.rs` |
 | Colony death | Starvation and queenlessness; syrup feeding as the fix for low stores. | `src/sim/hive/economy.rs` |
 | Swarming | Half the bees leave and simply disappear. | `src/sim/hive/economy.rs` (~430) |
 | Forage | Persistent per-tile forage with deficit-proportional regrowth and an active-set queue. | `src/sim/world.rs`, `src/sim/flora.rs` |
@@ -525,8 +531,8 @@ These are attention multipliers that aren't hardware.
   - better projections (three data points give curvature, not just a slope);
   - queen age and lineage tracking, which genetics needs (§11).
 - **Quick check vs full inspection:**
-  - A quick check takes about ⅓ day and records only stores and population.
-  - A full inspection takes about ½ day and also records the brood pattern,
+  - A quick check takes 2 game-hours and records only stores and population.
+  - A full inspection takes 4 game-hours and also records the brood pattern,
     queen sighting and queen cells.
   - Both go in a keeper's queue. Choosing between them is an attention and
     time trade-off.
@@ -1095,7 +1101,7 @@ milestones or permits.
   `MAX_EGGS_DAY × day-length drive × pollen × nurses × food`
   (`hive/economy.rs`). `egg_rate` is kept only so old saves load.
 - ~~Fix the flora settle cost at new-game start (§3)~~: done. See §3.
-- Balance pass on costs and income once keepers and staff exist.
+- Multi-season player testing of the measured business baseline (§16).
 
 ---
 
@@ -1123,3 +1129,188 @@ milestones or permits.
 | Offline progress | No. |
 | Front-ends | GUI-only development, including fast keyboard queueing. Keep the terminal compiling and its existing behaviour/tests intact; no parity work. |
 | Wild colonies (built) | Light simulation that competes for forage. Your own swarms become wild too. Capture by catching swarms, bait hives or cut-outs. Shown only once their tile is explored and they've been seen, by scouts, nearby keepers or an Explore job. |
+
+---
+
+## 16. Measured business balance — 10 November 2026
+
+Reproduce the deterministic report with:
+
+```sh
+cargo test --locked --features gui --lib balance_scenario_report -- --ignored --nocapture
+```
+
+These are **cash and scheduling scenarios, not simulated harvest forecasts**.
+The report uses procedural 64×64 maps, seeds 1/7/42/100 for purchases,
+seed 42 for scheduling, neutral temper, September sunrise, fixed base prices,
+and deliberately supplied inventory for the retail-capacity case. A game-day
+is 2,000 ticks; four days are a month and 48 a year (about 7.61 real days per
+game-day). Quoted work hours and food-days are **game** units, not real hours.
+Money is deliberately game money, not a claim about Australian farm prices.
+
+### Purchased colonies: close the source of the free crop
+
+Previously `buy_apiary` charged $250 then called the *new-game* starter
+constructor: 5,000 real bees, a pine hive, brood, pollen and sellable honey.
+Cutting frames charged no time or sale fee, so immediate sale was repeatable.
+On the seed-42 purchase path its comb returned **$341/$455/$569** at the
+bounded market's low/base/high prices: **+$91/+$205/+$319 net** after buying
+the yard. Across all four seeds the base-price gain was +$196–$211.
+Seasonal site/hive fees ($30/$6) do not prevent an immediate repeat.
+Standalone nuclei also supplied saleable initial stores, so fixing only the
+yard price would leave another subsidised-crop purchase path.
+
+Now a stocked yard costs **$582 = $250 site establishment + $260 nucleus +
+$72 pine kit**, and supplies exactly that standard nucleus (2,500 real bees),
+not a larger free starter. A nucleus in an existing yard costs $332/$422/$530
+with a new pine/cedar/poly kit; already-owned components are consumed instead.
+There is no extractor, spare kit or other saleable inventory hidden in the
+yard bundle. The GUI shows the breakdown and nursery-feed description.
+
+Purchased nuclei arrive on **nursery syrup and pollen**. Their previous
+carbohydrate payload is preserved unit-for-unit in the same drawn cells;
+brood, pollen, workers, queen and equipment are not removed. Syrup uses the
+existing food pathway: bees eat it, but it does not ripen into honey or enter
+comb, extraction, jar or contract sales. The reported new yards retain
+3.4–3.5 kg of feed. Immediate liquidation returns **$0; net −$582** per yard,
+or −$260 plus any purchased kit for a nucleus. No price, variety multiplier
+or comb-grid scale can turn zero crop into a profit. This is provisioning,
+not a ban on selling particular hives/frames, and genuine later honey sells
+at the unchanged comb/bulk rates.
+
+The new-game starter, wild colonies, existing saved stores and old harvested
+honey are untouched. Regressions cover repeated purchases, both frontend
+gates, market extrema, all three material tiers, every honey variety's later
+crop, newly delivered nectar ripening and harvesting without selling feed,
+refusal without charge, syrup consumption/non-ripening, save/load and
+exactly-once unused-instrument refunds. The shared purchase changes are the
+necessary **terminal exception**; GUI scheduling and retail tuning below do
+not change terminal inspection timing or retail payouts.
+
+### Time, wages and standing orders
+
+Quick/full GUI inspections are **2/4 hours**, formerly 8/12. Conditional
+inspection stages also take four hours, followed by the normal action if
+triggered; existing in-progress jobs retain their saved remaining time.
+Feed, super and instrument jobs remain about one hour; packing/requeening
+two, splits eight, and harvesting half an hour per frame before modifiers.
+
+Eight full inspections at one yard, with day/night pauses:
+
+| Keeper | Wage/day (unchanged) | Before elapsed days | After elapsed days |
+|---|---:|---:|---:|
+| Junior | $10 | 10.399 | 3.470 |
+| Experienced / owner | $20 / $0 | 7.220 | 2.328 |
+| Expert | $35 | 6.004 | 2.063 |
+
+An experienced keeper can now manually revisit eight colonies inside the
+default three-day inspection interval; a junior is cheaper but cannot.
+Expert speed is only 25% above experienced, at 75% higher wages: accuracy and
+tight response windows, not cheap routine labour, are the reason to hire one.
+The 20/60-job promotions and 0/5/20 reputation hiring gates remain.
+
+Travel remains nine ticks per hex: 10/100/500 hexes take 1.08/10.8/54 game
+hours one way. Night driving, daylight-only on-site work and separate
+overnight hive migration are unchanged. Routing/stationing still matter
+more than shaving the final hour off an expert's visit.
+
+New feeding orders default to **12 food-days**, matching LowStores, rather
+than waiting for three; inspection orders still default to three elapsed
+days. Existing saved/custom thresholds are preserved. Crowding's existing
+300-cell concern and the 80%-capped super harvest rule remain. Orders still
+choose only one job each morning from their keeper's own beliefs: eight
+colonies are not automatically inspected every three days. Repeated feeds
+based on old readings can be costly; manual refresh and inspection priorities
+remain valuable. This is not a claim of optimal autonomous husbandry.
+
+### Sales, contracts and progression
+
+At base prices 200 g pays $24 as cut comb, $10 as bulk, and formerly $20 in
+a jar **before** its $1.50 glass cost. Retail was not the premium route its
+description promised. GUI retail now applies a 1.4 factor: **$28 gross /
+$26.50 after glass**, plus the existing reputation bonus (0.2% per point,
+capped at +20%). The displayed GUI quotes include both factors; market drift
+and variety multipliers still apply. The $200 extractor's nominal incremental
+cash payback versus cut comb is 80 blend jars / 16 kg at zero reputation,
+before valuing preserved wax or staff time. Market movements can reverse that
+comparison; instant comb remains a useful outlet, not a nerfed one.
+
+Continuous supplied retail, starting with no round, sells **361 jars / 72.2 kg**
+in 48 days and ends at 15.48 jars/day. Base GUI gross is $10,108, glass $541.50;
+fixed reputation 100 grosses $12,130 after per-day rounding. The old zero-rep
+gross was $7,220. This is an upper supply scenario, not typical first-year
+yield: reputation is fixed, prices do not drift and stock never runs out.
+Retail belongs to the whole operation, so adding yards does not multiply it.
+
+Contract terms were **retained** after comparison:
+- Blend orders at reputation 0/5/20/100 ask for 5/10/25/35 kg and pay
+  $313/$625/$1,563/$2,188 at the quoted base bulk price, with eight-day
+  deadlines and new offers every four days. The 25% premium compensates for
+  committing stock/variety without defeating slower retail. Quotes lock at
+  offer time; the market's ±25% range can subsequently make bulk preferable.
+- Pollination pays $300 and +3 reputation for two queenright colonies of
+  at least 8,000 bees, within four hexes of blooming apples, for 12 daylight
+  hours inside a four-day deadline. Bought nuclei cannot instantly qualify.
+  Reward is $150 per qualifying hive; site fees alone do not consume it,
+  but vehicle capital, travel, displaced forage and the short bloom matter.
+- Honey awards +2 reputation (+5 leatherwood); missed accepted deadlines
+  deduct that amount once. Five-point milestones are one-time. First crop
+  unlocks experienced candidates; first varietal sales unlock leatherwood
+  **contracts**, never placement permits. At reputation 20 retail earns only
+  +4%, so contracts/milestones do not immediately trivialise income.
+
+### Growth and optional information costs
+
+Greenfield capital includes housed nuclei, one additional pine box per hive,
+and an extractor per yard. Annual overhead includes four site/levy bills and
+48 days of the listed experienced staff, but not feed, glass, vehicles or
+replacement losses. The free starting operation is not charged again.
+
+| Yards / hives / staff | Expansion capital | Annual overhead | All instruments + records | Optional annual upkeep |
+|---|---:|---:|---:|---:|
+| 1 / 1 / owner | $822 | $144 | $930 | $648 |
+| 1 / 8 / 1 | $3,426 | $1,272 | $4,500 | $648 |
+| 2 / 16 / 2 | $6,852 | $2,544 | $8,700 | $696 |
+
+At base prices the eight-hive capital plus first-year overhead ($4,698)
+needs 94 kg sold as bulk, or about 178 retail jars (35.6 kg), before the omitted
+expenses. Adding every information upgrade and twelve forecasts raises this
+to $9,846: roughly 372 jars, already beyond the ideal first-year retail round.
+Expansion needs real crop, sustained customers, bulk/contracts or more time;
+buying every instrument at once is not a self-financing opening.
+
+Information prices are retained: $150 scale, $80 counter, $40 per-box probe,
+$200 acoustic, $120 gateway and $300 operation-wide records. The table equips
+both boxes with probes. Only the gateway charges recurring upkeep, $1/day;
+the $50 monthly outlook covers **all regions**, not each yard ($600/year if
+always bought). That is substantial for a single hive; the free calendar
+remains an alternative. An outlook costs about two base-price jars, a probe
+about 1.5, and an acoustic monitor about 7.5 after glass—but these are cash
+equivalents, **not evidence that the information produces that much honey**.
+
+No evidence justified making instruments omniscient or arbitrarily cheaper.
+Three-reading projections still stop at two days; aged/partial probes retain
+wide brood bands. Acoustic daily ambiguity remains ~5%/~4%: the report's
+eight uncrowded, queenright colonies generated **29 warning colony-days/year**.
+Inspecting every one would consume about 116 base work-hours plus travel.
+This burden merits human alert-fatigue testing; the device remains optional
+and its warnings are not automatic queen diagnoses or treatments.
+
+### Limits
+
+This pass verifies accounting, food conservation, scheduling and bounded
+information, not multi-season playability or real-world profitability.
+Unmeasured: human route/queue choices, crop and pollen shortfalls, intermittent
+retail supply, contract opportunity frequency on varied landscapes, promotion
+pacing and the value of forecast-driven decisions. Native/wasm build and
+production lint checks accompany focused regressions; browser-engine/touch/
+visual limitations remain in `BROWSER.md`. No hazards, breeding or varroa
+were added and no player's save was rewritten.
+
+Recovery validation passed: 49 selected balance/keeper/purchase regressions,
+24 affected GUI/observation tests, five default-feature terminal/retail tests,
+and the separately invoked deterministic report above. Native GUI/TUI builds,
+the release Trunk build, native/wasm production Clippy (`-D warnings`),
+formatting and diff checks passed. Default-feature tests retain two pre-existing
+test-only dead-code warnings. No new browser runtime or human playtest is
+claimed for this balance pass.

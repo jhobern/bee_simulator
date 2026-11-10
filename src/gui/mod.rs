@@ -1744,7 +1744,9 @@ impl GuiApp {
         ui.label(
             RichText::new(format!(
                 "Market  comb ${:.1} · bulk ${:.1} · jar ${:.1}",
-                a.market.comb, a.market.bulk, a.market.jar
+                a.market.comb,
+                a.market.bulk,
+                a.jar_sale_price()
             ))
             .weak(),
         );
@@ -1836,11 +1838,23 @@ impl GuiApp {
             let afford = a.wallet >= APIARY_COST;
             let buy = ui.add_enabled(
                 can_buy_apiary && afford,
-                egui::Button::new(format!("🏡 Buy apiary here (${APIARY_COST})")),
-            );
+                egui::Button::new(format!("🏡 Buy stocked apiary (${APIARY_COST})")),
+            ).on_hover_text(format!(
+                "Site ${} + nursery-fed nucleus ${} + pine kit ${}. Colony food is syrup/pollen, not saleable honey. No extractor or spare equipment included.",
+                crate::sim::APIARY_SITE_COST, crate::sim::NUC_COST, crate::sim::KIT_COST[0]
+            ));
             if buy.clicked() {
                 action = Some(PanelAction::BuyApiary);
             }
+            ui.label(
+                RichText::new(format!(
+                    "Includes ${} site + ${} nursery-fed nucleus + ${} pine kit.",
+                    crate::sim::APIARY_SITE_COST,
+                    crate::sim::NUC_COST,
+                    crate::sim::KIT_COST[0]
+                ))
+                .weak(),
+            );
             let hint = if !can_buy_apiary {
                 format!(
                     "Move the cursor onto empty dry ground ≥{MIN_APIARY_DIST} tiles from other yards"
@@ -2419,7 +2433,7 @@ impl GuiApp {
         let (mc, mb, mj) = (
             self.app.market.comb,
             self.app.market.bulk,
-            self.app.market.jar,
+            self.app.jar_sale_price(),
         );
         let stores = self.app.current_apiary().stores.clone();
         let bulk_value = self.app.bulk_value(&stores);
@@ -2576,7 +2590,9 @@ impl GuiApp {
                                     "Nucleus colony".into(),
                                     match &nuc_ready {
                                         Ok(()) => {
-                                            format!("{NUC_FRAMES} frames of bees + laying queen")
+                                            format!(
+                                                "{NUC_FRAMES} frames, queen + nursery syrup/pollen"
+                                            )
                                         }
                                         Err(why) => why.to_string(),
                                     },
