@@ -119,8 +119,8 @@ a second save with matching workforce/business state; another inspection
 queued after loading. Narrow-canvas checks also covered 480×360.
 Native GUI tests: 308 passed, 5 ignored; keeper tests:
 26 passed. This is not human visual approval or a performance benchmark.
-Firefox, Safari/WebKit, touch devices and storage-denial/quota failure paths
-have not been runtime-tested in this pass.
+Safari/WebKit, touch devices and storage-denial/quota failure paths have not
+been runtime-tested. Firefox coverage is recorded separately below.
 
 The business-extension pass on the same date additionally verified purchases
 and queued probe/acoustic/gateway installs, a paid regional bulletin and a
@@ -139,4 +139,49 @@ builds, native/wasm production Clippy and formatting passed. One later repeat
 in the long-lived test browser stalled at CDP `Runtime.enable`; restarting only
 the isolated test browser recovered automation and preserved the test saves.
 That cause was not isolated: these checks are not a long-session stability
-guarantee, human visual review, or Firefox/WebKit/touch validation.
+guarantee, human visual review, or WebKit/touch validation.
+
+### Firefox runtime checks
+
+On 10 November 2026, the production build at `2aab81a` passed runtime checks
+in **Firefox 156.0 on Linux**, driven through geckodriver 0.37.1. The build was
+produced with `trunk build --release --locked` and served on loopback with
+Python's HTTP server. Both test profiles were isolated and temporary; player
+saves were not accessed.
+
+The main run used headless Firefox with software rendering
+(`LIBGL_ALWAYS_SOFTWARE=1`, `webgl.force-enabled=true`,
+`webgl.disabled=false`, `gfx.webrender.software=true`). A second fresh profile
+also passed startup, simulation, pause and IndexedDB saving with **default
+WebGL preferences**, retaining only the software-rendering environment.
+These are not hardware-GPU or performance measurements.
+
+Verified through real mouse/keyboard input and decoded IndexedDB saves:
+
+- Canvas startup and simulation; WebGL 2 remained active without context loss.
+- Pay-later/up-front selection, inspection queueing, record-keeping purchase
+  and notebook entry.
+- Queued scale, acoustic monitor, gateway and box probe; purchased regional
+  outlook; prepaid queenless inspection follow-up.
+- Reload, Ctrl+O and Ctrl+S preserved clock, wallet, workforce, reservations,
+  outlook, business state and colony observations exactly while paused.
+- Six jobs completed successfully. Installed sensor readings and inspection
+  history were present; the queenright inspection skipped its queen purchase
+  and refunded $120. Wallet moved from $20 to $139 after $1 gateway upkeep.
+- Hiring a keeper, adding the default 12-food-day feeding order, accepting a
+  contract and queueing another inspection after loading. A second
+  reload/load/save preserved these and the installed readings.
+- Management rendering at 1600x914 and **500x360** viewports, narrow-window
+  scrolling through probe/acoustic readings, and queueing/saving a quick
+  inspection at the narrow size. Firefox clamped a requested 480-pixel window
+  to 500 pixels; this run does not claim a 480-pixel viewport.
+
+No application JavaScript errors or unhandled promise rejections were captured.
+Firefox emitted a `WEBGL_debug_renderer_info` deprecation warning, but rendering
+and interaction continued. `navigator.storage.persisted()` returned false;
+IndexedDB round trips still succeeded, but eviction protection was not granted.
+Browser sessions and local helper servers were stopped after the checks.
+
+Remaining coverage: hardware-accelerated rendering, long-session/multi-season
+play, touch, storage denial/quota failures and Safari/WebKit. The screenshots
+were inspected during automation; this is not human playtesting approval.
