@@ -6,7 +6,8 @@
 //! saves in front of the player instead: a row per slot, with what is in it,
 //! and a save/load/clear on each.
 
-use egui::{Color32, RichText, vec2};
+use super::colors;
+use egui::{Color32, RichText};
 
 use crate::app::{App, SaveSlot, SlotInfo};
 use crate::sim::MapKind;
@@ -74,12 +75,15 @@ impl GameMenu {
         let mut close = false;
         let mut open = true;
 
-        egui::Window::new("\u{1F41D} Game menu")
+        super::layout::window(ctx, "\u{1F41D} Game menu", 560.0)
+            .id(egui::Id::new(if self.pending.is_some() {
+                "game_confirmation"
+            } else {
+                "game_menu"
+            }))
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
-            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .default_width(560.0)
             .show(ctx, |ui| {
                 if let Some(pending) = self.pending {
                     self.confirm_body(ui, app, pending, &mut action);
@@ -89,7 +93,7 @@ impl GameMenu {
                 ui.separator();
                 self.new_game_body(ui);
                 ui.separator();
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button("Keep playing").clicked() {
                         close = true;
                     }
@@ -123,7 +127,7 @@ impl GameMenu {
         ui.label(
             RichText::new("Saved games")
                 .strong()
-                .color(Color32::from_rgb(240, 210, 120)),
+                .color(colors::readable(ui, Color32::from_rgb(240, 210, 120))),
         );
         ui.label(
             RichText::new(
@@ -135,73 +139,54 @@ impl GameMenu {
 
         let mut request: Option<Pending> = None;
         let mut save_now: Option<SaveSlot> = None;
-        egui::Grid::new("save-slots")
-            .num_columns(3)
-            .min_col_width(90.0)
-            .spacing([12.0, 8.0])
-            .striped(true)
-            .show(ui, |ui| {
-                for info in &self.slots {
-                    let slot = info.slot;
-                    ui.label(RichText::new(slot.label()).strong());
-                    match &info.state {
-                        Some(Ok(sum)) => {
-                            // Laid out as one line per save: a grid cell will
-                            // happily squeeze a wrapping label into a column of
-                            // slivers, so the description is told not to wrap
-                            // and the window widens to fit it instead.
-                            ui.vertical(|ui| {
-                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                                ui.label(sum.line());
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} \u{00b7} {} bees",
-                                        sum.map_name(),
-                                        sum.bees
-                                    ))
-                                    .weak(),
-                                );
-                            });
-                        }
-                        Some(Err(why)) => {
-                            ui.label(
-                                RichText::new(format!("Unreadable \u{2014} {why}"))
-                                    .color(Color32::from_rgb(220, 130, 110)),
-                            );
-                        }
-                        None => {
-                            ui.label(RichText::new("Empty").weak());
+        for info in &self.slots {
+            let slot = info.slot;
+            ui.push_id(slot.file_name(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_sized(
+                        egui::vec2(80.0, 20.0),
+                        egui::Label::new(RichText::new(slot.label()).strong()),
+                    );
+                    if ui
+                        .add_enabled(info.loadable(), egui::Button::new("Load"))
+                        .clicked()
+                    {
+                        request = Some(Pending::Load(slot));
+                    }
+                    let writable = slot.player_writable();
+                    let save = ui.add_enabled(writable, egui::Button::new("Save"));
+                    if !writable {
+                        save.on_hover_text("The game writes this one itself");
+                    } else if save.clicked() {
+                        // Only an occupied slot needs asking about.
+                        if info.state.is_some() {
+                            request = Some(Pending::Overwrite(slot));
+                        } else {
+                            save_now = Some(slot);
                         }
                     }
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(info.loadable(), egui::Button::new("Load"))
-                            .clicked()
-                        {
-                            request = Some(Pending::Load(slot));
-                        }
-                        let writable = slot.player_writable();
-                        let save = ui.add_enabled(writable, egui::Button::new("Save"));
-                        if !writable {
-                            save.on_hover_text("The game writes this one itself");
-                        } else if save.clicked() {
-                            // Only an occupied slot needs asking about.
-                            if info.state.is_some() {
-                                request = Some(Pending::Overwrite(slot));
-                            } else {
-                                save_now = Some(slot);
-                            }
-                        }
-                        if ui
-                            .add_enabled(info.state.is_some(), egui::Button::new("Clear"))
-                            .clicked()
-                        {
-                            request = Some(Pending::Clear(slot));
-                        }
-                    });
-                    ui.end_row();
-                }
+                    if ui
+                        .add_enabled(info.state.is_some(), egui::Button::new("Clear"))
+                        .clicked()
+                    {
+                        request = Some(Pending::Clear(slot));
+                    }
+                });
+                let (summary, detail) = match &info.state {
+                    Some(Ok(sum)) => (
+                        sum.line(),
+                        format!("{} \u{00b7} {} bees", sum.map_name(), sum.bees),
+                    ),
+                    Some(Err(why)) => (format!("Unreadable \u{2014} {why}"), String::new()),
+                    None => ("Empty".to_owned(), String::new()),
+                };
+                ui.add(egui::Label::new(&summary).truncate())
+                    .on_hover_text(summary);
+                ui.add(egui::Label::new(RichText::new(&detail).weak()).truncate())
+                    .on_hover_text(detail);
+                ui.separator();
             });
+        }
 
         if let Some(slot) = save_now {
             app.save_to_slot(slot);
@@ -218,9 +203,9 @@ impl GameMenu {
         ui.label(
             RichText::new("New game")
                 .strong()
-                .color(Color32::from_rgb(240, 210, 120)),
+                .color(colors::readable(ui, Color32::from_rgb(240, 210, 120))),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Map:");
             ui.selectable_value(&mut self.map, MapKind::Tasmania, "Tasmania");
             ui.selectable_value(
@@ -299,7 +284,7 @@ impl GameMenu {
         ui.label(RichText::new(question).strong());
         ui.label(RichText::new(note).weak());
         ui.separator();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button(go).clicked() {
                 match pending {
                     Pending::Load(slot) => {
@@ -467,5 +452,81 @@ mod tests {
         assert!(!SaveSlot::Auto.player_writable());
         assert!(SaveSlot::Quick.player_writable());
         assert!(SaveSlot::Numbered(0).player_writable());
+    }
+
+    #[test]
+    fn scrolled_menus_show_confirmations_and_can_return_without_touching_saves() {
+        use crate::gui::control_tests::{click, context, input, settle, text_rect, wheel};
+        let size = egui::vec2(360.0, 360.0);
+        let ctx = context();
+        let mut app = App::with_seed_map(42, MapKind::TestMap);
+        let mut menu = GameMenu {
+            open: true,
+            slots: SaveSlot::all().into_iter().map(|slot| SlotInfo {
+                slot,
+                state: Some(Err("A long unreadable-save message that must not push the action buttons offscreen".into())),
+            }).collect(),
+            ..Default::default()
+        };
+        settle(&ctx, size, |ui| {
+            menu.show(ui.ctx(), &mut app);
+        });
+        let bounds = ctx
+            .memory(|m| m.area_rect(egui::Id::new("game_menu")))
+            .unwrap();
+        let mut out = settle(&ctx, size, |ui| {
+            menu.show(ui.ctx(), &mut app);
+        });
+        for _ in 0..25 {
+            if text_rect(&out, "🌱 Start a new game", size).is_some() {
+                break;
+            }
+            out = ctx.run_ui(
+                input(size, wheel(bounds.center(), egui::vec2(0.0, -80.0))),
+                |ui| {
+                    menu.show(ui.ctx(), &mut app);
+                },
+            );
+        }
+        let pos = text_rect(&out, "🌱 Start a new game", size)
+            .expect("new-game button is unreachable")
+            .center();
+        let _ = ctx.run_ui(input(size, click(pos)), |ui| {
+            menu.show(ui.ctx(), &mut app);
+        });
+        assert!(menu.pending == Some(Pending::NewGame));
+        let out = settle(&ctx, size, |ui| {
+            menu.show(ui.ctx(), &mut app);
+        });
+        assert!(text_rect(&out, "Start it", size).is_some());
+        let cancel = text_rect(&out, "Never mind", size)
+            .expect("confirmation inherited the menu's scroll offset")
+            .center();
+        let _ = ctx.run_ui(input(size, click(cancel)), |ui| {
+            menu.show(ui.ctx(), &mut app);
+        });
+        assert!(menu.open && menu.pending.is_none());
+        let out = settle(&ctx, size, |ui| {
+            menu.show(ui.ctx(), &mut app);
+        });
+        assert!(
+            text_rect(&out, "🌱 Start a new game", size).is_some(),
+            "returning from confirmation lost the scroll position"
+        );
+        for pending in [
+            Pending::Load(SaveSlot::Quick),
+            Pending::Clear(SaveSlot::Quick),
+            Pending::Overwrite(SaveSlot::Quick),
+        ] {
+            menu.pending = Some(pending);
+            let out = settle(&ctx, size, |ui| {
+                menu.show(ui.ctx(), &mut app);
+            });
+            let cancel = text_rect(&out, "Never mind", size).unwrap().center();
+            let _ = ctx.run_ui(input(size, click(cancel)), |ui| {
+                menu.show(ui.ctx(), &mut app);
+            });
+            assert!(menu.open && menu.pending.is_none());
+        }
     }
 }

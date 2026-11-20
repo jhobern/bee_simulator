@@ -115,11 +115,30 @@ impl GuiApp {
         let mut follow = None;
         let mut batch = None;
         let mut condition_edit = None;
-        egui::Window::new("Keepers and jobs")
+        layout::long_window(ctx, "Keepers and jobs", 590.0)
             .open(&mut open)
-            .default_width(590.0)
-            .vscroll(true)
+            .vscroll(false)
             .show(ctx, |ui| {
+                let keeper = &self.app.workforce.keepers[self.app.workforce.selected];
+                let working = if let Some(current) = &keeper.current {
+                    self.app.work_label(&current.assignment)
+                } else if keeper.journey.is_some() {
+                    "Travelling".into()
+                } else {
+                    format!("{} queued", keeper.queue.len())
+                };
+                let summary = format!("{}: {working}", keeper.name);
+                ui.add(egui::Label::new(&summary).truncate()).on_hover_text(summary);
+                if let Some(notice) = self.app.workforce.notices.back() {
+                    let text = format!("Latest: {}", notice.message);
+                    let tint = if notice.failed { Color32::LIGHT_RED } else { Color32::LIGHT_GREEN };
+                    ui.add(egui::Label::new(RichText::new(&text).color(colors::readable(ui, tint))).truncate())
+                        .on_hover_text(text);
+                } else {
+                    ui.label("Latest: no completed jobs yet");
+                }
+                ui.separator();
+                egui::ScrollArea::vertical().id_salt("keeper_body").auto_shrink(false).show(ui, |ui| {
                 ui.label("Travel can continue overnight. On-site work pauses at dusk.");
                 ui.horizontal_wrapped(|ui| {
                     ui.label("New jobs:");
@@ -127,17 +146,23 @@ impl GuiApp {
                     ui.selectable_value(&mut self.app.workforce.payment, Payment::OnCompletion, "Pay when performed");
                 });
                 ui.label(RichText::new("Prepayment reserves cash and supplies. Unused reservations are refunded if cancelled or unsuccessful.").weak());
-                ui.checkbox(&mut self.app.workforce.pause_on_alert, "Pause on failed jobs or inspection concerns");
+                if ui.checkbox(&mut self.app.workforce.pause_on_alert, "Pause on new failures or new/worsening inspection concerns")
+                    .on_hover_text("Unchanged concerns and identical blocked-order retries stay in the results without pausing again. A new concern, recurrence after recovery, or more than halved food-days/space interrupts again.")
+                    .changed() && self.app.workforce.pause_on_alert
+                {
+                    self.app.workforce.inspection_alerts.clear();
+                }
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Inspect this yard").clicked() { batch = Some(false); }
                     if ui.button("Feed LowStores here").clicked() { batch = Some(true); }
                     if ui.button("Repeat last action").clicked() { self.app.repeat_work(); }
                     if ui.add_enabled(!self.app.current_apiary().hives.is_empty(), egui::Button::new("Harvest selected hive's supers")).clicked() {
                         let n = self.app.current_hive().frames.len();
-                        self.queue_selected(Work::Harvest { frames: (FRAMES_PER_BOX..n).collect(), max_jars: None });
+                        self.plan_harvest((FRAMES_PER_BOX..n).collect());
                     }
                 });
                 ui.collapsing("Instruments and records", |ui| self.records_ui(ui));
+                ui.collapsing("Queen breeding", |ui| self.breeding_ui(ui));
                 ui.collapsing("Staff and standing orders", |ui| self.staff_ui(ui));
                 ui.collapsing("Contracts and milestones", |ui| self.business_ui(ui));
                 for ki in 0..self.app.workforce.keepers.len() {
@@ -150,10 +175,10 @@ impl GuiApp {
                     let current = k.current.clone();
                     let journey = k.journey.clone();
                     let queue = k.queue.clone();
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.selectable_value(&mut self.app.workforce.selected, ki, name);
                         ui.label(format!("{utilisation:.0}% utilisation"));
-                        if idle { ui.colored_label(Color32::YELLOW, format!("Idle {idle_hours:.1}h")); }
+                        if idle { ui.colored_label(colors::readable(ui, Color32::YELLOW), format!("Idle {idle_hours:.1}h")); }
                     });
                     if let Some(d) = journey {
                         ui.label(format!("Driving from {:?} to {:?} (continues if queued work is removed)", d.from, d.to));
@@ -180,7 +205,7 @@ impl GuiApp {
                             if ui.small_button("Remove").clicked() { edit = Some((ki, i, None)); }
                             if j.work.can_follow_inspection() || matches!(j.work, Work::InspectThen { .. }) {
                                 ui.menu_button("Condition", |ui| {
-                                    for condition in [FollowCondition::LowStores, FollowCondition::Crowded, FollowCondition::Queenless, FollowCondition::PollenShort] {
+                                    for condition in [FollowCondition::LowStores, FollowCondition::Crowded, FollowCondition::StorageFull, FollowCondition::Queenless, FollowCondition::PollenShort] {
                                         if ui.button(format!("Inspect first; if {}", condition.label())).clicked() {
                                             condition_edit = Some((ki, i, Some(condition)));
                                             ui.close();
@@ -194,7 +219,9 @@ impl GuiApp {
                             }
                         });
                     }
-                    ui.collapsing(format!("Itinerary and estimated arrival times##{ki}"), |ui| {
+                    egui::CollapsingHeader::new("Itinerary and estimated arrival times")
+                        .id_salt(("keeper-itinerary", &self.app.workforce.keepers[ki].name))
+                        .show(ui, |ui| {
                         for (label, tick) in self.app.work_eta(ki) {
                             ui.label(format!("{label}: {}", self.app.when(tick)));
                         }
@@ -205,12 +232,16 @@ impl GuiApp {
                 for (i, n) in self.app.workforce.notices.iter().enumerate().rev() {
                     ui.horizontal_wrapped(|ui| {
                         let color = if n.failed { Color32::LIGHT_RED } else { Color32::LIGHT_GREEN };
-                        ui.colored_label(color, &n.message);
+                        ui.colored_label(colors::readable(ui, color), &n.message);
+                        if n.repeats > 0 {
+                            ui.label(format!("{} attempts; last {}", n.repeats + 1, self.app.when(n.last_tick.unwrap_or(n.tick))));
+                        }
                         if let Some(j) = &n.follow_up
                             && ui.small_button(format!("Queue {}", j.work.name())).clicked()
                         { follow = Some((i, n.keeper, j.clone())); }
                     });
                 }
+                });
             });
         self.keepers_open = open;
         if let Some((ki, i, condition)) = condition_edit {

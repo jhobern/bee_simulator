@@ -36,6 +36,20 @@ impl Instrument {
             Self::Acoustic => 200,
         }
     }
+
+    pub fn benefit(self) -> &'static str {
+        match self {
+            Self::Scale => "Tracks food stores for feeding decisions (not gross hive weight).",
+            Self::Counter => "Estimates population between inspections; does not reveal brood.",
+            Self::Gateway => {
+                "Collects installed sensors remotely; $1/day per yard. No sensor included."
+            }
+            Self::Acoustic => "Flags possible queenlessness or swarm risk; inspect to confirm.",
+            Self::Probe { .. } => {
+                "Box temperature, moisture load and rough brood band; not measured %RH."
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -136,7 +150,11 @@ impl App {
 
     pub(super) fn record_inspection(&mut self, ai: usize, hi: usize, quick: bool, keeper: usize) {
         let h = &mut self.apiaries[ai].hives[hi];
-        let mut snap = h.snapshot(self.clock.tick);
+        let mut snap = if quick {
+            h.snapshot(self.clock.tick)
+        } else {
+            h.inspection_snapshot(self.clock.tick)
+        };
         let mut seed = self.clock.tick ^ h.work_id ^ keeper as u64;
         let value = crate::sim::flora::splitmix(&mut seed);
         let noise = if keeper == 0 {
@@ -316,6 +334,9 @@ impl App {
                             reserved: None,
                             automatic: false,
                         }),
+                        target: Some((ai, hive)),
+                        repeats: 0,
+                        last_tick: None,
                     });
                     while self.workforce.notices.len() > 100 {
                         self.workforce.notices.pop_front();

@@ -2388,7 +2388,11 @@ fn a_split_rears_from_the_parents_line_or_takes_a_bought_grade() {
     let until = app.current_hive().queenless_until.unwrap();
     assert_eq!(
         reared,
-        mother.daughter(until, drones.traits),
+        mother.daughter_seeded(
+            until,
+            drones.traits,
+            mother.id ^ until.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03,
+        ),
         "she mated with the local drones"
     );
     assert_eq!(

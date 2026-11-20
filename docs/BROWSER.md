@@ -3,6 +3,9 @@
 The browser runs the same GUI and business systems as the native graphical
 front-end. The terminal front-end remains native-only.
 
+GitHub Actions produces native macOS/Linux/Windows executables and a portable
+web artifact; see [download instructions](DOWNLOADS.md).
+
 ## Build and serve
 
 From the repository root, with Rust/Cargo and Trunk installed:
@@ -52,6 +55,10 @@ continue using their native randomness.
 ## Saves and controls
 
 - **Keepers** (`J`) opens jobs, instruments/records, staff/orders and contracts.
+- **Queen breeding** within Keepers buys the rearing upgrade (requires record
+  keeping), queues a batch from the selected breeder, and introduces/sells
+  mated queens at that yard. Batch stages, loss risk and inventory are shown
+  there; see `ROADMAP.md` §11.
 - Under **Instruments and records**, queue per-box probes and acoustic
   monitors, buy the **Seasonal forecast**, or expand **Conditional
   follow-ups**. **Condition** on eligible pending jobs adds/removes an
@@ -185,3 +192,145 @@ Browser sessions and local helper servers were stopped after the checks.
 Remaining coverage: hardware-accelerated rendering, long-session/multi-season
 play, touch, storage denial/quota failures and Safari/WebKit. The screenshots
 were inspected during automation; this is not human playtesting approval.
+
+### Breeding and bounded stability checks — 20 November 2026
+
+Production Chromium 156, headless software WebGL, isolated temporary profile:
+
+- Real inputs bought records ($300) and rearing ($500), then reserved the
+  $80 grafting job. Reload/load/save preserved the decoded snapshot exactly.
+- Next completion started the batch at tick 972. A **184-second continuous
+  256x run**, with 18 save and CDP disable/enable probes, reached tick 199,010
+  (over two game-years). Three of four queens returned. The browser remained
+  responsive; no application JavaScript exceptions were captured.
+- Mature queens, workforce, wallet and clock survived another reload.
+  Whole snapshots are not byte-identical after a long simulation: existing
+  hive-load normalization slightly rescales per-frame honey-source blends.
+- Fault injection denied `window.indexedDB` access at startup; the game still
+  ran and Save displayed its storage-unavailable error.
+- Fault injection aborted a real save transaction with a `QuotaExceededError`;
+  the asynchronous "browser is out of space" error appeared and the previous
+  durable save remained unchanged. This is **not a real disk-full test**:
+  CDP quota overrides did not produce a verified rejection in the initial
+  attempts, so the transaction failure was injected explicitly.
+- A 480x360 mobile/touch emulation accepted a tap without JavaScript errors,
+  but its capture did not establish a usable full game layout. Real mobile
+  play, responsive layout judgement and hardware-GPU performance remain open.
+
+An earlier attempt stalled during a post-reload CDP evaluation. The shared
+host then had nearly full swap and Chromium logged exhausted inotify/file
+watcher resources. A fresh isolated run completed, but neither the host
+pressure nor before-unload dialogs were proved to be the cause. This bounded
+run does not certify hours-long sessions. Firefox was not rerun for breeding;
+its earlier coverage above remains valid only for that earlier build.
+
+All helper browser/server processes were stopped. No player saves were used.
+
+### Menu and control-layout audit — 20 November 2026
+
+Reviewed the floating dialogs, sidebar, time bar, shop, save confirmations,
+management sections, map popup, dashboard and split/bench controls for clipped
+actions, moving targets and ineffective scrolling.
+
+- Dialogs now keep a stable top-left position as their contents change, fit
+  the viewport and scroll vertically. The calendar also scrolls horizontally.
+  Save confirmations have separate layout/scroll state from the slot list.
+- Time controls precede the variable-width books/weather display and wrap on
+  narrow screens. Changing wallet values or starting/stopping a skip no longer
+  moves later buttons.
+- Shop rows retain their positions after extractor purchases. Fixed-size
+  purchase buttons truncate unusually large quantity/price text with the full
+  value on hover. Instrument installation and record-keeping purchases no
+  longer remove/shrink their controls.
+- Sidebar action rows wrap; progress bars no longer force a narrow sidebar
+  wider than its clip. Split controls scroll below the stacks on narrow
+  screens; map popups keep their Close/Look footer outside the scrolling body.
+  Colony dialogs also handle empty yards without indexing a missing hive.
+
+Headless egui regressions exercise desktop-to-small-window resizing, dialog
+bottoms, wheel scrolling, actual scrollbar dragging followed by a purchase,
+sidebar actions, all shop quantity choices with large prices, expanded
+management sections and long queues, a nested condition-menu selection,
+confirmation/cancel round trips, corner popups, horizontally scrolled dashboard
+actions and full-window sidebar folding/split cancellation.
+
+The production build was additionally exercised in isolated Chromium 156 with
+software WebGL at verified **480x360 and 360x360** canvas sizes. Real input
+expanded records, scrolled to Quick check and queued it, dragged the keeper
+scrollbar to Job results, opened/cancelled a new-game confirmation from the
+bottom of the save menu, bought jars and reached the shop's final vehicle row.
+Decoded IndexedDB saves confirmed the quick-check job and the jar purchase
+($15, ten jars); narrow-screen sidebar folding restored space for the map.
+No application JavaScript exceptions were captured. The temporary browser,
+profile and server were cleaned up; player saves were untouched.
+
+This is targeted interaction/layout coverage, not a claim that every possible
+game state or device has been exercised. At very narrow widths, fold the
+sidebar to make room for the main view. Physical touch, Safari/WebKit, current-
+build Firefox, high-DPI/OS scaling and human usability approval remain open.
+
+### Playtest follow-up implementation — 20 November 2026
+
+The approved changes and two bug fixes are recorded in
+[PLAYTEST-FOLLOW-UP.md](PLAYTEST-FOLLOW-UP.md). Native and wasm production Clippy,
+formatting, library regressions and the release browser build were checked.
+The original single-split regression's exact offspring expectation was updated
+to the new split-event seed; the simultaneous-split/save-replay regression
+confirms that sisters are independent and repeatable.
+
+An isolated production Chromium 156/software-WebGL run used the normal $1,000
+start at an actual 1280x800 viewport:
+
+- Bought records, completed an inspection and installed a scale. Its prominent
+  stores reading matched the saved collected observation. The readiness panel
+  explained one of three qualifying visits and the next useful visit time.
+- With a previous 256x speed, queued an inspection while paused and used
+  Next completion. Saved clock and notice both ended at tick 2517, paused;
+  another save after waiting retained that tick without a Space press.
+- Bought ten jars and a pine kit at unchanged row positions. Previewed a
+  selected frame's 385 g capped yield, one jar/default packing and remaining
+  food; chose bulk instead. Completion left 385 g bulk, ten empty jars and
+  zero packed jars. A fresh preview also accounted for that existing bulk.
+- Queued the next harvest with default packing from the 360x360 confirmation.
+  Decoded saves verified `max_jars = null` and its actual jar reservation.
+  Reload/load preserved clock, wallet, workforce and business state.
+- Inspected contract variety/stock/deadline feedback, clean itinerary labels
+  and pinned results. At actual 360x360 and 480x360 sizes, reached confirmation
+  controls and scrolled keeper results. Calendar navigation moved between
+  January and September while flower names stayed fixed; its bottom legend
+  remained reachable. Existing native interaction tests retain scrollbar-drag
+  and desktop-to-small resize coverage.
+- Dark-theme rendering and closing Keepers worked at an emulated 480x360,
+  device-pixel ratio 2 (960x720 canvas). Some first captures after changing
+  emulation were blank; later input/captures rendered again. This bounded
+  check does not establish reliable live-DPI switching or physical-device
+  usability.
+
+No player saves were used. The bounded helper exited and cleaned its browser,
+temporary profile and loopback server. This was not a second comprehensive
+playthrough: swarm recovery, remote-yard value, physical touch, current-build
+Firefox/WebKit and hours-long stability still need separate evaluation.
+
+### Year-plus-season improvements — 20 November 2026
+
+[YEAR-PLAYTEST-FOLLOW-UP.md](YEAR-PLAYTEST-FOLLOW-UP.md) records the six
+implemented improvements and their regression coverage. A new isolated
+production Chromium/software-WebGL check served the relative-URL release
+bundle below `/preview/`, with NOTICE accessible alongside the app.
+
+At 1280x800, Next completion finished a hired keeper's inspection with the
+player idle and returned to pause at tick 1127; a subsequent save retained
+that tick. Reload/load/save preserved clock, wallet, workforce and the new
+inspection-alert state. At 360x360, the calendar's last rows kept their month
+headings while Current month and horizontal scrolling moved between September
+and January. Keepers/calendar recovered useful height after desktop restoration.
+A deliberate keeper-window resize made while constrained stayed at the chosen
+232px height when restored to desktop, including in the final rebuilt bundle.
+The yard and colony sidebar used consistent scaled bee counts.
+
+No application JavaScript exceptions or console errors were captured. The
+test browser, temporary profile and loopback server were cleaned up without
+using player saves. Repeated-alert/blocked-order fault cases were covered by
+app regressions, not exhaustively replayed through this browser session.
+This was a bounded follow-up, not another full-year campaign, physical-device
+approval or current-build Firefox/WebKit verification.

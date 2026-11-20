@@ -1,0 +1,126 @@
+name: Build GUI and web
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  native:
+    name: GUI / ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - platform: windows-x86_64
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+          - platform: macos-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+          - platform: macos-x86_64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Linux development libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            pkg-config libssl-dev libx11-dev libxkbcommon-dev \
+            libwayland-dev libgl1-mesa-dev libudev-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: gui-${{ matrix.target }}
+      - name: Build standalone GUI
+        run: cargo build --release --locked --no-default-features --features gui --bin gui --target ${{ matrix.target }}
+      - name: Run GUI and simulation regressions
+        if: runner.os == 'Linux'
+        run: cargo test --release --locked --no-default-features --features gui --lib --target ${{ matrix.target }} -- --test-threads=4
+      - name: Package Unix executable
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          mkdir -p package
+          cp "target/$TARGET/release/gui" package/bee-simulator
+          chmod +x package/bee-simulator
+          cp NOTICE package/NOTICE
+          cp docs/DOWNLOADS.md package/README.md
+          tar -czf "bee-simulator-$PLATFORM.tar.gz" -C package .
+      - name: Package Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          New-Item -ItemType Directory -Path package
+          Copy-Item "target/$env:TARGET/release/gui.exe" package/bee-simulator.exe
+          Copy-Item NOTICE package/NOTICE
+          Copy-Item docs/DOWNLOADS.md package/README.md
+          Compress-Archive -Path package/* -DestinationPath bee-simulator-windows-x86_64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bee-simulator-${{ matrix.platform }}
+          path: |
+            bee-simulator-*.tar.gz
+            bee-simulator-*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  web:
+    name: Web / all platforms
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: web
+      - name: Check formatting and browser target
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --target wasm32-unknown-unknown \
+            --no-default-features --features gui --lib --bin gui -- -D warnings
+      - name: Install Trunk
+        run: cargo install trunk --version 0.21.13 --locked
+      - name: Build portable website
+        run: trunk build --release --locked --public-url ./
+      - name: Include hosting instructions
+        run: cp docs/BROWSER.md dist/README.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bee-simulator-web
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14

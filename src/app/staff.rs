@@ -68,7 +68,7 @@ impl Rule {
         match self {
             Self::FeedLow => "Feed below food-days threshold",
             Self::InspectStale => "Inspect after days since last visit",
-            Self::AddSuper => "Add a super when Crowded",
+            Self::AddSuper => "Add a super when storage space is low",
             Self::Harvest => "Harvest frames last seen 80% capped",
         }
     }
@@ -205,6 +205,18 @@ impl App {
     }
 
     pub(super) fn remember_work(&mut self, index: usize, job: &Assignment) {
+        if matches!(job.work, Work::AddBox { .. }) {
+            for keeper in &mut self.workforce.keepers {
+                if let Some(belief) = keeper.beliefs.iter_mut().find(|b| b.hive == job.hive)
+                    && let Some(reading) = &mut belief.obs.last
+                {
+                    // The old shortage-based expansion plan was fulfilled.
+                    // Inspect again before ordering another box.
+                    reading.storage_room = None;
+                }
+            }
+            return;
+        }
         if !matches!(
             job.work,
             Work::Inspect | Work::QuickInspect | Work::InspectThen { .. }
@@ -295,7 +307,11 @@ impl App {
                 self.workforce.selected = old;
                 if let Err(why) = result {
                     self.work_notice(ki, &job, Err(format!("Standing order: {why}")));
+                } else if self.workforce.payment == super::keepers::Payment::UpFront {
+                    self.workforce.keepers[ki].blocked_order = None;
                 }
+            } else {
+                self.workforce.keepers[ki].blocked_order = None;
             }
         }
     }
@@ -324,7 +340,8 @@ impl App {
                     Work::Inspect
                 }
                 Rule::AddSuper
-                    if concerns.contains(&Concern::Crowded) && order.cost_cap >= BOX_COST[0] =>
+                    if concerns.contains(&Concern::StorageFull)
+                        && order.cost_cap >= BOX_COST[0] =>
                 {
                     Work::AddBox {
                         deep: true,

@@ -564,6 +564,133 @@ fn eligible_queued_split_transfers_comb_and_charges_once() {
 }
 
 #[test]
+fn simultaneous_splits_rear_independent_sisters_and_replay_after_loading() {
+    let mut app = game();
+    let mut second = app.workforce.keepers[0].clone();
+    second.name = "Second keeper".into();
+    app.workforce.keepers.push(second);
+    app.current_apiary_mut().stores.boxes[0] = 2;
+    app.current_apiary_mut().stores.lids[0] = 2;
+    app.current_apiary_mut().stores.floors[0] = 2;
+    let frames = app.current_hive().splittable_frames();
+    for (keeper, &frame) in frames.iter().take(2).enumerate() {
+        app.workforce.selected = keeper;
+        app.queue_work(
+            0,
+            0,
+            Work::Split {
+                slots: vec![Some(frame)],
+                queen: None,
+            },
+        );
+    }
+    let saved = app.encode_save().unwrap();
+    finish(&mut app);
+    assert_eq!(app.workforce.completed, 2);
+    assert_eq!(app.apiaries[0].hives.len(), 3);
+    let first = app.apiaries[0].hives[1].queen;
+    let second = app.apiaries[0].hives[2].queen;
+    assert_eq!(first.born, second.born);
+    assert_ne!(first.id, second.id);
+    assert_ne!(first.traits, second.traits);
+    assert_eq!(first.line, second.line);
+    let mut restored = game();
+    restored.apply_snapshot(App::decode_save(&saved).unwrap());
+    finish(&mut restored);
+    assert_eq!(restored.apiaries[0].hives[1].queen, first);
+    assert_eq!(restored.apiaries[0].hives[2].queen, second);
+
+    // A save between same-tick low-level splits must retain the parent's sequence too.
+    let mut app = game();
+    let frames = app.current_hive().splittable_frames();
+    let pos = app.current_apiary().pos;
+    let now = app.clock.tick;
+    let first = app
+        .current_hive_mut()
+        .split_into(pos, now, &[frames[0]])
+        .queen;
+    let saved = app.encode_save().unwrap();
+    let next = app
+        .current_hive_mut()
+        .split_into(pos, now, &[frames[1]])
+        .queen;
+    restored.apply_snapshot(App::decode_save(&saved).unwrap());
+    let replay = restored
+        .current_hive_mut()
+        .split_into(pos, now, &[frames[1]])
+        .queen;
+    assert_ne!(first.id, next.id);
+    assert_eq!(next, replay);
+}
+
+#[test]
+fn harvest_preview_matches_execution_and_bulk_jobs_do_not_reserve_jars() {
+    for max_jars in [None, Some(0), Some(2)] {
+        let mut app = harvest_game();
+        app.current_apiary_mut().stores.jars = 100;
+        app.current_apiary_mut()
+            .stores
+            .add_honey(Honey::Blend, 3 * HONEY_PER_JAR);
+        app.current_apiary_mut().stores.extractor = true;
+        let job = Assignment {
+            apiary: 0,
+            hive: app.work_target(0, 0).unwrap(),
+            work: Work::Harvest {
+                frames: vec![FRAMES_PER_BOX],
+                max_jars,
+            },
+            reserved: None,
+            automatic: false,
+        };
+        let preview = app.harvest_preview(&job).unwrap();
+        assert!(preview.harvested > 0);
+        let before = app.apiaries[0].stores.clone();
+        app.enqueue(job.clone()).unwrap();
+        if max_jars == Some(0) {
+            assert_eq!(app.apiaries[0].stores.jars, before.jars);
+            assert!(app.work_label(&job).starts_with("Harvest into bulk"));
+        }
+        app.edit_work_queue(0, 0, None);
+        assert_eq!(app.apiaries[0].stores.jars, before.jars);
+        app.enqueue(job).unwrap();
+        finish(&mut app);
+        let after = &app.apiaries[0].stores;
+        assert_eq!(after.packed_jars - before.packed_jars, preview.packed);
+        assert_eq!(after.honey, preview.bulk_after);
+        assert_eq!(app.apiaries[0].hives[0].counts.food(), preview.food_left);
+        assert_eq!(after.jars, before.jars - preview.packed);
+    }
+}
+
+#[test]
+fn empty_harvest_preview_does_not_promise_to_pack_existing_bulk() {
+    let mut app = game();
+    app.current_apiary_mut().stores.extractor = true;
+    app.current_apiary_mut().stores.jars = 10;
+    app.current_apiary_mut()
+        .stores
+        .add_honey(Honey::Blend, HONEY_PER_JAR);
+    app.current_hive_mut().frames[0]
+        .cells
+        .fill(crate::sim::interior::Cell::Comb);
+    app.current_hive_mut().recount();
+    let job = Assignment {
+        apiary: 0,
+        hive: app.work_target(0, 0).unwrap(),
+        work: Work::Harvest {
+            frames: vec![0],
+            max_jars: None,
+        },
+        reserved: None,
+        automatic: false,
+    };
+    let preview = app.harvest_preview(&job).unwrap();
+    assert_eq!(preview.harvested, 0);
+    assert_eq!(preview.packed, 0);
+    assert_eq!(preview.bulk_after, HONEY_PER_JAR);
+}
+
+#[test]
 fn on_site_work_pauses_at_dusk_but_a_drive_continues() {
     let mut app = game();
     app.queue_work(0, 0, Work::Inspect);
@@ -802,6 +929,186 @@ fn manual_work_precedes_unstarted_standing_orders() {
     app.queue_work(0, 0, Work::Feed);
     assert!(matches!(app.workforce.keepers[0].queue[0].work, Work::Feed));
     assert!(app.workforce.keepers[0].queue[1].automatic);
+}
+
+#[test]
+fn congestion_diagnosis_separates_brood_room_and_inspected_storage() {
+    use super::super::staff::Rule;
+    use crate::sim::interior::{CELL_UNITS, Cell};
+
+    let mut app = game();
+    let h = app.current_hive_mut();
+    for f in &mut h.frames {
+        f.cells.fill(Cell::CappedHoney(CELL_UNITS));
+    }
+    h.queen_excluder = Some(0);
+    assert!(h.add_box_of(true, Material::Pine));
+    h.recount();
+    app.queue_work(0, 0, Work::Inspect);
+    finish(&mut app);
+    let reading = app.current_hive().obs.last.unwrap();
+    assert_eq!(reading.laying_room, 0.0);
+    assert!(reading.storage_room.unwrap() > 300.0);
+    let notice = app.workforce.notices.back().unwrap();
+    assert!(notice.message.contains("excluder"));
+    assert!(
+        notice.follow_up.is_none(),
+        "a super is not a brood-space remedy"
+    );
+    app.workforce.keepers[0]
+        .orders
+        .push(StandingOrder::new(Rule::AddSuper));
+    app.clock.tick = app.clock.next_sunrise();
+    app.step_staff();
+    assert!(app.workforce.keepers[0].queue.is_empty());
+
+    for f in &mut app.current_hive_mut().frames {
+        f.cells.fill(Cell::CappedHoney(CELL_UNITS));
+    }
+    app.current_hive_mut().recount();
+    app.clock.tick = app.clock.next_sunrise();
+    app.step_staff();
+    assert!(
+        app.workforce.keepers[0].queue.is_empty(),
+        "orders cannot read hidden new congestion"
+    );
+    app.queue_work(0, 0, Work::Inspect);
+    finish(&mut app);
+    assert_eq!(app.current_hive().obs.last.unwrap().storage_room, Some(0.0));
+    assert!(matches!(
+        app.workforce
+            .notices
+            .back()
+            .unwrap()
+            .follow_up
+            .as_ref()
+            .unwrap()
+            .work,
+        Work::AddBox { .. }
+    ));
+    app.current_apiary_mut().stores.boxes[0] = 2;
+    app.clock.tick = app.clock.next_sunrise();
+    app.step_staff();
+    assert!(matches!(
+        app.workforce.keepers[0].queue[0].work,
+        Work::AddBox { .. }
+    ));
+    finish(&mut app);
+    app.clock.tick = app.clock.next_sunrise();
+    app.step_staff();
+    assert!(
+        app.workforce.keepers[0].queue.is_empty(),
+        "do not repeat an expansion from the same old inspection"
+    );
+    assert_eq!(app.current_apiary().stores.boxes[0], 1);
+}
+
+#[test]
+fn inspection_alerts_keep_results_but_pause_only_for_new_or_worsening_concerns() {
+    let mut app = game();
+    app.workforce.pause_on_alert = true;
+    let job = Assignment {
+        apiary: 0,
+        hive: app.work_target(0, 0).unwrap(),
+        work: Work::Inspect,
+        reserved: None,
+        automatic: false,
+    };
+    for (room, queenright, pause) in [
+        (200.0, true, true),
+        (180.0, true, false),
+        (140.0, true, false),
+        (90.0, true, true),
+        (90.0, false, true),
+        (90.0, false, false),
+        (1000.0, true, false),
+        (180.0, true, true),
+    ] {
+        let mut reading = app.current_hive().inspection_snapshot(app.clock.tick);
+        reading.laying_room = room;
+        reading.storage_room = Some(1000.0);
+        reading.queenright = queenright;
+        reading.pollen_short = false;
+        reading.food = 100_000.0;
+        app.current_hive_mut().obs.inspect(reading);
+        app.speed = Speed::X4;
+        app.work_notice(0, &job, Ok("Inspection result".into()));
+        assert_eq!(
+            app.speed == Speed::Paused,
+            pause,
+            "room={room}, queenright={queenright}"
+        );
+        let bytes = app.encode_save().unwrap();
+        app.apply_snapshot(App::decode_save(&bytes).unwrap());
+    }
+    assert_eq!(
+        app.workforce.notices.len(),
+        8,
+        "inspection results must not be discarded"
+    );
+    for _ in 0..2 {
+        app.speed = Speed::X4;
+        app.work_notice(0, &job, Err("Manual job failure".into()));
+        assert_eq!(app.speed, Speed::Paused, "manual failures always surface");
+    }
+}
+
+#[test]
+fn blocked_orders_group_identical_retries_and_recover_after_restocking() {
+    use super::super::staff::Rule;
+    use crate::sim::interior::{CELL_UNITS, Cell};
+    let mut app = game();
+    app.workforce.pause_on_alert = true;
+    for f in &mut app.current_hive_mut().frames {
+        f.cells.fill(Cell::CappedHoney(CELL_UNITS));
+    }
+    app.current_hive_mut().recount();
+    app.queue_work(0, 0, Work::Inspect);
+    finish(&mut app);
+    app.workforce.keepers[0]
+        .orders
+        .push(StandingOrder::new(Rule::AddSuper));
+    for attempt in 1..=3 {
+        app.speed = Speed::X4;
+        app.clock.tick = app.clock.next_sunrise();
+        app.step_staff();
+        assert_eq!(app.speed == Speed::Paused, attempt == 1);
+        let k = &app.workforce.keepers[0];
+        assert!(k.queue.is_empty());
+        assert_eq!(k.blocked_order.as_ref().unwrap().attempts, attempt);
+        let notice = app.workforce.notices.back().unwrap();
+        assert!(notice.failed);
+        assert_eq!(notice.repeats, attempt - 1);
+        let bytes = app.encode_save().unwrap();
+        app.apply_snapshot(App::decode_save(&bytes).unwrap());
+    }
+    assert_eq!(app.workforce.notices.len(), 2);
+    app.current_apiary_mut().stores.boxes[0] = 1;
+    app.clock.tick = app.clock.next_sunrise();
+    app.step_staff();
+    assert!(app.workforce.keepers[0].blocked_order.is_none());
+    assert_eq!(app.workforce.keepers[0].queue.len(), 1);
+    finish(&mut app);
+    assert!(!app.workforce.notices.back().unwrap().failed);
+    let job = Assignment {
+        apiary: 0,
+        hive: app.work_target(0, 0).unwrap(),
+        work: Work::AddBox {
+            deep: true,
+            tier: 0,
+        },
+        reserved: None,
+        automatic: true,
+    };
+    for reason in ["No woodenware", "Target no longer exists"] {
+        app.speed = Speed::X4;
+        app.work_notice(0, &job, Err(reason.into()));
+        assert_eq!(
+            app.speed,
+            Speed::Paused,
+            "new or changed failures must pause"
+        );
+    }
 }
 
 #[test]
@@ -1081,14 +1388,25 @@ fn contracts_consume_unreserved_honey_once_and_do_not_pay_twice() {
     });
     app.accept_contract(1);
     let wallet = app.wallet;
+    assert_eq!(app.deliverable_honey(Honey::Clover), 0);
     app.deliver_contract(1);
     assert_eq!(app.business.contracts[0].state, ContractState::Active);
     assert_eq!(app.wallet, wallet);
     app.edit_work_queue(0, 0, None);
+    let mut other_yard = app.apiaries[0].clone();
+    other_yard.hives.clear();
+    other_yard.stores = Default::default();
+    app.apiaries[0].stores.take_honey(Honey::Clover, units / 2);
+    other_yard.stores.add_honey(Honey::Clover, units / 2);
+    other_yard.stores.add_honey(Honey::Blend, units);
+    app.apiaries.push(other_yard);
+    assert_eq!(app.deliverable_honey(Honey::Clover), u64::from(units));
     app.deliver_contract(1);
     app.deliver_contract(1);
     assert_eq!(app.wallet, wallet + 500);
     assert_eq!(app.apiaries[0].stores.honey_of(Honey::Clover), 0);
+    assert_eq!(app.apiaries[1].stores.honey_of(Honey::Clover), 0);
+    assert_eq!(app.deliverable_honey(Honey::Blend), u64::from(units));
     assert_eq!(app.business.reputation, 3);
 }
 

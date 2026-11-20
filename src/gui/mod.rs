@@ -8,14 +8,20 @@
 mod air;
 mod backdrop;
 mod bee;
+mod breeding;
 mod business;
 mod cache;
+mod colors;
 mod comb;
+#[cfg(test)]
+mod control_tests;
 mod flora_art;
 mod flower;
 mod forage;
+mod harvest;
 mod hex;
 mod keepers;
+mod layout;
 mod map_bees;
 mod menu;
 mod operation;
@@ -474,6 +480,12 @@ impl Default for Settings {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Skip {
+    completed: u64,
+    resume: Speed,
+}
+
 struct GuiApp {
     app: App,
     view: GuiView,
@@ -545,8 +557,9 @@ struct GuiApp {
     /// difference between a cramped view and a usable one. GUI-only.
     status_open: bool,
     keepers_open: bool,
+    harvest: Option<crate::app::keepers::Assignment>,
     /// Completion counter at the start of an explicit, interruptible skip.
-    skipping: Option<u64>,
+    skipping: Option<Skip>,
     /// The save/load/new-game menu (Esc on the overworld, or F10).
     menu: menu::GameMenu,
     /// Whether the save-before-quitting prompt is up. Set when the window
@@ -626,6 +639,7 @@ impl GuiApp {
             status_open: true,
             keepers_open: false,
             skipping: None,
+            harvest: None,
             quit_prompt: false,
             quitting: false,
             split_slots: [None; FRAMES_PER_BOX],
@@ -753,12 +767,46 @@ impl GuiApp {
         }
     }
 
+    fn start_skip(&mut self) {
+        if !self.app.workforce.any_busy() {
+            return;
+        }
+        self.skipping = Some(Skip {
+            completed: self.app.workforce.completed,
+            resume: self.app.speed,
+        });
+        if self.app.speed == Speed::Paused {
+            self.app.toggle_pause();
+        }
+        self.acc = Duration::ZERO;
+    }
+
+    fn choose_speed(&mut self, speed: Speed) {
+        self.skipping = None;
+        if speed == Speed::Paused && self.app.speed != Speed::Paused {
+            self.app.toggle_pause();
+        } else {
+            self.app.speed = speed;
+        }
+        self.acc = Duration::ZERO;
+    }
+
+    fn toggle_pause(&mut self) {
+        if self.skipping.is_some() {
+            self.choose_speed(Speed::Paused);
+        } else {
+            self.app.toggle_pause();
+            self.acc = Duration::ZERO;
+        }
+    }
+
     fn run_skip(&mut self) {
         const BUDGET: Duration = Duration::from_millis(8);
 
+        let Some(skip) = self.skipping else { return };
         let started = Instant::now();
-        while self.skipping == Some(self.app.workforce.completed)
-            && self.app.workforce.all_busy()
+        while skip.completed == self.app.workforce.completed
+            && self.app.workforce.any_busy()
             && self.app.speed != Speed::Paused
         {
             self.app.tick();
@@ -768,11 +816,15 @@ impl GuiApp {
                 break;
             }
         }
-        if self.skipping != Some(self.app.workforce.completed)
-            || !self.app.workforce.all_busy()
+        if skip.completed != self.app.workforce.completed
+            || !self.app.workforce.any_busy()
             || self.app.speed == Speed::Paused
         {
             self.skipping = None;
+            if self.app.speed != Speed::Paused {
+                self.app.speed = skip.resume;
+            }
+            self.acc = Duration::ZERO;
         }
         if self.app.should_autosave() {
             self.app.autosave();
@@ -858,6 +910,7 @@ impl GuiApp {
 
     fn load_game_in(&mut self, dir: &std::path::Path) {
         self.app.load_from_slot_in(crate::app::SaveSlot::Quick, dir);
+        self.harvest = None;
         self.skipping = None;
         self.view = GuiView::Overworld;
         self.shop_open = false;
@@ -1113,7 +1166,19 @@ impl GuiApp {
         // sits over everything, so nothing else reads the keyboard while it's up.
         if self.menu.open {
             if toggle_pause {
-                self.app.toggle_pause();
+                self.toggle_pause();
+            }
+            return;
+        }
+        if self.harvest.is_some() {
+            if close_forage {
+                self.harvest = None;
+            }
+            if toggle_pause {
+                self.toggle_pause();
+            }
+            if let Some(s) = speed_pick {
+                self.choose_speed(s);
             }
             return;
         }
@@ -1131,10 +1196,10 @@ impl GuiApp {
                 *open = false;
             }
             if toggle_pause {
-                self.app.toggle_pause();
+                self.toggle_pause();
             }
             if let Some(s) = speed_pick {
-                self.app.speed = s;
+                self.choose_speed(s);
             }
             return;
         }
@@ -1251,10 +1316,10 @@ impl GuiApp {
             _ => {}
         }
         if toggle_pause {
-            self.app.toggle_pause();
+            self.toggle_pause();
         }
         if let Some(s) = speed_pick {
-            self.app.speed = s;
+            self.choose_speed(s);
         }
 
         if self.view == GuiView::Overworld
@@ -1390,22 +1455,7 @@ impl GuiApp {
             )
         });
 
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(when)
-                    .strong()
-                    .color(Color32::from_rgb(240, 210, 120)),
-            );
-            ui.label(RichText::new(season).weak());
-            if let Some(sky) = sky {
-                ui.separator();
-                ui.label(sky)
-                    .on_hover_text("Weather over the selected yard");
-            }
-            ui.separator();
-            operation::wallet_line(ui, &self.app);
-            ui.separator();
-
+        ui.horizontal_wrapped(|ui| {
             // The time controls. ⏸ is a toggle, the multipliers are a
             // one-of-eight pick, and each shows which one the game is on.
             if ui
@@ -1413,7 +1463,7 @@ impl GuiApp {
                 .on_hover_text("Pause / resume (Space)")
                 .clicked()
             {
-                self.app.toggle_pause();
+                self.toggle_pause();
             }
             for (i, speed) in [
                 Speed::X1,
@@ -1434,28 +1484,29 @@ impl GuiApp {
                     .on_hover_text(format!("Speed {} (key {})", speed.label(), i + 1))
                     .clicked()
                 {
-                    self.app.speed = speed;
+                    self.choose_speed(speed);
                 }
             }
             ui.separator();
             if ui.button("Keepers").clicked() {
                 self.keepers_open = !self.keepers_open;
             }
-            if self.skipping.is_some() {
-                if ui.button("Stop skip").clicked() {
-                    self.skipping = None;
+            let skipping = self.skipping.is_some();
+            let skip = ui.add_enabled(
+                skipping || self.app.workforce.any_busy(),
+                egui::Button::new(if skipping {
+                    "Stop skip"
+                } else {
+                    "Next completion"
+                })
+                .min_size(vec2(120.0, ui.spacing().interact_size.y)),
+            ).on_hover_text("Advance to the next completion from any keeper, even with idle colleagues. Returns to pause if started paused; otherwise resumes the starting speed. Stop skip pauses.");
+            if skipping {
+                if skip.clicked() {
+                    self.choose_speed(Speed::Paused);
                 }
-            } else if ui
-                .add_enabled(
-                    self.app.workforce.all_busy(),
-                    egui::Button::new("Next completion"),
-                )
-                .clicked()
-            {
-                self.skipping = Some(self.app.workforce.completed);
-                if self.app.speed == Speed::Paused {
-                    self.app.toggle_pause();
-                }
+            } else if skip.clicked() {
+                self.start_skip();
             }
             if ui
                 .button("?")
@@ -1465,6 +1516,26 @@ impl GuiApp {
                 self.help_open = !self.help_open;
             }
         });
+        egui::ScrollArea::horizontal()
+            .id_salt("timebar_books")
+            .max_height(ui.text_style_height(&egui::TextStyle::Body) + 4.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(when)
+                            .strong()
+                            .color(colors::readable(ui, Color32::from_rgb(240, 210, 120))),
+                    );
+                    ui.label(RichText::new(season).weak());
+                    if let Some(sky) = sky {
+                        ui.separator();
+                        ui.label(sky)
+                            .on_hover_text("Weather over the selected yard");
+                    }
+                    ui.separator();
+                    operation::wallet_line(ui, &self.app);
+                });
+            });
     }
 
     /// The About dialog: what the island is made of and who surveyed it.
@@ -1479,13 +1550,15 @@ impl GuiApp {
             return;
         }
         let mut open = self.about_open;
-        egui::Window::new("\u{1f41d} Bee Simulator \u{2014} about & data sources")
-            .open(&mut open)
-            .resizable(false)
-            .collapsible(false)
-            .default_width(460.0)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| self.about_body(ui));
+        layout::window(
+            ctx,
+            "\u{1f41d} Bee Simulator \u{2014} about & data sources",
+            460.0,
+        )
+        .open(&mut open)
+        .resizable(false)
+        .collapsible(false)
+        .show(ctx, |ui| self.about_body(ui));
         self.about_open = open;
     }
 
@@ -1495,14 +1568,14 @@ impl GuiApp {
         ui.label(
             RichText::new("The island is Tasmania, and it is surveyed rather than invented.")
                 .strong()
-                .color(Color32::from_rgb(240, 210, 120)),
+                .color(colors::readable(ui, Color32::from_rgb(240, 210, 120))),
         );
         ui.add_space(4.0);
         for source in crate::credits::SOURCES {
             ui.label(
                 RichText::new(source.what)
                     .strong()
-                    .color(Color32::from_rgb(240, 210, 120)),
+                    .color(colors::readable(ui, Color32::from_rgb(240, 210, 120))),
             );
             ui.label(source.credit);
             if let Some(url) = source.licence {
@@ -1529,12 +1602,10 @@ impl GuiApp {
             return;
         }
         let mut open = self.help_open;
-        egui::Window::new("\u{1f41d} Bee Simulator \u{2014} help")
+        layout::window(ctx, "\u{1f41d} Bee Simulator \u{2014} help", 380.0)
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
-            .default_width(380.0)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| self.help_body(ui));
         self.help_open = open;
     }
@@ -1546,7 +1617,7 @@ impl GuiApp {
             ui.label(
                 RichText::new(s)
                     .strong()
-                    .color(Color32::from_rgb(240, 210, 120)),
+                    .color(colors::readable(ui, Color32::from_rgb(240, 210, 120))),
             );
         };
 
@@ -1696,12 +1767,12 @@ impl GuiApp {
             ui.label(
                 RichText::new(s)
                     .strong()
-                    .color(Color32::from_rgb(240, 210, 120)),
+                    .color(colors::readable(ui, Color32::from_rgb(240, 210, 120))),
             );
         };
         // A "label: value" row with the value emphasised.
         let kv = |ui: &mut egui::Ui, k: &str, v: String| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(k);
                 ui.label(RichText::new(v).strong());
             });
@@ -1794,7 +1865,7 @@ impl GuiApp {
         {
             action = Some(PanelAction::OpenOperation);
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .button("📜 Colony log")
                 .on_hover_text("The hive's running history of shortages, swarms and edits (L)")
@@ -1926,7 +1997,11 @@ impl GuiApp {
         }
 
         // --- Selected hive --------------------------------------------------
-        let hive = a.current_hive();
+        let Some(hive) = a.current_apiary().hives.get(a.sel_hive) else {
+            ui.label("No hive in this yard. Buy a nucleus or move a colony here.");
+            self.apply_panel(open_shop, false, false, action);
+            return;
+        };
         let c = &hive.counts;
         hdr(
             ui,
@@ -1951,7 +2026,7 @@ impl GuiApp {
         );
         ui.add(
             egui::ProgressBar::new(out_frac)
-                .desired_width(228.0)
+                .desired_width(ui.available_width().min(228.0))
                 .text(format!(
                     "{} foraging ({:.0}%)",
                     units::bees(out as f32),
@@ -1971,12 +2046,12 @@ impl GuiApp {
             ui.label(
                 RichText::new(msg)
                     .strong()
-                    .color(Color32::from_rgb(240, 130, 110)),
+                    .color(colors::readable(ui, Color32::from_rgb(240, 130, 110))),
             );
         } else {
             ui.label(
                 RichText::new(format!("Queen laying (frame {})", hive.queen_frame + 1))
-                    .color(Color32::from_rgb(240, 140, 200)),
+                    .color(colors::readable(ui, Color32::from_rgb(240, 140, 200))),
             );
         }
         ui.label(RichText::new(queen_label(&hive.queen, a.clock.tick)).weak());
@@ -1987,7 +2062,7 @@ impl GuiApp {
                  of one line keeps that line; wild and unknown drones pull it \
                  toward feral stock: hardy, but hot.",
             );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Requeen:");
             for grade in crate::sim::QueenGrade::ALL {
                 if ui
@@ -2075,7 +2150,7 @@ impl GuiApp {
         };
         ui.add(
             egui::ProgressBar::new(comb_frac)
-                .desired_width(228.0)
+                .desired_width(ui.available_width().min(228.0))
                 .text(format!(
                     "{}/{} cells used · {} box",
                     units::real_cells(used as f32),
@@ -2091,14 +2166,14 @@ impl GuiApp {
                 units::fmt_temp_c(hive.hive_temp)
             ))
             .strong()
-            .color(Color32::from_rgb(255, 120, 90))
+            .color(colors::readable(ui, Color32::from_rgb(255, 120, 90)))
         } else if hive.nest_chilled() {
             RichText::new(format!(
                 "Nest {} · chilled",
                 units::fmt_temp_c(hive.hive_temp)
             ))
             .strong()
-            .color(Color32::from_rgb(120, 180, 255))
+            .color(colors::readable(ui, Color32::from_rgb(120, 180, 255)))
         } else {
             RichText::new(format!(
                 "Nest {} · steady",
@@ -2120,7 +2195,7 @@ impl GuiApp {
             let have_deep = a.current_apiary().stores.boxes.iter().any(|&n| n > 0);
             let have_half = a.current_apiary().stores.half_boxes.iter().any(|&n| n > 0);
             let room = n_boxes < MAX_BOXES;
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(format!("Height {n_boxes}/{MAX_BOXES}"));
                 if ui
                     .button(format!("Wood: {}", mat.name()))
@@ -2130,7 +2205,7 @@ impl GuiApp {
                     action = Some(PanelAction::CycleTier);
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(room && have_deep, egui::Button::new("➕ Box"))
                     .on_hover_text("Add a full-depth super from stores")
@@ -2240,7 +2315,7 @@ impl GuiApp {
                         kind.purity() * 100.0
                     ));
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(
                             has_extractor && capped > 0,
@@ -2288,7 +2363,7 @@ impl GuiApp {
                     ui.label(
                         RichText::new(format!("Holding frame {} — pick a slot to swap", src + 1))
                             .weak()
-                            .color(Color32::from_rgb(220, 190, 120)),
+                            .color(colors::readable(ui, Color32::from_rgb(220, 190, 120))),
                     );
                 }
             }
@@ -2316,7 +2391,7 @@ impl GuiApp {
             ui.label(
                 RichText::new(reason)
                     .weak()
-                    .color(Color32::from_rgb(200, 160, 120)),
+                    .color(colors::readable(ui, Color32::from_rgb(200, 160, 120))),
             );
         }
 
@@ -2349,10 +2424,9 @@ impl GuiApp {
         }
         if let Some(act) = action {
             match act {
-                PanelAction::Extract => self.queue_selected(crate::app::keepers::Work::Harvest {
-                    frames: vec![self.app.current_hive().selected_frame],
-                    max_jars: None,
-                }),
+                PanelAction::Extract => {
+                    self.plan_harvest(vec![self.app.current_hive().selected_frame])
+                }
                 PanelAction::SellComb => self.app.sell_comb(),
                 PanelAction::AddBox => self.queue_selected(crate::app::keepers::Work::AddBox {
                     deep: true,
@@ -2428,7 +2502,10 @@ impl GuiApp {
             JAR_PACK_COST, KIT_COST, LID_COST, Material, NUC_COST, NUC_FRAMES,
         };
         let mut open = self.shop_open;
-        let rows = self.app.shop_rows();
+        let mut rows = self.app.shop_rows();
+        if self.app.current_apiary().stores.extractor {
+            rows.insert(2, ShopRow::BuyExtractor);
+        }
         let wallet = self.app.wallet;
         let (mc, mb, mj) = (
             self.app.market.comb,
@@ -2443,45 +2520,50 @@ impl GuiApp {
         let mut action: Option<ShopRow> = None;
         let mut qty = self.shop_qty;
 
-        egui::Window::new("💰 Market & supplies")
+        layout::long_window(ctx, "💰 Market & supplies", 540.0)
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
-            .default_width(360.0)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Apiary · {region}")).strong());
-                    ui.separator();
-                    ui.label("Wallet");
-                    ui.label(
-                        RichText::new(format!("${wallet}"))
-                            .strong()
-                            .color(Color32::from_rgb(120, 210, 120)),
-                    );
-                });
+                ui.add(
+                    egui::Label::new(RichText::new(format!("Apiary · {region}")).strong())
+                        .truncate(),
+                )
+                .on_hover_text(&region);
                 ui.label(
-                    RichText::new(format!(
-                        "Market  comb ${mc:.2} · bulk ${mb:.2} · jar ${mj:.2}"
-                    ))
-                    .color(Color32::from_rgb(220, 200, 120)),
+                    RichText::new(format!("Wallet ${wallet}"))
+                        .strong()
+                        .color(colors::readable(ui, Color32::from_rgb(120, 210, 120))),
                 );
-                ui.label(
-                    RichText::new(format!(
-                        "Bulk honey {} · empty jars {} · packed {}{}",
-                        units::honey_mass(stores.honey as f32),
-                        stores.jars,
-                        stores.packed_jars,
-                        if stores.extractor {
-                            " · ✔ extractor"
-                        } else {
-                            ""
-                        }
-                    ))
-                    .weak(),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "Market  comb ${mc:.2} · bulk ${mb:.2} · jar ${mj:.2}"
+                        ))
+                        .color(colors::readable(ui, Color32::from_rgb(220, 200, 120))),
+                    )
+                    .truncate(),
                 );
-                if let Some(line) = varieties_line(&stores) {
-                    ui.label(RichText::new(line).weak());
-                }
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "Bulk honey {} · empty jars {} · packed {}{}",
+                            units::honey_mass(stores.honey as f32),
+                            stores.jars,
+                            stores.packed_jars,
+                            if stores.extractor {
+                                " · ✔ extractor"
+                            } else {
+                                ""
+                            }
+                        ))
+                        .weak(),
+                    )
+                    .truncate(),
+                );
+                let varieties = varieties_line(&stores).unwrap_or_default();
+                ui.add(egui::Label::new(RichText::new(&varieties).weak()).truncate())
+                    .on_hover_text(varieties);
                 ui.separator();
 
                 // How many a buy button takes at once. Stocking up an apiary
@@ -2501,21 +2583,16 @@ impl GuiApp {
                 // reason text shortens the moment a hive kit is in stores)
                 // would resize the column and slide every buy button sideways
                 // out from under the pointer.
-                const NAME_W: f32 = 130.0;
-                const DETAIL_W: f32 = 210.0;
+                let wide = ui.available_width() >= 440.0;
+                let detail_w = if wide { 190.0 } else { 0.0 };
+                let name_w = (ui.available_width() - detail_w - 116.0).max(80.0);
                 fn fixed_label(ui: &mut egui::Ui, w: f32, text: RichText) {
-                    ui.allocate_ui_with_layout(
-                        vec2(w, 0.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.set_min_width(w);
-                            ui.add(egui::Label::new(text).wrap());
-                        },
-                    );
+                    ui.add_sized(vec2(w, 20.0), egui::Label::new(text.clone()).truncate())
+                        .on_hover_text(text);
                 }
 
                 egui::Grid::new("shop_grid")
-                    .num_columns(3)
+                    .num_columns(if wide { 3 } else { 2 })
                     .spacing([10.0, 6.0])
                     .striped(true)
                     .show(ui, |ui| {
@@ -2529,12 +2606,15 @@ impl GuiApp {
                                 section = Some(this_section);
                                 fixed_label(
                                     ui,
-                                    NAME_W,
-                                    RichText::new(this_section)
-                                        .strong()
-                                        .color(Color32::from_rgb(240, 210, 120)),
+                                    name_w,
+                                    RichText::new(this_section).strong().color(colors::readable(
+                                        ui,
+                                        Color32::from_rgb(240, 210, 120),
+                                    )),
                                 );
-                                fixed_label(ui, DETAIL_W, RichText::new(""));
+                                if wide {
+                                    fixed_label(ui, detail_w, RichText::new(""));
+                                }
                                 ui.label("");
                                 ui.end_row();
                             }
@@ -2575,9 +2655,13 @@ impl GuiApp {
                                 ShopRow::BuyExtractor => (
                                     "Honey extractor".into(),
                                     "keeps comb on extract".into(),
-                                    format!("${EXTRACTOR_COST}"),
+                                    if stores.extractor {
+                                        "Owned".into()
+                                    } else {
+                                        format!("${EXTRACTOR_COST}")
+                                    },
                                     false,
-                                    wallet >= EXTRACTOR_COST,
+                                    !stores.extractor && wallet >= EXTRACTOR_COST,
                                 ),
                                 ShopRow::BuyJars => (
                                     format!("Empty jars ×{JAR_PACK}"),
@@ -2664,10 +2748,24 @@ impl GuiApp {
                                 Some(c) if stacked => format!("{n}× ${}", c * n as u64),
                                 _ => btn,
                             };
-                            fixed_label(ui, NAME_W, RichText::new(name).color(name_col));
-                            fixed_label(ui, DETAIL_W, RichText::new(detail).weak());
+                            fixed_label(
+                                ui,
+                                name_w,
+                                RichText::new(name).color(colors::readable(ui, name_col)),
+                            );
+                            if wide {
+                                fixed_label(ui, detail_w, RichText::new(&detail).weak());
+                            }
                             if ui
-                                .add_enabled(enabled, egui::Button::new(btn_label))
+                                .add_enabled_ui(enabled, |ui| {
+                                    ui.add_sized(
+                                        vec2(96.0, 20.0),
+                                        egui::Button::new(&btn_label).truncate(),
+                                    )
+                                })
+                                .inner
+                                .on_hover_text(format!("{btn_label}\n{detail}"))
+                                .on_disabled_hover_text(&detail)
                                 .clicked()
                             {
                                 action = Some(*row);
@@ -2699,6 +2797,14 @@ impl GuiApp {
         if !self.settings_open {
             return;
         }
+        if self.app.current_apiary().hives.is_empty() {
+            layout::window(ctx, "⚙ Colony settings", 340.0)
+                .open(&mut self.settings_open)
+                .show(ctx, |ui| {
+                    ui.label("No hive selected in this yard.");
+                });
+            return;
+        }
         use crate::app::SettingField;
         use crate::sim::Season;
 
@@ -2722,16 +2828,15 @@ impl GuiApp {
         let mut role_change: Option<(SettingField, f32)> = None;
         let mut plain_change = false;
 
-        egui::Window::new("⚙ Colony settings")
+        layout::window(ctx, "⚙ Colony settings", 340.0)
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
-            .default_width(340.0)
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new(format!("Hive {hive_no}"))
                         .strong()
-                        .color(Color32::from_rgb(240, 210, 120)),
+                        .color(colors::readable(ui, Color32::from_rgb(240, 210, 120))),
                 );
                 ui.label(
                     RichText::new(
@@ -2744,7 +2849,7 @@ impl GuiApp {
                 ui.separator();
 
                 // Season picker — highlight the one being edited, mark the live one.
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for sea in seasons {
                         let mut label = sea.name().to_string();
                         if sea == live_season {
@@ -2807,7 +2912,7 @@ impl GuiApp {
                 ui.label(
                     RichText::new(format!("House bees {:.0}%", house * 100.0))
                         .weak()
-                        .color(Color32::from_rgb(150, 200, 230)),
+                        .color(colors::readable(ui, Color32::from_rgb(150, 200, 230))),
                 );
             });
 
@@ -2843,20 +2948,33 @@ impl GuiApp {
         use crate::sim::{Hive, Material, QUEEN_COST, QueenGrade};
 
         let full = ui.available_rect_before_wrap();
-        let stack_w = (full.width() * 0.17).clamp(110.0, 190.0);
+        let compact = full.width() < 700.0;
+        let stack_bottom = if compact {
+            full.top() + full.height() * 0.45
+        } else {
+            full.bottom()
+        };
+        let stack_w = if compact {
+            (full.width() - 6.0) * 0.5
+        } else {
+            (full.width() * 0.17).clamp(110.0, 190.0)
+        };
         let ctrl_w = (full.width() * 0.28).clamp(220.0, 290.0);
         let parent_rect =
-            egui::Rect::from_min_max(full.min, egui::pos2(full.left() + stack_w, full.bottom()));
+            egui::Rect::from_min_max(full.min, egui::pos2(full.left() + stack_w, stack_bottom));
         let nuc_rect = egui::Rect::from_min_max(
             egui::pos2(full.left() + stack_w + 6.0, full.top()),
-            egui::pos2(full.left() + 2.0 * stack_w + 6.0, full.bottom()),
+            egui::pos2(full.left() + 2.0 * stack_w + 6.0, stack_bottom),
         );
         let comb_rect = egui::Rect::from_min_max(
             egui::pos2(nuc_rect.right(), full.top()),
             egui::pos2(full.right() - ctrl_w, full.bottom()),
         );
-        let ctrl_rect =
-            egui::Rect::from_min_max(egui::pos2(full.right() - ctrl_w, full.top()), full.max);
+        let ctrl_rect = if compact {
+            egui::Rect::from_min_max(egui::pos2(full.left(), stack_bottom + 6.0), full.max)
+        } else {
+            egui::Rect::from_min_max(egui::pos2(full.right() - ctrl_w, full.top()), full.max)
+        };
 
         // Eligible frames (any drawn deep frame). Send home any frame that has
         // become ineligible under the bees' feet so the confirm can't carry a
@@ -2945,7 +3063,9 @@ impl GuiApp {
             time: Some(time),
         };
         let nuc_event = stack::draw_stack(ui, nuc_rect, &nuc, &nuc_opts);
-        comb::draw_comb(ui, &self.app, sub, comb_rect);
+        if !compact {
+            comb::draw_comb(ui, &self.app, sub, comb_rect);
+        }
 
         // A nucleus frame in mid-air isn't one of the apiary's hives, so the
         // shared ghost can't find it: draw it from the preview box here.
@@ -2974,91 +3094,96 @@ impl GuiApp {
             .layout(egui::Layout::top_down(egui::Align::Min));
         ui.scope_builder(builder, |ui| {
             ui.set_clip_rect(ctrl_rect);
-            ui.label(
-                RichText::new(format!("Split hive {hive_no}"))
-                    .strong()
-                    .color(Color32::from_rgb(240, 210, 120)),
-            );
-            ui.label(
-                RichText::new(
-                    "Drag frames from the hive into the nucleus box beside it, \
+            egui::ScrollArea::vertical()
+                .id_salt("split_controls")
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("Split hive {hive_no}"))
+                            .strong()
+                            .color(colors::readable(ui, Color32::from_rgb(240, 210, 120))),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Drag frames from the hive into the nucleus box beside it, \
                      and arrange them there — brood in the middle, food to the \
                      sides. Drag a frame back to return it. Half the bees go with \
                      the nucleus; the queen stays behind.",
-                )
-                .weak(),
-            );
-            ui.separator();
-
-            // The frame currently in the comb detail.
-            ui.label(RichText::new(format!("Viewing frame {}", sel + 1)).strong());
-            ui.label(
-                RichText::new(format!(
-                    "{} honey · {} nectar",
-                    units::honey_mass(honey as f32),
-                    units::honey_mass(nectar as f32)
-                ))
-                .weak(),
-            );
-            if let Some(slot) = sel_slot {
-                ui.label(RichText::new(format!("In nucleus slot {}", slot + 1)).weak());
-            }
-            ui.separator();
-
-            // What the nucleus is getting.
-            ui.label(
-                RichText::new(format!("Nucleus: {}/{} frames", lifted.len(), slots.len())).strong(),
-            );
-            ui.label(
-                RichText::new(if lifted.is_empty() {
-                    "Empty — all foundation. Drag frames across to stock it.".to_string()
-                } else if brood == 0 {
-                    "No brood — it can't raise a queen without one.".to_string()
-                } else {
-                    format!(
-                        "{} of brood — {} cells",
-                        units::frames_of_brood(brood as f32),
-                        units::brood_cells(brood as f32)
-                    )
-                })
-                .weak(),
-            );
-            if ui
-                .add_enabled(!lifted.is_empty(), egui::Button::new("↩ Return all frames"))
-                .clicked()
-            {
-                send_home = true;
-            }
-            ui.separator();
-
-            // Optionally buy the nucleus a laying queen, at a chosen grade.
-            let afford_queen = wallet >= QUEEN_COST;
-            ui.add_enabled(
-                afford_queen,
-                egui::Checkbox::new(&mut self.split_buy_queen, "Buy a laying queen"),
-            );
-            ui.add_enabled_ui(self.split_buy_queen && afford_queen, |ui| {
-                for grade in QueenGrade::ALL {
-                    if ui
-                        .add_enabled(
-                            wallet >= grade.cost(),
-                            egui::RadioButton::new(
-                                self.split_queen_grade == grade,
-                                format!("{} (${})", grade.name(), grade.cost()),
-                            ),
                         )
-                        .on_hover_text(queen_grade_blurb(grade))
+                        .weak(),
+                    );
+                    ui.separator();
+
+                    // The frame currently in the comb detail.
+                    ui.label(RichText::new(format!("Viewing frame {}", sel + 1)).strong());
+                    ui.label(
+                        RichText::new(format!(
+                            "{} honey · {} nectar",
+                            units::honey_mass(honey as f32),
+                            units::honey_mass(nectar as f32)
+                        ))
+                        .weak(),
+                    );
+                    if let Some(slot) = sel_slot {
+                        ui.label(RichText::new(format!("In nucleus slot {}", slot + 1)).weak());
+                    }
+                    ui.separator();
+
+                    // What the nucleus is getting.
+                    ui.label(
+                        RichText::new(format!("Nucleus: {}/{} frames", lifted.len(), slots.len()))
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new(if lifted.is_empty() {
+                            "Empty — all foundation. Drag frames across to stock it.".to_string()
+                        } else if brood == 0 {
+                            "No brood — it can't raise a queen without one.".to_string()
+                        } else {
+                            format!(
+                                "{} of brood — {} cells",
+                                units::frames_of_brood(brood as f32),
+                                units::brood_cells(brood as f32)
+                            )
+                        })
+                        .weak(),
+                    );
+                    if ui
+                        .add_enabled(!lifted.is_empty(), egui::Button::new("↩ Return all frames"))
                         .clicked()
                     {
-                        self.split_queen_grade = grade;
+                        send_home = true;
                     }
-                }
-            });
-            // A grade the wallet can no longer stand falls back to Standard.
-            if wallet < self.split_queen_grade.cost() {
-                self.split_queen_grade = QueenGrade::Standard;
-            }
-            ui.label(
+                    ui.separator();
+
+                    // Optionally buy the nucleus a laying queen, at a chosen grade.
+                    let afford_queen = wallet >= QUEEN_COST;
+                    ui.add_enabled(
+                        afford_queen,
+                        egui::Checkbox::new(&mut self.split_buy_queen, "Buy a laying queen"),
+                    );
+                    ui.add_enabled_ui(self.split_buy_queen && afford_queen, |ui| {
+                        for grade in QueenGrade::ALL {
+                            if ui
+                                .add_enabled(
+                                    wallet >= grade.cost(),
+                                    egui::RadioButton::new(
+                                        self.split_queen_grade == grade,
+                                        format!("{} (${})", grade.name(), grade.cost()),
+                                    ),
+                                )
+                                .on_hover_text(queen_grade_blurb(grade))
+                                .clicked()
+                            {
+                                self.split_queen_grade = grade;
+                            }
+                        }
+                    });
+                    // A grade the wallet can no longer stand falls back to Standard.
+                    if wallet < self.split_queen_grade.cost() {
+                        self.split_queen_grade = QueenGrade::Standard;
+                    }
+                    ui.label(
                 RichText::new(if self.split_buy_queen && afford_queen {
                     "The nucleus starts with a laying queen."
                 } else {
@@ -3066,22 +3191,26 @@ impl GuiApp {
                 })
                 .weak(),
             );
-            ui.separator();
+                    ui.separator();
 
-            match &ready {
-                Ok(()) => {
-                    if ui.button("🐝 Split off the nucleus").clicked() {
-                        do_split = true;
+                    match &ready {
+                        Ok(()) => {
+                            if ui.button("🐝 Split off the nucleus").clicked() {
+                                do_split = true;
+                            }
+                        }
+                        Err(reason) => {
+                            ui.add_enabled(false, egui::Button::new("🐝 Split off the nucleus"));
+                            ui.label(
+                                RichText::new(*reason)
+                                    .color(colors::readable(ui, Color32::from_rgb(220, 130, 110))),
+                            );
+                        }
                     }
-                }
-                Err(reason) => {
-                    ui.add_enabled(false, egui::Button::new("🐝 Split off the nucleus"));
-                    ui.label(RichText::new(*reason).color(Color32::from_rgb(220, 130, 110)));
-                }
-            }
-            if ui.button("Cancel").clicked() {
-                cancel = true;
-            }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
         });
 
         // Deferred stack work, now the child UI's borrows are done.
@@ -3232,7 +3361,7 @@ impl GuiApp {
             ui.label(
                 RichText::new("Frame bench")
                     .strong()
-                    .color(Color32::from_rgb(240, 210, 120)),
+                    .color(colors::readable(ui, Color32::from_rgb(240, 210, 120))),
             );
             ui.label(
                 RichText::new(
@@ -3274,7 +3403,7 @@ impl GuiApp {
                             "{}Hive {} \u{00b7} {} bees",
                             if hi == sel { "\u{25b8} " } else { "" },
                             hi + 1,
-                            hive.population()
+                            units::bee_count(hive.population() as f32)
                         );
                         let opts = stack::StackOpts {
                             hive: hi,
@@ -3321,6 +3450,7 @@ impl GuiApp {
     /// longer exists and the open view may be looking at a hive that is gone, so
     /// both go back to the map over the player's first apiary.
     fn on_game_changed(&mut self) {
+        self.harvest = None;
         self.skipping = None;
         self.view = GuiView::Overworld;
         self.split_slots = [None; FRAMES_PER_BOX];
@@ -3345,14 +3475,13 @@ impl GuiApp {
         let mut choice: Option<bool> = None; // Some(save?) once answered
         let mut cancel = false;
 
-        egui::Window::new("Leave the apiary?")
+        layout::window(ctx, "Leave the apiary?", 440.0)
             .resizable(false)
             .collapsible(false)
-            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 ui.label("The colony keeps going while you're away — but only if you save.");
                 ui.separator();
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button("💾 Save & quit").clicked() {
                         choice = Some(true);
                     }
@@ -3373,8 +3502,8 @@ impl GuiApp {
             return;
         }
         if let Some(save) = choice {
-            if save {
-                self.app.save_game();
+            if save && !self.app.save_to_slot(crate::app::SaveSlot::Quick) {
+                return;
             }
             self.app.running = false;
             self.quit_prompt = false;
@@ -3384,36 +3513,19 @@ impl GuiApp {
         }
     }
 
-    /// The colony banner: the most important message the hives have raised
-    /// recently (a swarm, a shortage, a new queen), drawn across the top so the
-    /// player notices it. Mirrors the TUI's side-panel banner, including its
-    /// level colouring and icon; the full history lives in the colony log.
-    fn banner_overlay(&self, ui: &egui::Ui) {
-        let Some((level, msg)) = self.app.banner() else {
-            return;
+    fn banner_row(&self, ui: &mut egui::Ui) {
+        let text = if let Some((level, msg)) = self.app.banner() {
+            let (color, icon) = msg_style(level);
+            RichText::new(format!("{icon} {msg}")).color(colors::readable(ui, color))
+        } else {
+            RichText::new("")
         };
-        let (color, icon) = msg_style(level);
-        let painter = ui.ctx().layer_painter(egui::LayerId::new(
-            egui::Order::Foreground,
-            egui::Id::new("gui_banner"),
-        ));
-        let rect = ui.max_rect();
-        let anchor = egui::pos2(rect.center().x, rect.top() + 26.0);
-        let galley = painter.layout_no_wrap(
-            format!("{icon} {msg}"),
-            egui::FontId::proportional(16.0),
-            color,
-        );
-        let pad = vec2(14.0, 7.0);
-        let bg = egui::Rect::from_center_size(anchor, galley.size() + pad * 2.0);
-        painter.rect_filled(bg, 6.0, Color32::from_rgba_unmultiplied(24, 20, 16, 230));
-        painter.rect_stroke(
-            bg,
-            6.0,
-            egui::Stroke::new(1.5, color),
-            egui::StrokeKind::Middle,
-        );
-        painter.galley(bg.min + pad, galley, color);
+        let full = text.text().to_owned();
+        ui.add_sized(
+            vec2(ui.available_width(), 20.0),
+            egui::Label::new(text).truncate(),
+        )
+        .on_hover_text(full);
     }
 
     /// The comb key: one swatch, one name and one line of explanation for every
@@ -3430,21 +3542,20 @@ impl GuiApp {
             return;
         }
         let mut open = self.legend_open;
-        egui::Window::new("🔑 Comb key")
+        layout::window(ctx, "🔑 Comb key", 460.0)
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
-            .default_width(360.0)
             .show(ctx, |ui| {
                 for class in crate::comb_palette::ALL_CLASSES {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         swatch(ui, class.swatch());
                         ui.label(RichText::new(class.label()).strong());
                         ui.label(RichText::new(format!("— {}", class.note())).weak());
                     });
                 }
                 ui.separator();
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for s in crate::pollen::LEGEND {
                         swatch(ui, crate::pollen::band(crate::pollen::species_hue(s)));
                     }
@@ -3483,11 +3594,11 @@ impl GuiApp {
         let mut region = self.calendar_region.unwrap_or(here);
         let now = self.app.clock.month() as usize;
         let mut open = self.calendar_open;
-        egui::Window::new("📅 Flow calendar")
+        layout::long_window(ctx, "📅 Flow calendar", 680.0)
             .open(&mut open)
+            .vscroll(false)
             .resizable(false)
             .collapsible(false)
-            .default_width(460.0)
             .show(ctx, |ui| {
                 egui::ComboBox::from_label("Region")
                     .selected_text(region.name())
@@ -3510,8 +3621,8 @@ impl GuiApp {
                 );
                 ui.separator();
                 let flow = cal.region(region);
-                let h = ui.text_style_height(&egui::TextStyle::Body);
-                let cell = vec2(h * 1.4, h);
+                let h = ui.text_style_height(&egui::TextStyle::Body).max(20.0);
+                let cell = vec2(h * 1.6, h);
                 let shade = |ui: &mut egui::Ui, c: (u8, u8, u8), v: f32, tip: String| {
                     let (rect, resp) = ui.allocate_exact_size(cell, egui::Sense::hover());
                     let a = (v.clamp(0.0, 1.0).sqrt() * 255.0) as u8;
@@ -3535,84 +3646,141 @@ impl GuiApp {
                     v if v > 0.0 => "a trickle",
                     _ => "nothing",
                 };
-                egui::Grid::new("flow_calendar")
-                    .num_columns(13)
-                    .spacing([3.0, 3.0])
+                let first_id = egui::Id::new(("calendar-first-month", key));
+                let first = !ctx.data(|d| d.get_temp::<bool>(first_id).unwrap_or(false));
+                let focus_month = ui.button("Current month").clicked() || first;
+                ctx.data_mut(|d| d.insert_temp(first_id, true));
+                let peak = cal.peak().max(1e-6);
+                let mut rows = Vec::new();
+                for s in flow.species() {
+                    let variety = Honey::ALL
+                        .into_iter()
+                        .find(|h| h.species() == Some(s) && *h != Honey::Blend);
+                    let name = variety.map_or_else(
+                        || s.name().to_owned(),
+                        |kind| format!("{} ×{:.1}", s.name(), kind.price_mul()),
+                    );
+                    rows.push((
+                        name,
+                        s.color(),
+                        std::array::from_fn::<f32, 12, _>(|m| flow.nectar(s, m) / peak),
+                        false,
+                    ));
+                }
+                if rows.is_empty() {
+                    ui.label("No nectar flowers here");
+                }
+                rows.push((
+                    "All nectar".into(),
+                    (240, 190, 70),
+                    std::array::from_fn(|m| flow.total(m) / cal.peak_total().max(1e-6)),
+                    true,
+                ));
+                rows.push((
+                    "Pollen".into(),
+                    (200, 160, 220),
+                    std::array::from_fn(|m| flow.pollen(m) / cal.peak_pollen().max(1e-6)),
+                    true,
+                ));
+                let name_width = (ui.available_width() * 0.4).min(200.0);
+                let (header, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), h), egui::Sense::hover());
+                let mut month_header = None;
+                egui::ScrollArea::vertical()
+                    .id_salt("calendar_rows")
+                    .auto_shrink(false)
                     .show(ui, |ui| {
-                        ui.label("");
-                        for m in 0..12 {
-                            let name = &Month::from_index(m as u64).name()[..1];
-                            let text = RichText::new(name).monospace();
-                            ui.label(if m == now {
-                                text.strong().color(Color32::from_rgb(240, 210, 120))
-                            } else {
-                                text.weak()
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            ui.vertical(|ui| {
+                                ui.set_width(name_width);
+                                for (name, _, _, total) in &rows {
+                                    let text = if *total {
+                                        RichText::new(name).strong()
+                                    } else {
+                                        RichText::new(name)
+                                    };
+                                    ui.add_sized(
+                                        vec2(name_width, h),
+                                        egui::Label::new(text).truncate(),
+                                    )
+                                    .on_hover_text(format!(
+                                        "{name}\nVarietal honey needs at least 70% of its flower."
+                                    ));
+                                }
                             });
-                        }
-                        ui.end_row();
-                        let peak = cal.peak().max(1e-6);
-                        let species = flow.species();
-                        for &s in &species {
-                            let variety = Honey::ALL
-                                .into_iter()
-                                .find(|h| h.species() == Some(s) && *h != Honey::Blend);
-                            let name = match variety {
-                                Some(h) => format!("{} ×{:.1}", s.name(), h.price_mul()),
-                                None => s.name().to_string(),
-                            };
-                            let label = ui.label(RichText::new(name));
-                            if variety.is_some() {
-                                label.on_hover_text(
-                                    "Sells as its own honey when a frame is 70% this flower",
+                            let mut columns =
+                                egui::ScrollArea::horizontal().id_salt("calendar_columns");
+                            if focus_month {
+                                columns = columns.horizontal_scroll_offset(
+                                    (now as f32 * (cell.x + 3.0) - ui.available_width() * 0.5
+                                        + cell.x * 0.5)
+                                        .max(0.0),
                                 );
                             }
-                            for m in 0..12 {
-                                let v = flow.nectar(s, m) / peak;
-                                let month = Month::from_index(m as u64).name();
-                                shade(
-                                    ui,
-                                    s.color(),
-                                    v,
-                                    format!("{} · {month}: {}", s.name(), strength(v)),
-                                );
-                            }
-                            ui.end_row();
-                        }
-                        if species.is_empty() {
-                            ui.label(RichText::new("No nectar flowers here").weak());
-                            ui.end_row();
-                        }
-                        let (nectar_top, pollen_top) =
-                            (cal.peak_total().max(1e-6), cal.peak_pollen().max(1e-6));
-                        let totals = [
-                            (
-                                "All nectar",
-                                (240, 190, 70),
-                                std::array::from_fn::<f32, 12, _>(|m| flow.total(m) / nectar_top),
-                            ),
-                            (
-                                "Pollen",
-                                (200, 160, 220),
-                                std::array::from_fn::<f32, 12, _>(|m| flow.pollen(m) / pollen_top),
-                            ),
-                        ];
-                        for (name, c, row) in totals {
-                            ui.label(RichText::new(name).strong());
-                            for (m, v) in row.into_iter().enumerate() {
-                                let month = Month::from_index(m as u64).name();
-                                shade(
-                                    ui,
-                                    c,
-                                    v,
-                                    format!(
-                                        "{name} · {month}: {:.0}% of the island's best",
-                                        v * 100.0
-                                    ),
-                                );
-                            }
-                            ui.end_row();
-                        }
+                            let output = columns.show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                                    for (name, color, values, total) in &rows {
+                                        ui.horizontal(|ui| {
+                                    for (m, &value) in values.iter().enumerate() {
+                                        let month = Month::from_index(m as u64).name();
+                                        let tip = if *total {
+                                            format!(
+                                                "{name} · {month}: {:.0}% of the island's best",
+                                                value * 100.0
+                                            )
+                                        } else {
+                                            format!("{name} · {month}: {}", strength(value))
+                                        };
+                                        shade(ui, *color, value, tip);
+                                    }
+                                });
+                                    }
+                                });
+                            });
+                            month_header = Some((output.inner_rect, output.state.offset.x));
+                        });
                     });
+                let font = egui::TextStyle::Body.resolve(ui.style());
+                ui.painter().text(
+                    header.left_center(),
+                    egui::Align2::LEFT_CENTER,
+                    "Flower / flow",
+                    font.clone(),
+                    ui.visuals().text_color(),
+                );
+                if let Some((columns, offset)) = month_header {
+                    let clip = egui::Rect::from_min_max(
+                        egui::pos2(columns.left(), header.top()),
+                        egui::pos2(columns.right(), header.bottom()),
+                    )
+                    .intersect(ui.clip_rect());
+                    let painter = ui.painter().with_clip_rect(clip);
+                    for m in 0..12 {
+                        let rect = egui::Rect::from_min_size(
+                            egui::pos2(
+                                columns.left() - offset + m as f32 * (cell.x + 3.0),
+                                header.top(),
+                            ),
+                            cell,
+                        );
+                        if m == now {
+                            painter.rect_filled(rect, 2.0, ui.visuals().selection.bg_fill);
+                        }
+                        painter.text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            &Month::from_index(m as u64).name()[..3],
+                            font.clone(),
+                            if m == now {
+                                ui.visuals().selection.stroke.color
+                            } else {
+                                ui.visuals().text_color()
+                            },
+                        );
+                    }
+                }
             });
         self.calendar_region = (region != here).then_some(region);
         self.calendar_open = open;
@@ -3660,11 +3828,10 @@ impl GuiApp {
             &mut self.move_vehicle,
             &mut self.move_to,
         );
-        egui::Window::new("🚚 Move hives")
+        layout::window(ctx, "🚚 Move hives", 380.0)
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
-            .default_width(380.0)
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new(
@@ -3725,7 +3892,10 @@ impl GuiApp {
                         ui.label(RichText::new("Choose where to move them").weak());
                     }
                     Some(Err(why)) => {
-                        ui.label(RichText::new(why).color(Color32::from_rgb(230, 150, 90)));
+                        ui.label(
+                            RichText::new(why)
+                                .color(colors::readable(ui, Color32::from_rgb(230, 150, 90))),
+                        );
                     }
                     Some(Ok(e)) => {
                         ui.label(format!(
@@ -3747,7 +3917,7 @@ impl GuiApp {
                     ui.separator();
                     for mv in &app.moves {
                         let v = app.vehicles.get(mv.vehicle).map_or("?", |v| v.name());
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let route = format!(
                                 "{v}: {} hive{} {} → {}",
                                 mv.hives,
@@ -3813,11 +3983,10 @@ impl GuiApp {
         let job_button = |ui: &mut egui::Ui, label: &str, kind: JobKind| -> bool {
             tile_menu::job_button(ui, app, label, kind)
         };
-        egui::Window::new("🐝 Wild colonies")
+        layout::window(ctx, "🐝 Wild colonies", 420.0)
             .open(&mut open)
             .resizable(true)
             .collapsible(false)
-            .default_width(420.0)
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new(format!(
@@ -3830,129 +3999,125 @@ impl GuiApp {
                     ))
                     .weak(),
                 );
-                egui::ScrollArea::vertical()
-                    .max_height(420.0)
-                    .show(ui, |ui| {
-                        ui.separator();
-                        ui.label(RichText::new("Swarms").strong());
-                        let mut any = false;
-                        for s in &app.wild.swarms {
-                            let Some(seen) = s.seen else { continue };
-                            any = true;
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .small_button("📍")
-                                    .on_hover_text("Show on the map")
-                                    .clicked()
-                                {
-                                    goto = Some(s.pos);
-                                }
-                                let whose = if s.from_player { "Your swarm" } else { "Swarm" };
-                                ui.label(format!(
-                                    "{whose} · {} · {} · {}",
-                                    units::bees(seen.bees),
-                                    km(s.pos),
-                                    seen.ago(now)
-                                ));
-                                if job_button(ui, "Catch", JobKind::Catch(s.id)) {
-                                    book = Some(JobKind::Catch(s.id));
-                                }
-                            });
-                        }
-                        if !any {
-                            ui.label(RichText::new("None seen").weak());
-                        }
-                        ui.separator();
-                        ui.label(RichText::new("Wild colonies").strong());
-                        let mut any = false;
-                        for c in &app.wild.colonies {
-                            let Some(seen) = c.seen else { continue };
-                            any = true;
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .small_button("📍")
-                                    .on_hover_text("Show on the map")
-                                    .clicked()
-                                {
-                                    goto = Some(c.pos);
-                                }
-                                ui.label(format!(
-                                    "Colony · {} · {} · {}",
-                                    units::bees(seen.bees),
-                                    km(c.pos),
-                                    seen.ago(now)
-                                ));
-                                if job_button(ui, "Cut out", JobKind::CutOut(c.id)) {
-                                    book = Some(JobKind::CutOut(c.id));
-                                }
-                            });
-                        }
-                        if !any {
-                            ui.label(RichText::new("None found yet").weak());
-                        }
-                        ui.separator();
-                        ui.label(RichText::new("Bait hives").strong());
-                        if app.wild.baits.is_empty() {
-                            ui.label(RichText::new("None set out").weak());
-                        }
-                        for b in &app.wild.baits {
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .small_button("📍")
-                                    .on_hover_text("Show on the map")
-                                    .clicked()
-                                {
-                                    goto = Some(b.pos);
-                                }
-                                let state = if b.seen_full {
-                                    "bees going in and out"
-                                } else {
-                                    "empty when last seen"
-                                };
-                                ui.label(format!("Bait hive · {} · {state}", km(b.pos)));
-                                if job_button(ui, "Collect", JobKind::CollectBait(b.id)) {
-                                    book = Some(JobKind::CollectBait(b.id));
-                                }
-                            });
-                        }
-                        ui.separator();
-                        let c = app.cursor;
-                        ui.label(
-                            RichText::new(format!("At the cursor ({}, {})", c.0, c.1)).strong(),
-                        );
-                        ui.horizontal(|ui| {
-                            if job_button(ui, "Explore here", JobKind::Explore(c)) {
-                                book = Some(JobKind::Explore(c));
+                ui.scope(|ui| {
+                    ui.separator();
+                    ui.label(RichText::new("Swarms").strong());
+                    let mut any = false;
+                    for s in &app.wild.swarms {
+                        let Some(seen) = s.seen else { continue };
+                        any = true;
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .small_button("📍")
+                                .on_hover_text("Show on the map")
+                                .clicked()
+                            {
+                                goto = Some(s.pos);
                             }
-                            if job_button(ui, "Set a bait hive here", JobKind::PlaceBait(c)) {
-                                book = Some(JobKind::PlaceBait(c));
+                            let whose = if s.from_player { "Your swarm" } else { "Swarm" };
+                            ui.label(format!(
+                                "{whose} · {} · {} · {}",
+                                units::bees(seen.bees),
+                                km(s.pos),
+                                seen.ago(now)
+                            ));
+                            if job_button(ui, "Catch", JobKind::Catch(s.id)) {
+                                book = Some(JobKind::Catch(s.id));
                             }
                         });
-                        ui.separator();
-                        ui.label(RichText::new("Booked").strong());
-                        ui.label("New trips are listed in Keepers, alongside your other work.");
-                        if app.jobs.is_empty() {
-                            ui.label(RichText::new("Nothing booked").weak());
+                    }
+                    if !any {
+                        ui.label(RichText::new("None seen").weak());
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("Wild colonies").strong());
+                    let mut any = false;
+                    for c in &app.wild.colonies {
+                        let Some(seen) = c.seen else { continue };
+                        any = true;
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .small_button("📍")
+                                .on_hover_text("Show on the map")
+                                .clicked()
+                            {
+                                goto = Some(c.pos);
+                            }
+                            ui.label(format!(
+                                "Colony · {} · {} · {}",
+                                units::bees(seen.bees),
+                                km(c.pos),
+                                seen.ago(now)
+                            ));
+                            if job_button(ui, "Cut out", JobKind::CutOut(c.id)) {
+                                book = Some(JobKind::CutOut(c.id));
+                            }
+                        });
+                    }
+                    if !any {
+                        ui.label(RichText::new("None found yet").weak());
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("Bait hives").strong());
+                    if app.wild.baits.is_empty() {
+                        ui.label(RichText::new("None set out").weak());
+                    }
+                    for b in &app.wild.baits {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .small_button("📍")
+                                .on_hover_text("Show on the map")
+                                .clicked()
+                            {
+                                goto = Some(b.pos);
+                            }
+                            let state = if b.seen_full {
+                                "bees going in and out"
+                            } else {
+                                "empty when last seen"
+                            };
+                            ui.label(format!("Bait hive · {} · {state}", km(b.pos)));
+                            if job_button(ui, "Collect", JobKind::CollectBait(b.id)) {
+                                book = Some(JobKind::CollectBait(b.id));
+                            }
+                        });
+                    }
+                    ui.separator();
+                    let c = app.cursor;
+                    ui.label(RichText::new(format!("At the cursor ({}, {})", c.0, c.1)).strong());
+                    ui.horizontal_wrapped(|ui| {
+                        if job_button(ui, "Explore here", JobKind::Explore(c)) {
+                            book = Some(JobKind::Explore(c));
                         }
-                        for j in &app.jobs {
-                            ui.horizontal(|ui| {
-                                let verb = j.kind.verb();
-                                if j.starts <= now {
-                                    ui.label(format!(
-                                        "{verb} · under way, done {}",
-                                        app.when(j.ends)
-                                    ));
-                                } else {
-                                    ui.label(format!("{verb} · done {}", app.when(j.ends)));
-                                    if ui.small_button("Cancel").clicked() {
-                                        cancel = Some(j.id);
-                                    }
-                                }
-                            });
+                        if job_button(ui, "Set a bait hive here", JobKind::PlaceBait(c)) {
+                            book = Some(JobKind::PlaceBait(c));
                         }
                     });
+                    ui.separator();
+                    ui.label(RichText::new("Booked").strong());
+                    ui.label("New trips are listed in Keepers, alongside your other work.");
+                    if app.jobs.is_empty() {
+                        ui.label(RichText::new("Nothing booked").weak());
+                    }
+                    for j in &app.jobs {
+                        ui.horizontal_wrapped(|ui| {
+                            let verb = j.kind.verb();
+                            if j.starts <= now {
+                                ui.label(format!("{verb} · under way, done {}", app.when(j.ends)));
+                            } else {
+                                ui.label(format!("{verb} · done {}", app.when(j.ends)));
+                                if ui.small_button("Cancel").clicked() {
+                                    cancel = Some(j.id);
+                                }
+                            }
+                        });
+                    }
+                });
                 if app.wallet < crate::sim::wild::BAIT_COST {
-                    ui.label(RichText::new("Short of money for most trips").color(warn));
+                    ui.label(
+                        RichText::new("Short of money for most trips")
+                            .color(colors::readable(ui, warn)),
+                    );
                 }
             });
         self.wild_open = open;
@@ -4008,6 +4173,14 @@ impl GuiApp {
         if !self.log_open {
             return;
         }
+        if self.app.current_apiary().hives.is_empty() {
+            layout::window(ctx, "📜 Colony log", 420.0)
+                .open(&mut self.log_open)
+                .show(ctx, |ui| {
+                    ui.label("No hive selected in this yard.");
+                });
+            return;
+        }
         use crate::sim::Clock;
 
         let mut open = self.log_open;
@@ -4021,16 +4194,15 @@ impl GuiApp {
             .map(|e| (e.tick, e.level, e.text.clone()))
             .collect();
 
-        egui::Window::new("📜 Colony log")
+        layout::window(ctx, "📜 Colony log", 420.0)
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
-            .default_width(420.0)
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new(format!("Hive {hive_no} — newest first"))
                         .strong()
-                        .color(Color32::from_rgb(240, 210, 120)),
+                        .color(colors::readable(ui, Color32::from_rgb(240, 210, 120))),
                 );
                 ui.separator();
                 if entries.is_empty() {
@@ -4040,24 +4212,25 @@ impl GuiApp {
                     );
                     return;
                 }
-                egui::ScrollArea::vertical()
-                    .max_height(340.0)
-                    .show(ui, |ui| {
-                        for (tick, level, text) in &entries {
-                            let c = Clock { tick: *tick };
-                            let (hh, mm) = c.hhmm();
-                            let stamp = format!(
-                                "{} {} {hh:02}:{mm:02}",
-                                c.month().short(),
-                                c.day_of_month() + 1
+                ui.scope(|ui| {
+                    for (tick, level, text) in &entries {
+                        let c = Clock { tick: *tick };
+                        let (hh, mm) = c.hhmm();
+                        let stamp = format!(
+                            "{} {} {hh:02}:{mm:02}",
+                            c.month().short(),
+                            c.day_of_month() + 1
+                        );
+                        let (color, icon) = msg_style(*level);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(format!("{stamp:<13}")).weak().monospace());
+                            ui.label(
+                                RichText::new(format!("{icon} {text}"))
+                                    .color(colors::readable(ui, color)),
                             );
-                            let (color, icon) = msg_style(*level);
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("{stamp:<13}")).weak().monospace());
-                                ui.label(RichText::new(format!("{icon} {text}")).color(color));
-                            });
-                        }
-                    });
+                        });
+                    }
+                });
             });
         self.log_open = open;
     }
@@ -4124,11 +4297,18 @@ impl GuiApp {
     /// was given, which is what the panels around it are there to leave room
     /// for.
     fn draw(&mut self, ui: &mut egui::Ui) -> egui::Rect {
+        colors::configure(ui.ctx());
+        if self.app.current_apiary().hives.is_empty()
+            && matches!(self.view, GuiView::Comb | GuiView::Split)
+        {
+            self.view = GuiView::Yard;
+        }
         // The drawing settings are read by the bee art itself, several views
         // down, so they are left where it can find them rather than threaded
         // through every view's arguments.
         bee::set_sprites(ui.ctx(), self.settings.bee_sprites);
         egui::Panel::top("timebar").show(ui, |ui| self.top_bar(ui));
+        egui::Panel::top("colony_banner").show(ui, |ui| self.banner_row(ui));
 
         // The status panel is the player's instrument board, but it is also
         // 248 px of a 900 px window, so it drags to taste between 200 and
@@ -4301,6 +4481,7 @@ impl GuiApp {
         self.help_window(&ctx);
         self.about_window(&ctx);
         self.keepers_window(&ctx);
+        self.harvest_window(&ctx);
         match self.menu.show(&ctx, &mut self.app) {
             menu::MenuAction::Quit => self.quit_prompt = true,
             menu::MenuAction::GameChanged => self.on_game_changed(),
@@ -4311,7 +4492,6 @@ impl GuiApp {
         // here — while paused `tick()` isn't running to drain it, and the next
         // tick would discard it if the player had since selected another hive.
         self.app.surface_hive_banner();
-        self.banner_overlay(ui);
         self.toast_overlay(ui);
         central.response.rect
     }
@@ -5496,6 +5676,29 @@ mod tests {
     }
 
     #[test]
+    fn bench_and_yard_captions_use_the_same_real_bee_count() {
+        let mut gui = test_gui();
+        let bees = units::bee_count(gui.app.current_hive().population() as f32);
+        for view in [GuiView::Bench, GuiView::Yard] {
+            gui.view = view;
+            let texts = drawn_text(&mut gui, |g, ui| {
+                g.draw(ui);
+            });
+            let caption = texts
+                .iter()
+                .find(|s| {
+                    if view == GuiView::Bench {
+                        s.starts_with("▸ Hive 1 ·") || s.starts_with("Hive 1 ·")
+                    } else {
+                        s.starts_with("Apiary yard")
+                    }
+                })
+                .expect("colony caption");
+            assert!(caption.contains(&format!("{bees} bees")), "{caption}");
+        }
+    }
+
+    #[test]
     fn records_show_real_bee_counts_and_only_observed_queen_changes() {
         use crate::sim::observation::{InspectionRecord, QuickReading};
         use crate::sim::{Queen, QueenGrade};
@@ -5902,7 +6105,7 @@ mod tests {
         let mut gui = gui_with_two_hives();
         gui.inspect_selected();
         gui.inspect_selected();
-        gui.skipping = Some(gui.app.workforce.completed);
+        gui.start_skip();
         for _ in 0..100_000 {
             gui.run_skip();
             if gui.skipping.is_none() {
@@ -5925,14 +6128,14 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         assert!(gui.app.save_to_slot_in(crate::app::SaveSlot::Quick, &dir));
         gui.app.clock.advance();
-        gui.skipping = Some(gui.app.workforce.completed);
+        gui.start_skip();
         gui.acc = Duration::from_secs(1);
         gui.load_game_in(&dir);
         std::fs::remove_file(crate::app::SaveSlot::Quick.path_in(&dir)).unwrap();
         std::fs::remove_dir(&dir).unwrap();
         assert_eq!(gui.app.clock.tick, saved_tick);
         assert_eq!(gui.app.speed, saved_speed);
-        assert!(gui.app.workforce.all_busy());
+        assert!(gui.app.workforce.any_busy());
         assert_eq!(gui.app.workforce.completed, 0);
         assert!(gui.skipping.is_none());
         assert_eq!(gui.acc, Duration::ZERO);
@@ -5952,12 +6155,77 @@ mod tests {
             }
             let _ = ctx.run_ui(screen(1600.0, 1000.0), |ui| {
                 gui.records_ui(ui);
+                gui.breeding_ui(ui);
                 gui.staff_ui(ui);
                 gui.business_ui(ui);
                 gui.keepers_window(ui.ctx());
             });
         }
         assert_eq!(gui.app.workforce.keepers.len(), 2);
+    }
+
+    #[test]
+    fn breeding_controls_unlock_rear_and_reserve_queens_for_use_and_sale() {
+        use crate::app::breeding::RearedQueen;
+        use crate::app::keepers::Work;
+        let mut gui = gui_with_two_hives();
+        gui.app.wallet = 3000;
+        gui.app.buy_record_keeping();
+        let queen = gui
+            .app
+            .current_hive()
+            .queen
+            .daughter(100, Default::default());
+        gui.app
+            .workforce
+            .breeding
+            .queens
+            .push(RearedQueen { apiary: 0, queen });
+        gui.app.workforce.breeding.queens.push(RearedQueen {
+            apiary: 0,
+            queen: gui
+                .app
+                .current_hive()
+                .queen
+                .daughter(101, Default::default()),
+        });
+        let ctx = egui::Context::default();
+        for label in [
+            "Buy queen rearing ($500)",
+            "Queue batch from selected breeder ($80)",
+            "Introduce to selected hive",
+            "Sell ($60)",
+        ] {
+            let _ = ctx.run_ui(screen(1200.0, 1600.0), |ui| gui.breeding_ui(ui));
+            let out = ctx.run_ui(screen(1200.0, 1600.0), |ui| gui.breeding_ui(ui));
+            let pos = text_at(&out.shapes, label).unwrap_or_else(|| panic!("missing {label}"));
+            let mut input = screen(1200.0, 1600.0);
+            input.events = vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ];
+            let _ = ctx.run_ui(input, |ui| gui.breeding_ui(ui));
+        }
+        assert!(gui.app.workforce.breeding.unlocked);
+        assert!(gui.app.workforce.breeding.queens.is_empty());
+        let jobs = &gui.app.workforce.keepers[0].queue;
+        assert_eq!(jobs.len(), 3);
+        assert!(matches!(jobs[0].work, Work::RearQueens { .. }));
+        assert!(matches!(jobs[1].work, Work::RequeenReared { .. }));
+        assert!(matches!(jobs[2].work, Work::SellRearedQueen { .. }));
+        assert!(jobs[1].reserved.as_ref().unwrap().queen.is_some());
+        assert!(jobs[2].reserved.as_ref().unwrap().queen.is_some());
     }
 
     #[test]
@@ -6066,6 +6334,7 @@ mod tests {
         use crate::app::staff::{Rule, StandingOrder};
 
         let mut gui = gui_with_two_hives();
+        gui.app.workforce.breeding.unlocked = true;
         for _ in 0..20 {
             gui.app.queue_work(0, 0, Work::Inspect);
         }
@@ -6096,6 +6365,7 @@ mod tests {
         ] {
             for section in [
                 "Instruments and records",
+                "Queen breeding",
                 "Staff and standing orders",
                 "Contracts and milestones",
             ] {
@@ -6105,11 +6375,24 @@ mod tests {
                 for _ in 0..3 {
                     out = ctx.run_ui(screen(w, h), |ui| gui.keepers_window(ui.ctx()));
                 }
-                let pos = text_at(&out.shapes, section).expect("management section exists");
-                assert!(
-                    pos.x < w && pos.y < h,
-                    "{section} is offscreen at {w}x{h}: {pos:?}"
-                );
+                let bounds = ctx
+                    .memory(|m| m.area_rect(egui::Id::new(Some("Keepers and jobs"))))
+                    .unwrap();
+                for _ in 0..15 {
+                    if control_tests::text_rect(&out, section, vec2(w, h)).is_some() {
+                        break;
+                    }
+                    out = ctx.run_ui(
+                        control_tests::input(
+                            vec2(w, h),
+                            control_tests::wheel(bounds.center(), vec2(0.0, -60.0)),
+                        ),
+                        |ui| gui.keepers_window(ui.ctx()),
+                    );
+                }
+                let pos = control_tests::text_rect(&out, section, vec2(w, h))
+                    .expect("management section must be reachable")
+                    .center();
                 let mut input = screen(w, h);
                 input.events = vec![
                     egui::Event::PointerMoved(pos),
@@ -6129,10 +6412,13 @@ mod tests {
                 let _ = ctx.run_ui(input, |ui| gui.keepers_window(ui.ctx()));
                 let mut seen = Vec::new();
                 // Sweep the expanded management pane, then jump to the last keeper.
-                for delta in [0.0, -120.0, -120.0, -120.0, -120.0, -120.0, -100_000.0, 0.0] {
+                for delta in std::iter::once(0.0)
+                    .chain(std::iter::repeat_n(-100.0, 25))
+                    .chain([-100_000.0, 0.0])
+                {
                     let mut input = screen(w, h);
                     input.events = vec![
-                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerMoved(bounds.center()),
                         egui::Event::MouseWheel {
                             unit: egui::MouseWheelUnit::Point,
                             delta: vec2(0.0, delta),
@@ -6163,6 +6449,7 @@ mod tests {
                 );
                 let expected = match section {
                     "Instruments and records" => "Colony notebook",
+                    "Queen breeding" => "Queue batch from selected breeder",
                     "Staff and standing orders" => "Add: ",
                     _ => "Accept",
                 };

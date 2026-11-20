@@ -526,6 +526,11 @@ fn a_congested_colony_throws_a_swarm_then_waits_out_the_cooldown() {
         Some((before - hive.bees.len(), mother)),
         "the swarm is handed out to hang near the yard, with the old queen"
     );
+    assert!(hive.log.iter().any(|entry| entry.text
+        == format!(
+            "Swarm issued \u{2014} {} bees left with the queen",
+            crate::units::bee_count((before - hive.bees.len()) as f32)
+        )));
 
     // Immediately afterwards the cooldown blocks a second split.
     let pop_after = hive.bees.len();

@@ -317,7 +317,7 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
 
     // Title strip.
     let terrain_name = terrain.map(|t| t.name()).unwrap_or("?");
-    let bees = super::bees_on_tile(app, (tx, ty));
+    let bees = crate::units::bee_count(super::bees_on_tile(app, (tx, ty)) as f32);
     let title = match &patch {
         Some(p) if blooming => format!(
             "Forage · ({tx}, {ty}) · {} · {} · {bees} bees",

@@ -116,35 +116,41 @@ pub fn show(ctx: &egui::Context, app: &App, menu: TileMenu) -> Option<MenuAction
         .constrain(true)
         .show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_max_width(320.0);
-                ui.label(RichText::new(format!("Tile ({x}, {y})")).strong());
-                let known = known_at(app, menu.tile);
-                for k in &known {
-                    ui.horizontal(|ui| {
-                        ui.label(&k.line);
-                        if job_button(ui, app, k.job.0, k.job.1) {
-                            action = Some(MenuAction::Book(k.job.1));
+                ui.set_max_width(320.0_f32.min((ctx.content_rect().width() - 32.0).max(100.0)));
+                egui::ScrollArea::vertical()
+                    .max_height((ctx.content_rect().height() - 80.0).max(40.0))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(format!("Tile ({x}, {y})")).strong());
+                        let known = known_at(app, menu.tile);
+                        for k in &known {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(&k.line);
+                                if job_button(ui, app, k.job.0, k.job.1) {
+                                    action = Some(MenuAction::Book(k.job.1));
+                                }
+                            });
                         }
+                        if !known.is_empty() {
+                            ui.separator();
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            for (label, kind) in
+                                tile_jobs(app, menu.tile).into_iter().skip(known.len())
+                            {
+                                if job_button(ui, app, label, kind) {
+                                    action = Some(MenuAction::Book(kind));
+                                }
+                            }
+                        });
+                        ui.label(
+                            RichText::new(format!(
+                                "Trips leave from {}.",
+                                app.apiary_name(app.sel_apiary)
+                            ))
+                            .weak()
+                            .small(),
+                        );
                     });
-                }
-                if !known.is_empty() {
-                    ui.separator();
-                }
-                ui.horizontal(|ui| {
-                    for (label, kind) in tile_jobs(app, menu.tile).into_iter().skip(known.len()) {
-                        if job_button(ui, app, label, kind) {
-                            action = Some(MenuAction::Book(kind));
-                        }
-                    }
-                });
-                ui.label(
-                    RichText::new(format!(
-                        "Trips leave from {}.",
-                        app.apiary_name(app.sel_apiary)
-                    ))
-                    .weak()
-                    .small(),
-                );
                 ui.horizontal(|ui| {
                     if ui
                         .small_button("🔍 Look here")

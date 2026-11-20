@@ -31,7 +31,10 @@ mod wild_jobs;
 pub use wild_jobs::JobQuote;
 #[cfg(test)]
 mod balance_tests;
+pub mod breeding;
 pub mod business;
+#[cfg(test)]
+mod finishing_tests;
 pub mod keepers;
 pub mod records;
 pub mod staff;
@@ -2340,6 +2343,7 @@ impl App {
         self.collect_deadouts();
         if self.business_systems_enabled {
             self.step_keepers();
+            self.step_breeding();
             self.step_instruments();
             self.step_staff();
             self.step_business();

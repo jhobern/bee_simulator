@@ -638,7 +638,10 @@ impl Hive {
                 self.queen = self.queen.daughter(tick, self.drones.traits);
                 self.note(
                     MsgLevel::Alert,
-                    format!("Swarm issued \u{2014} {leaving} bees left with the queen"),
+                    format!(
+                        "Swarm issued \u{2014} {} bees left with the queen",
+                        crate::units::bee_count(leaving as f32)
+                    ),
                 );
             }
         }

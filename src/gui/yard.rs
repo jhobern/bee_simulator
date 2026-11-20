@@ -604,7 +604,8 @@ struct Flyer {
 
 fn apiary_name(app: &App) -> String {
     let ap = &app.apiaries[app.sel_apiary.min(app.apiaries.len().saturating_sub(1))];
-    let bees: usize = ap.hives.iter().map(|h| h.population()).sum();
+    let bees =
+        crate::units::bee_count(ap.hives.iter().map(|h| h.population()).sum::<usize>() as f32);
     format!(
         "Apiary yard · ({}, {}) · {} hive{} · {bees} bees",
         ap.pos.0,
