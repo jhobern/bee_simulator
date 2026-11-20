@@ -12,6 +12,11 @@ impl App {
         let ap = &self.apiaries[job.apiary];
         let mut r = Reservation::default();
         match &job.work {
+            Work::RearQueens { .. } => r.cash = super::super::breeding::REARING_BATCH_COST,
+            Work::RequeenReared { queen } | Work::SellRearedQueen { queen } => {
+                let i = self.reared_queen_index(job.apiary, *queen)?;
+                r.queen = Some(self.workforce.breeding.queens[i].queen);
+            }
             Work::Install(instrument) => r.cash = instrument.cost(),
             Work::Pack => {
                 r.jars = Self::packable(&ap.stores);
@@ -107,6 +112,10 @@ impl App {
             }
         }
         self.wallet -= r.cash;
+        if let Some(queen) = r.queen {
+            let i = self.reared_queen_index(job.apiary, queen.id)?;
+            self.workforce.breeding.queens.remove(i);
+        }
         let stores = &mut self.apiaries[job.apiary].stores;
         for (stock, needed) in [
             (&mut stores.boxes, &r.boxes),
@@ -128,6 +137,15 @@ impl App {
     pub(super) fn refund_work(&mut self, job: &Assignment) {
         let Some(r) = &job.reserved else { return };
         self.wallet += r.cash;
+        if let Some(queen) = r.queen {
+            self.workforce
+                .breeding
+                .queens
+                .push(super::super::breeding::RearedQueen {
+                    apiary: job.apiary,
+                    queen,
+                });
+        }
         let stores = &mut self.apiaries[job.apiary].stores;
         for (stock, reserved) in [
             (&mut stores.boxes, &r.boxes),

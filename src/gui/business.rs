@@ -28,13 +28,32 @@ impl GuiApp {
                         c.reward,
                         c.reputation
                     ));
-                    ui.horizontal(|ui| {
+                    let mut can_deliver = false;
+                    if let ContractKind::Honey { variety, units: required } = c.kind {
+                        let available = self.app.deliverable_honey(variety);
+                        can_deliver = available >= u64::from(required)
+                            && self.app.clock.tick < c.deadline;
+                        ui.label(format!(
+                            "{} bulk: {} / {} available across all yards",
+                            variety.name(),
+                            units::honey_mass(available as f32),
+                            units::honey_mass(required as f32),
+                        ));
+                        ui.label(format!(
+                            "{:.1} game-days remaining. Packed jars and reserved honey do not count.",
+                            c.deadline.saturating_sub(self.app.clock.tick) as f32 / TICKS_PER_DAY as f32,
+                        ));
+                        if !can_deliver {
+                            ui.label("Not enough matching unreserved bulk, or the deadline has passed.");
+                        }
+                    }
+                    ui.horizontal_wrapped(|ui| {
                         if c.state == ContractState::Offered && ui.button("Accept").clicked() {
                             accept = Some(c.id);
                         }
                         if c.state == ContractState::Active
                             && matches!(c.kind, ContractKind::Honey { .. })
-                            && ui.button("Deliver from bulk stores").clicked()
+                            && ui.add_enabled(can_deliver, egui::Button::new("Deliver from bulk stores")).clicked()
                         {
                             deliver = Some(c.id);
                         }

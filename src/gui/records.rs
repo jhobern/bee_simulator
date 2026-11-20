@@ -5,10 +5,13 @@ use crate::app::records::{Instrument, RECORD_KEEPING_COST, SEASONAL_FORECAST_COS
 impl GuiApp {
     pub(super) fn records_ui(&mut self, ui: &mut egui::Ui) {
         self.forecast_ui(ui);
-        if !self.app.workforce.record_keeping
-            && ui
-                .button(format!("Buy record keeping (${RECORD_KEEPING_COST})"))
-                .clicked()
+        ui.label("Record keeping saves future visits and unlocks projections after three qualifying visits, at least half a game-day apart. Brood needs full inspections.");
+        if ui
+            .add_enabled(
+                !self.app.workforce.record_keeping,
+                egui::Button::new(format!("Buy record keeping (${RECORD_KEEPING_COST})")),
+            )
+            .clicked()
         {
             self.app.buy_record_keeping();
         }
@@ -17,6 +20,21 @@ impl GuiApp {
         let has_hive = self.app.apiaries[ai].hives.get(hi).is_some();
         ui.label(format!("Working at {}", self.app.apiary_name(ai)));
         ui.label("Without a gateway, readings are collected only while a keeper is on site.");
+        let on_site = self
+            .app
+            .workforce
+            .keepers
+            .iter()
+            .any(|k| k.journey.is_none() && k.at == self.app.apiaries[ai].pos);
+        let collection = if self.app.apiaries[ai].stores.gateway {
+            "Updates: remote gateway"
+        } else if on_site {
+            "Updates: keeper on site"
+        } else {
+            "Updates paused: send a keeper or install a gateway"
+        };
+        ui.label(collection);
+        ui.label("These are collected observations for remote planning; the open-colony view shows the colony directly.");
         let boxes = self.app.apiaries[ai].hives.get(hi).map_or(0, |h| h.boxes());
         for instrument in Instrument::ALL
             .into_iter()
@@ -40,18 +58,73 @@ impl GuiApp {
                     }
                     _ => instrument.name().to_owned(),
                 });
-                if installed {
-                    ui.label("Installed");
-                } else if ui
+                if ui
                     .add_enabled(
-                        has_hive || instrument == Instrument::Gateway,
-                        egui::Button::new(format!("Queue install (${})", instrument.cost())),
+                        !installed && (has_hive || instrument == Instrument::Gateway),
+                        egui::Button::new(if installed {
+                            "Installed".to_owned()
+                        } else {
+                            format!("Queue install (${})", instrument.cost())
+                        })
+                        .min_size(vec2(160.0, 20.0)),
                     )
                     .clicked()
                 {
                     self.app.queue_work(ai, hi, Work::Install(instrument));
                 }
             });
+            ui.add(egui::Label::new(instrument.benefit()).truncate())
+                .on_hover_text(instrument.benefit());
+            let obs = self.app.apiaries[ai].hives.get(hi).map(|h| &h.obs);
+            let reading = if !installed {
+                "Not installed".to_owned()
+            } else {
+                match instrument {
+                    Instrument::Gateway => collection.to_owned(),
+                    Instrument::Scale | Instrument::Counter => {
+                        obs.and_then(|o| o.sensor).map_or_else(
+                            || {
+                                "Waiting for a collected reading; a keeper or gateway is required"
+                                    .into()
+                            },
+                            |s| {
+                                format!(
+                                    "{}: {} ({:.1} game-days old)",
+                                    instrument.name(),
+                                    if instrument == Instrument::Scale {
+                                        units::honey_mass(s.food)
+                                    } else {
+                                        format!("~{} bees", units::bee_count(s.population))
+                                    },
+                                    self.app.clock.tick.saturating_sub(s.tick) as f32
+                                        / TICKS_PER_DAY as f32
+                                )
+                            },
+                        )
+                    }
+                    Instrument::Probe { box_index } => {
+                        if obs
+                            .and_then(|o| o.probes.get(box_index))
+                            .and_then(Option::as_ref)
+                            .and_then(|p| p.reading)
+                            .is_some()
+                        {
+                            "Collected box reading below".into()
+                        } else {
+                            "Waiting for an hourly reading; a keeper or gateway is required".into()
+                        }
+                    }
+                    Instrument::Acoustic => {
+                        if obs.and_then(|o| o.acoustic_reading).is_some() {
+                            "Collected acoustic reading below".into()
+                        } else {
+                            "Waiting for an hourly reading; a keeper or gateway is required".into()
+                        }
+                    }
+                }
+            };
+            ui.add(egui::Label::new(&reading).truncate())
+                .on_hover_text(reading);
         }
         ui.label("Gateway upkeep: $1/day per yard.");
         ui.label(
@@ -60,7 +133,7 @@ impl GuiApp {
         if !has_hive {
             return;
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Quick check").clicked() {
                 self.queue_selected(Work::QuickInspect);
             }
@@ -78,7 +151,7 @@ impl GuiApp {
             for (condition, work, label) in [
                 (FollowCondition::LowStores, Work::Feed, "If stores low: feed syrup"),
                 (FollowCondition::PollenShort, Work::Patty, "If pollen short: feed pollen"),
-                (FollowCondition::Crowded, Work::AddBox { deep: true, tier: self.app.build_material().tier() }, "If crowded: add deep super (selected material)"),
+                (FollowCondition::StorageFull, Work::AddBox { deep: true, tier: self.app.build_material().tier() }, "If storage space low: add deep super (selected material)"),
                 (FollowCondition::Queenless, Work::Requeen(crate::sim::QueenGrade::Standard), "If queenless: standard queen"),
             ] {
                 if ui.button(label).clicked() {
@@ -147,7 +220,9 @@ impl GuiApp {
             ui.label("Approximate hourly signals; false positives are possible. No signal does not confirm queen health. Warnings expire after one day; inspect before intervening.");
         }
         if self.app.workforce.record_keeping {
-            let projected = h.obs.forecast(self.app.clock.tick + TICKS_PER_DAY);
+            let (projected, readiness) = h
+                .obs
+                .forecast_with_readiness(self.app.clock.tick + TICKS_PER_DAY);
             ui.label(format!(
                 "One-day projection: {} bees · {} · brood {}",
                 projected.population.label_with(units::bee_count),
@@ -156,7 +231,33 @@ impl GuiApp {
                     .brood
                     .label_with_unit(units::frames_of_brood_short, "fr")
             ));
-            ui.label("Three recorded visits ≥½ day apart estimate curvature; uncertainty includes curvature. Needs three full brood readings for brood. Beyond two days from the last reading, or with excessive uncertainty: ?.");
+            for (field, state) in ["Population", "Stores", "Brood"].into_iter().zip(readiness) {
+                use crate::sim::observation::ForecastReadiness;
+                let message = match state {
+                    ForecastReadiness::NeedsVisits {
+                        collected,
+                        next_visit,
+                    } => format!(
+                        "{collected} of 3 qualifying {}visits; next useful visit {}",
+                        if field == "Brood" { "full " } else { "" },
+                        if next_visit <= self.app.clock.tick {
+                            "now".into()
+                        } else {
+                            self.app.when(next_visit)
+                        }
+                    ),
+                    ForecastReadiness::Stale => {
+                        "latest visit too old for this projection; inspect again".into()
+                    }
+                    ForecastReadiness::Uncertain => {
+                        "trend too uncertain; collect another spaced visit".into()
+                    }
+                    ForecastReadiness::Ready => {
+                        "projection available; uncertainty grows with age and curvature".into()
+                    }
+                };
+                ui.label(format!("{field}: {message}"));
+            }
             let records = &h.obs.history;
             let rect = ui.allocate_space(vec2(ui.available_width(), 45.0)).1;
             if records.len() > 1 {

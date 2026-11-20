@@ -176,7 +176,16 @@ impl Queen {
     /// Deterministic in the mother, the date and the drones, so a split and
     /// its reload rear the same daughter.
     pub fn daughter(&self, now: u64, drones: Traits) -> Queen {
-        let mut state = self.id ^ now.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.daughter_seeded(
+            now,
+            drones,
+            self.id ^ now.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+        )
+    }
+
+    /// Separate seeds let sisters from one rearing batch inherit independently.
+    pub fn daughter_seeded(&self, now: u64, drones: Traits, seed: u64) -> Queen {
+        let mut state = seed;
         let mut mix = |mother: f32, drones: f32| {
             (0.5 * mother + 0.5 * drones + DAUGHTER_SPREAD * normal(&mut state)).clamp(-1.0, 1.0)
         };

@@ -5,6 +5,11 @@
 //! entry point. Build/run with `--features gui`, or in the browser with
 //! `trunk serve` (see `index.html`).
 
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result {
     bee_simulator::gui::run()

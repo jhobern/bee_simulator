@@ -65,6 +65,10 @@ pub struct Snapshot {
     /// Empty drawn cells — the room the queen has left to lay into, and the
     /// leading indicator of swarming.
     pub laying_room: f32,
+    /// Whole-hive unoccupied cells (including foundation still needing drawing).
+    /// Recorded only by a full inspection.
+    #[serde(default)]
+    pub storage_room: Option<f32>,
     /// Whether the colony had a laying queen when it was opened.
     pub queenright: bool,
     /// Whether the brood nest was short of pollen when it was opened — thin
@@ -284,6 +288,14 @@ pub struct ColonyProjection {
     pub brood: Estimate,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForecastReadiness {
+    NeedsVisits { collected: usize, next_visit: u64 },
+    Stale,
+    Uncertain,
+    Ready,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QueenSighting {
     pub tick: u64,
@@ -314,6 +326,10 @@ impl Observation {
     /// simultaneous visits cannot establish acceleration. Curvature increases
     /// the uncertainty rather than pretending three points predict the future.
     pub fn forecast(&self, now: u64) -> ColonyProjection {
+        self.forecast_with_readiness(now).0
+    }
+
+    pub fn forecast_with_readiness(&self, now: u64) -> (ColonyProjection, [ForecastReadiness; 3]) {
         let estimate = |pick: fn(&InspectionRecord) -> Option<f32>, drift: f32| {
             let mut points = Vec::new();
             for record in self.history.iter().rev() {
@@ -333,7 +349,13 @@ impl Observation {
                 }
             }
             if points.len() < 3 {
-                return Estimate::Unknown;
+                return (
+                    Estimate::Unknown,
+                    ForecastReadiness::NeedsVisits {
+                        collected: points.len(),
+                        next_visit: points.first().map_or(0, |&(t, _)| t + TICKS_PER_DAY / 2),
+                    },
+                );
             }
             let [(t2, y2), (t1, y1), (t0, y0)] = [points[0], points[1], points[2]];
             let day = TICKS_PER_DAY as f32;
@@ -341,20 +363,32 @@ impl Observation {
             let b = (t2 - t1) as f32 / day;
             let age = (now - t2) as f32 / day;
             if age > 2.0 {
-                return Estimate::Unknown;
+                return (Estimate::Unknown, ForecastReadiness::Stale);
             }
             let slope = (y2 - y1) / b;
             let acceleration = 2.0 * (slope - (y1 - y0) / a) / (a + b);
             let curve = 0.5 * acceleration * age * (b + age);
             let value = (y2 + slope * age + curve).max(0.0);
             let band = y2.max(value).max(1.0) * drift * age + curve.abs();
-            Estimate::new(value, band, 1.0 / (1.0 + age / STALE_TAU))
+            let estimate = Estimate::new(value, band, 1.0 / (1.0 + age / STALE_TAU));
+            let readiness = if estimate == Estimate::Unknown {
+                ForecastReadiness::Uncertain
+            } else {
+                ForecastReadiness::Ready
+            };
+            (estimate, readiness)
         };
-        ColonyProjection {
-            population: estimate(|r| Some(r.reading.population), POP_DRIFT_PER_DAY),
-            food: estimate(|r| Some(r.reading.food), FOOD_DRIFT_PER_DAY),
-            brood: estimate(|r| r.brood, BROOD_DRIFT_PER_DAY),
-        }
+        let (population, pop_state) = estimate(|r| Some(r.reading.population), POP_DRIFT_PER_DAY);
+        let (food, food_state) = estimate(|r| Some(r.reading.food), FOOD_DRIFT_PER_DAY);
+        let (brood, brood_state) = estimate(|r| r.brood, BROOD_DRIFT_PER_DAY);
+        (
+            ColonyProjection {
+                population,
+                food,
+                brood,
+            },
+            [pop_state, food_state, brood_state],
+        )
     }
 
     pub fn observe_queen(&mut self, tick: u64, queen: super::Queen) {
@@ -553,6 +587,16 @@ impl Observation {
         self.project(now, |s| s.laying_room, BROOD_DRIFT_PER_DAY)
     }
 
+    pub fn storage_room(&self, now: u64) -> Estimate {
+        let Some((tick, room)) = self
+            .last
+            .and_then(|s| s.storage_room.map(|room| (s.tick, room)))
+        else {
+            return Estimate::Unknown;
+        };
+        Self::cached(now, tick, room, BROOD_DRIFT_PER_DAY, 0.0)
+    }
+
     /// How many days the colony could feed itself on what the beekeeper believes
     /// it is holding, taking the pessimistic end of both bands.
     ///
@@ -582,7 +626,7 @@ impl Observation {
 /// are what the player triages on, and they can be both wrong and missing: a
 /// colony nobody has looked at in a fortnight raises nothing at all, because
 /// there is nothing to raise it from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Concern {
     SuspectedQueenless,
     SwarmRisk,
@@ -594,6 +638,8 @@ pub enum Concern {
     LowStores,
     /// Projected laying room is nearly gone — swarm risk.
     Crowded,
+    /// Last inspected storage space is nearly gone.
+    StorageFull,
     /// Known queenless at the last visit.
     Queenless,
     /// The brood was short of pollen at the last visit.
@@ -608,7 +654,8 @@ impl Concern {
             Concern::Unseen => "never opened",
             Concern::Stale => "stale",
             Concern::LowStores => "stores low?",
-            Concern::Crowded => "crowded?",
+            Concern::Crowded => "laying space low?",
+            Concern::StorageFull => "storage space low?",
             Concern::Queenless => "queenless",
             Concern::PollenShort => "pollen short",
         }
@@ -622,7 +669,7 @@ impl Concern {
             Concern::Queenless => 0,
             Concern::LowStores => 1,
             Concern::PollenShort => 2,
-            Concern::Crowded => 3,
+            Concern::Crowded | Concern::StorageFull => 3,
             Concern::Unseen => 4,
             Concern::Stale => 5,
         }
@@ -681,6 +728,11 @@ impl Observation {
         {
             out.push(Concern::Crowded);
         }
+        if let Some(low) = self.storage_room(now).low()
+            && low < CROWDED_CELLS
+        {
+            out.push(Concern::StorageFull);
+        }
         if self.days_since(now).is_some_and(|d| d >= STALE_DAYS) {
             out.push(Concern::Stale);
         }
@@ -693,6 +745,77 @@ impl Observation {
 mod tests {
     use super::*;
 
+    #[test]
+    fn legacy_snapshots_do_not_invent_storage_space() {
+        let mut encoded = serde_json::to_value(snap(0, 1000.0, 1000.0)).unwrap();
+        encoded.as_object_mut().unwrap().remove("storage_room");
+        let snapshot: Snapshot = serde_json::from_value(encoded).unwrap();
+        let mut obs = Observation::default();
+        obs.inspect(snapshot);
+        assert_eq!(obs.storage_room(0), Estimate::Unknown);
+        assert!(!obs.concerns(0, 0.0, 0.0).contains(&Concern::StorageFull));
+    }
+
+    #[test]
+    fn projection_readiness_uses_the_same_field_specific_spaced_readings() {
+        let mut obs = Observation::default();
+        for tick in [0, TICKS_PER_DAY / 4, TICKS_PER_DAY / 2] {
+            obs.history.push(InspectionRecord {
+                reading: QuickReading {
+                    tick,
+                    food: 100.0,
+                    population: 1000.0,
+                },
+                brood: None,
+                queen: None,
+            });
+        }
+        let (_, readiness) = obs.forecast_with_readiness(TICKS_PER_DAY);
+        assert_eq!(
+            readiness[0],
+            ForecastReadiness::NeedsVisits {
+                collected: 2,
+                next_visit: TICKS_PER_DAY
+            }
+        );
+        assert_eq!(
+            readiness[2],
+            ForecastReadiness::NeedsVisits {
+                collected: 0,
+                next_visit: 0
+            }
+        );
+        obs.history.push(InspectionRecord {
+            reading: QuickReading {
+                tick: TICKS_PER_DAY,
+                food: 100.0,
+                population: 1000.0,
+            },
+            brood: Some(200.0),
+            queen: None,
+        });
+        let (projection, readiness) = obs.forecast_with_readiness(2 * TICKS_PER_DAY);
+        assert!(projection.food.value().is_some());
+        assert_eq!(readiness[1], ForecastReadiness::Ready);
+        assert!(matches!(
+            readiness[2],
+            ForecastReadiness::NeedsVisits { collected: 1, .. }
+        ));
+        let (projection, readiness) = obs.forecast_with_readiness(4 * TICKS_PER_DAY);
+        assert_eq!(projection.food, Estimate::Unknown);
+        assert_eq!(readiness[1], ForecastReadiness::Stale);
+        for record in &mut obs.history {
+            record.reading.food = if record.reading.tick == TICKS_PER_DAY / 2 {
+                1000.0
+            } else {
+                0.0
+            };
+        }
+        let (projection, readiness) = obs.forecast_with_readiness(2 * TICKS_PER_DAY);
+        assert_eq!(projection.food, Estimate::Unknown);
+        assert_eq!(readiness[1], ForecastReadiness::Uncertain);
+    }
+
     fn snap(tick: u64, population: f32, food: f32) -> Snapshot {
         Snapshot {
             tick,
@@ -700,6 +823,7 @@ mod tests {
             food,
             brood: 400.0,
             laying_room: 900.0,
+            storage_room: None,
             queenright: true,
             pollen_short: false,
         }

@@ -6,7 +6,7 @@ impl GuiApp {
     pub(super) fn staff_ui(&mut self, ui: &mut egui::Ui) {
         ui.label("Candidates refresh every 7 game days. First day's wages are paid on hire; transport is included.");
         for c in self.app.staff_candidates() {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(format!(
                     "{}: {}, ${}/day",
                     c.name,
@@ -44,6 +44,16 @@ impl GuiApp {
             self.app.apiary_name(station)));
         ui.label("Lower priority numbers run first. Manual queued jobs take precedence. Costs include supplies consumed.");
         ui.label("Harvest budgets limit jars at their shop cost; unpacked honey stays in bulk.");
+        ui.label("Super orders respond to recorded storage space, not brood congestion. Inspect brood frames and the excluder when laying space is low.");
+        ui.label("Storage space includes unused foundation: bees still need to draw it. A new empty super prevents another shortage-based order after the next inspection.");
+        if let Some(blocked) = &self.app.workforce.keepers[ki].blocked_order {
+            ui.label(format!(
+                "Blocked: {}. {} attempts; last {}. Retried each morning while idle.",
+                blocked.reason,
+                blocked.attempts,
+                self.app.when(blocked.last_tick)
+            ));
+        }
         let mut remove = None;
         let mut changed = false;
         for (i, order) in self.app.workforce.keepers[ki].orders.iter_mut().enumerate() {
@@ -87,6 +97,7 @@ impl GuiApp {
             }
         }
         if changed {
+            self.app.workforce.keepers[ki].blocked_order = None;
             self.app.mark_work_changed();
         }
     }

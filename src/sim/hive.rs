@@ -796,6 +796,10 @@ pub struct Hive {
     /// stays with the colony through a move or requeening.
     #[serde(default)]
     pub work_id: u64,
+    #[serde(default)]
+    split_sequence: u64,
+    #[serde(default)]
+    forage_storage_blocked: bool,
     pub pos: (i32, i32),
     pub frames: Vec<Frame>,
     pub counts: CombCounts,
@@ -1804,6 +1808,8 @@ impl Hive {
     fn empty(pos: (i32, i32), now: u64) -> Self {
         Hive {
             work_id: 0,
+            split_sequence: 0,
+            forage_storage_blocked: false,
             pos,
             frames: (0..NUM_FRAMES).map(|_| Frame::new()).collect(),
             counts: CombCounts::default(),
@@ -2055,15 +2061,26 @@ impl Hive {
             food: self.counts.food() as f32,
             brood: (self.counts.eggs + self.counts.larvae + self.counts.capped) as f32,
             laying_room: self.counts.comb as f32,
+            storage_room: None,
             queenright: !self.is_queenless(),
             pollen_short: self.pollen_short,
         }
     }
 
+    pub fn inspection_snapshot(&self, tick: u64) -> Snapshot {
+        let mut snapshot = self.snapshot(tick);
+        snapshot.laying_room = self.frames[..self.queen_frame_limit()]
+            .iter()
+            .map(|f| f.count(Cell::is_comb))
+            .sum::<usize>() as f32;
+        snapshot.storage_room = Some((self.counts.comb + self.counts.bare) as f32);
+        snapshot
+    }
+
     /// Open the hive up and record what is inside. Costs the player working
     /// time, charged by the caller.
     pub fn inspect(&mut self, tick: u64) {
-        let snap = self.snapshot(tick);
+        let snap = self.inspection_snapshot(tick);
         self.obs.inspect(snap);
     }
 
@@ -2142,9 +2159,15 @@ impl Hive {
         let mut child = Hive::new_split(pos, now);
         // The nucleus rears its queen from the parent's eggs, so she is her
         // daughter, and starts laying when the queenless spell runs out.
+        self.split_sequence += 1;
+        let maturity = child.queenless_until.unwrap_or(now);
+        // A persisted per-parent sequence also covers direct splits outside keeper jobs.
+        let seed = self.queen.id
+            ^ maturity.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ self.split_sequence.wrapping_mul(0xD1B5_4A32_D192_ED03);
         child.queen = self
             .queen
-            .daughter(child.queenless_until.unwrap_or(now), self.drones.traits);
+            .daughter_seeded(maturity, self.drones.traits, seed);
         child.drones = self.drones;
         let center: Vec2 = pos.into();
 

@@ -8,6 +8,7 @@
 //! weighs the stores, a counter watches the entrance), which stay bright while
 //! the rest of the row fades.
 
+use super::colors;
 use egui::{Color32, RichText};
 
 use crate::app::App;
@@ -48,7 +49,9 @@ fn concern_color(c: Concern) -> Color32 {
         Concern::Queenless | Concern::SuspectedQueenless => BAD,
         Concern::LowStores => WARN,
         Concern::PollenShort => Color32::from_rgb(232, 146, 40),
-        Concern::Crowded | Concern::SwarmRisk => Color32::from_rgb(235, 190, 90),
+        Concern::Crowded | Concern::StorageFull | Concern::SwarmRisk => {
+            Color32::from_rgb(235, 190, 90)
+        }
         Concern::Unseen => Color32::from_rgb(130, 160, 220),
         Concern::Stale => Color32::from_rgb(140, 140, 150),
     }
@@ -74,12 +77,18 @@ fn hours(ticks: u64) -> f32 {
 pub fn economy(ui: &mut egui::Ui, app: &App) {
     wallet_line(ui, app);
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(format!("fees ${}/season", app.season_fees())).color(DIM))
-            .on_hover_text(
-                "Hive levy on every colony plus a site fee on every yard, due as each season turns",
-            );
-        ui.label(RichText::new(format!("round {:.0} jars/day", app.retail_demand())).color(DIM))
-            .on_hover_text("Jars a day your customers will take. Keep them supplied and it grows");
+        ui.label(
+            RichText::new(format!("fees ${}/season", app.season_fees()))
+                .color(colors::readable(ui, DIM)),
+        )
+        .on_hover_text(
+            "Hive levy on every colony plus a site fee on every yard, due as each season turns",
+        );
+        ui.label(
+            RichText::new(format!("round {:.0} jars/day", app.retail_demand()))
+                .color(colors::readable(ui, DIM)),
+        )
+        .on_hover_text("Jars a day your customers will take. Keep them supplied and it grows");
     });
     winter_losses(ui, app);
 }
@@ -118,29 +127,33 @@ fn winter_losses(ui: &mut egui::Ui, app: &App) {
         format!("Colonies lost each winter, out of those alive as it began\n{history}")
     };
     let bad = last.is_some_and(|w| w.loss_rate() > 0.2);
-    ui.label(RichText::new(parts.join(" · ")).color(if bad { BAD } else { DIM }))
-        .on_hover_text(tip);
+    ui.label(
+        RichText::new(parts.join(" · ")).color(colors::readable(ui, if bad { BAD } else { DIM })),
+    )
+    .on_hover_text(tip);
 }
 
 /// The compact form of [`economy`]: one row of wallet, debt and the cash and
 /// honey rates. The top bar shows this much of the books on every screen; the
 /// status panel follows it with the fees and the retail round.
 pub fn wallet_line(ui: &mut egui::Ui, app: &App) {
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
         ui.label(
             RichText::new(format!("${}", app.wallet))
                 .strong()
-                .color(WARN),
+                .color(colors::readable(ui, WARN)),
         );
         if app.arrears > 0 {
-            ui.label(RichText::new(format!("owing ${}", app.arrears)).color(BAD));
+            ui.label(
+                RichText::new(format!("owing ${}", app.arrears)).color(colors::readable(ui, BAD)),
+            );
         }
         match app.rates() {
             Some((cash, honey, days)) => {
                 ui.label(
                     RichText::new(format!("{cash:+.0}/day"))
                         .strong()
-                        .color(if cash >= 0.0 { GOOD } else { BAD }),
+                        .color(colors::readable(ui, if cash >= 0.0 { GOOD } else { BAD })),
                 )
                 .on_hover_text(format!(
                     "Change in cash (less debt) over the last {days} days"
@@ -150,12 +163,12 @@ pub fn wallet_line(ui: &mut egui::Ui, app: &App) {
                         "honey {:+.1} kg/day",
                         crate::sim::scale::honey_kg(honey)
                     ))
-                    .color(DIM),
+                    .color(colors::readable(ui, DIM)),
                 )
                 .on_hover_text("Honey on the comb, in bulk and in jars, across the operation");
             }
             None => {
-                ui.label(RichText::new("rates pending").color(DIM));
+                ui.label(RichText::new("rates pending").color(colors::readable(ui, DIM)));
             }
         }
     });
@@ -177,7 +190,7 @@ pub fn draw(ui: &mut egui::Ui, app: &App) -> Option<OpAction> {
             "What you believe is in each colony, from the last time it was opened. \
              Readings fade as they age; only fitted instruments stay sharp.",
         )
-        .color(DIM),
+        .color(colors::readable(ui, DIM)),
     );
     if let Some(&(ai, hi)) = colonies.get(app.op_sel) {
         let keeper = &app.workforce.keepers[app.workforce.selected];
@@ -196,7 +209,7 @@ pub fn draw(ui: &mut egui::Ui, app: &App) -> Option<OpAction> {
             keeper.name,
             keeper.utilisation() * 100.0
         ));
-        ui.label(RichText::new(s).color(DIM));
+        ui.label(RichText::new(s).color(colors::readable(ui, DIM)));
     }
     ui.separator();
 
@@ -218,7 +231,7 @@ pub fn draw(ui: &mut egui::Ui, app: &App) -> Option<OpAction> {
                     ui.label(
                         RichText::new(h)
                             .strong()
-                            .color(Color32::from_rgb(180, 180, 195)),
+                            .color(colors::readable(ui, Color32::from_rgb(180, 180, 195))),
                     );
                 }
                 ui.end_row();
@@ -244,7 +257,10 @@ pub fn draw(ui: &mut egui::Ui, app: &App) -> Option<OpAction> {
                         if obs.gateway { " [G]" } else { "" }
                     );
                     if ui
-                        .selectable_label(i == app.op_sel, RichText::new(name).color(faded))
+                        .selectable_label(
+                            i == app.op_sel,
+                            RichText::new(name).color(colors::readable(ui, faded)),
+                        )
                         .clicked()
                     {
                         action = Some(OpAction::Select(i));
@@ -253,7 +269,10 @@ pub fn draw(ui: &mut egui::Ui, app: &App) -> Option<OpAction> {
                     let pop = obs.population_measured(now, true_pop);
                     ui.label(
                         RichText::new(pop.label_with_unit(units::frames_of_bees_short, "fr"))
-                            .color(if obs.counter { INSTRUMENT } else { faded }),
+                            .color(colors::readable(
+                                ui,
+                                if obs.counter { INSTRUMENT } else { faded },
+                            )),
                     )
                     .on_hover_text(match pop.value() {
                         Some(v) => format!(
@@ -265,8 +284,9 @@ pub fn draw(ui: &mut egui::Ui, app: &App) -> Option<OpAction> {
                     });
                     let food = obs.food_measured(now, true_food);
                     ui.label(
-                        RichText::new(food.label_with_unit(units::honey_kg_short, "kg"))
-                            .color(if obs.scale { INSTRUMENT } else { faded }),
+                        RichText::new(food.label_with_unit(units::honey_kg_short, "kg")).color(
+                            colors::readable(ui, if obs.scale { INSTRUMENT } else { faded }),
+                        ),
                     );
 
                     // Days of food: the figure that says whether to drive out
@@ -278,11 +298,11 @@ pub fn draw(ui: &mut egui::Ui, app: &App) -> Option<OpAction> {
                         Some(d) => (format!("{d:.0}d"), faded),
                         None => ("?".to_string(), DIM),
                     };
-                    ui.label(RichText::new(days).color(days_color));
+                    ui.label(RichText::new(days).color(colors::readable(ui, days_color)));
                     let brood = obs.brood(now);
                     ui.label(
                         RichText::new(brood.label_with_unit(units::frames_of_brood_short, "fr"))
-                            .color(faded),
+                            .color(colors::readable(ui, faded)),
                     )
                     .on_hover_text(match brood.value() {
                         Some(v) => format!(
@@ -298,11 +318,14 @@ pub fn draw(ui: &mut egui::Ui, app: &App) -> Option<OpAction> {
                         .days_since(now)
                         .map(ago)
                         .unwrap_or_else(|| "never".into());
-                    ui.label(RichText::new(seen).color(DIM));
+                    ui.label(RichText::new(seen).color(colors::readable(ui, DIM)));
 
                     ui.horizontal(|ui| {
                         for c in obs.concerns(now, true_food, true_pop).iter().take(2) {
-                            ui.label(RichText::new(c.label()).color(concern_color(*c)));
+                            ui.label(
+                                RichText::new(c.label())
+                                    .color(colors::readable(ui, concern_color(*c))),
+                            );
                         }
                     });
 

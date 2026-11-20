@@ -45,6 +45,11 @@ times, retail margins and new feeding-order defaults were tuned against
 deterministic budgets. See [§16](#16-measured-business-balance--10-november-2026)
 for before/after accounting and the remaining playtest uncertainties.
 
+**20 November breeding and finishing pass:** GUI queen rearing is implemented
+under **Keepers > Queen breeding**; see the updated phase 2 in §11. A bounded
+two-year simulation pass and Chromium persistence/error-path checks are recorded
+in `FUTURE-WORK.md` and `BROWSER.md`. Human playtesting is still outstanding.
+
 ---
 
 ## 1. Guiding principles
@@ -866,14 +871,30 @@ Later, the mainland supplier (§10) offers cheaper queens with higher trait
 variance and the varroa risk.
 
 ### Phase 2 — breeding your own
-- **Unlock:** record keeping plus a "queen rearing" upgrade.
-- **Rearing:** choose a breeder colony. A rearing job produces N virgin queens
-  per batch over about two game-weeks.
-- **Mating:** a virgin's traits mix her mother's with the local drone pool.
-  The drone pool is the average of all colonies within mating range,
-  **including wild colonies** (§12).
-- **Risk:** queens can be lost on their mating flights.
-- **Surplus:** extra queens can be sold.
+**Built, 20 November 2026** (`src/app/breeding.rs`, `src/gui/breeding.rs`).
+- **Unlock:** record keeping plus the $500 queen-rearing upgrade.
+- **Rearing:** select a breeder hive with a laying queen and eggs/larvae.
+  A $80 keeper job takes four working hours before skill/temper modifiers.
+  It starts four virgins: ten game-days rearing, then four to mating age.
+  The keeper is free during development. One active batch per breeder,
+  including after moving the breeder to another yard.
+- **Mating:** wait for dry daylight at least 12 C in spring/summer. Daughters
+  inherit independently from the captured mother and the grafting yard's
+  current local drone pool, including wild colonies. Mother replacement before
+  grafting fails the job; replacement afterwards does not change the batch.
+- **Risk:** each virgin has a 10% mating-flight loss chance, disclosed before
+  queueing. `MATING_LOSS_PERCENT` is the single balance switch: **set it to 0
+  for every queen to return**, including batches already underway. Losses do
+  not refund the batch fee; results appear in Job results.
+- **Use/surplus:** mated queens stay at their nursery yard. Queue a two-hour
+  introduction to the selected hive, or a one-hour sale for $60. Up-front jobs
+  reserve the actual queen; cancellation or a failed target returns her.
+  Pay-later jobs may lose their chosen queen to an earlier job and then fail.
+- **Persistence/simplifications:** upgrades, batches, seeds, lineage, inventory
+  and reserved queens survive saves. Nursery support is included in the fee:
+  moving/losing the breeder after grafting does not destroy the nursery.
+  Waiting virgins and stored mated queens do not expire. Queens cannot yet be
+  shipped between yards as inventory; they can move inside requeened hives.
 
 **Drone pool — built** (`src/sim/drones.rs`). Every daughter (split, swarm,
 failed cut-out, wild swarm) takes half her traits from her mother and half
@@ -892,8 +913,8 @@ from the pool where she mates:
   swirling dots over explored DCAs on afternoons (11:00–18:00). Measured: a
   wild colony's drone output rises from 0.2 to 0.6–0.8 colonies' worth over
   the 2–4 days before it swarms, so a thickening swirl foreshadows a swarm.
-- Still to do: the unlock, rearing jobs, mating-flight losses and surplus
-  sales. All the numbers above belong in the balance pass.
+- The unlock, rearing jobs, mating-flight losses and surplus sales are now
+  implemented above. These numbers still need player-led balance assessment.
 
 ### Data
 - `Queen { age, traits: [f32; 3], lineage: Option<QueenId>, marked: bool }`
@@ -1094,7 +1115,7 @@ milestones or permits.
 7. **Genetics phase 1** (§11, built), then **varietal honey** (§7, built),
    then the **flow calendar + migration** (§8, built).
 8. **Contracts / milestones** (§13, core built).
-9. **Genetics phase 2**, then **varroa via mainland queens**.
+9. **Genetics phase 2** (built), then **varroa via mainland queens** (deferred).
 
 ### Smaller deferred items
 - ~~Taper seasonal laying (`egg_rate` per season)~~: done. The queen's rate is

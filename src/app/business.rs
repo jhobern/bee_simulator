@@ -119,6 +119,13 @@ impl App {
         }
     }
 
+    pub fn deliverable_honey(&self, variety: Honey) -> u64 {
+        self.apiaries
+            .iter()
+            .map(|a| u64::from(a.stores.honey_of(variety)))
+            .sum()
+    }
+
     fn deliver_honey_contract(&mut self, id: u64) -> Result<(), String> {
         let index = self
             .business
@@ -133,11 +140,7 @@ impl App {
         let ContractKind::Honey { variety, units } = c.kind else {
             return Err("Pollination contracts complete automatically at the orchard".into());
         };
-        let available: u64 = self
-            .apiaries
-            .iter()
-            .map(|a| u64::from(a.stores.honey_of(variety)))
-            .sum();
+        let available = self.deliverable_honey(variety);
         if available < u64::from(units) {
             return Err("Not enough unreserved bulk honey of this variety".into());
         }

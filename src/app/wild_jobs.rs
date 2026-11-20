@@ -43,7 +43,7 @@ impl App {
 
     /// Every colony flying drones: the player's yards and the living wild.
     /// Hives on the road fly none.
-    fn drone_sources(&self) -> Vec<drones::Source> {
+    pub(super) fn drone_sources(&self) -> Vec<drones::Source> {
         let own = self.apiaries.iter().flat_map(|ap| {
             ap.hives.iter().map(|h| drones::Source {
                 pos: ap.pos,

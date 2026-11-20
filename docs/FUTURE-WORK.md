@@ -12,7 +12,85 @@ A rule that governs this file as much as the code: **nobody working on this
 project can see the screen.** "It looks better" is never evidence. Where a number
 appears below it was measured, and where something is a guess it says so.
 
-Current as of **10 November 2026**.
+Current as of **20 November 2026**.
+
+### Ordinary-budget playtest follow-up
+
+[PLAYTEST-FOLLOW-UP.md](PLAYTEST-FOLLOW-UP.md) contains seven scoped,
+implemented plans: control/readout contrast, completion-skip stopping
+behavior, harvest output/contract clarity, monitoring feedback, desktop
+navigation, the exposed itinerary ID suffix, and duplicate queen identities
+from simultaneous splits. Each includes implementation boundaries and
+acceptance criteria and verification limits. Both bugs are fixed; old saved
+queens are not rewritten. Remaining work is human evaluation of readability,
+enjoyment and remote-yard instrument value, plus physical-device/scaling and
+long-session browser coverage. No price or simulation rebalance is justified
+by the short playtest alone.
+
+### Year-plus-season follow-up and downloadable builds
+
+[YEAR-PLAYTEST-FOLLOW-UP.md](YEAR-PLAYTEST-FOLLOW-UP.md) records six completed
+improvements following a normal-budget 60-day coastal browser campaign:
+consistent bee counts, completion skipping with idle colleagues, separate
+laying/storage advice, grouped alerts and visible blocked orders, pinned
+calendar months and viewport-resize recovery. The campaign crossed the new
+year with two surviving colonies and no reproduced annual-rollover defect;
+it does not settle regional balance, winter difficulty or forecast value.
+Remaining work is broader regional/human gameplay and physical-device review,
+not another implementation pass on those six findings.
+
+The cross-platform workflow and [download instructions](DOWNLOADS.md) are
+ready. Linux GUI and portable web release builds were verified locally;
+macOS Intel/Apple Silicon and Windows need their first GitHub runner builds
+and platform runtime checks after pushing. Signing/notarization, installers,
+automatic Releases and website deployment are not configured.
+
+### Bounded finishing pass — 20 November
+
+Queen breeding is implemented; mechanics and the zero-mating-loss switch are
+in `ROADMAP.md` §11. Its initial prices, delays and lack of inventory expiry
+still need human judgement.
+
+`cargo test --release --locked --no-default-features --lib
+multi_season_finishing_report -- --ignored --nocapture` runs two years through
+the actual world/economy/keeper/breeding loops, not just accounting formulas.
+These are seeded **64x64 procedural fixtures**, starting with $10,000,
+established colonies, 1,000 jars, 12 spare boxes and an extractor; records,
+breeding and sensors are then purchased. They do not measure a normal
+new-game purchase budget or representative Tasmania routes.
+
+| Two-year result | Seed 42: one colony, player | Seed 7: four colonies, player + hired junior |
+|---|---:|---:|
+| Surviving colonies | 1/1 | 4/4 |
+| Ending wallet | $13,649 | $4,093 |
+| Jars sold | 224 | 0 |
+| Completed keeper jobs | 68 | 223 |
+| Queens queued for sale | 10 | 12 |
+| Queenright acoustic warnings / sampled colony-days | 7/96 | 14/378 |
+| One-day food projections containing observed food | 16/22 | 139/143 |
+| Single-box brood bands containing observed brood | 8/8 | 291/292 |
+
+The junior reached Experienced by year one and Expert by year two.
+Fifty contract offers appeared in each run, but fulfilling contracts and
+route quality were not assessed. Four colonies surviving without a sale is
+not evidence of a profitable yard. Sparse forecasts and different warning
+rates are reasons for human evaluation, not grounds to retune forage or claim
+calibrated confidence. No economic/sensor constants were changed by this pass.
+
+The full GUI-enabled library suite passed (807 tests, 32 deliberately ignored),
+including breeding jobs/reservations and management layouts. Chromium exercised
+upgrade purchase, grafting, saved queues and mature queens, plus a 184-second
+256x run (over two game-years). Storage-denial and asynchronous quota error
+paths were fault-injected and visibly reported; durable data survived the
+aborted write. See `BROWSER.md` for limitations, including the unresolved
+intermittent automation stall and unverified mobile usability.
+
+The subsequent menu/control audit fixed moving shop/instrument/time controls,
+viewport overflow, narrow sidebar clipping, popup footers and split-control
+scrolling. Save-menu confirmations preserve independent scroll state. Real
+Chromium interactions at 360x360 and 480x360 confirmed scrolled actions,
+scrollbar dragging and save-menu cancellation; see `BROWSER.md` for coverage.
+This improves narrow-window access but does not replace human/touch review.
 
 ### Business systems follow-up
 
@@ -38,8 +116,9 @@ systems are now described at the top of `ROADMAP.md`. Still outstanding:
   with 20 jobs each, expanded management sections and scrolling to job results.
   Nearby map markers now group around the selected keeper rather than pushing
   later staff offscreen. These checks are not a human visual review.
-- Browser follow-up: Firefox/Safari/WebKit, touch devices and storage-denial/
-  quota-error runtime coverage. Production Chromium canvas, business controls
+- Browser follow-up: Safari/WebKit, real touch devices and actual storage-
+  exhaustion coverage. Chromium fault-injected denial/quota paths and earlier
+  Firefox checks are documented in `BROWSER.md`. Production Chromium canvas, business controls
   and IndexedDB reload/load persistence are verified; see
   [browser build and validation instructions](BROWSER.md). Human visual
   review and low-end device performance testing remain outstanding. A later
@@ -796,7 +875,8 @@ Built as ROADMAP §11 "Drone pool — built" describes. Still open:
   tessellation): dots ~0.57 ms, darts ~0.43 ms, sprites ~0.40 ms. The ~5 ms
   for darts recorded earlier does not reproduce, so they need no speed-up.
 - Balance pass on `MATING_RANGE`, `BACKGROUND`, `FERAL`, `DCA_*`.
-- The rest of genetics phase 2: unlock, rearing jobs, mating losses, surplus.
+- Genetics phase 2 is implemented; player balance of rearing costs/delays,
+  mating losses and surplus sales remains.
 
 ### Overworld map and wild-nest polish — done, owner eye-check pending
 

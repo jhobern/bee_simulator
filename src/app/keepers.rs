@@ -5,7 +5,9 @@ use super::staff::{Belief, Skill, StandingOrder};
 use super::*;
 use crate::sim::interior::{FRAMES_PER_BOX, MAX_BOXES};
 use crate::sim::observation::Concern;
+mod alerts;
 mod reservations;
+pub use alerts::{BlockedOrder, InspectionAlert};
 #[cfg(test)]
 mod tests;
 mod wild_work;
@@ -36,6 +38,15 @@ pub enum Work {
         max_jars: Option<u32>,
     },
     Requeen(QueenGrade),
+    RearQueens {
+        mother: u64,
+    },
+    RequeenReared {
+        queen: u64,
+    },
+    SellRearedQueen {
+        queen: u64,
+    },
     Split {
         slots: Vec<Option<usize>>,
         queen: Option<QueenGrade>,
@@ -63,6 +74,7 @@ pub enum Work {
 pub enum FollowCondition {
     LowStores,
     Crowded,
+    StorageFull,
     Queenless,
     PollenShort,
 }
@@ -71,7 +83,8 @@ impl FollowCondition {
     pub fn label(self) -> &'static str {
         match self {
             Self::LowStores => "stores low",
-            Self::Crowded => "crowded",
+            Self::Crowded => "laying space low",
+            Self::StorageFull => "storage space low",
             Self::Queenless => "queenless",
             Self::PollenShort => "pollen short",
         }
@@ -86,6 +99,7 @@ impl FollowCondition {
         let concern = match self {
             Self::LowStores => Concern::LowStores,
             Self::Crowded => Concern::Crowded,
+            Self::StorageFull => Concern::StorageFull,
             Self::Queenless => Concern::Queenless,
             Self::PollenShort => Concern::PollenShort,
         };
@@ -122,6 +136,9 @@ impl Work {
             Self::Upgrade => "Upgrade woodenware",
             Self::Harvest { .. } => "Harvest and pack",
             Self::Requeen(_) => "Requeen",
+            Self::RearQueens { .. } => "Start queen batch",
+            Self::RequeenReared { .. } => "Introduce reared queen",
+            Self::SellRearedQueen { .. } => "Sell reared queen",
             Self::Split { .. } => "Split colony",
             Self::SwapFrame { .. } => "Move frame",
             Self::MoveBox { .. } => "Move box",
@@ -139,7 +156,8 @@ impl Work {
             Self::Inspect => TICKS_PER_DAY / 6,
             Self::Split { .. } => TICKS_PER_DAY / 3,
             Self::Harvest { frames, .. } => (frames.len() as u64 * TICKS_PER_DAY / 48).max(1),
-            Self::Upgrade | Self::Requeen(_) => TICKS_PER_DAY / 12,
+            Self::RearQueens { .. } => TICKS_PER_DAY / 6,
+            Self::Upgrade | Self::Requeen(_) | Self::RequeenReared { .. } => TICKS_PER_DAY / 12,
             _ => TICKS_PER_DAY / 24,
         }
     }
@@ -154,6 +172,16 @@ pub struct Assignment {
     pub reserved: Option<Reservation>,
     #[serde(default)]
     pub automatic: bool,
+}
+
+pub struct HarvestPreview {
+    pub frames: usize,
+    pub harvested: u32,
+    pub nectar_lost: u32,
+    pub food_left: u32,
+    pub jars_available: u32,
+    pub packed: u32,
+    pub bulk_after: u32,
 }
 
 impl Assignment {
@@ -178,6 +206,8 @@ pub struct Reservation {
     pub jars: u32,
     #[serde(default)]
     pub honey: Vec<(Honey, u32)>,
+    #[serde(default)]
+    pub queen: Option<Queen>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,6 +256,8 @@ pub struct Keeper {
     pub beliefs: Vec<Belief>,
     #[serde(default)]
     pub orders: Vec<StandingOrder>,
+    #[serde(default)]
+    pub blocked_order: Option<BlockedOrder>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -252,6 +284,12 @@ pub struct WorkNotice {
     pub message: String,
     pub failed: bool,
     pub follow_up: Option<Assignment>,
+    #[serde(default)]
+    pub target: Option<(usize, u64)>,
+    #[serde(default)]
+    pub repeats: u32,
+    #[serde(default)]
+    pub last_tick: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -271,6 +309,10 @@ pub struct Workforce {
     pub forecast: Option<super::records::SeasonalForecast>,
     #[serde(default)]
     pub hired_candidates: Vec<u64>,
+    #[serde(default)]
+    pub breeding: super::breeding::Breeding,
+    #[serde(default)]
+    pub inspection_alerts: Vec<InspectionAlert>,
 }
 
 impl Workforce {
@@ -292,17 +334,59 @@ impl Workforce {
                 jobs_done: 0,
                 beliefs: Vec::new(),
                 orders: Vec::new(),
+                blocked_order: None,
             }],
             ..Self::default()
         }
     }
 
-    pub fn all_busy(&self) -> bool {
-        !self.keepers.is_empty() && self.keepers.iter().all(Keeper::busy)
+    pub fn any_busy(&self) -> bool {
+        self.keepers.iter().any(Keeper::busy)
     }
 }
 
 impl App {
+    pub fn harvest_preview(&self, job: &Assignment) -> Result<HarvestPreview, String> {
+        let Work::Harvest { frames, .. } = &job.work else {
+            return Err("Not a harvest job".into());
+        };
+        let hi = self.work_hive(job)?;
+        let ap = &self.apiaries[job.apiary];
+        let hive = &ap.hives[hi];
+        if !ap.stores.extractor {
+            return Err("No extractor at this yard".into());
+        }
+        if frames.is_empty() || frames.iter().any(|&fi| fi >= hive.frames.len()) {
+            return Err("No valid harvest frames selected".into());
+        }
+        let mut stores = ap.stores.clone();
+        let mut harvested = 0;
+        let mut nectar_lost = 0;
+        let unique: std::collections::BTreeSet<_> = frames.iter().copied().collect();
+        for &fi in &unique {
+            let amount = hive.frame_honey(fi);
+            if amount > 0 {
+                stores.add_honey(hive.frame_variety(fi), amount);
+                harvested += amount;
+                nectar_lost += hive.frame_nectar(fi);
+            }
+        }
+        let packed = if harvested > 0 {
+            Self::packable(&stores).min(job.packing_limit())
+        } else {
+            0
+        };
+        Ok(HarvestPreview {
+            frames: unique.len(),
+            harvested,
+            nectar_lost,
+            food_left: hive.counts.food().saturating_sub(harvested + nectar_lost),
+            jars_available: stores.jars,
+            packed,
+            bulk_after: stores.honey - packed * HONEY_PER_JAR,
+        })
+    }
+
     pub fn work_target(&mut self, ai: usize, hi: usize) -> Result<u64, String> {
         let hive = self
             .apiaries
@@ -319,7 +403,10 @@ impl App {
     pub(super) fn work_hive(&self, job: &Assignment) -> Result<usize, String> {
         if matches!(
             job.work,
-            Work::Visit | Work::Pack | Work::Install(Instrument::Gateway)
+            Work::Visit
+                | Work::Pack
+                | Work::Install(Instrument::Gateway)
+                | Work::SellRearedQueen { .. }
         ) {
             return self
                 .apiaries
@@ -344,7 +431,10 @@ impl App {
     pub fn queue_work(&mut self, ai: usize, hi: usize, work: Work) {
         let target = if matches!(
             work,
-            Work::Visit | Work::Pack | Work::Install(Instrument::Gateway)
+            Work::Visit
+                | Work::Pack
+                | Work::Install(Instrument::Gateway)
+                | Work::SellRearedQueen { .. }
         ) {
             Ok(0)
         } else {
@@ -366,7 +456,13 @@ impl App {
     }
 
     pub fn enqueue(&mut self, mut job: Assignment) -> Result<(), String> {
-        self.work_hive(&job)?;
+        let hi = self.work_hive(&job)?;
+        if let Work::RearQueens { mother } = job.work {
+            self.rearing_precheck(job.apiary, hi, mother)?;
+        }
+        if let Work::RequeenReared { queen } | Work::SellRearedQueen { queen } = job.work {
+            self.reared_queen_index(job.apiary, queen)?;
+        }
         if let Work::InspectThen { work, .. } = &job.work
             && !work.can_follow_inspection()
         {
@@ -496,9 +592,15 @@ impl App {
             .get(job.apiary)
             .map(|_| self.apiary_name(job.apiary))
             .unwrap_or_else(|| "Removed yard".into());
+        if let Work::SellRearedQueen { queen } = job.work {
+            return format!("Sell queen {:06X}: {yard}", queen & 0xFFFFFF);
+        }
         if matches!(
             job.work,
-            Work::Visit | Work::Pack | Work::Install(Instrument::Gateway)
+            Work::Visit
+                | Work::Pack
+                | Work::Install(Instrument::Gateway)
+                | Work::SellRearedQueen { .. }
         ) {
             return format!("{}: {yard}", job.work.name());
         }
@@ -509,6 +611,8 @@ impl App {
             .work_hive(job)
             .map_or_else(|_| "departed colony".into(), |h| format!("hive {}", h + 1));
         let action = match job.work {
+            Work::Harvest { .. } if job.packing_limit() == 0 => "Harvest into bulk".into(),
+            Work::RequeenReared { queen } => format!("Introduce queen {:06X}", queen & 0xFFFFFF),
             Work::Install(Instrument::Probe { box_index }) => {
                 format!("Install probe in box {}", box_index + 1)
             }
@@ -578,7 +682,11 @@ impl App {
         let skill = self.workforce.keepers[keeper].skill.duration_factor();
         if matches!(
             job.work,
-            Work::Visit | Work::Wild { .. } | Work::Pack | Work::Install(Instrument::Gateway)
+            Work::Visit
+                | Work::Wild { .. }
+                | Work::Pack
+                | Work::Install(Instrument::Gateway)
+                | Work::SellRearedQueen { .. }
         ) {
             return (job.work.ticks() as f32 * skill).ceil().max(1.0) as u64;
         }
@@ -760,7 +868,7 @@ impl App {
                     Work::Feed
                 } else if concerns.contains(&Concern::PollenShort) {
                     Work::Patty
-                } else if concerns.contains(&Concern::Crowded) {
+                } else if concerns.contains(&Concern::StorageFull) {
                     Work::AddBox {
                         deep: true,
                         tier: 0,
@@ -778,14 +886,26 @@ impl App {
         } else {
             None
         };
-        let alert = failed || follow_up.is_some();
-        self.workforce.notices.push_back(WorkNotice {
-            tick: self.clock.tick,
-            keeper,
-            message: message.clone(),
-            failed,
-            follow_up,
-        });
+        let repeated = failed && job.automatic && self.record_blocked_order(keeper, job, &message);
+        let inspection_alert = !failed
+            && matches!(job.work, Work::Inspect | Work::InspectThen { .. })
+            && self.inspection_needs_alert(job);
+        let alert = (failed && !repeated) || inspection_alert;
+        if !failed && job.automatic {
+            self.workforce.keepers[keeper].blocked_order = None;
+        }
+        if !repeated {
+            self.workforce.notices.push_back(WorkNotice {
+                tick: self.clock.tick,
+                keeper,
+                message: message.clone(),
+                failed,
+                follow_up,
+                target: Some((job.apiary, job.hive)),
+                repeats: 0,
+                last_tick: None,
+            });
+        }
         while self.workforce.notices.len() > 100 {
             self.workforce.notices.pop_front();
         }
@@ -797,7 +917,9 @@ impl App {
         if !self.workforce.keepers[keeper].busy() {
             self.workforce.keepers[keeper].idle_since = self.clock.tick;
         }
-        self.set_toast(message);
+        if !repeated {
+            self.set_toast(message);
+        }
         if alert && self.workforce.pause_on_alert {
             if self.speed != Speed::Paused {
                 self.last_speed = self.speed;
@@ -830,6 +952,21 @@ impl App {
         let ai = job.apiary;
         match &job.work {
             Work::Visit => {}
+            Work::RearQueens { mother } => return self.start_queen_batch(ai, hi, *mother),
+            Work::RequeenReared { queen } => {
+                let i = self.reared_queen_index(ai, *queen)?;
+                let queen = self.workforce.breeding.queens.remove(i).queen;
+                self.apiaries[ai].hives[hi].requeen(queen);
+            }
+            Work::SellRearedQueen { queen } => {
+                let i = self.reared_queen_index(ai, *queen)?;
+                self.workforce.breeding.queens.remove(i);
+                self.wallet += super::breeding::REARED_QUEEN_PRICE;
+                return Ok(format!(
+                    "Reared queen sold for ${}",
+                    super::breeding::REARED_QUEEN_PRICE
+                ));
+            }
             Work::Install(instrument) => return self.install_instrument(ai, hi, *instrument),
             Work::MarkQueen => {
                 if self.current_hive().is_queenless() {
@@ -842,6 +979,16 @@ impl App {
             }
             Work::QuickInspect => {
                 self.record_inspection(ai, hi, true, keeper);
+                let reading = self.apiaries[ai].hives[hi]
+                    .obs
+                    .quick
+                    .expect("inspection just recorded");
+                return Ok(format!(
+                    "{} completed: {} bees; {} food. Brood not checked.",
+                    self.work_label(job),
+                    crate::units::bee_count(reading.population),
+                    crate::units::honey_mass(reading.food)
+                ));
             }
             Work::Pack => {
                 if Self::packable(&self.apiaries[ai].stores) == 0 {
@@ -858,7 +1005,30 @@ impl App {
                     hive.counts.food() as f32,
                     hive.population() as f32,
                 );
-                return Ok(format!("{} completed: {concerns:?}", self.work_label(job)));
+                let reading = hive.obs.last.expect("inspection just recorded");
+                let advice = if concerns.contains(&Concern::Crowded) {
+                    " Check brood frames and the excluder: a super above it does not open laying space."
+                } else if concerns.contains(&Concern::StorageFull) {
+                    " Add storage space or harvest eligible capped frames."
+                } else {
+                    ""
+                };
+                let concerns = if concerns.is_empty() {
+                    "No concerns found".into()
+                } else {
+                    concerns
+                        .iter()
+                        .map(|c| c.label())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                return Ok(format!(
+                    "{} completed: {} bees; {} food; {} brood. {concerns}.{advice}",
+                    self.work_label(job),
+                    crate::units::bee_count(reading.population),
+                    crate::units::honey_mass(reading.food),
+                    crate::units::frames_of_brood(reading.brood)
+                ));
             }
             Work::Feed | Work::Patty => {
                 let (cost, amount) = if matches!(job.work, Work::Feed) {

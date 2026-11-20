@@ -441,11 +441,14 @@ impl Hive {
             }
             placed += got;
         }
-        if placed < requested {
+        if placed < requested && !self.forage_storage_blocked {
             self.note(
                 MsgLevel::Notice,
                 "Comb full \u{2014} nowhere to store forage",
             );
+        }
+        if requested > 0 {
+            self.forage_storage_blocked = placed < requested;
         }
         for news in sightings {
             match self.known_flowers.iter_mut().find(|m| m.tile == news.tile) {
