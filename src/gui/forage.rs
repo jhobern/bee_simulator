@@ -968,7 +968,8 @@ fn draw_ground(painter: &Painter, rect: Rect, horizon: f32, air: &Air, base: Col
     for i in 0..150u32 {
         let x = rect.left() + rect.width() * rnd(seed, i + 3700);
         let h = 1.2 + 3.2 * rnd(seed, i + 3800);
-        let y = horizon + (rnd(seed, i + 3850) - 0.4) * 2.5;
+        // Keep the foliage overlapping the ground even without a ridge behind it.
+        let y = horizon + rnd(seed, i + 3850) * 1.5;
         blob(
             painter,
             pos2(x, y - h * 0.25),
@@ -4356,6 +4357,35 @@ pub(crate) mod tests {
     fn measure_rect() -> (Rect, f32) {
         let rect = Rect::from_min_size(Pos2::ZERO, MEASURE);
         (rect, rect.top() + rect.height() * 0.56)
+    }
+
+    #[test]
+    fn distant_scrub_meets_the_ground_without_hills() {
+        let air = Air::new(1.0, 0.5, 0.9);
+        let base = Color32::from_rgb(96, 150, 74);
+        let scrub = air.far(air.lit(gain(base, 0.72), 0.3), 0.92);
+        for size in [vec2(360.0, 360.0), MEASURE, vec2(1280.0, 800.0)] {
+            let rect = Rect::from_min_size(pos2(17.0, 31.0), size);
+            let horizon = rect.top() + rect.height() * 0.56;
+            for seed in 0..32 {
+                let shapes = frame_at(size, |p| {
+                    draw_ground(p, rect, horizon, &air, base, seed);
+                });
+                let mut found = false;
+                for shape in &shapes {
+                    if let Shape::Path(path) = shape
+                        && path.fill == scrub
+                    {
+                        found = true;
+                        assert!(
+                            path.points.iter().any(|p| p.y > horizon),
+                            "floating skyline scrub: seed {seed}, size {size:?}"
+                        );
+                    }
+                }
+                assert!(found, "no skyline scrub was drawn");
+            }
+        }
     }
 
     /// Every species `GrowthForm::Bush` covers. All five were once drawn by
