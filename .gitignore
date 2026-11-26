@@ -8,6 +8,7 @@
 /bee_save_auto.dat
 /bee_save_*.dat
 /bee_save.json
+/bee_forage_choices.json
 
 # The OpenStreetMap water layer fetched by tools/fetch_tas_water.py: a few
 # megabytes of intermediate GeoJSON that only exists to bake the masks. The

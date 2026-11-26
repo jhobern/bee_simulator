@@ -53,8 +53,8 @@ impl<K: Clone, V> Clone for Entry<K, V> {
 ///
 /// This is what a cache hit is checked against in a debug build, and what the
 /// caches' equivalence tests compare, so it has to cover everything a player
-/// could see — which for a mesh is position and colour. Texture coordinates
-/// are not in it: nothing cached here is textured.
+/// could see — position, colour and texture coordinates. The forage owner
+/// separately hashes texture contents, not allocation-dependent GPU IDs.
 pub fn mesh_digest(m: &egui::epaint::Mesh) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |v: u64| {
@@ -66,6 +66,8 @@ pub fn mesh_digest(m: &egui::epaint::Mesh) -> u64 {
     for v in &m.vertices {
         mix(v.pos.x.to_bits() as u64);
         mix(v.pos.y.to_bits() as u64);
+        mix(v.uv.x.to_bits() as u64);
+        mix(v.uv.y.to_bits() as u64);
         mix(v
             .color
             .to_array()

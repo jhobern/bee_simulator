@@ -42,8 +42,12 @@
 //!   oversize is stated in metres so that perspective still shrinks them.
 
 mod pollinators;
+mod reviewed;
 mod swarm;
 mod wild;
+
+#[cfg(test)]
+mod gallery;
 
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
@@ -188,6 +192,12 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
 
     let explored = app.world.explored(tx, ty);
     let patch = app.world.flowers(tx, ty).copied();
+    let artwork = reviewed::select(
+        app.world.seed,
+        (tx, ty),
+        terrain,
+        patch.as_ref().map(|p| p.species),
+    );
     // A flowering site keeps its patch year-round; it only reads as *in bloom*
     // (blossoms + working bees) while its plant is in season this month. Out of
     // season the plant is still drawn — in its right form — but bare.
@@ -224,6 +234,7 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
             ground_base,
             air_key,
             ui.ctx().pixels_per_point(),
+            artwork,
         );
         let ctx = ui.ctx().clone();
         let mut cache: SceneCache =
@@ -243,6 +254,7 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
                     fruiting,
                     shore,
                     ground_base,
+                    artwork,
                 )
             },
             Scene::digest,
@@ -259,7 +271,9 @@ pub fn draw_forage(ui: &mut egui::Ui, app: &App, sub_tick: f32) {
         // residents on its blossoms and animate foragers gliding in and out.
         // Water tiles are worked whenever explored — foragers collect water to
         // cool the nest and dilute stores — so they too get their busy crowd.
-        if blooming || water {
+        // Reviewed fruit/dormant pictures have no blossom seats, even if a
+        // patch retains a little forage from its previous season.
+        if (blooming && (artwork.is_none() || !anchors.is_empty())) || water {
             // The flights in and out are timed on the wall clock by a tracker
             // kept between frames, not by the simulation's legs — but how much
             // wall clock that is comes from the game speed, so a bee's visit
@@ -472,6 +486,7 @@ struct Scene {
     /// the clump that grew them, never to a position in the paint order, so a
     /// blossom keeps its identity as the light moves.
     anchors: Vec<Perch>,
+    artwork: Option<reviewed::Paint>,
 }
 
 impl Scene {
@@ -495,6 +510,9 @@ impl Scene {
             mix(p.pos.x.to_bits() as u64);
             mix(p.pos.y.to_bits() as u64);
             mix(p.scale.to_bits() as u64);
+        }
+        if let Some(art) = &self.artwork {
+            mix(art.digest);
         }
         h
     }
@@ -528,6 +546,7 @@ struct SceneKey {
     /// Physical pixels per point. The scene is tessellated when it is built,
     /// and tessellation bakes in the feathering width, which is a pixel.
     ppp: u32,
+    artwork: Option<reviewed::Selection>,
 }
 
 impl SceneKey {
@@ -544,6 +563,7 @@ impl SceneKey {
         ground: Color32,
         air: AirKey,
         ppp: f32,
+        artwork: Option<reviewed::Selection>,
     ) -> Self {
         Self {
             rect: [
@@ -564,6 +584,7 @@ impl SceneKey {
             ground: ground.to_array(),
             air,
             ppp: ppp.to_bits(),
+            artwork,
         }
     }
 }
@@ -594,6 +615,7 @@ fn build_scene(
     fruiting: bool,
     water: Option<Shore>,
     ground_base: Color32,
+    artwork: Option<reviewed::Selection>,
 ) -> Scene {
     let ppp = ctx.pixels_per_point();
     let layer = egui::LayerId::new(egui::Order::Background, egui::Id::new("forage_scene_build"));
@@ -605,25 +627,39 @@ fn build_scene(
     if water.is_none_or(|s| s != Shore::OutOfSight) {
         draw_hills(&p, rect, horizon, air, seed);
     }
+    let mut art = None;
     let anchors = match water {
         // Water isn't foraged for nectar — bees collect water here — so it
         // gets its own scene rather than a plant, whatever (if anything) grows.
         Some(shore) => draw_water(&p, rect, horizon, seed, air, shore),
         None => {
-            draw_ground(&p, rect, horizon, air, ground_base, seed);
+            let ground = if artwork.is_some() {
+                ground_material(Terrain::Grass)
+            } else {
+                ground_base
+            };
+            draw_ground(&p, rect, horizon, air, ground, seed);
             // Pick the scene from the flora growing here; with no flowers fall
             // back to the terrain so a forest still shows trees and open
             // ground a meadow.
-            draw_scene(
-                &p, rect, horizon, patch, blooming, fruiting, terrain, seed, air,
-            )
+            if let Some(selection) = artwork {
+                let (paint, anchors) = reviewed::draw(&p, rect, air, selection, blooming, fruiting);
+                art = Some(paint);
+                anchors
+            } else {
+                draw_scene(
+                    &p, rect, horizon, patch, blooming, fruiting, terrain, seed, air,
+                )
+            }
         }
     };
     let back = take_meshes(ctx, layer, ppp);
 
     // The near rim of growth is the bank the viewer crouches on; out on open
     // water there is no bank.
-    if water.is_none_or(|s| s == Shore::Near) {
+    if water.is_none_or(|s| s == Shore::Near)
+        && !(artwork.is_some() && terrain == Some(Terrain::Town))
+    {
         draw_foreground(&p, rect, air, seed, water.is_some());
     }
     let front = take_meshes(ctx, layer, ppp);
@@ -632,12 +668,13 @@ fn build_scene(
         back,
         front,
         anchors,
+        artwork: art,
     }
 }
 
 /// Empty the scratch layer and hand back what was on it, tessellated and
-/// welded into as few meshes as its texture bindings allow — in practice one,
-/// because nothing in the standing scene is textured or a callback.
+/// welded into as few meshes as its texture bindings allow. Native paint and
+/// approved artwork have separate bindings; their original draw order remains.
 fn take_meshes(ctx: &egui::Context, layer: egui::LayerId, ppp: f32) -> Vec<Shape> {
     let list = ctx.graphics_mut(|g| std::mem::take(g.entry(layer)));
     let shapes: Vec<egui::epaint::ClippedShape> = list.all_entries().cloned().collect();
@@ -7149,6 +7186,73 @@ mod scene_cache_tests {
             assert_eq!(a.pos, b.pos, "a perch moved under a bee");
             assert_eq!(a.scale, b.scale);
         }
+    }
+
+    #[test]
+    fn reviewed_art_reentry_seasons_and_world_identity_keep_cache_correct() {
+        let (mut app, tile) = scene_app();
+        app.world.get_mut(tile.0, tile.1).unwrap().terrain = Terrain::Meadow;
+        {
+            let mut patch = app.world.flowers_mut(tile.0, tile.1).unwrap();
+            patch.species = Species::Lavender;
+            patch.color = Species::Lavender.color();
+            patch.forced_bloom = true;
+        }
+        let ctx = egui::Context::default();
+        let (first, _) = draw(&ctx, &app, RECT, 1.0);
+        assert!(first.artwork.is_some());
+        app.resource_tile = Some(((tile.0 + 1) % app.world.w, tile.1));
+        let other = app.resource_tile.unwrap();
+        app.world.reveal(other.0, other.1);
+        draw(&ctx, &app, RECT, 2.0);
+        let count = cache_builds(&ctx);
+        app.resource_tile = Some(tile);
+        let (again, builds) = draw(&ctx, &app, RECT, 3.0);
+        assert_eq!(builds, count);
+        assert_eq!(first.digest(), again.digest());
+
+        let species = app.world.flowers(tile.0, tile.1).unwrap().species;
+        let composition = reviewed::select(
+            app.world.seed,
+            tile,
+            Some(app.world.get(tile.0, tile.1).unwrap().terrain),
+            Some(species),
+        );
+        {
+            let mut patch = app.world.flowers_mut(tile.0, tile.1).unwrap();
+            patch.forced_bloom = false;
+            patch.nectar = 0.0;
+            patch.pollen = 0.0;
+        }
+        app.clock = (0..365)
+            .map(|day| Clock {
+                tick: day * TICKS_PER_DAY + TICKS_PER_DAY / 2,
+            })
+            .find(|c| {
+                !app.world
+                    .flowers(tile.0, tile.1)
+                    .unwrap()
+                    .in_bloom(c.month())
+            })
+            .unwrap();
+        let (dormant, builds) = draw(&ctx, &app, RECT, 4.0);
+        assert!(dormant.anchors.is_empty());
+        assert_eq!(
+            composition,
+            reviewed::select(
+                app.world.seed,
+                tile,
+                Some(app.world.get(tile.0, tile.1).unwrap().terrain),
+                Some(species)
+            )
+        );
+        app.world.seed = app.world.seed.wrapping_add(1);
+        let (_, newer) = draw(&ctx, &app, RECT, 5.0);
+        assert_eq!(
+            newer,
+            builds + 1,
+            "world identity belongs to the artwork cache key"
+        );
     }
 
     /// Each of the things that change the picture drops the cache: the window
