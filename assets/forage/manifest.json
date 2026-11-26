@@ -1,0 +1,247 @@
+[
+  {
+    "file": "AppleBlossom-1.bin.z",
+    "sha256": "f79add4860e6f6878bdb6033954fb6fe078fdc7e1e1c56583e6578efa14c0922",
+    "bytes": 226863
+  },
+  {
+    "file": "AppleBlossom-2.bin.z",
+    "sha256": "edf2b1868ebeace24431a03c0216cfd3da82d00d3bc98b94564a0225e7ffcc32",
+    "bytes": 267806
+  },
+  {
+    "file": "Banksia-1.bin.z",
+    "sha256": "600d809a1183efb5e03331796a35ff22f9df62446cc11254782a23224a787b7d",
+    "bytes": 290704
+  },
+  {
+    "file": "Banksia-2.bin.z",
+    "sha256": "85bc4197aff19d5edc0482684c8f02e228f1d5b822d8c8c10c5363bf404e22b8",
+    "bytes": 317761
+  },
+  {
+    "file": "BlackGum-2.bin.z",
+    "sha256": "13736dbc0505adfabb75d4f5b77427b37fb7e01205e2f5592ab87129e50c1edb",
+    "bytes": 365716
+  },
+  {
+    "file": "BlueGum-2.bin.z",
+    "sha256": "a0aa06592ed2c0d23711ca89455501b5e1b516edcb49633be48ab497726e8990",
+    "bytes": 372651
+  },
+  {
+    "file": "CherryBlossom-1.bin.z",
+    "sha256": "dcbc386f1e96148ecce579aadbf56398612329d69c65d4af8067010b4d2a1a21",
+    "bytes": 219753
+  },
+  {
+    "file": "CherryBlossom-2.bin.z",
+    "sha256": "a52a000b79e9020b77475c9609305d2eaa13f52a0aa714dce243d5805ec725d4",
+    "bytes": 265319
+  },
+  {
+    "file": "Leatherwood-2.bin.z",
+    "sha256": "e520bd90076eca5575146e34b9f2869c3b9258f355ecdc081c814abe3cff173c",
+    "bytes": 335471
+  },
+  {
+    "file": "Stringybark-2.bin.z",
+    "sha256": "64a15d10ee0149abeb67002d1e63e607fe6af837da2042218f3be5e039bacca6",
+    "bytes": 364435
+  },
+  {
+    "file": "Wattle-2.bin.z",
+    "sha256": "54240b52316b66955bbe2b1f2eb8545f86515b7f56e1273c43c05ec4900ff39b",
+    "bytes": 424571
+  },
+  {
+    "file": "WhiteGum-2.bin.z",
+    "sha256": "9258358ae3faab75168c550f4f08b0e3f6f01c741e443c069af79bcd49be9aea",
+    "bytes": 370877
+  },
+  {
+    "file": "TeaTree-1.bin.z",
+    "sha256": "ae99e0c9f6338044dae3a76eff05bcd100ac89fb3ac0c4e0f2f5aecf3753ee08",
+    "bytes": 402769
+  },
+  {
+    "file": "TeaTree-2.bin.z",
+    "sha256": "076afeffa537905f1a77b31e474660cc360af53a3f0986278b3c61fb3acfb430",
+    "bytes": 444359
+  },
+  {
+    "file": "Gorse-1.bin.z",
+    "sha256": "1354b017d2cf2ee20dd274c6c97886ac59edba0e998e7af89972b3c6c26f67e0",
+    "bytes": 772475
+  },
+  {
+    "file": "Gorse-2.bin.z",
+    "sha256": "4a3a7f3c6f78577221b0d047dc6fbed632c690b423e41e4bd3047efc8cb45770",
+    "bytes": 852369
+  },
+  {
+    "file": "Bursaria-1.bin.z",
+    "sha256": "8319655ba34e7f580b181fa7a60d5d204380e79dfefbefa0c616dabb3bd92183",
+    "bytes": 554045
+  },
+  {
+    "file": "Bursaria-2.bin.z",
+    "sha256": "451296220dba89838424a809194dbed1a978862f1aa7953376198a414af20989",
+    "bytes": 618576
+  },
+  {
+    "file": "Blackberry-1.bin.z",
+    "sha256": "be38b5005c273a715a2972b7a2051e2dc7c4723be161602a01d46017eaf839ff",
+    "bytes": 626982
+  },
+  {
+    "file": "Blackberry-2.bin.z",
+    "sha256": "5de0bebf9053bf27b6f4dd4a37490c083d15036342979a9aeb84400bcf5b7548",
+    "bytes": 703565
+  },
+  {
+    "file": "Ivy-1.bin.z",
+    "sha256": "3fece4651766d677d18b54668fc0e7e95bf509af770a217f0944d2659684f5c9",
+    "bytes": 280114
+  },
+  {
+    "file": "Ivy-2.bin.z",
+    "sha256": "9e1d69468b6c91089e1ce3a6ef8d57bafce025e6b8224076ccd3782f03097dcb",
+    "bytes": 171626
+  },
+  {
+    "file": "WhiteClover-1.bin.z",
+    "sha256": "deb40ccf0f1826b4ee2718c403dd786a2284ebeaed8c99901aa032b378127b96",
+    "bytes": 731160
+  },
+  {
+    "file": "WhiteClover-2.bin.z",
+    "sha256": "d5652483be67fb5d9e4855a8a5d62d3a09e9d72679d6d169b8e2d67476ddb6e7",
+    "bytes": 625602
+  },
+  {
+    "file": "Wildflower-1.bin.z",
+    "sha256": "53e934959b8c9bec1226acce39c36fa691ce586e11abb76489de1096a61166f9",
+    "bytes": 631338
+  },
+  {
+    "file": "Wildflower-2.bin.z",
+    "sha256": "852b3cc8561886770ea939fd97f5cb2d7f7aed129a45ca01ab2be852a7183dc1",
+    "bytes": 793197
+  },
+  {
+    "file": "Flatweed-1.bin.z",
+    "sha256": "abab5e4fedb380dfefde6a1ec65bb185e27882cc46816cdc7bf69070df26a836",
+    "bytes": 717297
+  },
+  {
+    "file": "Flatweed-2.bin.z",
+    "sha256": "56a945d25562378f3eda3a2550b11de61c25d71fcde073e6d56700dd4693e3e8",
+    "bytes": 726749
+  },
+  {
+    "file": "Lavender-1.bin.z",
+    "sha256": "762849c6334cc3f4343e275dfec467e95a43ae5e0d06f449132f36efa51d1c06",
+    "bytes": 677583
+  },
+  {
+    "file": "Lavender-2.bin.z",
+    "sha256": "3d0b389ddf07196877b02fc2f175238de351cf152977f490309835dced6490f7",
+    "bytes": 696215
+  },
+  {
+    "file": "Canola-1.bin.z",
+    "sha256": "fab56c0d2967c2f2d39c079ce82e6829317436832c55aa146c109a8d8dbd6e0e",
+    "bytes": 1416271
+  },
+  {
+    "file": "Canola-2.bin.z",
+    "sha256": "073eef9a5ccdc1dbb53dfca86397c654b2cb3319b4c00b3d40ec03455d5f24b3",
+    "bytes": 1345905
+  },
+  {
+    "file": "Poppy-1.bin.z",
+    "sha256": "a35bf6d61fabb320233e4c881efc86df32b853569abfae8f6dd4fa1a67165a11",
+    "bytes": 441286
+  },
+  {
+    "file": "Tulip-2.bin.z",
+    "sha256": "0cecb000ab3514e2c67b44c9328698aa0a07c729b4512e1e186605cf2db021f4",
+    "bytes": 423977
+  },
+  {
+    "file": "BareTown-0.bin.z",
+    "sha256": "ace035287f9aeac0707d777dc229274596af176cc19e828db05c1625a3ef1ae3",
+    "bytes": 209885
+  },
+  {
+    "file": "BareTown-1.bin.z",
+    "sha256": "c852e4471e9cbe04995d40b55b0d5618d78ec29ed33f21f0dd86ff6f3f586c71",
+    "bytes": 148754
+  },
+  {
+    "file": "BareTown-2.bin.z",
+    "sha256": "6dd58e1a298e5a1122c1da289e93f3513aee92b337b167e7a2daf7e3045d4a6b",
+    "bytes": 151486
+  },
+  {
+    "file": "CottageGarden-0.bin.z",
+    "sha256": "711e6a599b3232458c45c3f6472810ffb0921e00b7d345f3b50b1b222f0c754c",
+    "bytes": 287790
+  },
+  {
+    "file": "CottageGarden-1.bin.z",
+    "sha256": "1a5098fc98af1d8245d1c89b51810457ba6a220df58602ded4700119e4d613bc",
+    "bytes": 206069
+  },
+  {
+    "file": "CottageGarden-2.bin.z",
+    "sha256": "e18e59025be00440c02b144be38e1742dd9705580015d6e0d231efff6418ff0b",
+    "bytes": 208250
+  },
+  {
+    "file": "TownAppleBlossom-0.bin.z",
+    "sha256": "9d461a97bd8d21f4af77b24f0e91dc7f39bfe12407beeb19072ee890c38137ba",
+    "bytes": 324330
+  },
+  {
+    "file": "TownAppleBlossom-1.bin.z",
+    "sha256": "9556a58dd073178129bde5f338c5146b0af293a5e655a0bd6162d8230144c130",
+    "bytes": 223658
+  },
+  {
+    "file": "TownAppleBlossom-2.bin.z",
+    "sha256": "0b2d856a0017848accaec33ad5f5513cdab3dac8f851a81e0f49c6636c97d61d",
+    "bytes": 226098
+  },
+  {
+    "file": "TownCherryBlossom-0.bin.z",
+    "sha256": "1af28814525e11623ee0457711fb883cde9d869808b827ba801eb72c6611af7d",
+    "bytes": 319659
+  },
+  {
+    "file": "TownCherryBlossom-1.bin.z",
+    "sha256": "67e03a3d74ca84e20cfe51ac18640ef6b60d55a21a2b82a62429e6b0af8b614b",
+    "bytes": 204520
+  },
+  {
+    "file": "TownCherryBlossom-2.bin.z",
+    "sha256": "8715236b8e78cc280f6f7523b9c1aea214d002997555ddf07dac30960ef996b8",
+    "bytes": 207027
+  },
+  {
+    "file": "City-1.bin.z",
+    "sha256": "f68d4cbcf03b64735e26eb7b8c44e295cefbf0572b9f73d926ba04cd8dcc1e4d",
+    "bytes": 109159
+  },
+  {
+    "file": "City-2.bin.z",
+    "sha256": "5aa52327936c1a6a96b69f75adfdfe404ca94b849c3220c384cb0ca61c4e944b",
+    "bytes": 112837
+  },
+  {
+    "file": "City-3.bin.z",
+    "sha256": "21f701c7c57d686bc809bd2851b5e28f242ccebd8fd8acaea55a0274192b74ab",
+    "bytes": 133083
+  }
+]
