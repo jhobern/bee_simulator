@@ -1,6 +1,8 @@
 use super::*;
 use crate::app::keepers::{FollowCondition, Work};
-use crate::app::records::{Instrument, RECORD_KEEPING_COST, SEASONAL_FORECAST_COST};
+use crate::app::records::{Instrument, RECORD_KEEPING_COST};
+
+mod outlook;
 
 impl GuiApp {
     pub(super) fn records_ui(&mut self, ui: &mut egui::Ui) {
@@ -70,7 +72,7 @@ impl GuiApp {
                     )
                     .clicked()
                 {
-                    self.app.queue_work(ai, hi, Work::Install(instrument));
+                    self.plan_work(ai, hi, Work::Install(instrument));
                 }
             });
             ui.add(egui::Label::new(instrument.benefit()).truncate())
@@ -133,6 +135,20 @@ impl GuiApp {
         if !has_hive {
             return;
         }
+        ui.collapsing("Recorded space and next steps", |ui| {
+            ui.label(
+                self.app.apiaries[ai].hives[hi]
+                    .obs
+                    .crowding_diagnosis(self.app.clock.tick),
+            );
+        });
+        ui.collapsing("Recorded thermal checks", |ui| {
+            ui.label(
+                self.app.apiaries[ai].hives[hi]
+                    .obs
+                    .thermal_diagnosis(self.app.clock.tick),
+            );
+        });
         ui.horizontal_wrapped(|ui| {
             if ui.button("Quick check").clicked() {
                 self.queue_selected(Work::QuickInspect);
@@ -144,7 +160,7 @@ impl GuiApp {
                 self.queue_selected(Work::MarkQueen);
             }
         });
-        ui.label("Quick checks record stores and population; full inspections also record brood and queen details.");
+        ui.label("Quick checks record stores and population; full inspections also record brood, queen and thermal details.");
         ui.collapsing("Conditional follow-ups", |ui| {
             ui.label("Inspect first; test only that inspection's result. A triggered action runs next. Otherwise it is skipped.");
             ui.label("Up-front payment reserves the follow-up now; skipping/cancelling/failure refunds unused supplies. Pay-later can fail. ETA assumes it triggers.");
@@ -185,13 +201,10 @@ impl GuiApp {
         }
         for (bi, probe) in h.obs.probes.iter().enumerate() {
             if let Some(reading) = probe.as_ref().and_then(|p| p.reading) {
-                let age =
-                    self.app.clock.tick.saturating_sub(reading.tick) as f32 / TICKS_PER_DAY as f32;
                 ui.label(format!(
-                    "Box {} probe · {:.1}d old: ~{:.0} ±2 °C; moisture load {}; brood {}",
+                    "Box {} probe · {}; moisture load {}; brood {}",
                     bi + 1,
-                    age,
-                    reading.temperature,
+                    reading.thermal_summary(self.app.clock.tick),
                     if reading.moist { "high" } else { "low" },
                     reading
                         .brood(self.app.clock.tick)
@@ -200,7 +213,7 @@ impl GuiApp {
             }
         }
         if h.obs.probes.iter().any(Option::is_some) {
-            ui.label("Temperature uses the model's brood/box air temperature. Humidity is a coarse uncapped-nectar moisture proxy, not %RH. Values describe collection time; brood bands widen with age. Partial box coverage is not a colony total.");
+            ui.label("Probes sample brood core in boxes containing brood, box air otherwise. Legacy sites remain unknown. Humidity is a coarse uncapped-nectar moisture proxy, not %RH. Values describe collection time; brood bands widen with age. Partial box coverage is not a colony total.");
         }
         if let Some(reading) = h.obs.acoustic_reading {
             ui.label(format!(
@@ -290,66 +303,27 @@ impl GuiApp {
                     r.reading.tick / TICKS_PER_DAY + 1,
                     units::bee_count(r.reading.population),
                     units::honey_mass(r.reading.food)
+                ))
+                .on_hover_text(r.thermal.map_or_else(
+                    || "Thermal evidence not recorded on this visit".into(),
+                    |t| {
+                        format!(
+                            "At this visit: {}. A point reading is not a record of brood deaths.",
+                            t.summary()
+                        )
+                    },
                 ));
             }
-            let seen: Vec<_> = records
-                .iter()
-                .filter_map(|r| r.queen)
-                .filter(|q| sighting.is_some_and(|s| q.id == s.queen.id))
-                .collect();
-            if seen.len() >= 3 {
-                let q = seen.last().expect("three observations");
-                let grade = |v: f32| {
-                    if v > 0.2 {
-                        "above average"
-                    } else if v < -0.2 {
-                        "below average"
-                    } else {
-                        "average"
-                    }
-                };
+            if let Some(grades) = sighting
+                .and_then(|s| crate::app::records::recorded_queen_grades(records, s.queen.id))
+            {
                 ui.label(format!(
                     "Recorded queen: gentleness {}, productivity {}, hardiness {}",
-                    grade(q.traits.temper),
-                    grade(q.traits.productivity),
-                    grade(q.traits.hardiness)
+                    grades.gentleness, grades.productivity, grades.hardiness
                 ));
             } else {
                 ui.label("Three full observations of the same queen reveal broad trait grades.");
             }
         }
-    }
-
-    fn forecast_ui(&mut self, ui: &mut egui::Ui) {
-        ui.collapsing("Seasonal forecast", |ui| {
-                    if ui.button(format!("Buy next month's regional outlook (${SEASONAL_FORECAST_COST})")).clicked() {
-                        let key = (self.app.world.seed, self.app.worldgen_count);
-                        if self.calendar.as_ref().is_none_or(|(k, _)| *k != key) {
-                            self.calendar = Some((key, crate::sim::calendar::FlowCalendar::build(&self.app.world)));
-                        }
-                        self.app.buy_seasonal_forecast(&self.calendar.as_ref().expect("built calendar").1);
-                    }
-                    ui.label("One bulletin per purchase month, all regions. Public flora + climate normals only; not a prediction of weather, standing nectar or honey yield.");
-                    if let Some(f) = &self.app.workforce.forecast {
-                        let month = crate::sim::Clock { tick: f.starts }.month();
-                        ui.label(format!("{} outlook · bought {:.1} days ago · {}",
-                            month.name(),
-                            self.app.clock.tick.saturating_sub(f.purchased) as f32 / TICKS_PER_DAY as f32,
-                            if self.app.clock.tick >= f.ends { "EXPIRED" } else if self.app.clock.tick >= f.starts { "current month" } else { "next month" }));
-                        for r in &f.regions {
-                            if r.sites == 0 {
-                                ui.label(format!("{}: no mapped flowering sites", r.region.name()));
-                                continue;
-                            }
-                            ui.label(format!(
-                                "{}: nectar {:.0}–{:.0}, pollen {:.0}–{:.0} potential/site · normal {:.0} °C, {:.0}% rainy days · {}",
-                                r.region.name(), r.nectar_low, r.nectar_high, r.pollen_low, r.pollen_high,
-                                r.temperature, r.rain_fraction * 100.0,
-                                r.flowers.iter().map(|s| s.name()).collect::<Vec<_>>().join(", ")
-                            ));
-                        }
-                        ui.label("Broad planning ranges in simulation forage units/site; weather, depletion and colony strength can put actual harvest outside them. The free flow calendar remains available.");
-                    }
-                });
     }
 }

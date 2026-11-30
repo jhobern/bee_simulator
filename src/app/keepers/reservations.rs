@@ -63,25 +63,10 @@ impl App {
                 r.cash = queen.map_or(0, QueenGrade::cost);
             }
             Work::Upgrade => {
-                let h = &ap.hives[hi];
-                let mut available = ap.stores.clone();
-                if let Some(t) = Self::best_above(&available.floors, h.floor.tier()) {
-                    r.floors[t] += 1;
-                }
-                if let Some(t) = Self::best_above(&available.lids, h.lid.tier()) {
-                    r.lids[t] += 1;
-                }
-                for bi in 0..h.boxes() {
-                    let (stock, reserve) = if h.box_kind(bi) == BoxKind::Deep {
-                        (&mut available.boxes, &mut r.boxes)
-                    } else {
-                        (&mut available.half_boxes, &mut r.half_boxes)
-                    };
-                    if let Some(t) = Self::best_above(stock, h.box_material(bi).tier()) {
-                        stock[t] -= 1;
-                        reserve[t] += 1;
-                    }
-                }
+                r = readiness::upgrade_reservation(&readiness::upgrade_plan(
+                    &ap.hives[hi],
+                    &ap.stores,
+                ));
             }
             Work::Harvest { frames, .. } => {
                 let h = &ap.hives[hi];
@@ -111,7 +96,7 @@ impl App {
                 return Err("Required woodenware is not available to reserve".into());
             }
         }
-        self.wallet -= r.cash;
+        self.account_reserve(r.cash);
         if let Some(queen) = r.queen {
             let i = self.reared_queen_index(job.apiary, queen.id)?;
             self.workforce.breeding.queens.remove(i);
@@ -136,7 +121,7 @@ impl App {
 
     pub(super) fn refund_work(&mut self, job: &Assignment) {
         let Some(r) = &job.reserved else { return };
-        self.wallet += r.cash;
+        self.account_release(r.cash);
         if let Some(queen) = r.queen {
             self.workforce
                 .breeding
@@ -146,7 +131,10 @@ impl App {
                     queen,
                 });
         }
-        let stores = &mut self.apiaries[job.apiary].stores;
+        let Some(ap) = self.apiaries.get_mut(job.apiary) else {
+            return;
+        };
+        let stores = &mut ap.stores;
         for (stock, reserved) in [
             (&mut stores.boxes, &r.boxes),
             (&mut stores.half_boxes, &r.half_boxes),

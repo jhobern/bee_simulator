@@ -34,7 +34,7 @@ fn confidence_style(confidence: f32) -> Style {
 fn concern_style(c: Concern) -> Style {
     let color = match c {
         Concern::Queenless | Concern::SuspectedQueenless => Color::Rgb(240, 90, 70),
-        Concern::LowStores => Color::Rgb(240, 150, 60),
+        Concern::LowStores | Concern::BroodCold | Concern::BroodHot => Color::Rgb(240, 150, 60),
         Concern::PollenShort => Color::Rgb(232, 146, 40),
         Concern::Crowded | Concern::StorageFull | Concern::SwarmRisk => Color::Rgb(235, 190, 90),
         Concern::Unseen => Color::Rgb(130, 160, 220),
@@ -207,7 +207,7 @@ pub fn cost_line(app: &App) -> Line<'static> {
             ));
             spans.push(Span::styled(
                 format!(
-                    "  honey {:+.1} kg/day  (over {days}d)",
+                    "  stock {:+.1} kg/day  (over {days}d)",
                     scale::honey_kg(honey)
                 ),
                 dim,

@@ -5,6 +5,51 @@ pub const RECORD_KEEPING_COST: u64 = 300;
 pub const GATEWAY_DAILY_COST: u64 = 1;
 pub const SEASONAL_FORECAST_COST: u64 = 50;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedQueenGrades {
+    pub gentleness: &'static str,
+    pub productivity: &'static str,
+    pub hardiness: &'static str,
+    pub observed_at: u64,
+}
+
+/// Shared knowledge rule: three saved full observations of this identity,
+/// using the latest recorded traits, never the live queen's hidden traits.
+pub fn recorded_queen_grades<'a>(
+    records: impl IntoIterator<Item = &'a InspectionRecord>,
+    id: u64,
+) -> Option<RecordedQueenGrades> {
+    let mut count = 0;
+    let mut latest = None;
+    for record in records {
+        if let Some(queen) = record.queen.filter(|q| q.id == id) {
+            count += 1;
+            if latest.is_none_or(|(tick, _)| record.reading.tick >= tick) {
+                latest = Some((record.reading.tick, queen));
+            }
+        }
+    }
+    if count < 3 {
+        return None;
+    }
+    let (observed_at, queen) = latest?;
+    let grade = |v: f32| {
+        if v > 0.2 {
+            "above average"
+        } else if v < -0.2 {
+            "below average"
+        } else {
+            "average"
+        }
+    };
+    Some(RecordedQueenGrades {
+        gentleness: grade(queen.traits.temper),
+        productivity: grade(queen.traits.productivity),
+        hardiness: grade(queen.traits.hardiness),
+        observed_at,
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Instrument {
     Scale,
@@ -124,7 +169,11 @@ impl App {
                 }
             })
             .collect();
-        self.wallet -= SEASONAL_FORECAST_COST;
+        self.account_expense(
+            Category::Forecasts,
+            SEASONAL_FORECAST_COST,
+            SEASONAL_FORECAST_COST,
+        );
         self.workforce.forecast = Some(SeasonalForecast {
             purchased: self.clock.tick,
             starts,
@@ -141,7 +190,15 @@ impl App {
         } else if self.wallet < RECORD_KEEPING_COST {
             self.set_toast(format!("Record keeping costs ${RECORD_KEEPING_COST}"));
         } else {
-            self.wallet -= RECORD_KEEPING_COST;
+            self.workforce
+                .breeding
+                .record_records_purchase(self.clock.tick);
+            let cost = self
+                .breeding_accounting()
+                .records_setup
+                .expect("recorded purchase")
+                .amount;
+            self.account_expense(Category::RecordsSetup, cost, cost);
             self.workforce.record_keeping = true;
             self.last_saved_tick = u64::MAX;
             self.set_toast("Record keeping enabled; future inspections will be kept");
@@ -188,17 +245,18 @@ impl App {
                 reading,
                 brood: (!quick).then_some(snap.brood),
                 queen,
+                thermal: snap.thermal,
             });
         }
     }
 
-    pub(super) fn install_instrument(
-        &mut self,
+    pub(super) fn instrument_precheck(
+        &self,
         ai: usize,
         hi: usize,
         instrument: Instrument,
-    ) -> Result<String, String> {
-        let ap = &mut self.apiaries[ai];
+    ) -> Result<(), String> {
+        let ap = &self.apiaries[ai];
         let installed = match instrument {
             Instrument::Gateway => ap.stores.gateway,
             Instrument::Scale => ap.hives[hi].obs.scale,
@@ -218,10 +276,21 @@ impl App {
         if installed {
             return Err(format!("{} is already fitted", instrument.name()));
         }
+        Ok(())
+    }
+
+    pub(super) fn install_instrument(
+        &mut self,
+        ai: usize,
+        hi: usize,
+        instrument: Instrument,
+    ) -> Result<String, String> {
+        self.instrument_precheck(ai, hi, instrument)?;
         if self.wallet < instrument.cost() {
             return Err("Not enough money for the instrument".into());
         }
-        self.wallet -= instrument.cost();
+        self.account_expense(Category::Equipment, instrument.cost(), instrument.cost());
+        let ap = &mut self.apiaries[ai];
         match instrument {
             Instrument::Gateway => {
                 ap.stores.gateway = true;
@@ -302,7 +371,7 @@ impl App {
         if self.clock.tick.is_multiple_of(TICKS_PER_DAY) {
             let charge = gateways * GATEWAY_DAILY_COST;
             let paid = charge.min(self.wallet);
-            self.wallet -= paid;
+            self.account_expense(Category::Monitoring, paid, charge);
             self.arrears += charge - paid;
         }
         for (ai, hi, acoustic) in alerts {

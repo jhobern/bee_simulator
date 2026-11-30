@@ -7,6 +7,17 @@ season. Both colonies survived; no annual-rollover defect was reproduced.
 These six approved improvements address its concrete findings, not prices,
 wages, winter severity or forecast economics.
 
+### Regional outlook presentation follow-up (30 November)
+
+The GUI outlook now leads with the selected yard's region, dated purchase,
+current date, validity/expiry and the unchanged $50 cost. Small forage ranges
+retain their precision. Other regions can be compared using per-site public
+potential, climate normals and the existing calendar's seasonal timing; these
+are not harvest or relocation-profit estimates. Flower links open that region
+in the free flow calendar (not a flower-specific filter). Unmapped regions are
+unavailable, not a prediction of zero yield. Colony observations remain in the
+separate records UI; the bulletin does not read or infer colony state.
+
 ## 1. Consistent bee counts
 
 Route player-facing bench, yard and swarm counts through the existing
@@ -45,6 +56,54 @@ recorded observations, not hidden current comb; old saves still load.
 Successful expansion retires the old storage-shortage reading in every keeper's
 beliefs, so the same inspection cannot repeatedly order more boxes. A new
 inspection is required to diagnose another shortage.
+
+### Inspection-based crowding detail (30 November follow-up)
+
+Full inspections now also record empty drawn cells accessible to the queen,
+other empty drawn cells, foundation, the inspected excluder configuration and
+food/brood/pollen occupancy in each area. Missing detail in old saves remains
+unknown; `storage_room` retains its existing standing-order meaning.
+
+Inspection results use a short dated action summary; the operation dashboard
+and Records expand the shared recommendation with observation-only evidence
+and trade-offs. Dashboard detail scrolls within a viewport-relative height cap
+so expanded advice does not hide the colony rows on small screens.
+Food-bound colonies without an observed excluder get
+extraction/food-distribution guidance rather than generic excluder instructions.
+Other branches cover drawn space above an observed excluder, foundation needing
+time and food, brood/pollen distribution, capacity limits and suitable splits.
+Recorded frame slots are plans to recheck, not guarantees of unchanged contents.
+No frames or orders are automatically changed.
+
+The existing open-colony harvest preview remains the source for current yield,
+discarded nectar and remaining food. Extraction retains drawn cells; cut comb
+leaves foundation. Redrawing consumes food, potentially freeing cells elsewhere,
+but does not guarantee immediate laying space. Automatic harvesting still only
+considers inspected frames above the first box with at least 80% capped-honey
+cells, so large mixed stores may not trigger it.
+
+### Observed thermal checks (30 November follow-up)
+
+Full inspections record brood-core and box-air temperatures and whether brood
+was present. Results retain the compact crowding summary and add thermal facts;
+dashboard detail and Records show dated evidence. Purchased visit history also
+keeps thermal readings. Quick checks and scale/counter caches do not refresh
+thermal evidence. Missing legacy fields remain unknown.
+
+Box probes identify the sampled site: brood core in a box containing brood,
+box air otherwise. Their rounded ±2 °C readings concern only the sampled boxes,
+not the entire colony. Old probes without site information cannot raise a
+brood-temperature concern. Thermal warnings expire after one game-day, like
+acoustic warnings; older point readings remain visible with their age.
+Fresh full inspections supersede older probe warnings, while newer partial
+probe readings cannot clear a colony-wide inspection finding.
+
+Observed cold/hot brood uses the existing 32–38 °C brood band and the shared
+inspection new/recurrence alert path, without repeated pauses for unchanged
+warnings. A cold broodless colony raises no brood-temperature concern.
+No point reading establishes historical brood mortality, and absence of a
+warning is not a complete health check. Biology, sensors' collection cadence
+and thermal thresholds are unchanged.
 
 ## 4. Fewer repetitive interruptions, visible blocked orders
 

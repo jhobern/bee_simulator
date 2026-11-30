@@ -1,5 +1,5 @@
 use super::*;
-use crate::sim::observation::{AcousticReading, CROWDED_CELLS, ProbeReading};
+use crate::sim::observation::{AcousticReading, CROWDED_CELLS, ProbeReading, TemperatureSite};
 
 impl Hive {
     /// Called only when a keeper or gateway can collect data. The sensor cache
@@ -35,6 +35,11 @@ impl Hive {
                 brood_low: high * 0.5,
                 brood_high: high,
                 capacity: cells as f32,
+                temperature_site: Some(if brood > 0 {
+                    TemperatureSite::BroodCore
+                } else {
+                    TemperatureSite::BoxAir
+                }),
             });
         }
         if self.obs.acoustic {

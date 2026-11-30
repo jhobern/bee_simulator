@@ -26,6 +26,7 @@ impl GuiApp {
         };
         let mut open = true;
         let mut queue = false;
+        let mut later = false;
         let mut cancel = false;
         layout::window(ctx, "Harvest output", 480.0)
             .open(&mut open)
@@ -66,14 +67,27 @@ impl GuiApp {
                     }
                 }
                 ui.label("Preview only: bees, reservations and other jobs may change the result before completion. No automatic food reserve is left on the selected frames.");
+                ui.collapsing("Drawn space: extraction versus cut comb", |ui| {
+                    ui.label(crate::sim::observation::harvest_space_advice());
+                });
+                let readiness = self.app.work_readiness(&job);
+                Self::readiness_ui(ui, &readiness);
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
-                    queue = ui.add_enabled(can_queue, egui::Button::new("Queue harvest")).clicked();
+                    queue = ui.add_enabled(can_queue && readiness.ready(), egui::Button::new("Queue harvest")).clicked();
+                    if readiness.can_queue_later {
+                        later = ui.button("Queue for later - supplies required").clicked();
+                    }
                     cancel = ui.button("Cancel").clicked();
                 });
             });
-        if queue {
-            if let Err(why) = self.app.enqueue(job.clone()) {
+        if queue || later {
+            let result = if later {
+                self.app.enqueue_for_later(job.clone())
+            } else {
+                self.app.enqueue(job.clone())
+            };
+            if let Err(why) = result {
                 self.app.set_toast(why);
                 self.harvest = Some(job);
             } else {

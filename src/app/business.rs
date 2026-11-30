@@ -151,6 +151,7 @@ impl App {
             left -= take;
         }
         self.complete_contract(index);
+        self.account_counts().contract_honey_delivered += u64::from(units);
         self.mark_work_changed();
         Ok(())
     }
@@ -158,8 +159,9 @@ impl App {
     fn complete_contract(&mut self, index: usize) {
         let c = &mut self.business.contracts[index];
         c.state = ContractState::Completed;
-        self.wallet += c.reward;
+        let reward = c.reward;
         self.business.reputation = self.business.reputation.saturating_add(c.reputation);
+        self.account_income(Category::Contracts, reward);
     }
 
     pub fn refresh_contracts(&mut self) {

@@ -5,6 +5,7 @@
 //! tick loop as `main.rs`, then renders it with hexagons instead of characters.
 //! No simulation logic lives here.
 
+mod accounts;
 mod air;
 mod backdrop;
 mod bee;
@@ -18,8 +19,10 @@ mod control_tests;
 mod flora_art;
 mod flower;
 mod forage;
+mod frame_storage;
 mod harvest;
 mod hex;
+mod incidents;
 mod keepers;
 mod layout;
 mod map_bees;
@@ -28,6 +31,7 @@ mod operation;
 mod overlay;
 mod overview;
 mod palette;
+mod readiness;
 mod records;
 mod sprite;
 mod stack;
@@ -557,7 +561,11 @@ struct GuiApp {
     /// difference between a cramped view and a usable one. GUI-only.
     status_open: bool,
     keepers_open: bool,
+    keeper_section: keepers::KeeperSection,
     harvest: Option<crate::app::keepers::Assignment>,
+    stored_harvest: Option<(usize, u64)>,
+    stored_discard: Option<(usize, u64)>,
+    pending_work: Option<crate::app::keepers::Assignment>,
     /// Completion counter at the start of an explicit, interruptible skip.
     skipping: Option<Skip>,
     /// The save/load/new-game menu (Esc on the overworld, or F10).
@@ -638,8 +646,12 @@ impl GuiApp {
             about_open: false,
             status_open: true,
             keepers_open: false,
+            keeper_section: keepers::KeeperSection::default(),
             skipping: None,
             harvest: None,
+            stored_harvest: None,
+            stored_discard: None,
+            pending_work: None,
             quit_prompt: false,
             quitting: false,
             split_slots: [None; FRAMES_PER_BOX],
@@ -845,6 +857,15 @@ impl GuiApp {
     }
 
     fn queue_selected(&mut self, work: crate::app::keepers::Work) {
+        if matches!(
+            work,
+            crate::app::keepers::Work::Upgrade
+                | crate::app::keepers::Work::AddBox { .. }
+                | crate::app::keepers::Work::Pack
+        ) {
+            self.plan_work(self.app.sel_apiary, self.app.sel_hive, work);
+            return;
+        }
         self.app
             .queue_work(self.app.sel_apiary, self.app.sel_hive, work);
     }
@@ -911,6 +932,9 @@ impl GuiApp {
     fn load_game_in(&mut self, dir: &std::path::Path) {
         self.app.load_from_slot_in(crate::app::SaveSlot::Quick, dir);
         self.harvest = None;
+        self.stored_harvest = None;
+        self.stored_discard = None;
+        self.pending_work = None;
         self.skipping = None;
         self.view = GuiView::Overworld;
         self.shop_open = false;
@@ -1170,9 +1194,16 @@ impl GuiApp {
             }
             return;
         }
-        if self.harvest.is_some() {
+        if self.harvest.is_some()
+            || self.stored_harvest.is_some()
+            || self.stored_discard.is_some()
+            || self.pending_work.is_some()
+        {
             if close_forage {
                 self.harvest = None;
+                self.stored_harvest = None;
+                self.stored_discard = None;
+                self.pending_work = None;
             }
             if toggle_pause {
                 self.toggle_pause();
@@ -1999,7 +2030,8 @@ impl GuiApp {
         // --- Selected hive --------------------------------------------------
         let Some(hive) = a.current_apiary().hives.get(a.sel_hive) else {
             ui.label("No hive in this yard. Buy a nucleus or move a colony here.");
-            self.apply_panel(open_shop, false, false, action);
+            let storage = ui.button("Stored frames / frame bench").clicked();
+            self.apply_panel(open_shop, storage, false, action);
             return;
         };
         let c = &hive.counts;
@@ -2207,15 +2239,17 @@ impl GuiApp {
             });
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(room && have_deep, egui::Button::new("➕ Box"))
-                    .on_hover_text("Add a full-depth super from stores")
+                    .add_enabled(room, egui::Button::new("➕ Box"))
+                    .on_hover_text(
+                        "Plan a full-depth super; review stock and payment before queueing",
+                    )
                     .clicked()
                 {
                     action = Some(PanelAction::AddBox);
                 }
                 if ui
-                    .add_enabled(room && have_half, egui::Button::new("➕ Half"))
-                    .on_hover_text("Add a shallow half super from stores")
+                    .add_enabled(room, egui::Button::new("➕ Half"))
+                    .on_hover_text("Plan a shallow super; review stock and payment before queueing")
                     .clicked()
                 {
                     action = Some(PanelAction::AddHalfBox);
@@ -2317,10 +2351,7 @@ impl GuiApp {
                 }
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(
-                            has_extractor && capped > 0,
-                            egui::Button::new("🍯 Queue harvest"),
-                        )
+                        .add_enabled(capped > 0, egui::Button::new("🍯 Queue harvest"))
                         .on_hover_text(
                             "Spin this frame's honey into the bulk store, keeping the comb",
                         )
@@ -2377,7 +2408,7 @@ impl GuiApp {
         // at once.
         if ui
             .button("🧰 Frame bench")
-            .on_hover_text("Stand this yard's hives side by side and drag frames between them (b)")
+            .on_hover_text("Drag frames between this yard's hives and protected storage (b)")
             .clicked()
         {
             open_bench = true;
@@ -2649,7 +2680,7 @@ impl GuiApp {
                                         ),
                                         "Pack".into(),
                                         true,
-                                        can > 0,
+                                        true,
                                     )
                                 }
                                 ShopRow::BuyExtractor => (
@@ -3337,6 +3368,22 @@ impl GuiApp {
                     Err(why) => self.app.set_toast(why),
                 }
             }
+            Some(stack::StackEvent::StoreFrame { src }) => {
+                self.app
+                    .queue_store_frame(self.app.sel_apiary, src.hive, src.frame);
+            }
+            Some(stack::StackEvent::RestoreFrame {
+                apiary,
+                stored,
+                dst,
+            }) => {
+                if apiary != self.app.sel_apiary {
+                    self.app.set_toast("Stored frames must stay at their yard");
+                } else {
+                    self.app
+                        .queue_restore_frame(apiary, dst.hive, dst.frame, stored);
+                }
+            }
             None => {}
         }
     }
@@ -3351,9 +3398,12 @@ impl GuiApp {
     fn draw_bench(&mut self, ui: &mut egui::Ui) {
         let n = self.app.current_apiary().hives.len();
         if n == 0 {
-            ui.centered_and_justified(|ui| {
-                ui.label("Empty yard — nothing to move frames between.");
-            });
+            ui.label("No colonies at this yard. Stored frames remain available.");
+            let mut event = None;
+            egui::ScrollArea::vertical()
+                .id_salt("empty-yard-stored-frames")
+                .show(ui, |ui| self.frame_storage_panel(ui, &mut event));
+            self.apply_stack_event(event);
             return;
         }
 
@@ -3385,7 +3435,7 @@ impl GuiApp {
         } else {
             0.0
         };
-        let col_w = (avail.width() / n as f32).clamp(130.0, 280.0);
+        let col_w = (avail.width() / (n + 1) as f32).clamp(130.0, 280.0);
         let col_h = (avail.height() - preview_h - 6.0).max(80.0);
         let sel = self.app.sel_hive;
         let time = self.anim_time();
@@ -3395,6 +3445,17 @@ impl GuiApp {
             .max_height(col_h)
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(260.0, col_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_min_size(vec2(260.0, col_h));
+                            egui::ScrollArea::vertical()
+                                .id_salt("stored-frames")
+                                .max_height(col_h)
+                                .show(ui, |ui| self.frame_storage_panel(ui, &mut event));
+                        },
+                    );
                     let app = &self.app;
                     for (hi, hive) in app.current_apiary().hives.iter().enumerate() {
                         let (rect, _) =
@@ -3451,6 +3512,9 @@ impl GuiApp {
     /// both go back to the map over the player's first apiary.
     fn on_game_changed(&mut self) {
         self.harvest = None;
+        self.stored_harvest = None;
+        self.stored_discard = None;
+        self.pending_work = None;
         self.skipping = None;
         self.view = GuiView::Overworld;
         self.split_slots = [None; FRAMES_PER_BOX];
@@ -4030,6 +4094,10 @@ impl GuiApp {
                         ui.label(RichText::new("None seen").weak());
                     }
                     ui.separator();
+                    if let Some(kind) = incidents::panel(ui, app) {
+                        book = Some(kind);
+                    }
+                    ui.separator();
                     ui.label(RichText::new("Wild colonies").strong());
                     let mut any = false;
                     for c in &app.wild.colonies {
@@ -4467,6 +4535,7 @@ impl GuiApp {
         // A frame in mid-air rides above every panel, so it stays visible as it
         // crosses from one hive to the next.
         stack::draw_dragged_frame(ui, &self.app.current_apiary().hives);
+        self.draw_stored_frame_drag(ui);
 
         // Floating windows and the transient overlays, drawn over every view.
         let ctx = ui.ctx().clone();
@@ -4482,6 +4551,9 @@ impl GuiApp {
         self.about_window(&ctx);
         self.keepers_window(&ctx);
         self.harvest_window(&ctx);
+        self.stored_harvest_window(&ctx);
+        self.stored_discard_window(&ctx);
+        self.work_readiness_window(&ctx);
         match self.menu.show(&ctx, &mut self.app) {
             menu::MenuAction::Quit => self.quit_prompt = true,
             menu::MenuAction::GameChanged => self.on_game_changed(),
@@ -5699,6 +5771,39 @@ mod tests {
     }
 
     #[test]
+    fn thermal_records_display_only_collected_site_and_age_not_unseen_current_temperature() {
+        use crate::sim::observation::Probe;
+        let mut gui = test_gui();
+        let tick = gui.app.clock.tick;
+        let h = gui.app.current_hive_mut();
+        for frame in &mut h.frames {
+            frame.cells.fill(crate::sim::interior::Cell::Comb);
+        }
+        h.recount();
+        h.hive_temp = 7.0;
+        h.obs.probes = vec![Some(Probe::default()); h.boxes()];
+        h.collect_instruments(tick, true);
+        h.hive_temp = 91.0;
+        h.brood_temp = 92.0;
+        gui.app.clock.tick += 2 * TICKS_PER_DAY;
+        let texts = drawn_text(&mut gui, |g, ui| g.records_ui(ui));
+        let probe = texts.iter().find(|s| s.starts_with("Box 1 probe")).unwrap();
+        assert!(
+            probe.contains("~7 ±2 °C (box air; no brood in this box)"),
+            "{probe}"
+        );
+        assert!(probe.contains("2.0d old; stale"), "{probe}");
+        assert!(!probe.contains("91") && !probe.contains("92"));
+        assert!(
+            gui.app
+                .current_hive()
+                .obs
+                .thermal_concerns(gui.app.clock.tick)
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn records_show_real_bee_counts_and_only_observed_queen_changes() {
         use crate::sim::observation::{InspectionRecord, QuickReading};
         use crate::sim::{Queen, QueenGrade};
@@ -5717,6 +5822,7 @@ mod tests {
                 },
                 brood: Some(50.0),
                 queen: Some(h.queen),
+                thermal: None,
             })
             .collect();
         let before = drawn_text(&mut gui, |g, ui| g.records_ui(ui));
@@ -6264,6 +6370,9 @@ mod tests {
                 },
             ];
             let _ = ctx.run_ui(input, |ui| gui.records_ui(ui));
+            if gui.pending_work.is_some() {
+                readiness::click_plan(&mut gui, "Queue work");
+            }
         }
         assert!(gui.app.workforce.forecast.is_some());
         let jobs = &gui.app.workforce.keepers[0].queue;
@@ -6357,68 +6466,35 @@ mod tests {
             })
             .collect();
         gui.keepers_open = true;
-        for (w, h) in [
-            (360.0, 360.0),
-            (480.0, 360.0),
-            (800.0, 600.0),
-            (1600.0, 900.0),
+        for (w, h, light) in [
+            (360.0, 360.0, false),
+            (360.0, 360.0, true),
+            (480.0, 360.0, false),
+            (800.0, 600.0, false),
+            (1600.0, 900.0, false),
+            (1600.0, 900.0, true),
         ] {
-            for section in [
-                "Instruments and records",
-                "Queen breeding",
-                "Staff and standing orders",
-                "Contracts and milestones",
-            ] {
+            for section in keepers::KeeperSection::ALL {
                 let ctx = egui::Context::default();
+                ctx.set_visuals(if light {
+                    egui::Visuals::light()
+                } else {
+                    egui::Visuals::dark()
+                });
                 ctx.all_styles_mut(|s| s.animation_time = 0.0);
-                let mut out = ctx.run_ui(screen(w, h), |ui| gui.keepers_window(ui.ctx()));
-                for _ in 0..3 {
-                    out = ctx.run_ui(screen(w, h), |ui| gui.keepers_window(ui.ctx()));
-                }
+                control_tests::select_keeper_section(&mut gui, &ctx, vec2(w, h), section);
                 let bounds = ctx
                     .memory(|m| m.area_rect(egui::Id::new(Some("Keepers and jobs"))))
                     .unwrap();
-                for _ in 0..15 {
-                    if control_tests::text_rect(&out, section, vec2(w, h)).is_some() {
-                        break;
-                    }
-                    out = ctx.run_ui(
-                        control_tests::input(
-                            vec2(w, h),
-                            control_tests::wheel(bounds.center(), vec2(0.0, -60.0)),
-                        ),
-                        |ui| gui.keepers_window(ui.ctx()),
-                    );
-                }
-                let pos = control_tests::text_rect(&out, section, vec2(w, h))
-                    .expect("management section must be reachable")
-                    .center();
-                let mut input = screen(w, h);
-                input.events = vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: Modifiers::NONE,
-                    },
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: Modifiers::NONE,
-                    },
-                ];
-                let _ = ctx.run_ui(input, |ui| gui.keepers_window(ui.ctx()));
                 let mut seen = Vec::new();
-                // Sweep the expanded management pane, then jump to the last keeper.
+                // Sweep each management pane, including a jump to the last keeper.
                 for delta in std::iter::once(0.0)
                     .chain(std::iter::repeat_n(-100.0, 25))
                     .chain([-100_000.0, 0.0])
                 {
                     let mut input = screen(w, h);
                     input.events = vec![
-                        egui::Event::PointerMoved(bounds.center()),
+                        egui::Event::PointerMoved(bounds.center_bottom() - vec2(0.0, 30.0)),
                         egui::Event::MouseWheel {
                             unit: egui::MouseWheelUnit::Point,
                             delta: vec2(0.0, delta),
@@ -6426,7 +6502,7 @@ mod tests {
                             modifiers: Modifiers::NONE,
                         },
                     ];
-                    out = ctx.run_ui(input, |ui| gui.keepers_window(ui.ctx()));
+                    let out = ctx.run_ui(input, |ui| gui.keepers_window(ui.ctx()));
                     for cs in &out.shapes {
                         if let egui::Shape::Text(t) = &cs.shape {
                             let rect = egui::Rect::from_min_size(t.pos, t.galley.size());
@@ -6434,7 +6510,8 @@ mod tests {
                                 assert!(
                                     rect.left() >= cs.clip_rect.left() - 1.0
                                         && rect.right() <= cs.clip_rect.right() + 1.0,
-                                    "{section} clips {:?} horizontally at {w}x{h}: {rect:?}, clip {:?}",
+                                    "{} clips {:?} horizontally at {w}x{h}: {rect:?}, clip {:?}",
+                                    section.label(),
                                     t.galley.job.text,
                                     cs.clip_rect
                                 );
@@ -6443,19 +6520,19 @@ mod tests {
                         }
                     }
                 }
-                assert!(
-                    seen.iter().any(|s| s == "Job results"),
-                    "cannot scroll to the end at {w}x{h}"
-                );
                 let expected = match section {
-                    "Instruments and records" => "Colony notebook",
-                    "Queen breeding" => "Queue batch from selected breeder",
-                    "Staff and standing orders" => "Add: ",
-                    _ => "Accept",
+                    keepers::KeeperSection::Jobs => "Job results",
+                    keepers::KeeperSection::Records => "Colony notebook",
+                    keepers::KeeperSection::Breeding => "Queue batch from selected breeder",
+                    keepers::KeeperSection::Staff => "Add: ",
+                    keepers::KeeperSection::Contracts => "Accept",
+                    keepers::KeeperSection::Accounts => "Seasonal accounts",
+                    keepers::KeeperSection::Incidents => "No recorded discoveries.",
                 };
                 assert!(
                     seen.iter().any(|s| s.starts_with(expected)),
-                    "{section} was not exercised at {w}x{h}: {seen:?}"
+                    "{} was not exercised at {w}x{h}: {seen:?}",
+                    section.label()
                 );
             }
         }

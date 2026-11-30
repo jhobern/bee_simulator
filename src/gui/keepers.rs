@@ -2,6 +2,42 @@ use super::*;
 use crate::app::keepers::{FollowCondition, Payment, Work};
 use crate::sim::Concern;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) enum KeeperSection {
+    #[default]
+    Jobs,
+    Records,
+    Staff,
+    Breeding,
+    Contracts,
+    Accounts,
+    Incidents,
+}
+
+impl KeeperSection {
+    pub(super) const ALL: [Self; 7] = [
+        Self::Jobs,
+        Self::Records,
+        Self::Staff,
+        Self::Breeding,
+        Self::Contracts,
+        Self::Accounts,
+        Self::Incidents,
+    ];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Jobs => "Jobs",
+            Self::Records => "Records",
+            Self::Staff => "Staff",
+            Self::Breeding => "Breeding",
+            Self::Contracts => "Contracts",
+            Self::Accounts => "Accounts",
+            Self::Incidents => "Incidents",
+        }
+    }
+}
+
 impl GuiApp {
     pub(super) fn keeper_markers(&self, ui: &egui::Ui, view: &hex::HexView) {
         let keepers = &self.app.workforce.keepers;
@@ -115,10 +151,33 @@ impl GuiApp {
         let mut follow = None;
         let mut batch = None;
         let mut condition_edit = None;
+        let mut open_arrival = None;
+        let mut navigate_away = false;
         layout::long_window(ctx, "Keepers and jobs", 590.0)
             .open(&mut open)
             .vscroll(false)
             .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("selected-keeper")
+                        .selected_text(&self.app.workforce.keepers[self.app.workforce.selected].name)
+                        .width(140.0)
+                        .show_ui(ui, |ui| {
+                            for (ki, keeper) in self.app.workforce.keepers.iter().enumerate() {
+                                ui.selectable_value(&mut self.app.workforce.selected, ki, &keeper.name);
+                            }
+                        }).response.on_hover_text("Selected keeper for new jobs and standing orders");
+                    if ui.add_enabled(self.skipping.is_some() || self.app.workforce.any_busy(),
+                        egui::Button::new(if self.skipping.is_some() { "Stop skip" } else { "Next completion" })
+                            .min_size(vec2(120.0, ui.spacing().interact_size.y)))
+                        .on_hover_text("Advance to the next completion from any keeper; restore the starting speed. Stop skip pauses.")
+                        .clicked() {
+                        if self.skipping.is_some() {
+                            self.choose_speed(Speed::Paused);
+                        } else {
+                            self.start_skip();
+                        }
+                    }
+                });
                 let keeper = &self.app.workforce.keepers[self.app.workforce.selected];
                 let working = if let Some(current) = &keeper.current {
                     self.app.work_label(&current.assignment)
@@ -130,21 +189,66 @@ impl GuiApp {
                 let summary = format!("{}: {working}", keeper.name);
                 ui.add(egui::Label::new(&summary).truncate()).on_hover_text(summary);
                 if let Some(notice) = self.app.workforce.notices.back() {
-                    let text = format!("Latest: {}", notice.message);
+                    // Dismissal can remap a historical notice to keeper zero, so
+                    // never infer its original author from the current roster.
+                    let text = format!("Global latest (all keepers): {}", notice.message);
                     let tint = if notice.failed { Color32::LIGHT_RED } else { Color32::LIGHT_GREEN };
                     ui.add(egui::Label::new(RichText::new(&text).color(colors::readable(ui, tint))).truncate())
                         .on_hover_text(text);
                 } else {
-                    ui.label("Latest: no completed jobs yet");
+                    ui.label("Global latest: no completed jobs yet");
                 }
-                ui.separator();
-                egui::ScrollArea::vertical().id_salt("keeper_body").auto_shrink(false).show(ui, |ui| {
-                ui.label("Travel can continue overnight. On-site work pauses at dusk.");
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("New jobs:");
-                    ui.selectable_value(&mut self.app.workforce.payment, Payment::UpFront, "Pay up front");
-                    ui.selectable_value(&mut self.app.workforce.payment, Payment::OnCompletion, "Pay when performed");
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("keeper-section")
+                        .selected_text(self.keeper_section.label())
+                        .width(100.0)
+                        .show_ui(ui, |ui| {
+                            for section in KeeperSection::ALL {
+                                ui.selectable_value(&mut self.keeper_section, section, section.label());
+                            }
+                        }).response.on_hover_text("Management section");
+                    egui::ComboBox::from_id_salt("keeper-payment")
+                        .selected_text(match self.app.workforce.payment {
+                            Payment::UpFront => "Pay up front",
+                            Payment::OnCompletion => "Pay when performed",
+                        })
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.app.workforce.payment, Payment::UpFront, "Pay up front");
+                            ui.selectable_value(&mut self.app.workforce.payment, Payment::OnCompletion, "Pay when performed");
+                        }).response.on_hover_text("Payment for new jobs; existing jobs keep their terms");
                 });
+                ui.separator();
+                ui.push_id(self.keeper_section, |ui| {
+                egui::ScrollArea::vertical().id_salt("keeper_body").auto_shrink(false).show(ui, |ui| {
+                match self.keeper_section {
+                    KeeperSection::Records => {
+                        let ai = self.app.sel_apiary;
+                        let hi = self.app.sel_hive;
+                        ui.label(format!("Selected hive: {} · {}", self.app.apiary_name(ai),
+                            self.app.apiaries[ai].hives.get(hi).map_or_else(|| "No hive".to_owned(), |_| format!("Hive {}", hi + 1))));
+                        if ui.add_enabled(self.app.apiaries[ai].hives.get(hi).is_some(),
+                            egui::Button::new("Open colony / frame bench")).clicked() {
+                            self.enter_hive(ai, hi, GuiView::Bench);
+                            navigate_away = true;
+                        }
+                        self.records_ui(ui);
+                    }
+                    KeeperSection::Staff => self.staff_ui(ui),
+                    KeeperSection::Breeding => self.breeding_ui(ui),
+                    KeeperSection::Contracts => self.business_ui(ui),
+                    KeeperSection::Accounts => self.accounts_ui(ui),
+                    KeeperSection::Incidents => {
+                        if ui.button("Open wild colonies").clicked() {
+                            self.wild_open = true;
+                            navigate_away = true;
+                        }
+                        if let Some(kind) = incidents::panel(ui, &self.app) {
+                            self.app.queue_wild_work(kind);
+                        }
+                    }
+                    KeeperSection::Jobs => {
+                ui.label("Travel can continue overnight. On-site work pauses at dusk.");
                 ui.label(RichText::new("Prepayment reserves cash and supplies. Unused reservations are refunded if cancelled or unsuccessful.").weak());
                 if ui.checkbox(&mut self.app.workforce.pause_on_alert, "Pause on new failures or new/worsening inspection concerns")
                     .on_hover_text("Unchanged concerns and identical blocked-order retries stay in the results without pausing again. A new concern, recurrence after recovery, or more than halved food-days/space interrupts again.")
@@ -161,10 +265,15 @@ impl GuiApp {
                         self.plan_harvest((FRAMES_PER_BOX..n).collect());
                     }
                 });
-                ui.collapsing("Instruments and records", |ui| self.records_ui(ui));
-                ui.collapsing("Queen breeding", |ui| self.breeding_ui(ui));
-                ui.collapsing("Staff and standing orders", |ui| self.staff_ui(ui));
-                ui.collapsing("Contracts and milestones", |ui| self.business_ui(ui));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Selected hive records").clicked() { self.keeper_section = KeeperSection::Records; }
+                    if ui.button("Wild incidents").clicked() { self.keeper_section = KeeperSection::Incidents; }
+                    if ui.add_enabled(!self.app.current_apiary().hives.is_empty(),
+                        egui::Button::new("Open colony / frame bench")).clicked() {
+                        self.enter_hive(self.app.sel_apiary, self.app.sel_hive, GuiView::Bench);
+                        navigate_away = true;
+                    }
+                });
                 for ki in 0..self.app.workforce.keepers.len() {
                     ui.separator();
                     let k = &self.app.workforce.keepers[ki];
@@ -188,6 +297,7 @@ impl GuiApp {
                     }
                     if let Some(c) = current {
                         ui.label(self.app.work_label(&c.assignment));
+                        ui.collapsing("Current prerequisites", |ui| Self::readiness_ui(ui, &self.app.work_readiness(&c.assignment)));
                         ui.add(egui::ProgressBar::new(1.0 - c.remaining as f32 / c.total.max(1) as f32));
                         if !self.app.clock.is_day() { ui.label("Waiting for daylight"); }
                         if ui.small_button("Cancel current work").clicked() { cancel = Some(ki); }
@@ -196,6 +306,7 @@ impl GuiApp {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(format!("{}. {} [{}]", i + 1, self.app.work_label(j),
                                 if j.reserved.is_some() { "prepaid" } else { "pay later" }));
+                            ui.menu_button("Supplies / effects", |ui| Self::readiness_ui(ui, &self.app.work_readiness(j)));
                             if ui.add_enabled(i > 0, egui::Button::new("Up")).clicked() {
                                 edit = Some((ki, i, Some(i - 1)));
                             }
@@ -229,10 +340,19 @@ impl GuiApp {
                 }
                 ui.separator();
                 ui.heading("Job results");
+                ui.label("Global history — all keepers, including dismissed staff.");
                 for (i, n) in self.app.workforce.notices.iter().enumerate().rev() {
                     ui.horizontal_wrapped(|ui| {
                         let color = if n.failed { Color32::LIGHT_RED } else { Color32::LIGHT_GREEN };
                         ui.colored_label(colors::readable(ui, color), &n.message);
+                        if !n.failed
+                            && let Some((ai, id)) = n.target
+                            && id != 0
+                            && self.app.apiaries.get(ai).is_some_and(|a| a.hives.iter().any(|h| h.work_id == id))
+                            && ui.small_button("Open colony / frame bench").clicked()
+                        {
+                            open_arrival = Some((ai, id));
+                        }
                         if n.repeats > 0 {
                             ui.label(format!("{} attempts; last {}", n.repeats + 1, self.app.when(n.last_tick.unwrap_or(n.tick))));
                         }
@@ -241,9 +361,21 @@ impl GuiApp {
                         { follow = Some((i, n.keeper, j.clone())); }
                     });
                 }
+                }
+                }
+                });
                 });
             });
-        self.keepers_open = open;
+        self.keepers_open = open && !navigate_away;
+        if let Some((ai, id)) = open_arrival
+            && let Some(hi) = self.app.apiaries[ai]
+                .hives
+                .iter()
+                .position(|h| h.work_id == id)
+        {
+            self.enter_hive(ai, hi, GuiView::Bench);
+            self.keepers_open = false;
+        }
         if let Some((ki, i, condition)) = condition_edit {
             self.app.condition_queued_work(ki, i, condition);
         }

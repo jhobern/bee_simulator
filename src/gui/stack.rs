@@ -57,6 +57,13 @@ pub struct FrameDrag {
     pub queen: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct StoredFrameDrag {
+    pub apiary: usize,
+    pub id: u64,
+    pub rows: usize,
+}
+
 /// A whole box in flight — the eight-frames-at-once version of [`FrameDrag`],
 /// picked up by its label on the left of the stack.
 #[derive(Clone, Copy, Debug)]
@@ -73,9 +80,23 @@ pub enum StackEvent {
     /// A frame was clicked: bring it into the comb view.
     Select(FrameRef),
     /// A frame was dropped onto a slot: swap the two over.
-    Swap { src: FrameRef, dst: FrameRef },
+    Swap {
+        src: FrameRef,
+        dst: FrameRef,
+    },
     /// A box was set down at a height on a stack: restack it there.
-    MoveBox { src: BoxRef, dst: BoxRef },
+    MoveBox {
+        src: BoxRef,
+        dst: BoxRef,
+    },
+    StoreFrame {
+        src: FrameRef,
+    },
+    RestoreFrame {
+        apiary: usize,
+        stored: u64,
+        dst: FrameRef,
+    },
 }
 
 /// A view's own ruling on whether a held frame may land on a slot, consulted
@@ -448,13 +469,35 @@ pub fn draw_stack(
                 refusal = Some(why);
             }
         }
-        if let Some(drag) = resp.dnd_release_payload::<FrameDrag>()
+        if resp.dnd_hover_payload::<FrameDrag>().is_some()
+            && let Some(drag) = resp.dnd_release_payload::<FrameDrag>()
             && drag.from != me
         {
             event = Some(StackEvent::Swap {
                 src: drag.from,
                 dst: me,
             });
+        }
+        if opts.vacant.is_none() {
+            if let Some(drag) = resp.dnd_hover_payload::<StoredFrameDrag>() {
+                let (accept, why) = stored_drop_verdict(&drag, hive, fi);
+                painter.rect_stroke(
+                    hit,
+                    0.0,
+                    Stroke::new(2.0, if accept { DROP_OK } else { DROP_NO }),
+                    egui::StrokeKind::Inside,
+                );
+                if !accept {
+                    refusal = Some(why);
+                }
+            }
+            if let Some(drag) = resp.dnd_release_payload::<StoredFrameDrag>() {
+                event = Some(StackEvent::RestoreFrame {
+                    apiary: drag.apiary,
+                    stored: drag.id,
+                    dst: me,
+                });
+            }
         }
     }
     // Say *why* a slot is refusing the frame, rather than leaving the player to
@@ -494,6 +537,20 @@ fn drop_verdict(drag: &FrameDrag, hive: &Hive, slot: FrameRef) -> (bool, &'stati
     let across = drag.from.hive != slot.hive;
     if across && (drag.queen || hive.queen_frame == slot.frame) {
         return (false, "the queen stays with her hive");
+    }
+    (true, "")
+}
+
+fn stored_drop_verdict(drag: &StoredFrameDrag, hive: &Hive, slot: usize) -> (bool, &'static str) {
+    let frame = &hive.frames[slot];
+    if frame.rows != drag.rows {
+        return (false, "frames of different depth can't swap slots");
+    }
+    if !hive.is_queenless() && hive.queen_frame == slot {
+        return (false, "the queen stays with her hive");
+    }
+    if frame.cells.iter().any(|c| c.is_brood()) {
+        return (false, "brood must remain in a colony");
     }
     (true, "")
 }
@@ -633,27 +690,7 @@ fn draw_box_ghost(ui: &egui::Ui, hive: &Hive, bi: usize, p: Pos2) {
 /// that was starving.
 fn draw_frame_strip(painter: &egui::Painter, r: Rect, hive: &Hive, fi: usize, queen_frame: usize) {
     let f = &hive.frames[fi];
-    let cap = f.capacity().max(1) as f32;
-    let h = r.height();
-    let segments = strip_bands(f).map(|(n, col)| (n as f32 / cap * h, col));
-
-    painter.rect_filled(r, 0.0, c32(crate::comb_palette::CellClass::Bare.swatch()));
-    let mut y = r.top();
-    for (sh, col) in segments {
-        if sh <= 0.0 {
-            continue;
-        }
-        let bottom = (y + sh).min(r.bottom());
-        painter.rect_filled(
-            Rect::from_min_max(pos2(r.left(), y), pos2(r.right(), bottom)),
-            0.0,
-            col,
-        );
-        y = bottom;
-        if y >= r.bottom() {
-            break;
-        }
-    }
+    draw_stored_frame_strip(painter, r, f);
 
     // Queen marker on the frame she is drawn on (see [`marker_frame`]). During
     // a crossing she is deliberately out of sight round the frame's edge; the
@@ -686,6 +723,34 @@ fn draw_frame_strip(painter: &egui::Painter, r: Rect, hive: &Hive, fi: usize, qu
                 Color32::from_rgb(150, 150, 160)
             },
         );
+    }
+}
+
+pub(super) fn draw_stored_frame_strip(
+    painter: &egui::Painter,
+    r: Rect,
+    f: &crate::sim::interior::Frame,
+) {
+    let cap = f.capacity().max(1) as f32;
+    let h = r.height();
+    let segments = strip_bands(f).map(|(n, col)| (n as f32 / cap * h, col));
+
+    painter.rect_filled(r, 0.0, c32(crate::comb_palette::CellClass::Bare.swatch()));
+    let mut y = r.top();
+    for (sh, col) in segments {
+        if sh <= 0.0 {
+            continue;
+        }
+        let bottom = (y + sh).min(r.bottom());
+        painter.rect_filled(
+            Rect::from_min_max(pos2(r.left(), y), pos2(r.right(), bottom)),
+            0.0,
+            col,
+        );
+        y = bottom;
+        if y >= r.bottom() {
+            break;
+        }
     }
 }
 

@@ -6,8 +6,10 @@ use super::*;
 use crate::sim::interior::{FRAMES_PER_BOX, MAX_BOXES};
 use crate::sim::observation::Concern;
 mod alerts;
+mod readiness;
 mod reservations;
 pub use alerts::{BlockedOrder, InspectionAlert};
+pub use readiness::Readiness;
 #[cfg(test)]
 mod tests;
 mod wild_work;
@@ -68,6 +70,18 @@ pub enum Work {
         condition: FollowCondition,
         work: Box<Work>,
     },
+    StoreFrame {
+        slot: usize,
+        expected: u64,
+    },
+    RestoreFrame {
+        stored: u64,
+        slot: usize,
+        expected: u64,
+    },
+    ExtractStored {
+        stored: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +141,9 @@ impl Work {
             Self::Install(_) => "Install instrument",
             Self::MarkQueen => "Mark queen",
             Self::Pack => "Pack bulk honey",
+            Self::StoreFrame { .. } => "Store frame",
+            Self::RestoreFrame { .. } => "Restore stored frame",
+            Self::ExtractStored { .. } => "Extract stored frame into bulk",
             Self::Wild { kind, .. } => kind.verb(),
             Self::Inspect => "Inspect",
             Self::Feed => "Feed syrup",
@@ -294,6 +311,8 @@ pub struct WorkNotice {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Workforce {
+    #[serde(default)]
+    pub next_frame_id: u64,
     pub keepers: Vec<Keeper>,
     pub selected: usize,
     pub next_hive_id: u64,
@@ -405,6 +424,7 @@ impl App {
             job.work,
             Work::Visit
                 | Work::Pack
+                | Work::ExtractStored { .. }
                 | Work::Install(Instrument::Gateway)
                 | Work::SellRearedQueen { .. }
         ) {
@@ -433,6 +453,7 @@ impl App {
             work,
             Work::Visit
                 | Work::Pack
+                | Work::ExtractStored { .. }
                 | Work::Install(Instrument::Gateway)
                 | Work::SellRearedQueen { .. }
         ) {
@@ -455,8 +476,18 @@ impl App {
         }
     }
 
-    pub fn enqueue(&mut self, mut job: Assignment) -> Result<(), String> {
+    pub fn enqueue(&mut self, job: Assignment) -> Result<(), String> {
+        self.enqueue_with_readiness(job, false)
+    }
+
+    /// Explicit advance planning, without changing the chosen payment mode.
+    pub fn enqueue_for_later(&mut self, job: Assignment) -> Result<(), String> {
+        self.enqueue_with_readiness(job, true)
+    }
+
+    fn enqueue_with_readiness(&mut self, mut job: Assignment, later: bool) -> Result<(), String> {
         let hi = self.work_hive(&job)?;
+        self.check_frame_work(&job)?;
         if let Work::RearQueens { mother } = job.work {
             self.rearing_precheck(job.apiary, hi, mother)?;
         }
@@ -474,6 +505,20 @@ impl App {
             return Err("No keeper selected".into());
         }
         job.reserved = None;
+        let readiness = self.work_readiness(&job);
+        if !readiness.ready() && !(later && readiness.can_queue_later) {
+            return Err(format!(
+                "{}. {}",
+                readiness.problem(),
+                if readiness.can_queue_later {
+                    "Restock first or explicitly choose Queue for later - supplies required"
+                } else if !readiness.missing.is_empty() && readiness.blocked.is_empty() {
+                    "Up-front payment requires these supplies now; choose Pay when performed to plan for future supplies"
+                } else {
+                    "Review the planned target"
+                }
+            ));
+        }
         let last = job.clone();
         if self.workforce.payment == Payment::UpFront {
             job.reserved = Some(self.reserve_work(&job)?);
@@ -599,6 +644,7 @@ impl App {
             job.work,
             Work::Visit
                 | Work::Pack
+                | Work::ExtractStored { .. }
                 | Work::Install(Instrument::Gateway)
                 | Work::SellRearedQueen { .. }
         ) {
@@ -685,6 +731,7 @@ impl App {
             Work::Visit
                 | Work::Wild { .. }
                 | Work::Pack
+                | Work::ExtractStored { .. }
                 | Work::Install(Instrument::Gateway)
                 | Work::SellRearedQueen { .. }
         ) {
@@ -723,6 +770,9 @@ impl App {
                         let ap = &mut self.apiaries[delivery.assignment.apiary];
                         ap.inbound = ap.inbound.saturating_sub(1);
                         delivery.hive.foraged_to = self.clock.tick;
+                        self.workforce.next_hive_id += 1;
+                        delivery.hive.work_id = self.workforce.next_hive_id;
+                        delivery.assignment.hive = delivery.hive.work_id;
                         ap.hives.push(delivery.hive);
                         self.work_notice(ki, &delivery.assignment, Ok(delivery.message));
                         continue;
@@ -756,6 +806,12 @@ impl App {
                     continue;
                 }
                 if !day {
+                    continue;
+                }
+                if let Err(why) = self.require_work_ready(&job) {
+                    self.workforce.keepers[ki].queue.pop_front();
+                    self.refund_work(&job);
+                    self.work_notice(ki, &job, Err(why));
                     continue;
                 }
                 let ticks = self.work_duration(&job, ki);
@@ -852,6 +908,9 @@ impl App {
         result: Result<String, String>,
     ) {
         let failed = result.is_err();
+        if failed {
+            self.record_swarm_failure(keeper, job);
+        }
         let message = match result {
             Ok(msg) => msg,
             Err(why) => format!("{} failed: {why}", job.work.name()),
@@ -930,6 +989,12 @@ impl App {
 
     fn execute_work(&mut self, job: &Assignment, keeper: usize) -> Result<String, String> {
         let hi = self.work_hive(job)?;
+        self.check_frame_work(job)?;
+        // Reservations have just been returned to stock. Do not count them twice.
+        self.require_work_ready(&Assignment {
+            reserved: None,
+            ..job.clone()
+        })?;
         // Existing economy operations use the UI selection. Restore it before
         // returning so work in another yard never steals the player's focus.
         let selection = (self.sel_apiary, self.sel_hive, self.view, self.build_tier);
@@ -951,17 +1016,48 @@ impl App {
     ) -> Result<String, String> {
         let ai = job.apiary;
         match &job.work {
+            Work::StoreFrame { .. } | Work::RestoreFrame { .. } | Work::ExtractStored { .. } => {
+                return self.perform_frame_storage(job, hi);
+            }
             Work::Visit => {}
             Work::RearQueens { mother } => return self.start_queen_batch(ai, hi, *mother),
             Work::RequeenReared { queen } => {
                 let i = self.reared_queen_index(ai, *queen)?;
                 let queen = self.workforce.breeding.queens.remove(i).queen;
                 self.apiaries[ai].hives[hi].requeen(queen);
+                self.workforce.breeding.record_queen_use(
+                    self.clock.tick,
+                    ai,
+                    queen.id,
+                    super::breeding::QueenUse::Introduced { hive: job.hive },
+                );
+                self.account_counts().queens_introduced += 1;
             }
             Work::SellRearedQueen { queen } => {
                 let i = self.reared_queen_index(ai, *queen)?;
                 self.workforce.breeding.queens.remove(i);
-                self.wallet += super::breeding::REARED_QUEEN_PRICE;
+                self.workforce.breeding.record_queen_use(
+                    self.clock.tick,
+                    ai,
+                    *queen,
+                    super::breeding::QueenUse::Sold {
+                        revenue: super::breeding::REARED_QUEEN_PRICE,
+                    },
+                );
+                let revenue = match self
+                    .breeding_accounting()
+                    .uses
+                    .last()
+                    .expect("recorded queen sale")
+                    .usage
+                {
+                    super::breeding::QueenUse::Sold { revenue } => revenue,
+                    super::breeding::QueenUse::Introduced { .. } => {
+                        unreachable!("a sale records a Sold queen use")
+                    }
+                };
+                self.account_income(Category::QueenSales, revenue);
+                self.account_counts().queens_sold += 1;
                 return Ok(format!(
                     "Reared queen sold for ${}",
                     super::breeding::REARED_QUEEN_PRICE
@@ -1006,15 +1102,12 @@ impl App {
                     hive.population() as f32,
                 );
                 let reading = hive.obs.last.expect("inspection just recorded");
-                let advice = if concerns.contains(&Concern::Crowded) {
-                    " Check brood frames and the excluder: a super above it does not open laying space."
-                } else if concerns.contains(&Concern::StorageFull) {
-                    " Add storage space or harvest eligible capped frames."
-                } else {
-                    ""
-                };
+                let advice = hive.obs.crowding_summary(self.clock.tick);
+                let thermal = reading
+                    .thermal
+                    .map_or_else(|| "Thermal unknown".into(), |t| t.summary());
                 let concerns = if concerns.is_empty() {
-                    "No concerns found".into()
+                    "No concerns in the recorded checks".into()
                 } else {
                     concerns
                         .iter()
@@ -1023,7 +1116,7 @@ impl App {
                         .join(", ")
                 };
                 return Ok(format!(
-                    "{} completed: {} bees; {} food; {} brood. {concerns}.{advice}",
+                    "{} completed: {} bees; {} food; {} brood. {concerns}. {thermal}. {advice}",
                     self.work_label(job),
                     crate::units::bee_count(reading.population),
                     crate::units::honey_mass(reading.food),
@@ -1046,10 +1139,14 @@ impl App {
                     hive.store(Resource::Pollen, amount, Some(crate::pollen::Source::Patty))
                 };
                 if placed == 0 {
-                    return Err("No space on the comb".into());
+                    return Err(if matches!(job.work, Work::Feed) {
+                        "No free drawn comb to store syrup; foundation cannot hold it. Open the colony/frame bench and consider a compatible food frame from a donor. No syrup charged".into()
+                    } else {
+                        "No space on the comb".into()
+                    });
                 }
-                self.wallet -= cost;
                 hive.note(MsgLevel::Notice, format!("{} supplied", job.work.name()));
+                self.account_expense(Category::Feed, cost, cost);
             }
             Work::AddBox { deep, tier } => {
                 if *tier >= N_TIERS {
@@ -1116,6 +1213,7 @@ impl App {
                 if harvested == 0 {
                     return Err("No capped honey on the planned frames".into());
                 }
+                self.account_harvest(u64::from(harvested));
                 let limit = job.packing_limit();
                 let packed = if limit > 0 && Self::packable(&self.apiaries[ai].stores) > 0 {
                     self.pack_jars_up_to(limit)
