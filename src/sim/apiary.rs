@@ -244,6 +244,9 @@ impl Market {
 /// boxes to hives or upgrading a hive's woodenware.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Stores {
+    /// Unlimited, free protected storage. These frames have no living colony.
+    #[serde(default)]
+    pub frames: Vec<StoredFrame>,
     #[serde(default)]
     pub gateway: bool,
     #[serde(default)]
@@ -273,6 +276,17 @@ pub struct Stores {
     /// Which varieties the `packed_jars` hold.
     #[serde(default)]
     pub jar_kinds: Varieties,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoredFrame {
+    pub id: u64,
+    pub frame: crate::sim::interior::Frame,
+    pub stored_at: u64,
+    /// A malformed foreign grid can accidentally match the current dimensions.
+    /// Keep it quarantined across subsequent saves without altering its contents.
+    #[serde(default)]
+    pub(crate) unsupported_grid: bool,
 }
 
 impl Stores {

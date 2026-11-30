@@ -2,6 +2,22 @@ use super::keepers::{Assignment, Keeper, Work, Workforce};
 use super::*;
 use crate::sim::{Concern, Observation};
 
+#[cfg(test)]
+mod tests;
+
+/// A read-only explanation of the same first-match decision used at dawn.
+pub struct OrderEvaluation {
+    pub busy: bool,
+    pub rules: Vec<RuleEvaluation>,
+    pub candidate: Option<Assignment>,
+    pub blocked: Option<String>,
+}
+
+pub struct RuleEvaluation {
+    pub index: usize,
+    pub explanation: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Skill {
     Junior,
@@ -144,7 +160,11 @@ impl App {
             self.set_toast("Need the first day's wages to hire");
             return;
         }
-        self.wallet -= candidate.skill.wage();
+        self.account_expense(
+            Category::Wages,
+            candidate.skill.wage(),
+            candidate.skill.wage(),
+        );
         let base = self.sel_apiary;
         let mut k = Workforce::new(self.apiaries[base].pos, self.clock.tick)
             .keepers
@@ -177,10 +197,9 @@ impl App {
                 n.keeper -= 1;
             }
         }
-        self.workforce.selected = self
-            .workforce
-            .selected
-            .min(self.workforce.keepers.len() - 1);
+        if self.workforce.selected >= index {
+            self.workforce.selected = self.workforce.selected.saturating_sub(1);
+        }
         self.mark_work_changed();
         self.set_toast("Keeper dismissed");
     }
@@ -246,14 +265,7 @@ impl App {
             h.frames
                 .iter()
                 .enumerate()
-                .skip(crate::sim::interior::FRAMES_PER_BOX)
-                .filter(|(_, f)| {
-                    f.cells
-                        .iter()
-                        .filter(|c| matches!(c, crate::sim::interior::Cell::CappedHoney(_)))
-                        .count() as f32
-                        >= f.cells.len() as f32 * 0.8
-                })
+                .filter(|(fi, f)| crate::sim::observation::automatic_harvest_candidate(*fi, f))
                 .map(|(fi, _)| fi)
                 .collect()
         } else {
@@ -273,7 +285,7 @@ impl App {
         if self.clock.tick.is_multiple_of(TICKS_PER_DAY) {
             let wages: u64 = self.workforce.keepers.iter().map(|k| k.wage).sum();
             let paid = self.wallet.min(wages);
-            self.wallet -= paid;
+            self.account_expense(Category::Wages, paid, wages);
             self.arrears += wages - paid;
             if wages > paid {
                 self.set_toast(format!("Unpaid wages: ${} added to arrears", wages - paid));
@@ -288,19 +300,11 @@ impl App {
             return;
         }
         for ki in 0..self.workforce.keepers.len() {
-            if self.workforce.keepers[ki].busy() {
+            let evaluation = self.standing_order_evaluation(ki, self.clock.tick);
+            if evaluation.busy {
                 continue;
             }
-            let mut orders = self.workforce.keepers[ki].orders.clone();
-            orders.sort_by_key(|o| o.priority);
-            let mut planned = None;
-            for order in orders.iter().filter(|o| o.enabled) {
-                if let Some(job) = self.order_job(&self.workforce.keepers[ki], order) {
-                    planned = Some(job);
-                    break;
-                }
-            }
-            if let Some(job) = planned {
+            if let Some(job) = evaluation.candidate {
                 let old = self.workforce.selected;
                 self.workforce.selected = ki;
                 let result = self.enqueue(job.clone());
@@ -316,29 +320,108 @@ impl App {
         }
     }
 
-    fn order_job(&self, keeper: &Keeper, order: &StandingOrder) -> Option<Assignment> {
+    /// `tick` ages this keeper's recorded evidence, not the live colony.
+    /// Busy keepers expose a conditional candidate but are skipped by the scheduler.
+    pub fn standing_order_evaluation(&self, index: usize, tick: u64) -> OrderEvaluation {
+        let Some(keeper) = self.workforce.keepers.get(index) else {
+            return OrderEvaluation {
+                busy: false,
+                rules: Vec::new(),
+                candidate: None,
+                blocked: Some("No keeper selected".into()),
+            };
+        };
+        let mut orders: Vec<_> = keeper.orders.iter().enumerate().collect();
+        orders.sort_by_key(|(_, order)| order.priority);
+        let mut evaluation = OrderEvaluation {
+            busy: keeper.busy(),
+            rules: Vec::new(),
+            candidate: None,
+            blocked: None,
+        };
+        for (index, order) in orders {
+            let mut explanation = Vec::new();
+            if !order.enabled {
+                explanation.push("Disabled".into());
+            } else if evaluation.candidate.is_some() {
+                explanation
+                    .push("Not reached: an earlier rule matched, even if it is blocked".into());
+            } else {
+                evaluation.candidate = self.order_job(keeper, order, tick, &mut explanation);
+            }
+            evaluation.rules.push(RuleEvaluation { index, explanation });
+        }
+        if let Some(job) = &evaluation.candidate {
+            let readiness = self.work_readiness(job);
+            if let Err(why) = self.check_frame_work(job) {
+                evaluation.blocked = Some(why);
+            } else if !readiness.ready() {
+                evaluation.blocked = Some(readiness.problem());
+            } else if matches!(job.work, Work::Feed)
+                && self.workforce.payment == super::keepers::Payment::UpFront
+                && self.wallet < FEED_COST
+            {
+                // Readiness describes feeding space, but reservation also requires cash.
+                evaluation.blocked = Some(format!("Need ${FEED_COST} to pay up front"));
+            }
+        }
+        evaluation
+    }
+
+    fn order_job(
+        &self,
+        keeper: &Keeper,
+        order: &StandingOrder,
+        tick: u64,
+        explanation: &mut Vec<String>,
+    ) -> Option<Assignment> {
         for belief in keeper.beliefs.iter().filter(|b| b.apiary == keeper.station) {
             let obs = &belief.obs;
             let snap = obs.last;
             let food = snap.map_or(0.0, |s| s.food);
             let pop = snap.map_or(0.0, |s| s.population);
-            let concerns = obs.concerns(self.clock.tick, food, pop);
+            let concerns = obs.concerns(tick, food, pop);
+            let days = obs.days_of_food(tick, food, pop);
+            let age = obs.days_since(tick);
+            let mut evidence = match age {
+                Some(age) => format!("own inspection {:.1} game-days old", age),
+                None => "no full inspection recorded".into(),
+            };
+            if let Some(quick) = obs.quick {
+                evidence.push_str(&format!(
+                    "; own quick check {:.1} game-days old",
+                    tick.saturating_sub(quick.tick) as f32 / TICKS_PER_DAY as f32
+                ));
+            }
+            let detail = match order.rule {
+                Rule::FeedLow => format!(
+                    "food estimate {}; needs < {:.1} game-days and cap ≥ ${FEED_COST} (cap ${})",
+                    days.map_or_else(|| "unknown".into(), |d| format!("{d:.1} game-days")),
+                    order.threshold,
+                    order.cost_cap
+                ),
+                Rule::InspectStale => format!(
+                    "needs inspection age ≥ {:.1} game-days, or no recorded inspection",
+                    order.threshold
+                ),
+                Rule::AddSuper => format!(
+                    "recorded storage shortage {}; needs cap ≥ ${} (cap ${}); foundation counts as storage, not drawn laying space",
+                    concerns.contains(&Concern::StorageFull),
+                    BOX_COST[0],
+                    order.cost_cap
+                ),
+                Rule::Harvest => format!(
+                    "{} recorded eligible frames: excludes the first box; at least 80% capped cells at inspection",
+                    belief.harvest_frames.len()
+                ),
+            };
             let work = match order.rule {
                 Rule::FeedLow
-                    if obs
-                        .days_of_food(self.clock.tick, food, pop)
-                        .is_some_and(|d| d < order.threshold)
-                        && order.cost_cap >= FEED_COST =>
+                    if days.is_some_and(|d| d < order.threshold) && order.cost_cap >= FEED_COST =>
                 {
                     Work::Feed
                 }
-                Rule::InspectStale
-                    if obs
-                        .days_since(self.clock.tick)
-                        .is_none_or(|d| d >= order.threshold) =>
-                {
-                    Work::Inspect
-                }
+                Rule::InspectStale if age.is_none_or(|d| d >= order.threshold) => Work::Inspect,
                 Rule::AddSuper
                     if concerns.contains(&Concern::StorageFull)
                         && order.cost_cap >= BOX_COST[0] =>
@@ -355,7 +438,13 @@ impl App {
                             .min(u64::from(u32::MAX)) as u32,
                     ),
                 },
-                _ => continue,
+                _ => {
+                    explanation.push(format!(
+                        "Colony #{}: no match; {evidence}; {detail}",
+                        belief.hive
+                    ));
+                    continue;
+                }
             };
             let job = Assignment {
                 apiary: belief.apiary,
@@ -364,9 +453,22 @@ impl App {
                 reserved: None,
                 automatic: true,
             };
-            if self.work_hive(&job).is_ok() {
-                return Some(job);
+            match self.work_hive(&job) {
+                Ok(_) => {
+                    explanation.push(format!(
+                        "{}: first match; {evidence}; {detail}",
+                        self.work_label(&job)
+                    ));
+                    return Some(job);
+                }
+                Err(why) => explanation.push(format!(
+                    "Colony #{}: skipped ({why}); {evidence}; {detail}",
+                    belief.hive
+                )),
             }
+        }
+        if explanation.is_empty() {
+            explanation.push("No own colony records at the stationed yard. Assign a manual inspection there first; standing orders do not discover unvisited colonies.".into());
         }
         None
     }

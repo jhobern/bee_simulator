@@ -54,12 +54,14 @@ continue using their native randomness.
 
 ## Saves and controls
 
-- **Keepers** (`J`) opens jobs, instruments/records, staff/orders and contracts.
-- **Queen breeding** within Keepers buys the rearing upgrade (requires record
+- **Keepers** (`J`) has a section selector for Jobs, Records, Staff, Breeding,
+  Contracts, Accounts and Incidents. Keeper selection, payment terms, current
+  work and the global latest result stay above independently scrolling sections.
+- **Breeding** within Keepers buys the rearing upgrade (requires record
   keeping), queues a batch from the selected breeder, and introduces/sells
   mated queens at that yard. Batch stages, loss risk and inventory are shown
   there; see `ROADMAP.md` §11.
-- Under **Instruments and records**, queue per-box probes and acoustic
+- Under **Records**, queue per-box probes and acoustic
   monitors, buy the **Seasonal forecast**, or expand **Conditional
   follow-ups**. **Condition** on eligible pending jobs adds/removes an
   inspection prerequisite. Up-front reservations cover the whole chain;
@@ -67,6 +69,16 @@ continue using their native randomness.
   uncertainty; the humidity channel is a moisture proxy, not %RH. See
   [ROADMAP §§4–6](ROADMAP.md#4-keepers-job-queues-and-the-players-attention)
   for the measurement and payment rules.
+- **Frame bench** (`B` from a yard/hive) includes free, unlimited yard-local
+  protected storage. Drag brood-free, queen-free frames into the rack or back
+  onto compatible hive slots; these queue keeper jobs. Removal leaves free
+  foundation, while returning onto developed comb stores the outgoing frame.
+  **Extract to bulk** uses the yard's extractor, retaining drawn comb and
+  discarding nectar under the existing extraction rules. Stored food cannot
+  feed colonies until returned. Empty yards retain access to their rack.
+  **Discard frame** shows the comb and food that will be lost, then permanently
+  removes the frame immediately without a keeper job or refund. Cancel keeps it;
+  frames reserved for restoration or extraction cannot be discarded.
 - **Ctrl+S** quick-saves; **Ctrl+O** restores that save. The sidebar also has
   Save/Load buttons. **F5 reloads the browser page**, not the save.
 - **Saves & new game…** offers numbered slots and new-game settings.
@@ -105,10 +117,10 @@ Browser smoke checklist (use a separate browser profile, not a player's saves):
 1. Load the production site; confirm the map/canvas appears and simulation
    advances without JavaScript exceptions.
 2. Pause, open Keepers, select pay-when-performed and queue a yard inspection.
-3. Expand Instruments and records, enter a notebook note, queue a scale and
+3. Choose Records, enter a notebook note, queue a scale and
    buy record keeping.
-4. Expand Staff and standing orders, add a feeding rule and hire a keeper.
-5. Expand Contracts and milestones and accept an offer.
+4. Choose Staff, add a feeding rule and hire a keeper.
+5. Choose Contracts and accept an offer.
 6. Quick-save, reload the page, then quick-load. Check the note, payment
    selection, queue, staff, rule, contract and wallet are restored. Queue
    another inspection to confirm business controls still work after loading.

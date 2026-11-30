@@ -1,4 +1,5 @@
 use super::*;
+mod readiness;
 
 fn game() -> App {
     let mut app = App::with_seed_map(42, MapKind::Procedural { w: 32, h: 32 });
@@ -41,6 +42,114 @@ fn harvest_game() -> App {
         finish(&mut app);
     }
     app
+}
+
+#[test]
+fn crowding_results_and_beliefs_share_recorded_diagnosis_but_harvest_rechecks_contents() {
+    use crate::sim::interior::{CELL_UNITS, Cell};
+
+    let mut app = game();
+    let hive = app.current_hive_mut();
+    assert!(hive.add_box_of(true, Material::Pine));
+    assert!(hive.add_box_of(true, Material::Pine));
+    for frame in &mut hive.frames {
+        frame.cells.fill(Cell::Nectar(CELL_UNITS));
+        let half = frame.cells.len() / 2;
+        frame.cells[..half].fill(Cell::CappedHoney(CELL_UNITS));
+    }
+    hive.recount();
+    app.queue_work(0, 0, Work::Inspect);
+    finish(&mut app);
+    let diagnosis = app.current_hive().obs.crowding_diagnosis(app.clock.tick);
+    let summary = app.current_hive().obs.crowding_summary(app.clock.tick);
+    assert!(
+        app.workforce
+            .notices
+            .back()
+            .unwrap()
+            .message
+            .ends_with(&summary)
+    );
+    let notice = &app.workforce.notices.back().unwrap().message;
+    assert!(notice.chars().count() < 450, "{notice}");
+    assert!(notice.contains("Food-bound"));
+    assert!(notice.contains("extract suitable honey"));
+    assert!(!notice.contains("cut comb"));
+    let belief = &app.workforce.keepers[0].beliefs[0];
+    assert_eq!(belief.obs.crowding_diagnosis(app.clock.tick), diagnosis);
+    assert!(
+        belief.harvest_frames.is_empty(),
+        "mixed stores do not meet the 80% rule"
+    );
+    assert_eq!(app.current_hive().obs.last.unwrap().storage_room, Some(0.0));
+
+    let bytes = app.encode_save().unwrap();
+    app.apply_snapshot(App::decode_save(&bytes).unwrap());
+    assert_eq!(
+        app.current_hive().obs.crowding_diagnosis(app.clock.tick),
+        diagnosis
+    );
+    for frame in &mut app.current_hive_mut().frames {
+        frame.cells.fill(Cell::Comb);
+    }
+    app.current_hive_mut().recount();
+    assert_eq!(
+        app.current_hive().obs.crowding_diagnosis(app.clock.tick),
+        diagnosis
+    );
+    app.current_apiary_mut().stores.extractor = true;
+    let job = Assignment {
+        apiary: 0,
+        hive: app.work_target(0, 0).unwrap(),
+        work: Work::Harvest {
+            frames: vec![0],
+            max_jars: Some(0),
+        },
+        reserved: None,
+        automatic: false,
+    };
+    assert_eq!(app.harvest_preview(&job).unwrap().harvested, 0);
+    app.enqueue(job).unwrap();
+    finish(&mut app);
+    assert!(
+        app.workforce.notices.back().unwrap().failed,
+        "a recorded slot is no promise"
+    );
+}
+
+#[test]
+fn crowding_quick_visit_does_not_refresh_old_space_evidence() {
+    let mut app = game();
+    app.record_inspection(0, 0, false, 0);
+    let reading = app.current_hive().obs.last.unwrap();
+    app.clock.tick += 9 * TICKS_PER_DAY;
+    app.record_inspection(0, 0, true, 0);
+    let after = app.current_hive().obs.last.unwrap();
+    assert_eq!(after.tick, reading.tick);
+    assert_eq!(after.crowding, reading.crowding);
+    assert!(
+        app.current_hive()
+            .obs
+            .crowding_diagnosis(app.clock.tick)
+            .contains("Stale evidence")
+    );
+}
+
+#[test]
+fn crowding_healthy_notice_is_a_short_recorded_check() {
+    use crate::sim::interior::Cell;
+    let mut app = game();
+    for frame in &mut app.current_hive_mut().frames {
+        frame.cells.fill(Cell::Comb);
+    }
+    app.current_hive_mut().recount();
+    app.queue_work(0, 0, Work::Inspect);
+    finish(&mut app);
+    let notice = &app.workforce.notices.back().unwrap().message;
+    assert!(notice.chars().count() < 300, "{notice}");
+    assert!(notice.contains("no space action indicated by this check"));
+    assert!(!notice.contains("Automatic harvest"));
+    assert!(!notice.contains("cut comb"));
 }
 
 #[test]
@@ -790,6 +899,13 @@ fn wild_capture_reserves_kit_and_brings_the_colony_home_after_the_return_drive()
     finish(&mut restored);
     assert_eq!(restored.apiaries[0].hives.len(), before + 1);
     assert_eq!(restored.apiaries[0].inbound, 0);
+    let arrived = restored.apiaries[0].hives.last().unwrap();
+    let notice = restored.workforce.notices.back().unwrap();
+    assert_eq!(notice.target, Some((0, arrived.work_id)));
+    assert_ne!(arrived.work_id, 0);
+    assert!(notice.message.contains("Foundation is not drawn comb"));
+    assert!(notice.message.contains("without food"));
+    assert_eq!(arrived.counts.food(), 0);
     assert_eq!(restored.workforce.keepers[0].at, home);
     assert_eq!(
         restored.apiaries[0]
@@ -950,7 +1066,8 @@ fn congestion_diagnosis_separates_brood_room_and_inspected_storage() {
     assert_eq!(reading.laying_room, 0.0);
     assert!(reading.storage_room.unwrap() > 300.0);
     let notice = app.workforce.notices.back().unwrap();
-    assert!(notice.message.contains("excluder"));
+    assert!(notice.message.contains("extract suitable honey"));
+    assert_eq!(reading.crowding.unwrap().excluder_above, Some(0));
     assert!(
         notice.follow_up.is_none(),
         "a super is not a brood-space remedy"
@@ -1041,6 +1158,7 @@ fn inspection_alerts_keep_results_but_pause_only_for_new_or_worsening_concerns()
         let bytes = app.encode_save().unwrap();
         app.apply_snapshot(App::decode_save(&bytes).unwrap());
     }
+
     assert_eq!(
         app.workforce.notices.len(),
         8,
@@ -1053,6 +1171,108 @@ fn inspection_alerts_keep_results_but_pause_only_for_new_or_worsening_concerns()
     }
 }
 
+#[test]
+fn thermal_inspection_alerts_recur_after_recovery_not_unchanged_warnings_even_after_save() {
+    use crate::sim::observation::ThermalObserved;
+    let mut app = game();
+    app.workforce.pause_on_alert = true;
+    let job = Assignment {
+        apiary: 0,
+        hive: app.work_target(0, 0).unwrap(),
+        work: Work::Inspect,
+        reserved: None,
+        automatic: false,
+    };
+    for (temperature, brood_present, pause) in [
+        (30.0, true, true),
+        (30.0, true, false),
+        (35.0, true, false),
+        (30.0, true, true),
+        (40.0, true, true),
+        (40.0, true, false),
+        (30.0, false, false),
+        (40.0, true, true),
+    ] {
+        app.clock.tick += TICKS_PER_DAY;
+        let mut reading = app.current_hive().inspection_snapshot(app.clock.tick);
+        reading.laying_room = 1000.0;
+        reading.storage_room = Some(1000.0);
+        reading.queenright = true;
+        reading.pollen_short = false;
+        reading.food = 100_000.0;
+        reading.thermal = Some(ThermalObserved {
+            brood_core: temperature,
+            box_air: 5.0,
+            brood_present,
+        });
+        app.current_hive_mut().obs.inspect(reading);
+        app.speed = Speed::X4;
+        app.work_notice(0, &job, Ok("Thermal inspection result".into()));
+        assert_eq!(
+            app.speed == Speed::Paused,
+            pause,
+            "{temperature}, brood {brood_present}"
+        );
+        let bytes = app.encode_save().unwrap();
+        app.apply_snapshot(App::decode_save(&bytes).unwrap());
+        assert_eq!(
+            app.current_hive().obs.last.unwrap().thermal,
+            reading.thermal
+        );
+    }
+    assert_eq!(app.workforce.notices.len(), 8);
+}
+
+#[test]
+fn thermal_full_inspections_record_results_history_and_beliefs_but_quick_checks_do_not_refresh() {
+    use crate::sim::interior::Cell;
+    let mut app = game();
+    app.workforce.record_keeping = true;
+    let h = app.current_hive_mut();
+    h.frames[0].cells[0] = Cell::Egg { age: 0 };
+    h.recount();
+    h.brood_temp = 30.0;
+    h.hive_temp = 10.0;
+    app.queue_work(0, 0, Work::Inspect);
+    finish(&mut app);
+    let recorded = app.current_hive().obs.last.unwrap();
+    assert!(recorded.thermal.unwrap().brood_present);
+    assert_eq!(app.current_hive().obs.history[0].thermal, recorded.thermal);
+    assert_eq!(
+        app.workforce.keepers[0].beliefs[0]
+            .obs
+            .last
+            .unwrap()
+            .thermal,
+        recorded.thermal
+    );
+    let notice = &app.workforce.notices.back().unwrap().message;
+    assert!(notice.contains("brood cold (recorded)"), "{notice}");
+    assert!(notice.contains("core 30.0 °C; box air 10.0 °C"), "{notice}");
+    assert!(notice.ends_with(&app.current_hive().obs.crowding_summary(app.clock.tick)));
+    app.clock.tick += 2 * TICKS_PER_DAY;
+    app.current_hive_mut().brood_temp = 40.0;
+    app.record_inspection(0, 0, true, 0);
+    assert_eq!(app.current_hive().obs.last.unwrap().tick, recorded.tick);
+    assert!(
+        app.current_hive()
+            .obs
+            .history
+            .last()
+            .unwrap()
+            .thermal
+            .is_none()
+    );
+    assert!(
+        app.current_hive()
+            .obs
+            .thermal_concerns(app.clock.tick)
+            .is_empty()
+    );
+    let bytes = app.encode_save().unwrap();
+    app.apply_snapshot(App::decode_save(&bytes).unwrap());
+    assert_eq!(app.current_hive().obs.history[0].thermal, recorded.thermal);
+}
 #[test]
 fn blocked_orders_group_identical_retries_and_recover_after_restocking() {
     use super::super::staff::Rule;

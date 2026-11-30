@@ -5,6 +5,8 @@ use super::*;
 use crate::sim::drones;
 use crate::sim::wild::{BaitHive, Caught};
 
+const SWARM_ARRIVAL_GUIDANCE: &str = "Foundation is not drawn comb and this swarm arrives without food. Open the colony/frame bench to check stores and consider a compatible donor food frame. Syrup needs free drawn comb: it may not fit even when you can afford it. No food is supplied automatically.";
+
 /// What booking a wild-colony job would come to.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct JobQuote {
@@ -32,7 +34,13 @@ impl App {
                     continue;
                 };
                 let tree = self.wild.near(pos, 1, 2);
+                let hive_id = self.work_target(ai, hi).expect("swarming colony exists");
+                let source = crate::sim::wild::SwarmSource {
+                    hive_id,
+                    label: format!("Hive {} at {}", hi + 1, self.apiary_name(ai)),
+                };
                 self.wild.hang(tree, bees as f32, queen, tick, true);
+                self.wild.swarms.last_mut().unwrap().source = Some(source);
             }
         }
         if tick.is_multiple_of(wild::LOOK_EVERY) {
@@ -262,7 +270,7 @@ impl App {
         } else {
             None
         };
-        self.wallet -= q.cost;
+        self.account_reserve(q.cost);
         self.next_job_id += 1;
         self.jobs.push(Job {
             id: self.next_job_id,
@@ -304,7 +312,7 @@ impl App {
             return false;
         };
         let job = self.jobs.remove(i);
-        self.wallet += job.paid;
+        self.account_release(job.paid);
         self.give_back(&job);
         self.reschedule_jobs();
         self.set_toast(format!("Cancelled: {}", job.kind.verb().to_lowercase()));
@@ -362,6 +370,7 @@ impl App {
     fn step_jobs(&mut self) {
         while self.jobs.first().is_some_and(|j| j.ends <= self.clock.tick) {
             let job = self.jobs.remove(0);
+            self.account_consume_reserve(Category::TransportWild, job.paid);
             let (_, msg) = self.finish_wild_job(job, false);
             self.set_toast(msg);
         }
@@ -377,13 +386,19 @@ impl App {
                 let found = self.wild.swarms.iter().position(|s| s.id == id && !s.gone);
                 match found {
                     Some(i) => {
+                        self.wild
+                            .incidents
+                            .resolve(id, wild::SwarmOutcome::Recovered, tick);
                         let s = self.wild.swarms.remove(i);
                         let n = s.bees.round() as usize;
                         let hive = Hive::from_swarm(home, tick, n, s.queen, &mut self.rng);
                         cargo = self.home_colony(&job, hive, carry);
-                        format!("Caught the swarm and hived it at {yard}")
+                        format!("Caught the swarm and hived it at {yard}. {SWARM_ARRIVAL_GUIDANCE}")
                     }
                     None => {
+                        self.wild
+                            .incidents
+                            .resolve(id, wild::SwarmOutcome::Departed, tick);
                         self.wild.swarms.retain(|s| s.id != id);
                         self.give_back(&job);
                         "The swarm had moved on by the time you got there".to_string()
@@ -411,7 +426,9 @@ impl App {
                         let n = bees.round() as usize;
                         let hive = Hive::from_swarm(home, tick, n, queen, &mut self.rng);
                         cargo = self.home_colony(&job, hive, carry);
-                        format!("The bait hive had a swarm in it \u{2014} hived at {yard}")
+                        format!(
+                            "The bait hive had a swarm in it \u{2014} hived at {yard}. {SWARM_ARRIVAL_GUIDANCE}"
+                        )
                     }
                     Some(_) => {
                         self.give_back(&job);

@@ -80,6 +80,377 @@ pub(super) fn settle(
     out
 }
 
+pub(super) fn select_keeper_section(
+    gui: &mut GuiApp,
+    ctx: &egui::Context,
+    size: Vec2,
+    section: keepers::KeeperSection,
+) -> egui::FullOutput {
+    let out = settle(ctx, size, |ui| gui.keepers_window(ui.ctx()));
+    let selector = text_rect(&out, gui.keeper_section.label(), size)
+        .expect("section selector must remain visible");
+    let _ = ctx.run_ui(input(size, click(selector.center())), |ui| {
+        gui.keepers_window(ui.ctx())
+    });
+    let out = settle(ctx, size, |ui| gui.keepers_window(ui.ctx()));
+    let option = text_rect(&out, section.label(), size).expect("section option must fit");
+    let _ = ctx.run_ui(input(size, click(option.center())), |ui| {
+        gui.keepers_window(ui.ctx())
+    });
+    let out = settle(ctx, size, |ui| gui.keepers_window(ui.ctx()));
+    assert_eq!(gui.keeper_section.label(), section.label());
+    out
+}
+
+fn keeper_control(gui: &mut GuiApp, ctx: &egui::Context, size: Vec2, label: &str) -> egui::Rect {
+    let mut out = settle(ctx, size, |ui| gui.keepers_window(ui.ctx()));
+    let bounds = ctx
+        .memory(|m| m.area_rect(egui::Id::new(Some("Keepers and jobs"))))
+        .unwrap();
+    let at = bounds.center_bottom() - vec2(0.0, 25.0);
+    for _ in 0..160 {
+        if text_rect(&out, label, size).is_some() {
+            // Mouse-wheel smoothing outlives the four-frame layout settle.
+            for _ in 0..30 {
+                out = ctx.run_ui(input(size, vec![]), |ui| gui.keepers_window(ui.ctx()));
+            }
+            if let Some(rect) = text_rect(&out, label, size) {
+                return rect;
+            }
+        }
+        out = ctx.run_ui(input(size, wheel(at, vec2(0.0, -35.0))), |ui| {
+            gui.keepers_window(ui.ctx())
+        });
+    }
+    panic!("unreachable keeper control: {label}");
+}
+
+fn click_keeper_control(gui: &mut GuiApp, ctx: &egui::Context, size: Vec2, label: &str) {
+    let rect = keeper_control(gui, ctx, size, label);
+    let _ = ctx.run_ui(input(size, click(rect.center())), |ui| {
+        gui.keepers_window(ui.ctx())
+    });
+}
+
+#[test]
+fn keeper_sections_restore_independent_scroll_and_reopen_at_the_same_section() {
+    use keepers::KeeperSection;
+    let mut gui = game();
+    gui.keepers_open = true;
+    for _ in 0..20 {
+        gui.app.queue_work(0, 0, crate::app::keepers::Work::Feed);
+    }
+    let ctx = context();
+    let size = vec2(360.0, 360.0);
+    let jobs = keeper_control(&mut gui, &ctx, size, "Condition");
+    let out = settle(&ctx, size, |ui| gui.keepers_window(ui.ctx()));
+    let payment = text_rect(&out, "Pay up front", size).unwrap();
+    let next = text_rect(&out, "Next completion", size).unwrap();
+    select_keeper_section(&mut gui, &ctx, size, KeeperSection::Records);
+    let records = keeper_control(&mut gui, &ctx, size, "Quick check");
+    let out = select_keeper_section(&mut gui, &ctx, size, KeeperSection::Jobs);
+    assert_eq!(text_rect(&out, "Condition", size).unwrap(), jobs);
+    assert_eq!(text_rect(&out, "Pay up front", size).unwrap(), payment);
+    assert_eq!(text_rect(&out, "Next completion", size).unwrap(), next);
+    let out = select_keeper_section(&mut gui, &ctx, size, KeeperSection::Records);
+    assert_eq!(text_rect(&out, "Quick check", size).unwrap(), records);
+    let bounds = ctx
+        .memory(|m| m.area_rect(egui::Id::new(Some("Keepers and jobs"))))
+        .unwrap();
+    let close = egui::pos2(bounds.right() - 12.0, bounds.top() + 12.0);
+    let _ = ctx.run_ui(input(size, click(close)), |ui| gui.keepers_window(ui.ctx()));
+    assert!(!gui.keepers_open, "window close button must work");
+    let _ = ctx.run_ui(
+        input(
+            size,
+            vec![egui::Event::Key {
+                key: Key::J,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        ),
+        |ui| {
+            gui.handle_input(ui.ctx());
+            gui.keepers_window(ui.ctx());
+        },
+    );
+    assert!(gui.keepers_open);
+    let out = settle(&ctx, size, |ui| gui.keepers_window(ui.ctx()));
+    assert_eq!(gui.keeper_section, KeeperSection::Records);
+    assert_eq!(text_rect(&out, "Quick check", size).unwrap(), records);
+    settle(&ctx, vec2(1280.0, 900.0), |ui| gui.keepers_window(ui.ctx()));
+    assert_eq!(gui.keeper_section, KeeperSection::Records);
+}
+
+#[test]
+fn management_can_submit_reorder_repeat_remove_and_cancel_work_on_a_small_screen() {
+    use crate::app::keepers::{Payment, Work};
+    use keepers::KeeperSection;
+    let mut gui = game();
+    gui.keepers_open = true;
+    let ctx = context();
+    let size = vec2(360.0, 360.0);
+    select_keeper_section(&mut gui, &ctx, size, KeeperSection::Records);
+    click_keeper_control(&mut gui, &ctx, size, "Pay up front");
+    click_keeper_control(&mut gui, &ctx, size, "Pay when performed");
+    assert_eq!(gui.app.workforce.payment, Payment::OnCompletion);
+    click_keeper_control(&mut gui, &ctx, size, "Quick check");
+    click_keeper_control(&mut gui, &ctx, size, "Full inspection");
+    assert_eq!(gui.app.workforce.keepers[0].queue.len(), 2);
+    select_keeper_section(&mut gui, &ctx, size, KeeperSection::Jobs);
+    click_keeper_control(&mut gui, &ctx, size, "Repeat last action");
+    assert_eq!(gui.app.workforce.keepers[0].queue.len(), 3);
+    click_keeper_control(&mut gui, &ctx, size, "Down");
+    assert!(matches!(
+        gui.app.workforce.keepers[0].queue[0].work,
+        Work::Inspect
+    ));
+    assert!(matches!(
+        gui.app.workforce.keepers[0].queue[1].work,
+        Work::QuickInspect
+    ));
+    click_keeper_control(&mut gui, &ctx, size, "Remove");
+    assert_eq!(gui.app.workforce.keepers[0].queue.len(), 2);
+    assert!(matches!(
+        gui.app.workforce.keepers[0].queue[0].work,
+        Work::QuickInspect
+    ));
+    gui.app.speed = Speed::X1;
+    click_keeper_control(&mut gui, &ctx, size, "Next completion");
+    assert!(gui.skipping.is_some());
+    let out = settle(&ctx, size, |ui| gui.keepers_window(ui.ctx()));
+    assert!(text_rect(&out, "Stop skip", size).is_some());
+    click_keeper_control(&mut gui, &ctx, size, "Stop skip");
+    assert!(gui.skipping.is_none());
+    assert_eq!(gui.app.speed, Speed::Paused);
+    // Start the queued job without completing it, then cancel through the UI.
+    for _ in 0..100 {
+        gui.app.tick();
+        if gui.app.workforce.keepers[0].current.is_some() {
+            break;
+        }
+    }
+    assert!(gui.app.workforce.keepers[0].current.is_some());
+    select_keeper_section(&mut gui, &ctx, size, KeeperSection::Incidents);
+    select_keeper_section(&mut gui, &ctx, size, KeeperSection::Jobs);
+    // The current-job controls precede the remembered queue position.
+    let bounds = ctx
+        .memory(|m| m.area_rect(egui::Id::new(Some("Keepers and jobs"))))
+        .unwrap();
+    let _ = ctx.run_ui(
+        input(
+            size,
+            wheel(
+                bounds.center_bottom() - vec2(0.0, 25.0),
+                vec2(0.0, 10_000.0),
+            ),
+        ),
+        |ui| gui.keepers_window(ui.ctx()),
+    );
+    click_keeper_control(&mut gui, &ctx, size, "Cancel current work");
+    assert!(gui.app.workforce.keepers[0].current.is_none());
+    assert_eq!(gui.app.workforce.keepers[0].queue.len(), 1);
+    let completed = gui.app.workforce.completed;
+    click_keeper_control(&mut gui, &ctx, size, "Next completion");
+    for _ in 0..10_000 {
+        gui.run_skip();
+        if gui.skipping.is_none() {
+            break;
+        }
+    }
+    assert!(gui.skipping.is_none());
+    assert_eq!(gui.app.workforce.completed, completed + 1);
+    assert_eq!(gui.app.speed, Speed::Paused);
+}
+
+#[test]
+fn editing_the_selected_hive_notebook_keeps_game_shortcuts_out_of_the_text() {
+    let mut gui = game();
+    gui.keepers_open = true;
+    gui.app.current_hive_mut().obs.notebook = "Keeper note".into();
+    gui.app.speed = Speed::Paused;
+    let ctx = context();
+    let size = vec2(360.0, 360.0);
+    select_keeper_section(&mut gui, &ctx, size, keepers::KeeperSection::Records);
+    click_keeper_control(&mut gui, &ctx, size, "Keeper note");
+    assert!(ctx.memory(|m| m.focused().is_some()));
+    let _ = ctx.run_ui(
+        input(
+            size,
+            vec![
+                egui::Event::Key {
+                    key: Key::J,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+                egui::Event::Text("j".into()),
+                egui::Event::Key {
+                    key: Key::Space,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+                egui::Event::Text(" ".into()),
+            ],
+        ),
+        |ui| {
+            gui.handle_input(ui.ctx());
+            gui.keepers_window(ui.ctx());
+        },
+    );
+    assert!(
+        gui.keepers_open,
+        "J in a notebook must not close management"
+    );
+    assert_eq!(
+        gui.app.speed,
+        Speed::Paused,
+        "Space in a notebook must not resume time"
+    );
+    assert!(gui.app.current_hive().obs.notebook.contains('j'));
+    select_keeper_section(&mut gui, &ctx, size, keepers::KeeperSection::Jobs);
+    assert_eq!(gui.keeper_section, keepers::KeeperSection::Jobs);
+    let notebook = gui.app.current_hive().obs.notebook.clone();
+    let _ = ctx.run_ui(
+        input(size, vec![egui::Event::Text("unfocused".into())]),
+        |ui| gui.keepers_window(ui.ctx()),
+    );
+    assert_eq!(
+        gui.app.current_hive().obs.notebook,
+        notebook,
+        "hidden section must not consume text"
+    );
+}
+
+#[test]
+fn selected_keeper_and_global_latest_remain_distinct_through_selection_and_dismissal() {
+    use crate::app::keepers::{Work, WorkNotice};
+    let mut gui = game();
+    gui.keepers_open = true;
+    let candidate = gui.app.staff_candidates().remove(0);
+    gui.app.hire_keeper(candidate.id);
+    let hired = gui.app.workforce.keepers[1].name.clone();
+    gui.app.workforce.selected = 1;
+    gui.app.queue_work(0, 0, Work::QuickInspect);
+    gui.app.workforce.selected = 0;
+    gui.app.workforce.notices.push_back(WorkNotice {
+        tick: gui.app.clock.tick,
+        keeper: 1,
+        message: "Other keeper finished".into(),
+        failed: false,
+        follow_up: None,
+        target: None,
+        repeats: 0,
+        last_tick: None,
+    });
+    let ctx = context();
+    let size = vec2(360.0, 360.0);
+    let out = settle(&ctx, size, |ui| gui.keepers_window(ui.ctx()));
+    assert!(text_rect(&out, "You: 0 queued", size).is_some());
+    let latest = "Global latest (all keepers): Other keeper finished";
+    assert!(
+        text_rect(&out, latest, size).is_some(),
+        "global attribution must be visible"
+    );
+    click_keeper_control(&mut gui, &ctx, size, "You");
+    click_keeper_control(&mut gui, &ctx, size, &hired);
+    assert_eq!(gui.app.workforce.selected, 1);
+    let out = select_keeper_section(&mut gui, &ctx, size, keepers::KeeperSection::Staff);
+    assert!(text_rect(&out, &format!("{hired}: 1 queued"), size).is_some());
+    assert!(text_rect(&out, latest, size).is_some());
+    click_keeper_control(&mut gui, &ctx, size, "Dismiss selected keeper");
+    assert_eq!(
+        gui.app.workforce.keepers.len(),
+        2,
+        "busy staff cannot be dismissed"
+    );
+    select_keeper_section(&mut gui, &ctx, size, keepers::KeeperSection::Jobs);
+    click_keeper_control(&mut gui, &ctx, size, "Remove");
+    select_keeper_section(&mut gui, &ctx, size, keepers::KeeperSection::Staff);
+    click_keeper_control(&mut gui, &ctx, size, "Dismiss selected keeper");
+    assert_eq!(gui.app.workforce.keepers.len(), 1);
+    let out = settle(&ctx, size, |ui| gui.keepers_window(ui.ctx()));
+    assert!(text_rect(&out, "You: 0 queued", size).is_some());
+    assert!(
+        text_rect(&out, latest, size).is_some(),
+        "historical results must not be reassigned to You"
+    );
+}
+
+#[test]
+fn management_routes_open_the_selected_frame_bench_and_queue_known_incidents() {
+    let mut gui = game();
+    gui.keepers_open = true;
+    let ctx = context();
+    let size = vec2(360.0, 360.0);
+    select_keeper_section(&mut gui, &ctx, size, keepers::KeeperSection::Records);
+    click_keeper_control(&mut gui, &ctx, size, "Open colony / frame bench");
+    assert_eq!(gui.view, GuiView::Bench);
+    assert!(
+        !gui.keepers_open,
+        "navigation must expose the frame bench on narrow screens"
+    );
+    let _ = ctx.run_ui(
+        input(
+            size,
+            vec![egui::Event::Key {
+                key: Key::J,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        ),
+        |ui| {
+            gui.handle_input(ui.ctx());
+            gui.keepers_window(ui.ctx());
+        },
+    );
+    assert!(gui.keepers_open);
+    let pos = gui.app.apiaries[0].pos;
+    let id = gui.app.wild.hang(
+        pos,
+        800.0,
+        crate::sim::Queen::default(),
+        gui.app.clock.tick,
+        false,
+    );
+    gui.app.wild.look(gui.app.clock.tick, |_| true);
+    let stores = &mut gui.app.apiaries[0].stores;
+    stores.boxes[0] = 1;
+    stores.lids[0] = 1;
+    stores.floors[0] = 1;
+    select_keeper_section(&mut gui, &ctx, size, keepers::KeeperSection::Incidents);
+    click_keeper_control(&mut gui, &ctx, size, "Catch");
+    assert!(gui.app.swarm_recovery_queued(id));
+    select_keeper_section(&mut gui, &ctx, size, keepers::KeeperSection::Jobs);
+    select_keeper_section(&mut gui, &ctx, size, keepers::KeeperSection::Incidents);
+    let bounds = ctx
+        .memory(|m| m.area_rect(egui::Id::new(Some("Keepers and jobs"))))
+        .unwrap();
+    let _ = ctx.run_ui(
+        input(
+            size,
+            wheel(
+                bounds.center_bottom() - vec2(0.0, 25.0),
+                vec2(0.0, 10_000.0),
+            ),
+        ),
+        |ui| gui.keepers_window(ui.ctx()),
+    );
+    click_keeper_control(&mut gui, &ctx, size, "Open wild colonies");
+    assert!(gui.wild_open);
+    assert!(
+        !gui.keepers_open,
+        "navigation must expose wild colonies on narrow screens"
+    );
+}
+
 #[test]
 fn all_dialogs_keep_their_last_controls_reachable_on_small_screens() {
     for size in [vec2(360.0, 360.0), vec2(480.0, 360.0), vec2(800.0, 600.0)] {
@@ -447,7 +818,7 @@ fn installed_instruments_keep_the_following_actions_in_place() {
 }
 
 #[test]
-fn expanded_management_sections_and_long_job_queues_remain_scrollable() {
+fn management_sections_and_long_job_queues_remain_scrollable() {
     let mut gui = game();
     gui.keepers_open = true;
     gui.app.wallet = 100_000;
@@ -458,12 +829,6 @@ fn expanded_management_sections_and_long_job_queues_remain_scrollable() {
     }
     let ctx = context();
     let size = vec2(360.0, 360.0);
-    let headings = [
-        "Instruments and records",
-        "Queen breeding",
-        "Staff and standing orders",
-        "Contracts and milestones",
-    ];
     let wanted = [
         "Quick check",
         "Full inspection",
@@ -478,39 +843,35 @@ fn expanded_management_sections_and_long_job_queues_remain_scrollable() {
         "Condition",
         "Job results",
     ];
-    let mut opened = std::collections::BTreeSet::new();
     let mut seen = std::collections::BTreeSet::new();
-    let mut out = settle(&ctx, size, |ui| gui.keepers_window(ui.ctx()));
-    let bounds = ctx
-        .memory(|m| m.area_rect(egui::Id::new(Some("Keepers and jobs"))))
-        .unwrap();
-    for _ in 0..220 {
-        if let Some((heading, rect)) = headings
-            .iter()
-            .filter(|h| !opened.contains(**h))
-            .find_map(|h| text_rect(&out, h, size).map(|r| (*h, r)))
-        {
-            let _ = ctx.run_ui(input(size, click(rect.center())), |ui| {
-                gui.keepers_window(ui.ctx())
-            });
-            opened.insert(heading);
+    for section in keepers::KeeperSection::ALL {
+        let mut out = select_keeper_section(&mut gui, &ctx, size, section);
+        if section == keepers::KeeperSection::Staff {
+            click_keeper_control(&mut gui, &ctx, size, "Hire staff");
             out = settle(&ctx, size, |ui| gui.keepers_window(ui.ctx()));
         }
-        for label in wanted {
-            if text_rect(&out, label, size).is_some() {
-                seen.insert(label);
+        let bounds = ctx
+            .memory(|m| m.area_rect(egui::Id::new(Some("Keepers and jobs"))))
+            .unwrap();
+        for _ in 0..160 {
+            for label in wanted {
+                if text_rect(&out, label, size).is_some() {
+                    seen.insert(label);
+                }
             }
+            out = ctx.run_ui(
+                input(
+                    size,
+                    wheel(bounds.center_bottom() - vec2(0.0, 30.0), vec2(0.0, -45.0)),
+                ),
+                |ui| gui.keepers_window(ui.ctx()),
+            );
         }
-        out = ctx.run_ui(
-            input(size, wheel(bounds.center(), vec2(0.0, -45.0))),
-            |ui| gui.keepers_window(ui.ctx()),
-        );
     }
-    assert_eq!(opened.len(), headings.len());
     let missing: Vec<_> = wanted.into_iter().filter(|s| !seen.contains(s)).collect();
     assert!(
         missing.is_empty(),
-        "unreachable expanded keeper controls: {missing:?}"
+        "unreachable keeper controls: {missing:?}"
     );
 }
 
@@ -615,6 +976,64 @@ fn dashboard_actions_can_be_reached_by_horizontal_scrolling() {
         );
     }
     panic!("dashboard feed button is unreachable by horizontal scrolling");
+}
+
+#[test]
+fn dashboard_expanded_crowding_and_thermal_advice_keeps_rows_reachable_on_small_screen() {
+    use crate::sim::interior::{CELL_UNITS, Cell};
+    let mut gui = game();
+    let tick = gui.app.clock.tick;
+    let hive = gui.app.current_hive_mut();
+    for frame in &mut hive.frames {
+        frame.cells.fill(Cell::CappedHoney(CELL_UNITS));
+    }
+    hive.frames[0].cells[0] = Cell::Egg { age: 0 };
+    hive.brood_temp = 30.0;
+    hive.obs.probes = vec![Some(crate::sim::observation::Probe::default()); hive.boxes()];
+    hive.recount();
+    hive.collect_instruments(tick, true);
+    hive.inspect(tick);
+    let ctx = context();
+    let size = vec2(360.0, 360.0);
+    let out = settle(&ctx, size, |ui| {
+        operation::draw(ui, &gui.app);
+    });
+    let toggle = text_rect(&out, "Recorded space and thermal checks", size).unwrap();
+    let _ = ctx.run_ui(input(size, click(toggle.center())), |ui| {
+        operation::draw(ui, &gui.app);
+    });
+    let mut out = settle(&ctx, size, |ui| {
+        operation::draw(ui, &gui.app);
+    });
+    let advice_clip = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(text) if text.galley.job.text.starts_with("Space at inspection") => {
+                Some(s.clip_rect)
+            }
+            _ => None,
+        })
+        .expect("detailed advice did not expand");
+    assert!(advice_clip.height() <= 165.0, "{advice_clip:?}");
+    let header = text_rect(&out, "Yard / hive", size)
+        .expect("expanded advice pushed colony rows out of the viewport");
+    let scroll_at = egui::pos2(200.0, header.bottom() + 20.0);
+    let label = format!("🥣 ${}", crate::sim::FEED_COST);
+    for _ in 0..30 {
+        if let Some(rect) = text_rect(&out, &label, size) {
+            let mut action = None;
+            let _ = ctx.run_ui(input(size, click(rect.center())), |ui| {
+                action = operation::draw(ui, &gui.app);
+            });
+            assert!(matches!(action, Some(operation::OpAction::Feed(0))));
+            return;
+        }
+        out = ctx.run_ui(input(size, wheel(scroll_at, vec2(-80.0, 0.0))), |ui| {
+            operation::draw(ui, &gui.app);
+        });
+    }
+    panic!("expanded advice prevented reaching the colony action");
 }
 
 #[test]

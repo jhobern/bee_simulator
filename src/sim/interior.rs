@@ -750,6 +750,9 @@ impl FrameBits {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(from = "FrameSave", into = "FrameSave")]
 pub struct Frame {
+    /// Persistent physical identity, assigned lazily by the keeper workforce.
+    #[serde(default)]
+    pub id: u64,
     pub cells: Vec<Cell>,
     /// Cell rows in this frame (full-depth frames have `FRAME_ROWS`, shallow
     /// ones `FRAME_ROWS_SHALLOW`). Defaulted for older saves that predate
@@ -843,6 +846,7 @@ fn next_generation() -> u64 {
 impl Clone for Frame {
     fn clone(&self) -> Self {
         Frame {
+            id: self.id,
             cells: self.cells.clone(),
             rows: self.rows,
             cocoons: self.cocoons.clone(),
@@ -1183,6 +1187,8 @@ impl<'de> Deserialize<'de> for PackedCells {
 /// existing games load without [`SAVE_VERSION`](crate::app) moving.
 #[derive(Serialize, Deserialize)]
 struct FrameSave {
+    #[serde(default)]
+    id: u64,
     /// The pre-L1 encoding: one MessagePack enum value per cell. Read, never
     /// written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1203,6 +1209,7 @@ struct FrameSave {
 impl From<Frame> for FrameSave {
     fn from(f: Frame) -> Self {
         FrameSave {
+            id: f.id,
             cells: Vec::new(),
             cells_packed: PackedCells::pack(&f.cells),
             rows: f.rows,
@@ -1233,6 +1240,7 @@ impl From<FrameSave> for Frame {
         // stream this build can't read — is still caught by
         // [`Hive::normalize_frames`](crate::sim::Hive::normalize_frames).
         Frame {
+            id: s.id,
             cells,
             rows: s.rows,
             cocoons: s.cocoons,
@@ -1266,6 +1274,7 @@ impl Frame {
         let cells = vec![Cell::Bare; rows * FRAME_COLS];
         let bits = FrameBits::build(&cells);
         Frame {
+            id: 0,
             cells,
             rows,
             cocoons: Vec::new(),
@@ -1279,6 +1288,26 @@ impl Frame {
     /// This frame's render-state stamp. See [`Frame::generation`].
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Convert harvestable honey, discarding nectar only when there is a crop.
+    /// Syrup and pollen are never extracted or counted as honey.
+    pub fn convert_honey(&mut self, to: Cell) -> u32 {
+        let units: f32 = self
+            .cells
+            .iter()
+            .map(|c| if c.is_honey() { c.amount() } else { 0.0 })
+            .sum();
+        if units < 0.5 {
+            return 0;
+        }
+        for cell in &mut self.cells {
+            if cell.is_honey() || cell.is_nectar() {
+                *cell = to;
+            }
+        }
+        self.rebuild_bits();
+        units.round() as u32
     }
 
     /// Resample this frame from an `old_cols` × `old_rows` grid onto this

@@ -47,7 +47,7 @@ const GOOD: Color32 = Color32::from_rgb(150, 220, 170);
 fn concern_color(c: Concern) -> Color32 {
     match c {
         Concern::Queenless | Concern::SuspectedQueenless => BAD,
-        Concern::LowStores => WARN,
+        Concern::LowStores | Concern::BroodCold | Concern::BroodHot => WARN,
         Concern::PollenShort => Color32::from_rgb(232, 146, 40),
         Concern::Crowded | Concern::StorageFull | Concern::SwarmRisk => {
             Color32::from_rgb(235, 190, 90)
@@ -160,12 +160,12 @@ pub fn wallet_line(ui: &mut egui::Ui, app: &App) {
                 ));
                 ui.label(
                     RichText::new(format!(
-                        "honey {:+.1} kg/day",
+                        "stock {:+.1} kg/day",
                         crate::sim::scale::honey_kg(honey)
                     ))
                     .color(colors::readable(ui, DIM)),
                 )
-                .on_hover_text("Honey on the comb, in bulk and in jars, across the operation");
+                .on_hover_text("Inventory change, NOT production or income: honey/nectar on colony and protected comb, bulk and jars, including reserved stock and colonies in transit. See seasonal accounts for transactions.");
             }
             None => {
                 ui.label(RichText::new("rates pending").color(colors::readable(ui, DIM)));
@@ -212,6 +212,19 @@ pub fn draw(ui: &mut egui::Ui, app: &App) -> Option<OpAction> {
         ui.label(RichText::new(s).color(colors::readable(ui, DIM)));
     }
     ui.separator();
+    if let Some(&(ai, hi)) = colonies.get(app.op_sel) {
+        let advice_height = (ui.available_height() * 0.3).clamp(32.0, 160.0);
+        ui.collapsing("Recorded space and thermal checks", |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("operation_space_advice")
+                .max_height(advice_height)
+                .show(ui, |ui| {
+                    ui.label(app.apiaries[ai].hives[hi].obs.crowding_diagnosis(now));
+                    ui.separator();
+                    ui.label(app.apiaries[ai].hives[hi].obs.thermal_diagnosis(now));
+                });
+        });
+    }
 
     egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
         egui::Grid::new("operation_grid")
@@ -322,10 +335,13 @@ pub fn draw(ui: &mut egui::Ui, app: &App) -> Option<OpAction> {
 
                     ui.horizontal(|ui| {
                         for c in obs.concerns(now, true_food, true_pop).iter().take(2) {
-                            ui.label(
+                            let response = ui.label(
                                 RichText::new(c.label())
                                     .color(colors::readable(ui, concern_color(*c))),
                             );
+                            if matches!(c, Concern::BroodCold | Concern::BroodHot) {
+                                response.on_hover_text(obs.thermal_diagnosis(now));
+                            }
                         }
                     });
 

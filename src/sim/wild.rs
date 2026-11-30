@@ -27,6 +27,9 @@ use super::tasmania::{Region, region_of};
 use super::time::{Clock, Season, TICKS_PER_DAY, Weather};
 use super::world::{Terrain, World};
 
+mod incidents;
+pub use incidents::{INCIDENT_LIMIT, SwarmHistory, SwarmIncident, SwarmOutcome, SwarmSource};
+
 /// How far a wild colony's foragers range, in hexes (≈2.7 km).
 pub const FORAGE_RADIUS: i32 = 16;
 /// Ticks between a wild colony's foraging passes.
@@ -209,6 +212,9 @@ pub struct Swarm {
     /// Gone, but still on the map as it was last seen.
     pub gone: bool,
     pub seen: Option<Sighting>,
+    /// Owned-colony event identity; exposed only once this swarm is seen.
+    #[serde(default)]
+    pub source: Option<SwarmSource>,
 }
 
 /// A swarm that has moved into a bait hive.
@@ -249,6 +255,8 @@ pub struct Wild {
     /// Each region's weather, rolled from its climate. Re-rolled on load.
     #[serde(skip)]
     weathers: Vec<Weather>,
+    #[serde(default)]
+    pub incidents: SwarmHistory,
 }
 
 /// A copy for a save: the dice and weather are not part of it.
@@ -262,6 +270,7 @@ impl Clone for Wild {
             fed: self.fed,
             rng: None,
             weathers: Vec::new(),
+            incidents: self.incidents.clone(),
         }
     }
 }
@@ -279,6 +288,7 @@ impl Wild {
     pub fn seeded(world: &World, home: (i32, i32), clock: &Clock, seed: u64) -> Self {
         let mut wild = Wild {
             rng: Some(StdRng::seed_from_u64(seed ^ 0x57_11_D0)),
+            incidents: SwarmHistory::new_game(clock.tick),
             ..Wild::default()
         };
         let rng = wild.rng.as_mut().unwrap();
@@ -349,6 +359,7 @@ impl Wild {
         let mut wild = Wild {
             rng: Some(StdRng::seed_from_u64(seed ^ 0x57_11_D0)),
             fed: true,
+            incidents: SwarmHistory::new_game(clock.tick),
             ..Wild::default()
         };
         let now = clock.tick;
@@ -436,6 +447,7 @@ impl Wild {
             from_player,
             gone: false,
             seen: None,
+            source: None,
         });
         id
     }
@@ -714,6 +726,7 @@ impl Wild {
     /// whose colony or swarm is gone is struck off. Returns the swarms newly
     /// seen.
     pub fn look(&mut self, tick: u64, mut seeing: impl FnMut((i32, i32)) -> bool) -> Vec<u32> {
+        self.initialize_incidents(tick);
         let mut new_swarms = Vec::new();
         for c in &mut self.colonies {
             if seeing(c.pos) {
@@ -726,8 +739,22 @@ impl Wild {
         self.colonies.retain(|c| !c.dead || c.seen.is_some());
         for s in &mut self.swarms {
             if seeing(s.pos) {
+                let fresh = s.seen.is_none();
                 if !s.gone && s.seen.is_none() {
                     new_swarms.push(s.id);
+                }
+                if s.gone {
+                    self.incidents.resolve(s.id, SwarmOutcome::Departed, tick);
+                } else {
+                    self.incidents.observe(
+                        s,
+                        Sighting {
+                            at: tick,
+                            bees: s.bees,
+                        },
+                        Some(tick),
+                        fresh,
+                    );
                 }
                 s.seen = (!s.gone).then_some(Sighting {
                     at: tick,
@@ -742,6 +769,12 @@ impl Wild {
             }
         }
         new_swarms
+    }
+
+    /// Import surviving observations once. Earlier discoveries and vanished
+    /// incidents from older saves cannot be reconstructed.
+    pub fn initialize_incidents(&mut self, tick: u64) {
+        self.incidents.import_known(tick, &self.swarms);
     }
 
     /// Scale every store figure by `ratio`, for a save made on another comb

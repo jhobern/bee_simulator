@@ -27,14 +27,19 @@ use crate::sim::{
 use crate::sim::{Honey, Stores, Winter};
 use crate::storage;
 
+mod swarm_incidents;
 mod wild_jobs;
+pub use swarm_incidents::SwarmIncidentState;
 pub use wild_jobs::JobQuote;
+pub mod accounts;
 #[cfg(test)]
 mod balance_tests;
 pub mod breeding;
 pub mod business;
+use accounts::Category;
 #[cfg(test)]
 mod finishing_tests;
+pub mod frame_storage;
 pub mod keepers;
 pub mod records;
 pub mod staff;
@@ -631,6 +636,7 @@ pub struct App {
     pub business_systems_enabled: bool,
     pub workforce: Workforce,
     pub business: business::Business,
+    pub accounts: accounts::Accounts,
     /// The trip the beekeeper has set off on but not yet finished, if any.
     ///
     /// [`App::begin_inspection`] charges the time and records the job here;
@@ -803,6 +809,8 @@ pub struct SaveGame {
     /// Fees the wallet could not cover, carried between sessions like any debt.
     #[serde(default)]
     arrears: u64,
+    #[serde(default)]
+    accounts: accounts::Accounts,
     /// The retail round built up so far — hard-won, so it is persisted.
     #[serde(default)]
     retail: f32,
@@ -1269,6 +1277,7 @@ impl App {
             business_systems_enabled: false,
             workforce: Workforce::new(cursor, clock.tick),
             business: business::Business::default(),
+            accounts: accounts::Accounts::default(),
             pending_inspect: None,
             arrears: 0,
             last_billed_season: clock.season(),
@@ -1303,6 +1312,7 @@ impl App {
             app.dress_test_map();
         }
         app.refresh_drones();
+        app.start_accounts(false);
         app
     }
 
@@ -1426,6 +1436,7 @@ impl App {
             apiaries: self.apiaries.clone(),
             workforce: self.workforce.clone(),
             business: self.business.clone(),
+            accounts: self.accounts_snapshot(),
             sel_apiary: self.sel_apiary,
             sel_hive: self.sel_hive,
             wallet: self.wallet,
@@ -1482,6 +1493,7 @@ impl App {
         self.apiaries = save.apiaries;
         self.workforce = save.workforce;
         self.business = save.business;
+        self.accounts = save.accounts;
         if self.workforce.keepers.is_empty() {
             self.workforce = Workforce::new(
                 self.apiaries.first().map_or(self.world.hive_pos, |a| a.pos),
@@ -1502,6 +1514,7 @@ impl App {
         self.vehicles = save.vehicles;
         self.moves = save.moves;
         self.next_move_id = save.next_move_id;
+        let missing_wild_history = save.wild.is_none();
         self.wild = match save.wild {
             Some(mut w) => {
                 w.reseed(save.seed as u64 ^ save.clock.tick);
@@ -1515,6 +1528,8 @@ impl App {
             ),
         };
         self.jobs = save.jobs;
+        self.wild.initialize_incidents(save.clock.tick);
+        self.wild.incidents.partial |= missing_wild_history;
         self.next_job_id = save.next_job_id;
         self.market = save.market;
         // The comb grid is converted *before* `normalize_frames` gets a look
@@ -1566,7 +1581,9 @@ impl App {
             // Some tallies (fed syrup) aren't saved; rebuild them all.
             hive.recount();
         }
+        self.rebuild_stored_frames(save.frame_cols, save.frame_rows);
         self.clock = save.clock;
+        self.start_accounts(true);
         self.cursor = save.cursor;
         self.zoom = save.zoom;
         self.view = save.view;
@@ -2057,7 +2074,7 @@ impl App {
             self.set_toast("Nowhere to put it \u{2014} the comb is full".to_string());
             return;
         }
-        self.wallet -= FEED_COST;
+        self.account_expense(Category::Feed, FEED_COST, FEED_COST);
         let fed = crate::units::honey_mass(placed as f32);
         self.apiaries[ai].hives[hi].note(MsgLevel::Notice, format!("Fed {fed} of syrup"));
         self.set_toast(format!("Fed {fed} of syrup for ${FEED_COST}"));
@@ -2085,7 +2102,7 @@ impl App {
             self.set_toast("Nowhere to put it \u{2014} the comb is full".to_string());
             return;
         }
-        self.wallet -= PATTY_COST;
+        self.account_expense(Category::Feed, PATTY_COST, PATTY_COST);
         let given = crate::units::pollen_mass(placed as f32);
         self.apiaries[ai].hives[hi]
             .note(MsgLevel::Notice, format!("Gave a pollen patty ({given})"));
@@ -2138,15 +2155,9 @@ impl App {
     /// Take the operation's closing totals for the day and roll the oldest out
     /// of the ledger.
     fn record_day(&mut self) {
-        let honey: u64 = self
-            .apiaries
-            .iter()
-            .map(|a| {
-                let on_comb: u64 = a.hives.iter().map(|h| h.counts.crop() as u64).sum();
-                on_comb + a.stores.honey as u64 + a.stores.packed_jars as u64 * HONEY_PER_JAR as u64
-            })
-            .sum();
-        let hives = self.apiaries.iter().map(|a| a.hives.len()).sum();
+        let stock = self.account_inventory();
+        let honey = stock.honey_in_custody() + stock.nectar + stock.stored_nectar;
+        let hives = stock.hives as usize;
         self.ledger.push(DayTotals {
             day: self.clock.total_days(),
             // Debt counts against the operation, so a player paying fees out of
@@ -2177,8 +2188,8 @@ impl App {
         }
     }
 
-    /// Cash and honey earned per day over the ledger's window, and the span it
-    /// covers. `None` until there are two days to compare.
+    /// Cash less debt and honey custody changes per day, not production or
+    /// profit. `None` until there are two days to compare.
     pub fn rates(&self) -> Option<(f32, f32, u64)> {
         let (first, last) = (self.ledger.first()?, self.ledger.last()?);
         let days = last.day.saturating_sub(first.day);
@@ -2220,7 +2231,9 @@ impl App {
             return;
         }
         let paid = due.min(self.wallet);
-        self.wallet -= paid;
+        let old_debt_paid = paid.min(self.arrears);
+        self.account_expense(Category::ArrearsRepayment, old_debt_paid, 0);
+        self.account_expense(Category::Fees, paid - old_debt_paid, due - self.arrears);
         self.arrears = due - paid;
         let season = self.clock.season().name();
         if self.arrears > 0 {
@@ -2239,10 +2252,14 @@ impl App {
     }
 
     pub fn tick(&mut self) {
+        if (self.clock.tick + 1).is_multiple_of(crate::sim::time::DAYS_PER_SEASON * TICKS_PER_DAY) {
+            self.sync_accounts();
+        }
         self.clock.advance();
         // Fees fall due as each season turns.
         let season = self.clock.season();
         if season != self.last_billed_season {
+            self.sync_accounts();
             let was = std::mem::replace(&mut self.last_billed_season, season);
             self.tally_winter(was, season);
             self.bill_season();
@@ -2684,7 +2701,7 @@ impl App {
             self.moves.remove(i);
             return true;
         }
-        self.wallet -= cost;
+        self.account_expense(Category::TransportWild, cost, cost);
         let n = cargo.len();
         let arrive = migration::arrival(&self.clock, now, v, n, km);
         self.moves[i].stage = Stage::OnRoad {
@@ -2736,7 +2753,7 @@ impl App {
             self.set_toast(format!("Not enough money (need ${cost})"));
             return;
         }
-        self.wallet -= cost;
+        self.account_expense(Category::Equipment, cost, cost);
         self.vehicles.push(v);
         self.set_toast(format!("Bought a {} for ${cost}", v.name().to_lowercase()));
     }
@@ -2850,7 +2867,10 @@ impl App {
             ));
             return;
         }
-        self.wallet -= APIARY_COST;
+        let site = crate::sim::apiary::APIARY_SITE_COST;
+        self.account_expense(Category::Sites, site, site);
+        self.account_expense(Category::Livestock, NUC_COST, NUC_COST);
+        self.account_expense(Category::Equipment, KIT_COST[0], KIT_COST[0]);
         let mut hive = Hive::new_nucleus(pos, self.clock.tick, &mut self.rng);
         hive.water_source = self.world.nearest_water(pos);
         self.apiaries.push(Apiary::with_hive(hive));
@@ -3206,7 +3226,7 @@ impl App {
         };
         let buy_queen = queen.filter(|g| self.wallet >= g.cost());
         if let Some(grade) = buy_queen {
-            self.wallet -= grade.cost();
+            self.account_expense(Category::Livestock, grade.cost(), grade.cost());
         }
 
         // The split's bees rejoin the apiary on its own tile so the whole yard
@@ -3239,7 +3259,7 @@ impl App {
         if self.wallet < grade.cost() {
             return Err("Not enough money for a queen");
         }
-        self.wallet -= grade.cost();
+        self.account_expense(Category::Livestock, grade.cost(), grade.cost());
         let queen = Queen::bought(grade, self.rng.random(), self.clock.tick);
         self.apiaries[a].hives[h].requeen(queen);
         Ok(())
@@ -3283,7 +3303,7 @@ impl App {
         let Some(kit) = self.take_hive_woodenware(a) else {
             return;
         };
-        self.wallet -= NUC_COST;
+        self.account_expense(Category::Livestock, NUC_COST, NUC_COST);
         let hive = Hive::new_nucleus(self.apiaries[a].pos, self.clock.tick, &mut self.rng);
         self.hive_new_colony(a, hive, kit);
         let n = self.apiaries[a].hives.len();
@@ -3448,59 +3468,7 @@ impl App {
     /// they beat what the selected hive currently wears. The displaced pieces go
     /// back into stores so nothing is wasted.
     pub fn upgrade_woodenware(&mut self) {
-        let a = self.sel_apiary;
-        let mut upgraded = false;
-
-        let cur = self.current_hive().floor.tier();
-        if let Some(t) = Self::best_above(&self.apiaries[a].stores.floors, cur) {
-            self.apiaries[a].stores.floors[t] -= 1;
-            self.apiaries[a].stores.floors[cur] =
-                self.apiaries[a].stores.floors[cur].saturating_add(1);
-            self.current_hive_mut().floor = Material::from_tier(t);
-            upgraded = true;
-        }
-
-        let cur = self.current_hive().lid.tier();
-        if let Some(t) = Self::best_above(&self.apiaries[a].stores.lids, cur) {
-            self.apiaries[a].stores.lids[t] -= 1;
-            self.apiaries[a].stores.lids[cur] = self.apiaries[a].stores.lids[cur].saturating_add(1);
-            self.current_hive_mut().lid = Material::from_tier(t);
-            upgraded = true;
-        }
-
-        // Upgrade the boxes themselves without disturbing their frames: a box's
-        // woodenware is independent of the comb inside it, so even the starting
-        // brood box — full of frames and bees — can be swapped for a warmer poly
-        // one. Work from the bottom (brood) box up so the most thermally
-        // important box gets first pick of limited stock. The displaced box goes
-        // back to stores at its own depth and tier.
-        let boxes = self.current_hive().boxes();
-        for bi in 0..boxes {
-            let cur = self.current_hive().box_material(bi).tier();
-            let deep = self.current_hive().box_kind(bi) == BoxKind::Deep;
-            let best = {
-                let store = if deep {
-                    &self.apiaries[a].stores.boxes
-                } else {
-                    &self.apiaries[a].stores.half_boxes
-                };
-                Self::best_above(store, cur)
-            };
-            if let Some(t) = best {
-                let store = if deep {
-                    &mut self.apiaries[a].stores.boxes
-                } else {
-                    &mut self.apiaries[a].stores.half_boxes
-                };
-                store[t] -= 1;
-                store[cur] = store[cur].saturating_add(1);
-                self.current_hive_mut()
-                    .set_box_material(bi, Material::from_tier(t));
-                upgraded = true;
-            }
-        }
-
-        if upgraded {
+        if self.apply_woodenware_upgrade() {
             self.set_toast("Fitted better woodenware from stores");
         } else {
             self.set_toast("No better woodenware in store");
@@ -3630,7 +3598,7 @@ impl App {
             self.set_toast(format!("Not enough money (need ${cost})"));
             return;
         }
-        self.wallet -= cost;
+        self.account_expense(Category::Equipment, cost, cost);
         let stores = &mut self.apiaries[self.sel_apiary].stores;
         stores.boxes[tier] = stores.boxes[tier].saturating_add(1);
         stores.lids[tier] = stores.lids[tier].saturating_add(1);
@@ -3657,7 +3625,7 @@ impl App {
             self.set_toast(format!("Not enough money (need ${cost})"));
             return;
         }
-        self.wallet -= cost;
+        self.account_expense(Category::Equipment, cost, cost);
         let stores = &mut self.apiaries[self.sel_apiary].stores;
         match comp {
             0 => stores.boxes[tier] = stores.boxes[tier].saturating_add(1),
@@ -3684,7 +3652,7 @@ impl App {
             self.set_toast(format!("Not enough money (need ${EXTRACTOR_COST})"));
             return;
         }
-        self.wallet -= EXTRACTOR_COST;
+        self.account_expense(Category::Equipment, EXTRACTOR_COST, EXTRACTOR_COST);
         self.current_apiary_mut().stores.extractor = true;
         self.set_toast(format!("Bought a honey extractor for ${EXTRACTOR_COST}"));
     }
@@ -3695,7 +3663,7 @@ impl App {
             self.set_toast(format!("Not enough money (need ${JAR_PACK_COST})"));
             return;
         }
-        self.wallet -= JAR_PACK_COST;
+        self.account_expense(Category::Jars, JAR_PACK_COST, JAR_PACK_COST);
         let s = &mut self.current_apiary_mut().stores;
         s.jars = s.jars.saturating_add(JAR_PACK);
         self.set_toast(format!("Bought {JAR_PACK} jars for ${JAR_PACK_COST}"));
@@ -3713,7 +3681,8 @@ impl App {
         let s = &mut self.current_apiary_mut().stores;
         s.honey = 0;
         s.honey_kinds.clear();
-        self.wallet += earned;
+        self.account_income(Category::BulkSales, earned);
+        self.account_counts().bulk_sold += u64::from(honey);
         self.set_toast(format!(
             "Sold {} of bulk honey for ${earned}",
             crate::units::honey_mass(honey as f32)
@@ -3761,6 +3730,7 @@ impl App {
             packed.push(format!("{n} {}", kind.name()));
         }
         self.set_toast(format!("Packed jars: {}", packed.join(", ")));
+        self.account_counts().jars_packed += u64::from(possible - remaining);
         possible - remaining
     }
 
@@ -3790,7 +3760,9 @@ impl App {
             return;
         }
         let earned = (n as f32 * self.market.comb * kind.price_mul()).round() as u64;
-        self.wallet += earned;
+        self.account_income(Category::CombSales, earned);
+        self.account_harvest(u64::from(n));
+        self.account_counts().comb_sold += u64::from(n);
         self.set_toast(format!(
             "Sold frame {} as {} comb for ${earned}",
             fi + 1,
@@ -3816,6 +3788,7 @@ impl App {
             return;
         }
         self.current_apiary_mut().stores.add_honey(kind, n);
+        self.account_harvest(u64::from(n));
         self.set_toast(format!(
             "Extracted {} of {} honey from frame {} into bulk",
             crate::units::honey_mass(n as f32),
@@ -3869,7 +3842,8 @@ impl App {
             if self.business_systems_enabled {
                 self.business.jars_sold += sold as u64;
             }
-            self.wallet += earned;
+            self.account_income(Category::JarSales, earned);
+            self.account_counts().jars_sold += u64::from(sold);
             self.set_toast(format!("Sold {sold} jar(s) of honey for ${earned}"));
         }
     }

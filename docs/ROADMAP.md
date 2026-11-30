@@ -853,7 +853,8 @@ Traits are revealed gradually through record keeping (§6).
 - **Hardiness** scales winter-bee lifespan by ±15% (`HARDINESS_WINTER_LIFE`).
   Food efficiency is not wired yet: winter honey goes on cluster heat, which
   the queen does not touch.
-- **Temper** is stored but has no effect until keepers exist (§4).
+- **Temper** modifies keeper duration on colony jobs by up to ±15%; gentler
+  queens shorten work, in addition to the keeper's skill modifier.
 - **Lineage:** a split rears a daughter of the parent's queen, who starts
   laying when the queenless spell ends. After a swarm, the colony that stays
   gets a daughter of the queen that left. A daughter keeps the line, lands
@@ -862,10 +863,11 @@ Traits are revealed gradually through record keeping (§6).
   unless it is bought in again.
 - **GUI only:** a "Requeen: Standard / Select" pair in the hive panel, which
   replaces a queenright hive's queen, and a grade choice in the split window.
-  The panel shows source, line, generation and age. Traits stay hidden, since
-  §6 does not exist yet. The terminal UI still buys a Standard queen on a
+  The panel shows source, line, generation and age. Raw traits stay hidden;
+  three recorded full observations of the same queen reveal broad grades.
+  The terminal UI still buys a Standard queen on a
   split.
-- Not done: `marked`, record-keeping reveal (§6), mainland queens (§10).
+- Not done: mainland queens (§10).
 
 Later, the mainland supplier (§10) offers cheaper queens with higher trait
 variance and the varroa risk.
@@ -895,6 +897,67 @@ variance and the varroa risk.
   moving/losing the breeder after grafting does not destroy the nursery.
   Waiting virgins and stored mated queens do not expire. Queens cannot yet be
   shipped between yards as inventory; they can move inside requeened hives.
+
+**30 November decision/accounting clarity (P4):** the breeding panel separates
+replacement supply, line development and surplus sales. All-sold returns of
+0–4 contribute -$80/-$20/$40/$100/$160 before setup and wages. Expected 3.6
+returns, $216 revenue and $136 contribution are long-run assumptions, not a
+guarantee: roughly four all-sold batches recover the unlock, or six when
+attributing the full $300 shared records cost. Retained queens are not revenue;
+avoided purchases are conditional and untested daughters are not Select-grade
+equivalents. Comparisons reuse the records panel's three-observation rule.
+Dates use the compressed four-day-month calendar, with an explicit assumed
+graft time before execution and the actual graft time afterwards. Queue,
+travel, daylight and weather can delay results; autumn/winter eligibility
+rolls to spring. Mating outcomes say completed with losses, while preserving
+the legacy warning flag and pause-on-loss policy.
+
+**Read-only integration contract:** `Breeding::accounting()` exposes recorded
+shared-records/rearing setup payments separately, bounded `BatchOutcome` rows
+(stable ID, graft/completion ticks, optional breeder/line/cost, intended and
+returned queens with final uses), and `QueenUseRecord` events (tick, yard,
+queen, optional batch ID, actual sale revenue or introduction target work ID).
+Recognize batch costs at successful grafting, not refundable reservation.
+Setup is not included in each batch's contribution. Use events are the income
+source; outcome uses are duplicate detail, not another revenue stream.
+`App::reared_queen_status` distinguishes currently available and reserved stock.
+New fields default to absent/empty in old saves; old costs and origins remain
+unknown/unattributed. Both histories retain 128 rows and expose dropped counts;
+long-running batches re-enter the bounded history on completion with their
+original ID. This is not a complete lifetime or seasonal ledger: downstream
+accounts must deduplicate IDs and disclose missing/evicted history rather than
+invent earlier income. No prices, biology, demand or scheduling were changed.
+
+**Seasonal accounts (P6):** `GuiApp::accounts_ui` provides a separate scrollable
+management report (navigation wiring is separate from contracts), retaining
+the latest 12 season aggregates, with actual coverage ticks and opening/closing
+wallet, held cash, arrears and custody inventory. Older saves begin a visibly
+partial period at load; no historical receipts are inferred from stock, queen
+outcomes or the rolling daily snapshots. Unexpected wallet changes are shown
+as unclassified adjustments, excluded from income and contribution.
+
+Transactions categorize honey/jar/queen sales, contracts, feed, glass,
+livestock, equipment, sites, transport/wild work, outlooks, setup, grafts,
+wages, recurring fees and old-debt repayment. Reservations are cash held:
+cancellation releases them, and refund-before-execution is not revenue or
+a duplicate purchase. Native wild jobs recognize the reserved cost on
+completion. Wage cost includes unpaid wages; immediate cash paid is separate.
+Later repayment of mixed-category arrears settles existing costs rather than
+charging them again. Operating contribution means receipts minus recognized
+operating charges and supplies purchased, excluding site/equipment/setup
+purchases; it is **not profit**, with no stock valuation or depreciation.
+
+Breeding transaction hooks read the P4 accounting contract at actual setup,
+graft and sale execution, never resumming duplicate `QueenReturn.usage`.
+Reared/introduced/sold counts are separate from retained or reserved queens,
+which have no revenue value in these accounts. Harvest output counts comb
+sales and extraction (including protected frames); packing and storage moves
+are transfers, not production. The report shows known external custody:
+protected frames, reserved/bulk honey and packed jars. It does not reveal
+unobserved live colony stores or brood; dated estimates remain in Records.
+Internal custody snapshots also cover colonies in migration/keeper delivery.
+Existing winter summaries remain
+the source of colony-loss reporting; no new event ledger is invented.
 
 **Drone pool — built** (`src/sim/drones.rs`). Every daughter (split, swarm,
 failed cut-out, wild swarm) takes half her traits from her mother and half
@@ -976,6 +1039,23 @@ differs from the design below. The owner chose every option on 20 Oct 2026:
   seen, until you look at that tile again.
 - Map markers carry "today" / "Nd ago" under them when zoomed in (grey once
   3+ days old). Wild colonies feed the drone pool and DCAs (§11 phase 2).
+- **Swarm incident notebook:** the Wild colonies window retains the newest
+  60 discoveries, like the bounded colony log. Repeat sightings update the
+  same stable swarm ID without reordering or resurrecting evicted entries.
+  Records survive live-object cleanup and saves. Old saves import surviving
+  sightings once, explicitly marked partial with unknown discovery time;
+  vanished incidents and unknown sources are never reconstructed. Owned
+  sources retain a historical label and stable colony identity across moves.
+  Available means *last seen* available; queued state comes from the existing
+  work queues, and capture/observed absence alone resolve an incident.
+  Departure stamps mean when absence was observed, not hidden departure time.
+  The 1–3-day hanging window is an estimate of total duration, never an expiry
+  or a guarantee of remaining time. The notebook's Catch button uses only
+  observed availability; readiness, payment and recovery checks run through
+  the existing action when requested, never while reading the notebook.
+  Queued recovery is disabled here. Capture is recorded once, including during the
+  return trip. A swarm that leaves for an unknown fate is “departed”, not
+  assumed dead or linked to an unseen bait hive.
 - **Deferred:** robbing (§10), by the owner's choice. The tunables
   above are first guesses, so they belong in the balance pass.
 

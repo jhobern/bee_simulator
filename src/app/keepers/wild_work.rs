@@ -1,6 +1,22 @@
 use super::*;
 
 impl App {
+    /// A failed trip can confirm absence only once the keeper is at its site.
+    /// Remote readiness checks do not add observations to the notebook.
+    pub(super) fn record_swarm_failure(&mut self, keeper: usize, job: &Assignment) {
+        if let Work::Wild {
+            kind: JobKind::Catch(id),
+            at,
+        } = job.work
+            && self.workforce.keepers[keeper].at == at
+            && !self.wild.swarms.iter().any(|s| s.id == id && !s.gone)
+        {
+            self.wild
+                .incidents
+                .resolve(id, wild::SwarmOutcome::Departed, self.clock.tick);
+        }
+    }
+
     pub(super) fn work_site(&self, job: &Assignment) -> (i32, i32) {
         match job.work {
             Work::Wild { at, .. } => at,
@@ -156,7 +172,7 @@ impl App {
         if kind.needs_hive() {
             self.apiaries[job.apiary].inbound += 1;
         }
-        self.wallet -= cost;
+        self.account_expense(Category::TransportWild, cost, cost);
         Ok(self.finish_wild_job(
             Job {
                 id: 0,

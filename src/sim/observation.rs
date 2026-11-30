@@ -21,6 +21,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::sim::time::TICKS_PER_DAY;
 
+mod crowding;
+mod thermal;
+pub(crate) use crowding::automatic_harvest_candidate;
+pub use crowding::{CrowdingObserved, SpaceObserved, harvest_space_advice};
+pub use thermal::{TemperatureSite, ThermalObserved};
+
 /// How fast a reading goes stale, in game-days. Confidence follows
 /// `1 / (1 + days / STALE_TAU)`, so a reading is worth half its original
 /// confidence after this long.
@@ -75,6 +81,12 @@ pub struct Snapshot {
     /// beebread round the brood, the queen held back. Syrup can't fix this; a
     /// pollen patty can.
     pub pollen_short: bool,
+    /// Detailed space is known only after a full inspection, never inferred for old saves.
+    #[serde(default)]
+    pub crowding: Option<CrowdingObserved>,
+    /// Point readings and brood presence, recorded only by a full inspection.
+    #[serde(default)]
+    pub thermal: Option<ThermalObserved>,
 }
 
 /// One projected measurement: a value, the half-width of its confidence band,
@@ -259,6 +271,9 @@ pub struct ProbeReading {
     pub brood_low: f32,
     pub brood_high: f32,
     pub capacity: f32,
+    /// Missing in legacy readings: do not guess which temperature was measured.
+    #[serde(default)]
+    pub temperature_site: Option<TemperatureSite>,
 }
 
 impl ProbeReading {
@@ -315,6 +330,8 @@ pub struct InspectionRecord {
     pub reading: QuickReading,
     pub brood: Option<f32>,
     pub queen: Option<super::Queen>,
+    #[serde(default)]
+    pub thermal: Option<ThermalObserved>,
 }
 
 impl Observation {
@@ -644,6 +661,8 @@ pub enum Concern {
     Queenless,
     /// The brood was short of pollen at the last visit.
     PollenShort,
+    BroodCold,
+    BroodHot,
 }
 
 impl Concern {
@@ -658,6 +677,8 @@ impl Concern {
             Concern::StorageFull => "storage space low?",
             Concern::Queenless => "queenless",
             Concern::PollenShort => "pollen short",
+            Concern::BroodCold => "brood cold (recorded)",
+            Concern::BroodHot => "brood hot (recorded)",
         }
     }
 
@@ -668,6 +689,7 @@ impl Concern {
             Concern::SwarmRisk => 3,
             Concern::Queenless => 0,
             Concern::LowStores => 1,
+            Concern::BroodCold | Concern::BroodHot => 1,
             Concern::PollenShort => 2,
             Concern::Crowded | Concern::StorageFull => 3,
             Concern::Unseen => 4,
@@ -697,7 +719,7 @@ impl Observation {
     /// Everything worth flagging about this colony, most urgent first. Derived
     /// purely from the projections, so it inherits all of their blind spots.
     pub fn concerns(&self, now: u64, true_food: f32, true_pop: f32) -> Vec<Concern> {
-        let mut out = Vec::new();
+        let mut out = self.thermal_concerns(now);
         if let Some(reading) = self
             .acoustic_reading
             .filter(|r| self.acoustic && now.saturating_sub(r.tick) < TICKS_PER_DAY)
@@ -768,6 +790,7 @@ mod tests {
                 },
                 brood: None,
                 queen: None,
+                thermal: None,
             });
         }
         let (_, readiness) = obs.forecast_with_readiness(TICKS_PER_DAY);
@@ -793,6 +816,7 @@ mod tests {
             },
             brood: Some(200.0),
             queen: None,
+            thermal: None,
         });
         let (projection, readiness) = obs.forecast_with_readiness(2 * TICKS_PER_DAY);
         assert!(projection.food.value().is_some());
@@ -824,6 +848,8 @@ mod tests {
             brood: 400.0,
             laying_room: 900.0,
             storage_room: None,
+            crowding: None,
+            thermal: None,
             queenright: true,
             pollen_short: false,
         }
@@ -843,6 +869,7 @@ mod tests {
                 },
                 brood: None,
                 queen: None,
+                thermal: None,
             });
         }
         let next = obs.forecast(3 * DAY);
@@ -888,6 +915,7 @@ mod tests {
                 },
                 brood: Some(200.0),
                 queen: None,
+                thermal: None,
             });
         }
         assert_eq!(obs.forecast(DAY).brood, Estimate::Unknown);
@@ -907,6 +935,7 @@ mod tests {
             brood_low: 0.0,
             brood_high: 0.0,
             capacity: 1000.0,
+            temperature_site: None,
         };
         assert_eq!(reading.brood(DAY).value(), Some(0.0));
         assert_eq!(reading.brood(2 * DAY), Estimate::Unknown);

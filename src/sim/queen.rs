@@ -11,12 +11,11 @@
 //! - **Hardiness** scales how long the colony's winter bees live
 //!   ([`Queen::winter_life_factor`]), which is what carries a colony through
 //!   to spring.
-//! - **Temper** is stored but has no effect yet. It is meant to set how long
-//!   jobs take once keepers exist (ROADMAP §4).
+//! - **Temper** modifies keeper duration for colony jobs: gentler queens
+//!   shorten the work (see `App::work_duration`).
 //!
-//! The player never sees the trait values. Phase 1 has no record keeping
-//! (ROADMAP §6) to reveal them, so all the player knows is the grade they
-//! bought and the line a reared queen came from.
+//! The player never sees raw trait values. Three recorded full observations
+//! of the same queen reveal broad grades; lineage alone is not a quality score.
 
 use serde::{Deserialize, Serialize};
 

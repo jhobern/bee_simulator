@@ -1591,7 +1591,7 @@ const FORAGE_AUTO_STRENGTH: f32 = 0.5;
 /// about 0.3 of a cell of honey rather than 0.67 — but correcting it is S6's
 /// job, not L1's, and S6 has not merged. Left at today's figure so that S = 1
 /// stays a strict no-op.
-const FOOD_PER_COMB: f32 = 4.0;
+pub(crate) const FOOD_PER_COMB: f32 = 4.0;
 /// Days of the colony's adult ration that builders leave in the comb. Wax is
 /// made from a nectar flow or plentiful stores; bees don't draw comb out of
 /// their last few days of food, so a hungry colony stops building rather than
@@ -1603,8 +1603,8 @@ const BROOD_IDEAL: f32 = 35.0;
 /// Safe brood band. When the internal nest temperature strays outside this,
 /// developing brood is damaged — chilled below `BROOD_MIN`, cooked above
 /// `BROOD_MAX`.
-const BROOD_MIN: f32 = 32.0;
-const BROOD_MAX: f32 = 38.0;
+pub(crate) const BROOD_MIN: f32 = 32.0;
+pub(crate) const BROOD_MAX: f32 = 38.0;
 /// Heat conduction between the nest and the outside, per unit of hive surface
 /// area, per day. Scaled by surface area so a taller stack swaps heat with the
 /// environment faster.
@@ -2062,6 +2062,8 @@ impl Hive {
             brood: (self.counts.eggs + self.counts.larvae + self.counts.capped) as f32,
             laying_room: self.counts.comb as f32,
             storage_room: None,
+            crowding: None,
+            thermal: None,
             queenright: !self.is_queenless(),
             pollen_short: self.pollen_short,
         }
@@ -2074,6 +2076,16 @@ impl Hive {
             .map(|f| f.count(Cell::is_comb))
             .sum::<usize>() as f32;
         snapshot.storage_room = Some((self.counts.comb + self.counts.bare) as f32);
+        snapshot.thermal = Some(super::observation::ThermalObserved {
+            brood_core: self.brood_temp,
+            box_air: self.hive_temp,
+            brood_present: snapshot.brood > 0.0,
+        });
+        snapshot.crowding = Some(super::observation::CrowdingObserved::inspect(
+            &self.frames,
+            self.queen_frame_limit(),
+            self.queen_excluder,
+        ));
         snapshot
     }
 
@@ -2181,7 +2193,7 @@ impl Hive {
         }
         child.bees = moved;
 
-        // Move the chosen frames' contents across into their nucleus slots,
+        // Move the physical frames, including identity and provenance, into their nucleus slots,
         // resetting the vacated parent slots to bare foundation.
         let eligible = self.splittable_frames();
         let mut taken = Vec::new();
@@ -2193,9 +2205,8 @@ impl Hive {
             if child.frames[dest].rows != self.frames[fi].rows {
                 continue;
             }
-            let len = self.frames[fi].cells.len();
-            child.frames[dest].cells =
-                std::mem::replace(&mut self.frames[fi].cells, vec![Cell::Bare; len]);
+            let rows = self.frames[fi].rows;
+            child.frames[dest] = std::mem::replace(&mut self.frames[fi], Frame::with_rows(rows));
             taken.push(fi);
         }
         // The nucleus raises its new queen on the brood it was given, so start
@@ -2626,21 +2637,11 @@ impl Hive {
         let Some(frame) = self.frames.get_mut(fi) else {
             return 0;
         };
-        let units: f32 = frame
-            .cells
-            .iter()
-            .map(|c| if c.is_honey() { c.amount() } else { 0.0 })
-            .sum();
-        if units < 0.5 {
-            return 0;
+        let units = frame.convert_honey(to);
+        if units > 0 {
+            self.recount();
         }
-        for cell in frame.cells.iter_mut() {
-            if cell.is_honey() || cell.is_nectar() {
-                *cell = to;
-            }
-        }
-        self.recount();
-        units.round() as u32
+        units
     }
     /// A **safety net, never a migration.** Make every frame's cell grid the
     /// size this build's box depths say it should be, so that loading a save
@@ -2663,6 +2664,7 @@ impl Hive {
         for f in &mut self.frames {
             let want = f.rows * FRAME_COLS;
             if f.cells.len() != want {
+                f.id = 0;
                 f.cells = vec![Cell::Bare; want];
                 changed = true;
             }
