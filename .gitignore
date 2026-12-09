@@ -22,3 +22,10 @@
 
 # trunk's web build output (see index.html).
 /dist
+
+# Android build outputs, local SDK configuration and signing material.
+/android/.gradle/
+/android/**/build/
+/android/local.properties
+*.jks
+*.keystore

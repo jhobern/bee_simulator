@@ -16,11 +16,14 @@ successful run, then download its artifacts:
 | `bee-simulator-macos-arm64` | Apple Silicon executable in a `.tar.gz` |
 | `bee-simulator-macos-x86_64` | Intel Mac executable in a `.tar.gz` |
 | `bee-simulator-web` | Static HTML, JavaScript and WebAssembly in a `.zip` |
+| `bee-simulator-android-test` | Installable offline Android test APK |
+| `bee-simulator-android` | Offline Android release APK, when signing secrets are configured |
 
 Artifacts expire after 14 days. Downloading Actions artifacts normally requires
 signing in to GitHub. Only version-tag pushes publish GitHub Releases; no
-build automatically deploys a GitHub Pages site. No signing credentials or
-custom secrets are required. The release job alone has repository write
+build automatically deploys a GitHub Pages site. No custom secrets are required
+for desktop, web or Android test builds. Stable Android release builds require
+signing secrets. The release job alone has repository write
 permission.
 
 ## Standalone GUI
@@ -72,10 +75,20 @@ hosting and browser-save details.
 Browser saves belong to that browser profile and origin; they are separate
 from native saves. Keep the same host and port between sessions.
 
-On Android, visit the hosted website in a current WebGL-capable browser;
-you do not need to download or run the desktop executable. Landscape orientation
-and folding the sidebar give the game more room. There is no APK or guaranteed
-offline mode yet. See the repository's `docs/BROWSER.md` for mobile limitations.
+On Android, this web archive can be hosted and visited in a browser. For an
+app that runs on the phone **without hosting**, download the Android APK instead.
+
+## Offline Android app
+
+Extract the Actions artifact ZIP and open `bee-simulator-android-test.apk` on
+the phone to install it. The APK bundles the entire web game and does not need
+an internet connection to play. It requires Android 8.0+ and an up-to-date
+Android System WebView with WebGL 2. Physical-device usability is not yet verified.
+
+**Test APKs use a temporary debug signing key.** Installing another run may
+require uninstalling first, which deletes app saves. For updates that retain
+saves, configure a stable release key and use `bee-simulator-android.apk`.
+See [Android instructions](ANDROID.md) for signing, storage and local builds.
 
 ## Source and redistribution
 

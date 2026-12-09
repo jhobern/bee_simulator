@@ -1,0 +1,115 @@
+plugins {
+    id 'com.android.application'
+}
+
+def signingValues = [
+    'ANDROID_KEYSTORE_PATH',
+    'ANDROID_KEYSTORE_PASSWORD',
+    'ANDROID_KEY_ALIAS',
+    'ANDROID_KEY_PASSWORD'
+].collectEntries { name -> [(name): providers.environmentVariable(name).orNull] }
+def hasReleaseSigning = signingValues.values().every { it }
+if (signingValues.values().any { it } && !hasReleaseSigning) {
+    throw new GradleException('Release signing requires all four ANDROID_KEYSTORE/KEY environment variables.')
+}
+
+android {
+    namespace 'io.github.jhobern.beesimulator'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'io.github.jhobern.beesimulator'
+        minSdk 26
+        targetSdk 35
+        versionCode providers.gradleProperty('versionCode').getOrElse('1').toInteger()
+        versionName providers.gradleProperty('versionName').getOrElse('0.1.0')
+    }
+
+    signingConfigs {
+        release {
+            if (hasReleaseSigning) {
+                storeFile file(signingValues.ANDROID_KEYSTORE_PATH)
+                storePassword signingValues.ANDROID_KEYSTORE_PASSWORD
+                keyAlias signingValues.ANDROID_KEY_ALIAS
+                keyPassword signingValues.ANDROID_KEY_PASSWORD
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            applicationIdSuffix '.debug'
+            versionNameSuffix '-test'
+        }
+        release {
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    sourceSets.main.assets.srcDir layout.buildDirectory.dir('generated/web-assets')
+    testOptions.unitTests.includeAndroidResources = true
+    lint {
+        abortOnError true
+        warningsAsErrors true
+    }
+}
+
+def webDirectory = rootProject.file('../dist')
+def sourceRevision = providers.gradleProperty('sourceRevision').orElse(
+    providers.exec {
+        workingDir rootProject.projectDir
+        commandLine 'git', 'rev-parse', 'HEAD'
+    }.standardOutput.asText.map { it.trim() }
+)
+
+def verifyWeb = tasks.register('verifyWeb') {
+    doLast {
+        for (name in ['index.html', 'LICENSE', 'NOTICE']) {
+            if (!new File(webDirectory, name).isFile()) {
+                throw new GradleException("Missing dist/${name}. Run trunk build --release --locked --public-url ./ first.")
+            }
+        }
+        for (extension in ['wasm', 'js']) {
+            if (fileTree(webDirectory).matching { include "*.${extension}" }.isEmpty()) {
+                throw new GradleException("dist/ contains no ${extension} game asset. Build it with Trunk first.")
+            }
+        }
+    }
+}
+
+def bundleWeb = tasks.register('bundleWeb', Sync) {
+    dependsOn verifyWeb
+    from(webDirectory)
+    into(layout.buildDirectory.dir('generated/web-assets'))
+    inputs.property('sourceRevision', sourceRevision)
+    doLast {
+        new File(destinationDir, 'SOURCE.txt').text =
+            "Corresponding source and build instructions (GPL-3.0-only):\n" +
+            "https://github.com/jhobern/bee_simulator/tree/${sourceRevision.get()}\n" +
+            "Source archive:\nhttps://github.com/jhobern/bee_simulator/archive/${sourceRevision.get()}.tar.gz\n"
+    }
+}
+
+tasks.named('preBuild').configure { dependsOn bundleWeb }
+tasks.configureEach {
+    if (name == 'preReleaseBuild') {
+        doFirst {
+            if (!hasReleaseSigning) {
+                throw new GradleException('Release APKs require a signing key. See docs/ANDROID.md; use assembleDebug for a test APK.')
+            }
+        }
+    }
+}
+
+dependencies {
+    implementation 'androidx.webkit:webkit:1.12.1'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.14.1'
+}

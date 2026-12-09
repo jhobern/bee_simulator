@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">Bee Simulator</string>
+    <string name="error_title">Bee Simulator could not continue</string>
+    <string name="error_message">%1$s\n\nKeep Android System WebView up to date. Close and reopen the app to retry; saved games can be restored with Load.</string>
+    <string name="load_error">A bundled game resource could not be loaded: %1$s</string>
+    <string name="renderer_error">Android stopped the game renderer. Unsaved progress may have been lost.</string>
+    <string name="close_app">Close</string>
+    <string name="blocked_link">External pages cannot open inside this offline app.</string>
+</resources>

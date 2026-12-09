@@ -5,16 +5,16 @@ same GUI running in a browser using WebAssembly.
 
 ## Play
 
-Download desktop or web archives from
+Download desktop/web archives or an Android APK from
 [Releases](https://github.com/jhobern/bee_simulator/releases), when a version
 has been published, or from a successful **Build GUI and web** run under
 [Actions](https://github.com/jhobern/bee_simulator/actions/workflows/build.yml).
 See [download instructions](docs/DOWNLOADS.md) for supported platforms,
 extraction, runtime requirements and saves.
 
-Android uses the hosted browser version for now; there is no APK. Physical
-Android devices have not yet been validated. See
-[Android guidance and planned APK work](docs/BROWSER.md#android).
+The Android APK bundles the web GUI and runs **offline on the phone**, with no
+server required. Physical Android devices have not yet been validated. See
+[Android installation, saves and signing](docs/ANDROID.md).
 
 ## Build the GUI
 
@@ -59,14 +59,18 @@ run in the browser. See [browser documentation](docs/BROWSER.md).
 ## Automated builds and releases
 
 GitHub Actions builds only the GUI: Linux x86-64, Windows x86-64, macOS
-Apple Silicon/Intel, and the portable website. Pushes, pull requests and
-manual runs produce downloadable archives. Linux runs the library
+Apple Silicon/Intel, the portable website, and an offline Android test APK.
+Pushes, pull requests and manual runs produce downloads. Linux runs the library
 regressions; the web job checks Rust formatting and browser-target Clippy.
+Android reuses the web artifact and runs Android lint and asset-loading tests.
 
 After these jobs succeed, pushing a version tag such as `v0.1.0` also
-publishes a GitHub Release with all five downloads and a matching project
+publishes a GitHub Release with those downloads and a matching project
 source archive. Only the release job has repository write permission;
-no custom secrets are required. Ordinary builds do not deploy a website
+no custom secrets are required for test builds. Optional
+[Android signing secrets](docs/ANDROID.md#optional-stable-release-signing)
+enable release APKs that can update existing installs without deleting saves.
+Ordinary builds do not deploy a website
 or publish a release. Repository Actions policies must allow the actions
 used in [the workflow](.github/workflows/build.yml).
 

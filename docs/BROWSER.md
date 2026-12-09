@@ -41,12 +41,17 @@ The renderer uses WebGL; no WebGPU or cross-origin isolation is required.
 
 ## Android
 
-For now Android uses the **same hosted web build**, not a native APK. Open
-the site's HTTPS URL in a current Android browser with WebGL support.
+Android can use either the hosted website or an **offline APK bundling the
+same web GUI**. The APK needs no server; see [Android instructions](ANDROID.md)
+for installation, saves and signing. It is a WebView wrapper, not a native
+egui port.
+
+For the hosted website, open its HTTPS URL in a current Android browser with WebGL support.
 Landscape orientation is recommended; fold the sidebar on small screens and
 use the on-screen Save/Load controls instead of keyboard shortcuts.
 Saves remain local to that browser and site; they do not sync to a desktop.
-There is no service worker or guaranteed offline support.
+The hosted website has no service worker or guaranteed offline support;
+the APK includes the assets locally and does work without a network.
 
 To try a development build on a phone on the same trusted local network:
 
@@ -66,11 +71,10 @@ physical-device testing; mobile usability is not yet guaranteed.
 
 Native Android distribution is separate future work, not another target in
 the current desktop build matrix. It needs an Android activity/entry point,
-SDK/NDK and APK packaging, app-private save paths, lifecycle/resume handling,
-touch/layout testing, and a signing/update policy. A WebView wrapper could
-reuse the web build instead, but would still need Android packaging and
-WebGL/storage/device testing. No APK, signing key or Play Store deployment
-is produced by the current workflow.
+SDK/NDK packaging, native app-private save paths and lifecycle handling.
+The current workflow instead builds a WebView APK from the web artifact,
+with a test signature by default and optional release signing. Physical-device
+WebGL/storage/touch testing is still needed. No Play Store deployment is produced.
 
 ## Why two getrandom dependencies?
 
