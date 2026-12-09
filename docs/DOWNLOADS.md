@@ -1,6 +1,11 @@
 # GUI and web downloads
 
-The **Build GUI and web** GitHub Actions workflow runs on pushes, pull requests
+Published versions are available from
+[GitHub Releases](https://github.com/jhobern/bee_simulator/releases), without
+an Actions-artifact sign-in. A release is created after all builds succeed
+for a pushed `v*` tag, and includes a matching project source archive.
+
+The **Build GUI and web** GitHub Actions workflow also runs on pushes, pull requests
 and manual dispatch. After pushing the workflow, open **Actions**, select a
 successful run, then download its artifacts:
 
@@ -10,16 +15,17 @@ successful run, then download its artifacts:
 | `bee-simulator-windows-x86_64` | Windows `.exe` in a `.zip` |
 | `bee-simulator-macos-arm64` | Apple Silicon executable in a `.tar.gz` |
 | `bee-simulator-macos-x86_64` | Intel Mac executable in a `.tar.gz` |
-| `bee-simulator-web` | Static HTML, JavaScript and WebAssembly for all OSes |
+| `bee-simulator-web` | Static HTML, JavaScript and WebAssembly in a `.zip` |
 
 Artifacts expire after 14 days. Downloading Actions artifacts normally requires
-signing in to GitHub. These are build artifacts, not automatically published
-GitHub Releases or a deployed GitHub Pages site. No signing credentials,
-deployment secrets or repository write permissions are required.
+signing in to GitHub. Only version-tag pushes publish GitHub Releases; no
+build automatically deploys a GitHub Pages site. No signing credentials or
+custom secrets are required. The release job alone has repository write
+permission.
 
 ## Standalone GUI
 
-Extract the download, including the inner archive for native builds. No Rust
+Extract the download, including the inner archive for Actions downloads. No Rust
 installation is needed. The landscape data is compiled into the executable.
 
 On Windows, open `bee-simulator.exe`. On Linux or macOS, open a terminal in the
@@ -30,7 +36,7 @@ extracted directory and run:
 ```
 
 These are portable executables, not installers or macOS `.app` bundles. Keep
-the `NOTICE` attribution file alongside the executable. Run from a directory
+the `LICENSE`, `NOTICE` and `SOURCE.txt` files alongside the executable. Run from a directory
 you can write: native game saves currently live in the working directory.
 Keep that directory when updating the executable to retain your saves.
 
@@ -47,8 +53,10 @@ x64 Visual C++ Redistributable; it is not bundled in this artifact.
 
 ## Browser build
 
-The same web download works for browsers on macOS, Linux and Windows. Extract
-it and serve the directory over HTTP(S); do not double-click `index.html` using
+The same web download targets browsers on macOS, Linux, Windows and Android
+(Android device testing remains outstanding). Extract `bee-simulator-web.zip`,
+including the outer Actions artifact zip if applicable, and serve the directory
+over HTTP(S); do not double-click `index.html` using
 `file://`. For example, with Python installed:
 
 ```sh
@@ -63,3 +71,16 @@ hosting and browser-save details.
 
 Browser saves belong to that browser profile and origin; they are separate
 from native saves. Keep the same host and port between sessions.
+
+On Android, visit the hosted website in a current WebGL-capable browser;
+you do not need to download or run the desktop executable. Landscape orientation
+and folding the sidebar give the game more room. There is no APK or guaranteed
+offline mode yet. See the repository's `docs/BROWSER.md` for mobile limitations.
+
+## Source and redistribution
+
+Original project code and artwork use GPL-3.0-only; `LICENSE` contains the terms.
+`SOURCE.txt` identifies the exact source revision used to build each download.
+Versioned releases also carry `bee-simulator-source.tar.gz`, including the
+project source, assets and build instructions. Dependencies retain their own
+licences, as do the geographic datasets described in `NOTICE`.

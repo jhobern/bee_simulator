@@ -39,7 +39,40 @@ development), not `file://`. For a subdirectory deployment, build with
 `trunk build --release --locked --public-url /bee_simulator/`.
 The renderer uses WebGL; no WebGPU or cross-origin isolation is required.
 
-### Why two getrandom dependencies?
+## Android
+
+For now Android uses the **same hosted web build**, not a native APK. Open
+the site's HTTPS URL in a current Android browser with WebGL support.
+Landscape orientation is recommended; fold the sidebar on small screens and
+use the on-screen Save/Load controls instead of keyboard shortcuts.
+Saves remain local to that browser and site; they do not sync to a desktop.
+There is no service worker or guaranteed offline support.
+
+To try a development build on a phone on the same trusted local network:
+
+```sh
+trunk serve --release --locked --address 0.0.0.0
+```
+
+Visit `http://<computer-LAN-address>:8080` from the phone. This exposes the
+development server to the network, so use it only on a trusted network and
+stop it afterwards. Deploy using HTTPS for normal play.
+
+Narrow-viewport desktop checks are not Android device testing. Touch/drag
+controls, mobile GPU performance, memory use and save persistence still need
+physical-device testing; mobile usability is not yet guaranteed.
+
+### Future native APK
+
+Native Android distribution is separate future work, not another target in
+the current desktop build matrix. It needs an Android activity/entry point,
+SDK/NDK and APK packaging, app-private save paths, lifecycle/resume handling,
+touch/layout testing, and a signing/update policy. A WebView wrapper could
+reuse the web build instead, but would still need Android packaging and
+WebGL/storage/device testing. No APK, signing key or Play Store deployment
+is produced by the current workflow.
+
+## Why two getrandom dependencies?
 
 `rand` 0.10 uses `getrandom` 0.4, while `ahash` 0.8 (also used by egui/eframe)
 uses `getrandom` 0.3. Cargo features do not cross those version boundaries.

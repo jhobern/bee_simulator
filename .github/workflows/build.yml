@@ -59,6 +59,15 @@ jobs:
       - name: Run GUI and simulation regressions
         if: runner.os == 'Linux'
         run: cargo test --release --locked --no-default-features --features gui --lib --target ${{ matrix.target }} -- --test-threads=4
+      - name: Include licence and source information
+        shell: bash
+        run: |
+          mkdir -p package
+          cp LICENSE NOTICE package/
+          cp docs/DOWNLOADS.md package/README.md
+          printf 'Corresponding source and build instructions (GPL-3.0-only):\n%s/%s/tree/%s\nSource archive:\n%s/%s/archive/%s.tar.gz\n' \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" > package/SOURCE.txt
       - name: Package Unix executable
         if: runner.os != 'Windows'
         shell: bash
@@ -66,11 +75,8 @@ jobs:
           TARGET: ${{ matrix.target }}
           PLATFORM: ${{ matrix.platform }}
         run: |
-          mkdir -p package
           cp "target/$TARGET/release/gui" package/bee-simulator
           chmod +x package/bee-simulator
-          cp NOTICE package/NOTICE
-          cp docs/DOWNLOADS.md package/README.md
           tar -czf "bee-simulator-$PLATFORM.tar.gz" -C package .
       - name: Package Windows executable
         if: runner.os == 'Windows'
@@ -78,10 +84,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          New-Item -ItemType Directory -Path package
           Copy-Item "target/$env:TARGET/release/gui.exe" package/bee-simulator.exe
-          Copy-Item NOTICE package/NOTICE
-          Copy-Item docs/DOWNLOADS.md package/README.md
           Compress-Archive -Path package/* -DestinationPath bee-simulator-windows-x86_64.zip
       - uses: actions/upload-artifact@v4
         with:
@@ -116,11 +119,43 @@ jobs:
         run: cargo install trunk --version 0.21.13 --locked
       - name: Build portable website
         run: trunk build --release --locked --public-url ./
-      - name: Include hosting instructions
-        run: cp docs/BROWSER.md dist/README.md
+      - name: Package website with hosting and source information
+        run: |
+          cp docs/BROWSER.md dist/README.md
+          printf 'Corresponding source and build instructions (GPL-3.0-only):\n%s/%s/tree/%s\nSource archive:\n%s/%s/archive/%s.tar.gz\n' \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" > dist/SOURCE.txt
+          cd dist
+          zip -r ../bee-simulator-web.zip .
       - uses: actions/upload-artifact@v4
         with:
           name: bee-simulator-web
-          path: dist/
+          path: bee-simulator-web.zip
           if-no-files-found: error
           retention-days: 14
+
+  release:
+    name: Publish versioned downloads
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [native, web]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bee-simulator-*
+          path: release
+          merge-multiple: true
+      - name: Package corresponding project source
+        run: git archive --format=tar.gz --prefix=bee-simulator-source/ --output=release/bee-simulator-source.tar.gz HEAD
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release/bee-simulator-*.tar.gz
+            release/bee-simulator-*.zip

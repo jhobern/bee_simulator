@@ -2,6 +2,8 @@
 name = "bee_simulator"
 version = "0.1.0"
 edition = "2024"
+license = "GPL-3.0-only"
+repository = "https://github.com/jhobern/bee_simulator"
 
 [dependencies]
 ahash = "0.8"
